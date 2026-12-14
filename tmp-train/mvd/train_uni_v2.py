@@ -92,6 +92,7 @@ from uni_omr import (  # noqa: E402
     StripDomainMixer,
     UniFullPageDataset,
     UniOMRConfig,
+    dedup_offline_photo_pairs,
     UniOMRNet,
     UniStripDataset,
     _dl_worker_init_fn,
@@ -7002,6 +7003,21 @@ def load_fullpage_manifest_rows(
             if row_soft_mw is None:
                 row_soft_mw = rec.get("measure_scores")
             row_tok_lp = rec.get("token_logprobs")
+            row_clean_img = rec.get("clean_image")
+            if row_clean_img:
+                _cp = Path(str(row_clean_img))
+                if not _cp.is_absolute():
+                    _cp = base_dir / _cp
+                row_clean_img = str(_cp)
+            row_orig_path = rec.get("orig_path")
+            if row_orig_path:
+                _op = Path(str(row_orig_path))
+                if not _op.is_absolute():
+                    _op = base_dir / _op
+                row_orig_path = str(_op)
+            row_substrate_mode = rec.get("substrate_mode")
+            if row_substrate_mode is None and isinstance(rec.get("hw_meta"), dict):
+                row_substrate_mode = rec["hw_meta"].get("substrate_mode")
             has_extra_meta = (
                 (rec.get("trust_mask") is not None)
                 or (rec.get("trusted_measures") is not None)
@@ -7010,6 +7026,15 @@ def load_fullpage_manifest_rows(
                 or (row_tok_lp is not None)
                 or row_mask_expr
                 or (row_prose_boxes is not None)
+                or bool(row_clean_img)
+                or bool(row_orig_path)
+                or (row_substrate_mode is not None)
+                or (rec.get("is_already_aged") is not None)
+                or (rec.get("jit_eligible") is not None)
+                or (rec.get("photo_degraded") is not None)
+                or (rec.get("is_photo") is not None)
+                or (rec.get("capture") is not None)
+                or bool(rec.get("bekern_sha256"))
             )
             if has_extra_meta:
                 row_meta: Dict[str, Any] = {}
@@ -7029,6 +7054,24 @@ def load_fullpage_manifest_rows(
                     row_meta["mask_expressive_ce"] = True
                 if row_prose_boxes is not None:
                     row_meta["prose_gt_boxes"] = row_prose_boxes
+                if row_clean_img:
+                    row_meta["clean_image"] = row_clean_img
+                if row_orig_path:
+                    row_meta["orig_path"] = row_orig_path
+                if row_substrate_mode is not None:
+                    row_meta["substrate_mode"] = str(row_substrate_mode)
+                if rec.get("is_already_aged") is not None:
+                    row_meta["is_already_aged"] = bool(rec["is_already_aged"])
+                if rec.get("jit_eligible") is not None:
+                    row_meta["jit_eligible"] = bool(rec["jit_eligible"])
+                if rec.get("photo_degraded") is not None:
+                    row_meta["photo_degraded"] = bool(rec["photo_degraded"])
+                if rec.get("is_photo") is not None:
+                    row_meta["is_photo"] = bool(rec["is_photo"])
+                if rec.get("capture") is not None:
+                    row_meta["capture"] = str(rec["capture"])
+                if rec.get("bekern_sha256"):
+                    row_meta["bekern_sha256"] = str(rec["bekern_sha256"])
                 rows.append((img_p, beks, domain, bekern_version, row_lm, row_meta))
             elif row_lm is not None:
                 rows.append((img_p, beks, domain, bekern_version, row_lm))
@@ -7535,6 +7578,16 @@ def _build_datasets_and_iters(
     fp_batch_sampler: Optional[MultiScaleBatchSampler] = None
     fp_strat_sampler: Optional[StratifiedFullPageSampler] = None
     if fp_tr or fp_va or fp_hw_va:
+        if bool(getattr(args, "dedup_offline_photos", False)) and len(fp_tr) > 0:
+            fp_tr, _, _dedup_st = dedup_offline_photo_pairs(fp_tr)
+            print(
+                f"[UniOMRv2 dedup-offline-photos] rows={_dedup_st['rows_before']}->{_dedup_st['rows_after']} "
+                f"dropped_photo_dups={_dedup_st['offline_photo_duplicates_dropped']} "
+                f"reverted_to_clean={_dedup_st['offline_photo_rows_reverted_to_clean']} "
+                f"orphan_kept={_dedup_st['orphan_offline_photo_rows_kept']} "
+                f"neg_control={_dedup_st['neg_control_rows']}",
+                flush=True,
+            )
         prog_res_sched = parse_prog_res_schedule(getattr(args, "prog_res_schedule", ""))
         init_fp_max_dim = resolve_prog_res_dim(prog_res_sched, float(init_step_frac)) or int(args.fullpage_max_dim)
         if args.stratified_fullpage and len(fp_tr) > 0:
@@ -7642,12 +7695,21 @@ def _build_datasets_and_iters(
             auto_photo_balance=bool(getattr(args, "auto_photo_balance", True)),
             online_rust_degrade=bool(getattr(args, "online_rust_degrade", False)),
             online_rust_degrade_prob=float(getattr(args, "online_rust_degrade_prob", 0.65)),
+            online_rust_degrade_real_prob=float(getattr(args, "online_rust_degrade_real_prob", 0.50)),
             online_rust_degrade_bin=str(getattr(args, "online_rust_degrade_bin", "") or "") or None,
             online_rust_degrade_seed=int(getattr(args, "seed", 42)),
+            online_rust_degrade_profile_mix=str(getattr(args, "online_rust_degrade_profile_mix", "variance_v4") or ""),
+            real_sheet_jit_mode=str(getattr(args, "real_sheet_jit_mode", "camera_only") or "camera_only"),
+            real_sheet_jit_strength=float(getattr(args, "real_sheet_jit_strength", 0.40)),
+            dedup_offline_photos=bool(getattr(args, "dedup_offline_photos", False)),
         )
         if fp_train_ds.online_rust_degrade:
             print(
                 f"[UniOMRv2 online-rust-degrade] enabled: prob={fp_train_ds.online_rust_degrade_prob:.2f} "
+                f"real_prob={fp_train_ds.online_rust_degrade_real_prob:.2f} "
+                f"profile_mix={fp_train_ds.online_rust_degrade_profile_mix or 'single'} "
+                f"real_mode={fp_train_ds.real_sheet_jit_mode} "
+                f"real_strength={fp_train_ds.real_sheet_jit_strength:.2f} "
                 f"seed={fp_train_ds.online_rust_degrade_seed} bin={fp_train_ds.online_rust_degrade_bin}",
                 flush=True,
             )
@@ -10995,7 +11057,38 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "--online-rust-degrade-prob",
         type=float,
         default=0.65,
-        help="Probability of applying live Rust photo-degrade per draw (default: 0.65; remaining ~35%% untouched clean scan/render)",
+        help="Probability of applying live Rust photo-degrade per draw on clean printed & clean_for_degrade hw_sim sheets (default: 0.65; remaining ~35%% untouched clean scan/render)",
+    )
+    p.add_argument(
+        "--online-rust-degrade-real-prob",
+        type=float,
+        default=0.50,
+        help="Probability of applying live Rust camera-only JIT phone-photo degradation per draw on real HW archival scans & legacy already-aged hw_sim sheets (default: 0.50)",
+    )
+    p.add_argument(
+        "--real-sheet-jit-mode",
+        type=str,
+        choices=("camera_only", "full", "off"),
+        default="camera_only",
+        help="JIT degradation mode for real HW archival scans & legacy already-aged hw_sim sheets: camera_only (phone-photo --reduced --fast-banks, default), full, or off",
+    )
+    p.add_argument(
+        "--real-sheet-jit-strength",
+        type=float,
+        default=0.40,
+        help="Strength override [0..1] for camera_only JIT phone-photo degradation on already-aged real/HW sheets (default: 0.40)",
+    )
+    p.add_argument(
+        "--online-rust-degrade-profile-mix",
+        type=str,
+        default="variance_v4",
+        help="doc-photo-degrade --profile-mix used for clean printed & clean_for_degrade hw_sim masters (default: variance_v4)",
+    )
+    p.add_argument(
+        "--dedup-offline-photos",
+        action="store_true",
+        default=False,
+        help="Collapse offline pre-degraded *_photo.jpg duplicate rows back to their clean source sheets in memory before sampler/dataset setup",
     )
     p.add_argument(
         "--online-rust-degrade-bin",

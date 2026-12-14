@@ -43,6 +43,7 @@ _MVD_DIR = Path(__file__).resolve().parent
 if str(_MVD_DIR) not in sys.path:
     sys.path.insert(0, str(_MVD_DIR))
 
+import clean_manifest_for_jit as cmj  # noqa: E402
 import rust_degrade_worker as rdw  # noqa: E402
 import train_uni_v2  # noqa: E402
 import uni_omr  # noqa: E402
@@ -382,6 +383,11 @@ def test_train_uni_v2_arg_parser_online_rust_degrade_flags():
     defaults = parser.parse_args([])
     assert defaults.online_rust_degrade is False
     assert defaults.online_rust_degrade_prob == pytest.approx(0.65)
+    assert defaults.online_rust_degrade_real_prob == pytest.approx(0.50)
+    assert defaults.real_sheet_jit_mode == "camera_only"
+    assert defaults.real_sheet_jit_strength == pytest.approx(0.40)
+    assert defaults.online_rust_degrade_profile_mix == "variance_v4"
+    assert defaults.dedup_offline_photos is False
     assert Path(defaults.online_rust_degrade_bin).name in ("photo-degrade.exe", "photo-degrade")
 
     parsed = parser.parse_args(
@@ -389,13 +395,254 @@ def test_train_uni_v2_arg_parser_online_rust_degrade_flags():
             "--online-rust-degrade",
             "--online-rust-degrade-prob",
             "0.65",
+            "--online-rust-degrade-real-prob",
+            "0.45",
+            "--real-sheet-jit-mode",
+            "camera_only",
+            "--real-sheet-jit-strength",
+            "0.35",
+            "--online-rust-degrade-profile-mix",
+            "variance_v4",
+            "--dedup-offline-photos",
             "--online-rust-degrade-bin",
             "custom/photo-degrade.exe",
         ]
     )
     assert parsed.online_rust_degrade is True
     assert parsed.online_rust_degrade_prob == pytest.approx(0.65)
+    assert parsed.online_rust_degrade_real_prob == pytest.approx(0.45)
+    assert parsed.real_sheet_jit_mode == "camera_only"
+    assert parsed.real_sheet_jit_strength == pytest.approx(0.35)
+    assert parsed.online_rust_degrade_profile_mix == "variance_v4"
+    assert parsed.dedup_offline_photos is True
     assert parsed.online_rust_degrade_bin == "custom/photo-degrade.exe"
+
+
+def test_clean_manifest_for_jit_dedup_and_cli(tmp_path: Path):
+    # Create clean + photo image pairs on disk
+    pr_clean = tmp_path / "printed_01.png"
+    pr_photo = tmp_path / "printed_01_photo.jpg"
+    hw_clean_deg = tmp_path / "hw_clean_01.png"
+    hw_clean_deg_photo = tmp_path / "hw_clean_01_photo.jpg"
+    hw_legacy = tmp_path / "hw_legacy_01.png"
+    hw_legacy_photo = tmp_path / "hw_legacy_01_photo.jpg"
+    rhw_gold = tmp_path / "rhw_gold_01.jpg"
+    rhw_gold_photo = tmp_path / "rhw_gold_01_photo.jpg"
+    rhw_pseudo_orig = tmp_path / "rhw_pseudo_orig_01.jpg"
+    rhw_pseudo_photo = tmp_path / "rhw_pseudo_01_photo.jpg"
+    orphan_photo = tmp_path / "orphan_sheet_photo.jpg"
+    neg_clean = tmp_path / "neg_control_01.png"
+    neg_photo = tmp_path / "neg_control_02_photo.jpg"
+    for p in (
+        pr_clean,
+        pr_photo,
+        hw_clean_deg,
+        hw_clean_deg_photo,
+        hw_legacy,
+        hw_legacy_photo,
+        rhw_gold,
+        rhw_gold_photo,
+        rhw_pseudo_orig,
+        rhw_pseudo_photo,
+        orphan_photo,
+        neg_clean,
+        neg_photo,
+    ):
+        _make_clean_sheet(128, 160).save(p)
+
+    b_pr = _write_dummy_bekern(tmp_path / "b_pr.txt")
+    b_hwc = _write_dummy_bekern(tmp_path / "b_hwc.txt")
+    b_hwl = _write_dummy_bekern(tmp_path / "b_hwl.txt")
+    b_gold = _write_dummy_bekern(tmp_path / "b_gold.txt")
+    b_pseudo = _write_dummy_bekern(tmp_path / "b_pseudo.txt")
+    b_orphan = _write_dummy_bekern(tmp_path / "b_orphan.txt")
+
+    in_rows = [
+        # Printed clean + photo duplicate
+        {"image": str(pr_clean), "bekerns": [str(b_pr)], "domain": "printed", "source": "pdmx", "era": "20c_21c", "capture": "clean"},
+        {"image": str(pr_photo), "bekerns": [str(b_pr)], "domain": "printed", "source": "pdmx", "era": "20c_21c", "capture": "photo", "photo_degraded": True},
+        # hw_sim clean_for_degrade + photo duplicate
+        {"image": str(hw_clean_deg), "bekerns": [str(b_hwc)], "domain": "hw_sim", "substrate_mode": "clean_for_degrade", "era": "20c_21c"},
+        {"image": str(hw_clean_deg_photo), "bekerns": [str(b_hwc)], "domain": "hw_sim", "substrate_mode": "clean_for_degrade", "era": "20c_21c", "photo_degraded": True},
+        # Legacy already-aged hw_sim + photo duplicate
+        {"image": str(hw_legacy), "bekerns": [str(b_hwl)], "domain": "hw_sim", "era": "19c"},
+        {"image": str(hw_legacy_photo), "bekerns": [str(b_hwl)], "domain": "hw_sim", "era": "19c", "photo_degraded": True},
+        # real_hw_gold clean + photo duplicate
+        {"image": str(rhw_gold), "bekerns": [str(b_gold)], "domain": "real_hw_gold", "era": "19c"},
+        {"image": str(rhw_gold_photo), "bekerns": [str(b_gold)], "domain": "real_hw_gold", "era": "19c", "capture": "photo"},
+        # real_hw_pseudo photo-only with orig_path pointing to clean archival scan
+        {"image": str(rhw_pseudo_photo), "orig_path": str(rhw_pseudo_orig), "bekerns": [str(b_pseudo)], "domain": "real_hw_pseudo", "era": "19c", "capture": "photo"},
+        # Orphan offline photo (no clean sibling, no clean file on disk) -> kept with jit_eligible=False (0 data loss)
+        {"image": str(orphan_photo), "bekerns": [str(b_orphan)], "domain": "printed", "capture": "photo"},
+        # neg_control rows -> untouched
+        {"image": str(neg_clean), "bekerns": [], "domain": "neg_control"},
+        {"image": str(neg_photo), "bekerns": [], "domain": "neg_control", "capture": "photo"},
+    ]
+
+    in_jsonl = tmp_path / "in_manifest.jsonl"
+    out_jsonl = tmp_path / "out_manifest.jsonl"
+    sum_json = tmp_path / "summary.json"
+    in_jsonl.write_text("\n".join(json.dumps(r) for r in in_rows) + "\n", encoding="utf-8")
+
+    rc = cmj.main(["--input", str(in_jsonl), "--output", str(out_jsonl), "--summary-json", str(sum_json)])
+    assert rc == 0
+    assert out_jsonl.is_file() and sum_json.is_file()
+
+    summary = json.loads(sum_json.read_text(encoding="utf-8"))
+    out_rows = [json.loads(line) for line in out_jsonl.read_text(encoding="utf-8").splitlines() if line.strip()]
+
+    # 12 input rows -> 4 offline photo duplicates dropped -> 8 unique rows (0 sheets lost!)
+    assert summary["rows_before"] == 12
+    assert summary["rows_after"] == 8
+    assert summary["offline_photo_duplicates_dropped"] == 4
+    assert summary["offline_photo_rows_reverted_to_clean"] == 1
+    assert summary["orphan_offline_photo_rows_kept"] == 1
+    assert summary["neg_control_rows"] == 2
+    assert summary["jit_full_rows"] == 2  # printed + hw_sim(clean_for_degrade)
+    assert summary["jit_camera_only_rows"] == 3  # hw_sim(legacy) + real_hw_gold + real_hw_pseudo
+    assert len(out_rows) == 8
+
+    by_img = {Path(r["image"]).name: r for r in out_rows}
+    assert by_img["printed_01.png"]["jit_eligible"] is True
+    assert by_img["printed_01.png"]["is_already_aged"] is False
+    assert by_img["hw_clean_01.png"]["jit_eligible"] is True
+    assert by_img["hw_clean_01.png"]["is_already_aged"] is False
+    assert by_img["hw_legacy_01.png"]["jit_eligible"] is True
+    assert by_img["hw_legacy_01.png"]["is_already_aged"] is True
+    assert by_img["rhw_gold_01.jpg"]["jit_eligible"] is True
+    assert by_img["rhw_gold_01.jpg"]["is_already_aged"] is True
+    assert by_img["rhw_pseudo_orig_01.jpg"]["jit_eligible"] is True
+    assert by_img["rhw_pseudo_orig_01.jpg"]["is_already_aged"] is True
+    assert by_img["rhw_pseudo_orig_01.jpg"]["capture"] == "clean"
+    assert by_img["orphan_sheet_photo.jpg"]["jit_eligible"] is False
+    assert by_img["neg_control_01.png"]["jit_eligible"] is False
+    assert by_img["neg_control_02_photo.jpg"]["jit_eligible"] is False
+
+
+def test_fullpage_dataset_dedup_offline_photos_in_memory(tmp_path: Path):
+    pr_clean = tmp_path / "p1.png"
+    pr_photo = tmp_path / "p1_photo.jpg"
+    hw_clean = tmp_path / "h1.png"
+    hw_photo = tmp_path / "h1_photo.jpg"
+    neg_p = tmp_path / "neg_control_1.png"
+    for p in (pr_clean, pr_photo, hw_clean, hw_photo, neg_p):
+        _make_clean_sheet(128, 160).save(p)
+    b1 = _write_dummy_bekern(tmp_path / "b1.txt")
+    b2 = _write_dummy_bekern(tmp_path / "b2.txt")
+
+    pairs = [
+        {"image": pr_clean, "bekerns": [b1], "domain": "printed"},
+        {"image": pr_photo, "bekerns": [b1], "domain": "printed", "photo_degraded": True},
+        {"image": hw_photo, "clean_image": hw_clean, "bekerns": [b2], "domain": "hw_sim", "substrate_mode": "clean_for_degrade"},
+        {"image": neg_p, "bekerns": [], "domain": "neg_control"},
+    ]
+    ds = uni_omr.UniFullPageDataset(
+        pairs,
+        fullpage_max_dim=128,
+        augment=False,
+        dedup_offline_photos=True,
+    )
+    assert len(ds) == 3
+    assert ds.dedup_offline_photo_stats["offline_photo_duplicates_dropped"] == 1
+    assert ds.dedup_offline_photo_stats["offline_photo_rows_reverted_to_clean"] == 1
+    assert ds.dedup_offline_photo_stats["neg_control_rows"] == 1
+    kept_names = [Path(e["image"]).name for e in ds.pairs]
+    assert kept_names == ["p1.png", "h1.png", "neg_control_1.png"]
+
+
+def test_domain_aware_jit_routing_printed_hwsim_realhw_and_neg_control(tmp_path: Path):
+    pr_clean = tmp_path / "printed_clean.png"
+    hw_clean = tmp_path / "hw_clean_for_degrade.png"
+    hw_aged = tmp_path / "hw_legacy_aged.png"
+    rhw_gold = tmp_path / "real_hw_gold_01.jpg"
+    neg_p = tmp_path / "neg_control_01.png"
+    for p in (pr_clean, hw_clean, hw_aged, rhw_gold, neg_p):
+        _make_clean_sheet(192, 256).save(p)
+    bek = _write_dummy_bekern(tmp_path / "s00.txt")
+
+    records: List[dict[str, Any]] = []
+    pool = rdw.RustPhotoDegradeWorkerPool(
+        worker_factory=lambda: _FakeStdinWorkerProc(records),
+        scratch_dir=tmp_path / "scratch_dom",
+    )
+    try:
+        pairs = [
+            {"image": pr_clean, "bekerns": [bek], "domain": "printed"},
+            {"image": hw_clean, "bekerns": [bek], "domain": "hw_sim", "substrate_mode": "clean_for_degrade"},
+            {"image": hw_aged, "bekerns": [bek], "domain": "hw_sim"},
+            {"image": rhw_gold, "bekerns": [bek], "domain": "real_hw_gold"},
+            {"image": neg_p, "bekerns": [], "domain": "neg_control"},
+        ]
+        ds = uni_omr.UniFullPageDataset(
+            pairs,
+            fullpage_max_dim=192,
+            augment=True,
+            online_rust_degrade=True,
+            online_rust_degrade_prob=0.65,
+            online_rust_degrade_real_prob=0.50,
+            online_rust_degrade_profile_mix="variance_v4",
+            real_sheet_jit_mode="camera_only",
+            real_sheet_jit_strength=0.40,
+            online_rust_degrade_seed=2026,
+            online_rust_degrade_pool=pool,
+        )
+
+        # Draw each row 200 times to verify probabilities & profile routing
+        for _ in range(200):
+            for idx in range(5):
+                _ = ds[idx]
+
+        by_in: dict[str, List[dict[str, Any]]] = {}
+        for r in records:
+            by_in.setdefault(Path(r["in"]).name, []).append(r)
+
+        # 1. Clean printed & clean_for_degrade hw_sim -> ~65% full variance_v4
+        for fname in ("printed_clean.png", "hw_clean_for_degrade.png"):
+            recs = by_in.get(fname, [])
+            assert 105 <= len(recs) <= 155, f"{fname}: expected ~130/200 (65%), got {len(recs)}"
+            assert all(r.get("profile_mix") == "variance_v4" for r in recs)
+            assert all(r.get("fast_banks") is True for r in recs)
+            assert all("profile" not in r for r in recs)
+
+        # 2. Legacy already-aged hw_sim & real_hw_gold -> ~50% camera_only phone-photo
+        for fname in ("hw_legacy_aged.png", "real_hw_gold_01.jpg"):
+            recs = by_in.get(fname, [])
+            assert 75 <= len(recs) <= 125, f"{fname}: expected ~100/200 (50%), got {len(recs)}"
+            assert all(r.get("profile") == "phone-photo" for r in recs)
+            assert all(r.get("reduced") is True for r in recs)
+            assert all(r.get("fast_banks") is True for r in recs)
+            assert all(r.get("strength") == pytest.approx(0.40) for r in recs)
+
+        # 3. neg_control -> 0%
+        assert len(by_in.get("neg_control_01.png", [])) == 0
+
+        # 4. Consecutive draws of the same real HW sheet produce distinct seeds & distinct images
+        rec_rhw: List[dict[str, Any]] = []
+        pool_rhw = rdw.RustPhotoDegradeWorkerPool(
+            worker_factory=lambda: _FakeStdinWorkerProc(rec_rhw),
+            scratch_dir=tmp_path / "scratch_rhw",
+        )
+        try:
+            ds_rhw = uni_omr.UniFullPageDataset(
+                [{"image": rhw_gold, "bekerns": [bek], "domain": "real_hw_gold"}],
+                fullpage_max_dim=192,
+                augment=True,
+                online_rust_degrade=True,
+                online_rust_degrade_real_prob=1.0,
+                real_sheet_jit_mode="camera_only",
+                online_rust_degrade_seed=31415,
+                online_rust_degrade_pool=pool_rhw,
+            )
+            d0 = ds_rhw[0]["image"].numpy()
+            d1 = ds_rhw[0]["image"].numpy()
+            assert len(rec_rhw) == 2
+            assert rec_rhw[0]["seed"] != rec_rhw[1]["seed"]
+            assert rec_rhw[0]["profile"] == "phone-photo"
+            assert not np.array_equal(d0, d1)
+        finally:
+            pool_rhw.close()
+    finally:
+        pool.close()
 
 
 @pytest.mark.skipif(
@@ -406,8 +653,30 @@ def test_real_rust_binary_stdin_worker_smoke(tmp_path: Path):
     clean_p = tmp_path / "sheet_real.png"
     _make_clean_sheet(384, 512).save(clean_p)
     with rdw.RustPhotoDegradeWorkerPool(scratch_dir=tmp_path / "real_scratch") as pool:
-        arr0 = pool.degrade(clean_p, seed=rdw.derive_draw_seed(42, 0, 0), max_width=384)
-        arr1 = pool.degrade(clean_p, seed=rdw.derive_draw_seed(42, 0, 1), max_width=384)
+        arr0 = pool.degrade(
+            clean_p,
+            seed=rdw.derive_draw_seed(42, 0, 0),
+            max_width=384,
+            profile_mix="variance_v4",
+            fast_banks=True,
+        )
+        arr1 = pool.degrade(
+            clean_p,
+            seed=rdw.derive_draw_seed(42, 0, 1),
+            max_width=384,
+            profile_mix="variance_v4",
+            fast_banks=True,
+        )
+        arr_cam = pool.degrade(
+            clean_p,
+            seed=rdw.derive_draw_seed(42, 1, 0),
+            max_width=384,
+            profile="phone-photo",
+            reduced=True,
+            fast_banks=True,
+            strength=0.40,
+        )
         assert arr0.dtype == np.uint8 and arr0.ndim == 3 and arr0.shape[2] == 3
         assert arr1.dtype == np.uint8 and arr1.ndim == 3 and arr1.shape[2] == 3
+        assert arr_cam.dtype == np.uint8 and arr_cam.ndim == 3 and arr_cam.shape[2] == 3
         assert not np.array_equal(arr0, arr1)

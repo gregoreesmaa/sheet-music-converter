@@ -6356,6 +6356,189 @@ def _sample_weighted_fullpage_dim(
     return _round_mult16(hi, min_val=16)
 
 
+_JIT_PHOTO_STEM_RE = re.compile(r"(_photo|_degraded|_phone|_deg)(?:_v\d+)?$", re.IGNORECASE)
+
+
+def _entry_meta_dict(entry: Any) -> Dict[str, Any]:
+    """Return the metadata dict attached to a fullpage dataset entry (dict or 6-tuple)."""
+    if isinstance(entry, dict):
+        return entry
+    if isinstance(entry, (tuple, list)) and len(entry) > 5 and isinstance(entry[5], dict):
+        return entry[5]
+    return {}
+
+
+def _entry_image_bekerns_domain(
+    entry: Any,
+    fallback_domain: str = "",
+) -> Tuple[Any, Sequence[Any], str]:
+    if isinstance(entry, dict):
+        img = entry["image"]
+        beks = entry.get("bekerns", ())
+        dom = str(entry.get("domain") or fallback_domain or "").strip().lower()
+    else:
+        img = entry[0]
+        beks = entry[1] if len(entry) > 1 else ()
+        dom = str((entry[2] if len(entry) > 2 and entry[2] is not None else fallback_domain) or "").strip().lower()
+    return img, beks, dom
+
+
+def _entry_is_offline_photo(entry: Any, img_path: Any) -> bool:
+    meta = _entry_meta_dict(entry)
+    if meta.get("photo_degraded") is True or meta.get("is_photo") is True:
+        return True
+    if str(meta.get("capture", "") or "").strip().lower() == "photo":
+        return True
+    if str(meta.get("capture_mode", "") or "").strip().lower().startswith("photo"):
+        return True
+    return _is_pre_degraded_path(img_path)
+
+
+def _classify_entry_is_already_aged(entry: Any, img_path: Any, domain: str) -> bool:
+    """Classify whether a fullpage entry already has real or baked-in paper aging.
+
+    - ``False``: clean printed sheets and ``hw_sim``/``synth_hw`` masters with
+      ``substrate_mode == "clean_for_degrade"`` -> full ``doc-photo-degrade`` mix.
+    - ``True``: real HW archival scans (``real_hw_*``, ``pre_engraved``) and legacy already-aged
+      ``hw_sim`` sheets -> ``camera_only`` phone-photo JIT (no double-yellowing/foxing).
+    """
+    meta = _entry_meta_dict(entry)
+    if meta.get("is_already_aged") is not None:
+        return bool(meta["is_already_aged"])
+    dom = str(domain or "").strip().lower()
+    if dom in _ARCHIVAL_PHOTO_AUG_DOMAINS or classify_fullpage_bucket(img_path, dom) == "real_hw":
+        return True
+    if dom in _SYNTH_HW_DOMAINS or classify_fullpage_bucket(img_path, dom) == "synth_hw":
+        sm = meta.get("substrate_mode")
+        if sm is None and isinstance(meta.get("hw_meta"), dict):
+            sm = meta["hw_meta"].get("substrate_mode")
+        return str(sm or "").strip().lower() != "clean_for_degrade"
+    return False
+
+
+def _replace_entry_image(entry: Any, new_img: Path) -> Any:
+    """Return a shallow copy of ``entry`` pointing its image path at ``new_img``."""
+    if isinstance(entry, dict):
+        out = dict(entry)
+        out["image"] = new_img
+        out["capture"] = "clean"
+        if "is_photo" in out:
+            out["is_photo"] = False
+        if "photo_degraded" in out:
+            out["photo_degraded"] = False
+        return out
+    lst = list(entry)
+    lst[0] = new_img
+    if len(lst) > 5 and isinstance(lst[5], dict):
+        m = dict(lst[5])
+        m["capture"] = "clean"
+        if "is_photo" in m:
+            m["is_photo"] = False
+        if "photo_degraded" in m:
+            m["photo_degraded"] = False
+        lst[5] = m
+    return tuple(lst)
+
+
+def dedup_offline_photo_pairs(
+    pairs: Sequence[Any],
+    domains: Optional[Sequence[str]] = None,
+    *,
+    check_disk: bool = True,
+) -> Tuple[List[Any], Optional[List[str]], Dict[str, int]]:
+    """Collapse offline ``*_photo.jpg`` duplicate rows back to unique clean/source sheets in memory.
+
+    - Leaves ``neg_control`` rows untouched.
+    - When a sheet has both clean and offline-photo rows (matched by ``bekern_sha256``,
+      ``bekerns``, ``clean_image``, or stripped stem), drops the offline-photo duplicate(s).
+    - When a sheet has ONLY offline-photo row(s) with a valid ``clean_image`` / ``orig_path``,
+      reverts the kept row to that clean source path.
+    - When a sheet has ONLY orphan offline-photo row(s) with no clean source, keeps 1 row
+      (zero data loss).
+    """
+    groups: Dict[Tuple[Any, ...], List[Tuple[int, Any, Optional[str], bool]]] = {}
+    group_order: List[Tuple[Any, ...]] = []
+    neg_items: List[Tuple[int, Any, Optional[str]]] = []
+
+    for i, entry in enumerate(pairs):
+        fb_dom = domains[i] if domains is not None else ""
+        img_p, beks, dom = _entry_image_bekerns_domain(entry, fallback_domain=fb_dom)
+        dom_val = domains[i] if domains is not None else None
+        if _is_neg_control_fullpage_entry(img_p, dom):
+            neg_items.append((i, entry, dom_val))
+            continue
+        meta = _entry_meta_dict(entry)
+        is_ph = _entry_is_offline_photo(entry, img_p)
+        bsha = str(meta.get("bekern_sha256", "") or "").strip().lower()
+        if bsha:
+            key: Tuple[Any, ...] = ("bsha", bsha)
+        elif beks:
+            key = ("bekerns", tuple(str(b).replace("\\", "/").lower() for b in beks))
+        elif meta.get("clean_image"):
+            key = ("clean_image", str(meta["clean_image"]).replace("\\", "/").lower())
+        else:
+            stem = _JIT_PHOTO_STEM_RE.sub("", Path(str(img_p)).stem).lower()
+            key = ("stem", dom, stem)
+        if key not in groups:
+            groups[key] = []
+            group_order.append(key)
+        groups[key].append((i, entry, dom_val, is_ph))
+
+    kept_indexed: List[Tuple[int, Any, Optional[str]]] = []
+    dropped_dups = 0
+    reverted_to_clean = 0
+    orphan_kept = 0
+
+    for key in group_order:
+        items = groups[key]
+        cleans = [(i, e, d) for (i, e, d, ph) in items if not ph]
+        photos = [(i, e, d) for (i, e, d, ph) in items if ph]
+        if cleans:
+            kept_indexed.append(cleans[0])
+            dropped_dups += len(photos)
+            continue
+        # Only offline photo row(s) exist for this sheet
+        idx0, ent0, dom0 = photos[0]
+        clean_src: Optional[Path] = None
+        chosen = (idx0, ent0, dom0)
+        for cand_i, cand_e, cand_d in photos:
+            meta = _entry_meta_dict(cand_e)
+            for k in ("clean_image", "orig_path"):
+                v = meta.get(k)
+                if not v:
+                    continue
+                cp = Path(str(v))
+                if not _is_pre_degraded_path(cp) and (not check_disk or cp.is_file()):
+                    clean_src = cp
+                    chosen = (cand_i, cand_e, cand_d)
+                    break
+            if clean_src is not None:
+                break
+        if clean_src is not None:
+            kept_indexed.append((chosen[0], _replace_entry_image(chosen[1], clean_src), chosen[2]))
+            reverted_to_clean += 1
+        else:
+            kept_indexed.append(chosen)
+            orphan_kept += 1
+        if len(photos) > 1:
+            dropped_dups += len(photos) - 1
+
+    kept_indexed.extend(neg_items)
+    kept_indexed.sort(key=lambda x: x[0])
+
+    kept_pairs = [e for (_, e, _) in kept_indexed]
+    kept_domains = [str(d) for (_, _, d) in kept_indexed] if domains is not None else None
+    stats = {
+        "rows_before": len(pairs),
+        "rows_after": len(kept_pairs),
+        "offline_photo_duplicates_dropped": dropped_dups,
+        "offline_photo_rows_reverted_to_clean": reverted_to_clean,
+        "orphan_offline_photo_rows_kept": orphan_kept,
+        "neg_control_rows": len(neg_items),
+    }
+    return kept_pairs, kept_domains, stats
+
+
 class UniFullPageDataset(Dataset):
     """Real full-page dataset stitching ordered systems with ``<sys>``."""
 
@@ -6385,12 +6568,19 @@ class UniFullPageDataset(Dataset):
         offline_photo_rejit_prob: float = 0.50,
         online_rust_degrade: bool = False,
         online_rust_degrade_prob: float = 0.65,
+        online_rust_degrade_real_prob: float = 0.50,
         online_rust_degrade_bin: Optional[str] = None,
         online_rust_degrade_seed: int = 42,
         online_rust_degrade_pool: Optional[Any] = None,
+        online_rust_degrade_profile_mix: str = "variance_v4",
+        real_sheet_jit_mode: str = "camera_only",
+        real_sheet_jit_strength: float = 0.40,
+        dedup_offline_photos: bool = False,
     ) -> None:
         self.require_bekern_full_gt = bool(require_bekern_full_gt)
         self.dropped_non_bekern_full_counts: Dict[str, int] = {}
+        self.dedup_offline_photos: bool = bool(dedup_offline_photos)
+        self.dedup_offline_photo_stats: Dict[str, int] = {}
         self._l3_poison_clamped_count: int = 0
         self._l3_poison_clamped_logged: int = 0
         raw_pairs = list(pairs)
@@ -6405,6 +6595,10 @@ class UniFullPageDataset(Dataset):
         else:
             self.pairs = raw_pairs
             self.domains = raw_domains
+        if self.dedup_offline_photos:
+            self.pairs, self.domains, self.dedup_offline_photo_stats = dedup_offline_photo_pairs(
+                self.pairs, domains=self.domains
+            )
         self._fullpage_max_dim_shared: torch.Tensor = torch.tensor(
             [int(fullpage_max_dim)], dtype=torch.int64
         ).share_memory_()
@@ -6438,10 +6632,17 @@ class UniFullPageDataset(Dataset):
         self.offline_photo_rejit_prob = float(max(0.0, min(1.0, offline_photo_rejit_prob)))
         self.online_rust_degrade: bool = bool(online_rust_degrade)
         self.online_rust_degrade_prob: float = float(max(0.0, min(1.0, online_rust_degrade_prob)))
+        self.online_rust_degrade_real_prob: float = float(max(0.0, min(1.0, online_rust_degrade_real_prob)))
         self.online_rust_degrade_bin: Optional[str] = (
             str(online_rust_degrade_bin) if online_rust_degrade_bin else None
         )
         self.online_rust_degrade_seed: int = int(online_rust_degrade_seed)
+        self.online_rust_degrade_profile_mix: str = str(online_rust_degrade_profile_mix or "").strip()
+        _rmode = str(real_sheet_jit_mode or "camera_only").strip().lower()
+        if _rmode not in ("camera_only", "full", "off"):
+            raise ValueError(f"real_sheet_jit_mode must be camera_only|full|off, got {_rmode!r}")
+        self.real_sheet_jit_mode: str = _rmode
+        self.real_sheet_jit_strength: float = float(max(0.0, min(1.0, real_sheet_jit_strength)))
         self._rust_draw_counts: List[int] = [0] * len(self.pairs)
         self._rust_draw_lock = threading.Lock()
         self._rust_degrade_pool: Optional[Any] = online_rust_degrade_pool
@@ -6602,16 +6803,23 @@ class UniFullPageDataset(Dataset):
         )
 
         rust_degrade_handled = False
+        entry_meta = _entry_meta_dict(entry)
+        explicit_jit_eligible = entry_meta.get("jit_eligible")
         if (
             self.online_rust_degrade
             and self.augment
             and not _is_neg_control_fullpage_entry(img_path, domain)
+            and explicit_jit_eligible is not False
         ):
             clean_source: Optional[Path] = None
             if clean_img_path:
                 cand = Path(clean_img_path)
                 if cand.is_file():
                     clean_source = cand
+            if clean_source is None and entry_meta.get("orig_path"):
+                cand_orig = Path(str(entry_meta["orig_path"]))
+                if not _is_pre_degraded_path(cand_orig) and cand_orig.is_file():
+                    clean_source = cand_orig
             if clean_source is None and not _is_pre_degraded_path(img_path):
                 clean_source = Path(img_path)
 
@@ -6621,14 +6829,45 @@ class UniFullPageDataset(Dataset):
                     derive_draw_seed,
                 )
 
+                is_already_aged = _classify_entry_is_already_aged(entry, img_path, domain)
+                if is_already_aged:
+                    if self.real_sheet_jit_mode == "off":
+                        eff_prob = 0.0
+                        degrade_kwargs: Dict[str, Any] = {}
+                    elif self.real_sheet_jit_mode == "camera_only":
+                        eff_prob = self.online_rust_degrade_real_prob
+                        degrade_kwargs = {
+                            "profile": "phone-photo",
+                            "reduced": True,
+                            "fast_banks": True,
+                            "strength": self.real_sheet_jit_strength,
+                        }
+                    else:
+                        eff_prob = self.online_rust_degrade_real_prob
+                        degrade_kwargs = {
+                            "profile_mix": self.online_rust_degrade_profile_mix or None,
+                            "fast_banks": True,
+                        }
+                else:
+                    eff_prob = self.online_rust_degrade_prob
+                    degrade_kwargs = {
+                        "profile_mix": self.online_rust_degrade_profile_mix or None,
+                        "fast_banks": True,
+                    }
+
                 with self._rust_draw_lock:
                     dc = self._rust_draw_counts[sample_idx]
                     self._rust_draw_counts[sample_idx] = dc + 1
                 u_draw = derive_draw_decision_u01(self.online_rust_degrade_seed, sample_idx, dc)
                 draw_seed = derive_draw_seed(self.online_rust_degrade_seed, sample_idx, dc)
-                if u_draw < self.online_rust_degrade_prob:
+                if u_draw < eff_prob:
                     pool = self._get_rust_degrade_pool()
-                    degraded_arr = pool.degrade(clean_source, seed=draw_seed, max_width=target_dim)
+                    degraded_arr = pool.degrade(
+                        clean_source,
+                        seed=draw_seed,
+                        max_width=target_dim,
+                        **degrade_kwargs,
+                    )
                     arr = _resize_fullpage_rgb_array(degraded_arr, target_dim)
                 else:
                     arr = _load_and_resize_fullpage_array(clean_source, target_dim)

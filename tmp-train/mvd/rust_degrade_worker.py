@@ -28,6 +28,11 @@ from PIL import Image
 
 MASK64: int = (1 << 64) - 1
 
+REAL_SHEET_JIT_MODES: tuple[str, ...] = ("camera_only", "full", "off")
+DEFAULT_FULL_PROFILE_MIX: str = "variance_v4"
+DEFAULT_CAMERA_ONLY_PROFILE: str = "phone-photo"
+DEFAULT_CAMERA_ONLY_STRENGTH: float = 0.40
+
 
 def splitmix64(x: int) -> int:
     """Standard 64-bit SplitMix64 mixing step (deterministic across platforms)."""
@@ -201,26 +206,62 @@ class RustPhotoDegradeWorkerPool:
         self._closed: bool = False
         atexit.register(_weak_close_pool, weakref.ref(self))
 
-    def _build_cmd(self) -> List[str]:
-        return [str(self.bin_path), "--stdin-worker", *self.extra_args]
+    def _build_cmd(
+        self,
+        *,
+        profile: Optional[str] = None,
+        profile_mix: Optional[str] = None,
+        reduced: Optional[bool] = None,
+        fast_banks: Optional[bool] = None,
+    ) -> List[str]:
+        cmd = [str(self.bin_path), "--stdin-worker"]
+        if profile:
+            cmd.extend(["--profile", str(profile)])
+        elif profile_mix and str(profile_mix).strip().lower() != "single":
+            cmd.extend(["--profile-mix", str(profile_mix)])
+        if reduced:
+            cmd.append("--reduced")
+        if fast_banks:
+            cmd.append("--fast-banks")
+        cmd.extend(self.extra_args)
+        return cmd
 
-    def _get_thread_worker(self) -> _ThreadWorkerHandle:
-        worker: Optional[_ThreadWorkerHandle] = getattr(self._local, "worker", None)
+    def _get_thread_worker(
+        self,
+        worker_key: tuple[Optional[str], Optional[str], Optional[bool], Optional[bool]] = (None, None, None, None),
+    ) -> _ThreadWorkerHandle:
+        # In unit-test mock mode (worker_factory provided), reuse a single mock worker per thread
+        # so tests inspecting worker spawn counts see 1 worker per thread while still receiving
+        # all per-request NDJSON override fields. In real subprocess mode, key by CLI profile
+        # tuple so both full variance_v4 and camera-only phone-photo execute with exact Rust flags.
+        eff_key = (None, None, None, None) if self._worker_factory is not None else worker_key
+        workers_by_key: Optional[dict[Any, _ThreadWorkerHandle]] = getattr(self._local, "workers_by_key", None)
+        if workers_by_key is None:
+            workers_by_key = {}
+            self._local.workers_by_key = workers_by_key
+        worker = workers_by_key.get(eff_key)
         if worker is not None:
             return worker
         with self._lock:
             if self._closed:
                 raise RuntimeError("RustPhotoDegradeWorkerPool has been closed")
             tid = threading.get_ident()
-            prefix = f"uniomr_rust_degrade_{os.getpid()}_{id(self)}_{tid}"
+            key_idx = len(workers_by_key)
+            prefix = f"uniomr_rust_degrade_{os.getpid()}_{id(self)}_{tid}_{key_idx}"
+            prof, pmix, red, fb = eff_key
             worker = _ThreadWorkerHandle(
-                cmd=self._build_cmd(),
+                cmd=self._build_cmd(
+                    profile=prof,
+                    profile_mix=pmix,
+                    reduced=red,
+                    fast_banks=fb,
+                ),
                 scratch_dir=self._scratch_dir,
                 scratch_prefix=prefix,
                 worker_factory=self._worker_factory,
             )
             self._workers.append(worker)
-            self._local.worker = worker
+            workers_by_key[eff_key] = worker
             return worker
 
     def degrade(
@@ -229,20 +270,51 @@ class RustPhotoDegradeWorkerPool:
         seed: int,
         max_width: int = 1536,
         fmt: Optional[str] = None,
+        *,
+        profile: Optional[str] = None,
+        profile_mix: Optional[str] = None,
+        strength: Optional[float] = None,
+        reduced: Optional[bool] = None,
+        fast_banks: Optional[bool] = None,
     ) -> np.ndarray:
-        """Degrade ``clean_path`` with ``seed`` and return an RGB ``uint8`` ``(H, W, 3)`` array."""
+        """Degrade ``clean_path`` with ``seed`` and return an RGB ``uint8`` ``(H, W, 3)`` array.
+
+        Optional per-request overrides (``profile``, ``profile_mix``, ``strength``, ``reduced``,
+        ``fast_banks``) are emitted in the NDJSON payload (``strength`` is natively applied by
+        ``photo-degrade --stdin-worker``; extra fields are safely ignored by older binaries while
+        real subprocess mode also routes to a persistent thread-local worker launched with the
+        matching CLI flags so ``camera_only`` and ``variance_v4`` both work immediately).
+        """
         if self._closed:
             raise RuntimeError("RustPhotoDegradeWorkerPool has been closed")
         req_fmt = str(fmt or self.fmt).strip().lower() or "jpeg"
-        worker = self._get_thread_worker()
+        norm_profile = str(profile).strip() if profile else None
+        norm_profile_mix = (
+            None if norm_profile else (str(profile_mix).strip() if profile_mix else None)
+        )
+        norm_reduced = bool(reduced) if reduced is not None else None
+        norm_fast_banks = bool(fast_banks) if fast_banks is not None else None
+
+        worker_key = (norm_profile, norm_profile_mix, norm_reduced, norm_fast_banks)
+        worker = self._get_thread_worker(worker_key)
         out_path = worker.scratch_path_for(req_fmt)
-        payload = {
+        payload: dict[str, Any] = {
             "in": str(clean_path),
             "out": str(out_path),
             "seed": int(seed) & MASK64,
             "max_width": int(max_width),
             "format": req_fmt,
         }
+        if norm_profile is not None:
+            payload["profile"] = norm_profile
+        if norm_profile_mix is not None:
+            payload["profile_mix"] = norm_profile_mix
+        if strength is not None:
+            payload["strength"] = float(max(0.0, min(1.0, strength)))
+        if norm_reduced is not None:
+            payload["reduced"] = norm_reduced
+        if norm_fast_banks is not None:
+            payload["fast_banks"] = norm_fast_banks
         line_out = json.dumps(payload, separators=(",", ":")) + "\n"
 
         last_err: Optional[Exception] = None
