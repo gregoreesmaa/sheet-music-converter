@@ -3,8 +3,8 @@
 
 Evaluates `checkpoints/iter31/uni_omr_v2_ema_step6k.pt` across 2 interleaved
 shards in parallel:
-  - cuda:0 -> `eval_uni_northstar_infer.py --shard-idx 0 --num-shards 2 --emit-ocr-regions`
-  - cuda:1 -> `eval_uni_northstar_infer.py --shard-idx 1 --num-shards 2 --emit-ocr-regions`
+  - cuda:0 -> `eval_uni_northstar_infer.py --shard-idx 0 --num-shards 2 --emit-ocr-regions --gated-no-dewarp`
+  - cuda:1 -> `eval_uni_northstar_infer.py --shard-idx 1 --num-shards 2 --emit-ocr-regions --gated-no-dewarp`
 
 Guardrails (`.agents/skills/cloud-kaggle/SKILL.md`):
   - FP16 ONLY on Turing T4 (SM 7.5) via `amp_utils.resolve_cuda_amp_dtype`.
@@ -293,6 +293,7 @@ def main() -> int:
             "--num-shards",
             str(num_shards),
             "--emit-ocr-regions",
+            "--gated-no-dewarp",
             "--device",
             "cuda",
         ]

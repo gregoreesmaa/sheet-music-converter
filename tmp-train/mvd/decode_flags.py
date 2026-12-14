@@ -157,7 +157,7 @@ class DecodeGuardConfig:
     cross_sys_loop_min_sim: float = 0.85
     cross_sys_loop_break_boost: float = 30.0
     suppress_post_multirest_bar_rest: bool = True
-    post_multirest_bar_rest_penalty: float = 20.0
+    post_multirest_bar_rest_penalty: float = 50.0
     max_lyrics_per_notehead: int = 0
     lyric_overrun_penalty: float = 50.0
 
@@ -748,7 +748,8 @@ class DecodeGuardState:
             self.cur_sys_header_clefs = 0
             self.sys_measures.clear()
             self.cur_measure_toks.clear()
-            self.just_closed_multirest = False
+            # Preserve just_closed_multirest across <sys> so trailing bar-rest spam
+            # on the next system after <multirest> stays blocked until real content appears.
             self.last_tok_is_barline = False
         elif tok_str == "<staff-def>":
             if self.in_header:
@@ -876,7 +877,7 @@ class DecodeGuardState:
                 self.cur_measure_is_pickup = True
             elif tok_str == "<partial_bar>":
                 self.cur_measure_is_partial = True
-            elif tok_str.startswith(("clef-", "key", "time-")):
+            elif not self.in_header and tok_str.startswith(("clef-", "key", "time-")):
                 self.just_closed_multirest = False
             if tok_str.startswith("voice-"):
                 self.in_header = False

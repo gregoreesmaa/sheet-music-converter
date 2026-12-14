@@ -1,4 +1,4 @@
-# Progress — UniOMR Climb to NorthStar `>= 80` & `HWM Q >= 80` (updated 2026-12-13)
+# Progress — UniOMR Climb to NorthStar `>= 80` & `HWM Q >= 80` (updated 2026-12-14)
 
 Target: [goal.md](goal.md) | Plan: [todo.md](todo.md) | Design Spec: [2026-12-13-practical-edge-omr-library-design.md](docs/superpowers/specs/2026-12-13-practical-edge-omr-library-design.md) | Execution Plan: [2026-12-13-practical-edge-omr-library-plan.md](docs/superpowers/plans/2026-12-13-practical-edge-omr-library-plan.md).
 All numbers below are measured on disk, never projected.
@@ -16,6 +16,19 @@ All numbers below are measured on disk, never projected.
 >   - **Diagnosed Root Causes & Fix Commit (`sheet-music-converter@26e8ca1`):** HWM gap (`42.84` vs `51.60`) traced to `v13` HW clipping + dropped `SysYHead` (`sys_y_loss = 0.0`) & `struct = 3.0` + `ls = 0.05` floor + `91/9` photo starvation. **Commit `26e8ca1`** landed all 18-idea undertraining audit fixes (`Ideas 01–10`, `11A`, `13`, `17A`) and formalized `EXP-U01/U02/U04/U05/U06b` + `EXP-D31` for `iter31/32`.
 > - **Active Architecture & Plan (`Tasks 1–10`):** Converged in [`docs/superpowers/specs/2026-12-13-practical-edge-omr-library-design.md`](docs/superpowers/specs/2026-12-13-practical-edge-omr-library-design.md) (Final v14) and [`docs/superpowers/plans/2026-12-13-practical-edge-omr-library-plan.md`](docs/superpowers/plans/2026-12-13-practical-edge-omr-library-plan.md) — unifying browser/app inference around **Two-Gear `UniOMR-144M` (`v3_rebalanced_140m`, `~141M` deployed)**, `750+259=1009` fused `bekern-full`, detached 11-class + `orientation_deg` `ProseLayoutHead`, OCR-free `splitAndStitchPacketPages`, gutter-partitioned Mode-A/Mode-B stitching, and surgical `iter29_s2 -> 144M` warm-start + KD.
 > - **December 2026 Compute Rule:** **`0.00` Colab CU burn in Dec 2026** (preserve `301.79 CU` until Jan 2027); execute December GPU/CPU work on **Local RTX 4080 SUPER** (`--no-cudnn`, `7.36–8.65 GiB <= 13.5 GiB` WDDM) and **Kaggle `2×T4`/CPU**.
+
+## 2026-12-14 — `iter31_6k_ema` (`step=6240`) `OMR-NorthStar v0.3` Milestone & `learn-from-northstar` Forensics (`0.00` Dec Colab CU)
+
+| Checkpoint / Run | Hardware / Burn | NS v0.3 | M_geom | Tier-W | CFR_max | CDR (Q / CFR) | ALS (Q / CFR) | RWP (Q / CFR) | HWM (Q / CFR) | S_note / S_struct / S_expr / S_play | NC & Highlights |
+| :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :--- |
+| **`iter29_s2_4k_reval_v2`** (CHAMP) | 4080S (`0.00` CU) | **62.46** | **73.23** | 66.34 | **15.79%** | 78.75 / 15.79% | 89.17 / **0.00%** | **79.35 / 10.13%** | **51.60 / 10.00%** | 0.8498 / **0.8968** / 0.6177 (`0.8024`/`0.3445`) / 0.7666 | `24/24` NC PASS; `--gated-no-dewarp`; `0` trunc |
+| **`iter30_s2_12k_ema`** (`144M` Final) | 4080S (`0.00` CU) | 56.92 | 70.05 | **67.18** | 20.00% | **79.33 / 14.74%** | **89.36 / 4.65%** | 79.30 / 13.92% | 42.84 / 20.00% | — / — / **0.6413** (`0.8000`/`0.4243` ATH) / **0.7727** | `24/24` NC PASS; `--gated-no-dewarp`; `delta_eng +22.57` |
+| **`iter31_6k_ema` (`step=6240`)** | Kaggle `2×T4` FP16 (`0.00` CU) | **53.00** | **69.29** | **61.68** | **30.00%** | **79.26 / 20.0%** | **89.15 / 7.0%** | **78.57 / 17.7%** | **41.52 / 30.0%** | **0.8454 / 0.8902 / 0.6370 (`music 0.8066 ATH`) / 0.7668** | **`24/24` NC PASS**; **`<=18c=83.98` ATH**; `20c_21c=61.89` (`+2.97` vs `iter30_6k`); `86W/59L` vs `iter30_6k`; `261/261` `--emit-ocr-regions` zero crashes |
+
+- **`learn-from-northstar` (`iter31_6k_ema`) Forensic Summary:**
+  - **Headline & Trajectory (`86W/59L` vs `iter30_6k`):** Mid-run `step=6240` already sets new all-time highs on **`S_expr_music = 0.8066`** and **`<=18c = 83.98`**, climbs `+2.97` on `20c_21c` (`61.89`), preserves `24/24` NC PASS (`0.0% NMHR`), and completes `261/261` `--emit-ocr-regions` with zero crashes, while headline `NS = 53.00` is depressed by `HWM CFR = 30.0%` and mid-training `CFR_max` prior to WSD cooldown.
+  - **Bucket C Fix (`decode_flags.py`):** Hardened `post_multirest_bar_rest_penalty` (`20.0 -> 50.0`) and preserved `just_closed_multirest` across `<sys>` (and new-system header `clef-`/`key`/`time-`) until real non-rest content appears, blocking trailing pure `bar-rest` spam across system breaks after single-staff `<multirest>`.
+  - **Bucket D Eval Parity Fix (`run_eval_iter31_6k_ns_t4.py`):** Added missing `--gated-no-dewarp` flag to the Kaggle `2×T4` `eval_uni_northstar_infer.py` invocation so future Kaggle NorthStar evals are 100% apples-to-apples with local `iter29_s2_4k_reval_v2` and `iter30_s2_12k_ema`.
 
 ## 2026-12-13 — `NS = 62.46` New All-Time Champion & Tasks 1–9 Execution Milestones (`0.00` Dec Colab CU)
 
