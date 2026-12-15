@@ -2227,8 +2227,10 @@ def compute_aux_cooldown_scales(
 ) -> Tuple[float, float]:
     """Return ``(sys_aux_scale, text_aux_scale)`` for WSD cooldown decay.
 
-    Linearly decays ``sys_y`` / ``sys_count`` to ``0.1x`` and ``text_aux`` / ``text_gate``
-    to ``0.2x`` across the WSD cooldown window so late steps focus on primary notation CE.
+    Linearly decays ``sys_y`` / ``sys_count`` to ``0.1x`` across the WSD cooldown
+    window so late steps focus on primary notation CE, while keeping ``text_aux``
+    / ``text_gate`` locked at ``1.0x`` (iter32 forensic fix: decaying ``text_aux``
+    to ``0.2x`` during WSD cooldown starved lyric/expression text learning).
     """
     if (not enabled) or str(schedule).lower() != "wsd":
         return 1.0, 1.0
@@ -2237,7 +2239,7 @@ def compute_aux_cooldown_scales(
         return 1.0, 1.0
     frac = min(1.0, max(0.0, float(int(step) - decay_start) / float(decay_steps)))
     sys_scale = 1.0 + frac * (0.1 - 1.0)
-    text_scale = 1.0 + frac * (0.2 - 1.0)
+    text_scale = 1.0
     return sys_scale, text_scale
 
 

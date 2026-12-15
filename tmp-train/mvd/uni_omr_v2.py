@@ -5473,15 +5473,25 @@ class LearnableTaskWeights(nn.Module):
         "vprofile_struct",
     )
 
+    # Tasks excluded from learnable Kendall homoscedastic weighting.
+    # iter32 forensic fix (NorthStar Scout 4/6): mode_gate (tiny BCE ~0.004-0.018)
+    # slammed to s=-1.0 (2.73x up-weight) while text_aux (CE ~0.38-1.80) moved to
+    # s>0 (0.89-0.91x down-weight), causing a 3x inversion that collapsed s_expr_text
+    # by -57%. Keeping task_log_vars shape unchanged (len=11) preserves 100% strict=True
+    # checkpoint compatibility when warm-starting from iter32 checkpoints.
+    FIXED_UNIT_TASKS: Tuple[str, ...] = ("text_aux", "mode_gate")
+
     def __init__(
         self,
         task_names: Sequence[str] = TASK_NAMES,
         log_var_min: float = -1.0,
         log_var_max: float = 3.0,
+        fixed_unit_tasks: Sequence[str] = FIXED_UNIT_TASKS,
     ) -> None:
         super().__init__()
         self.task_names: Tuple[str, ...] = tuple(str(n) for n in task_names)
         self._name_to_idx: Dict[str, int] = {n: i for i, n in enumerate(self.task_names)}
+        self.fixed_unit_tasks: frozenset[str] = frozenset(str(n) for n in fixed_unit_tasks)
         self.log_var_min: float = float(log_var_min)
         self.log_var_max: float = float(log_var_max)
         self.task_log_vars = nn.Parameter(torch.zeros(len(self.task_names), dtype=torch.float32))
@@ -5489,11 +5499,23 @@ class LearnableTaskWeights(nn.Module):
     def clamped_log_vars(self) -> torch.Tensor:
         return self.task_log_vars.clamp(min=self.log_var_min, max=self.log_var_max)
 
+    def weight_for(self, name: str) -> float:
+        """Return effective multiplier for ``name`` (always ``1.0`` for ``fixed_unit_tasks``)."""
+        if name in self.fixed_unit_tasks:
+            return 1.0
+        idx = self._name_to_idx[name]
+        with torch.no_grad():
+            s_i = self.task_log_vars[idx].clamp(min=self.log_var_min, max=self.log_var_max)
+            return float(torch.exp(-s_i).detach().cpu().item())
+
     def multipliers(self) -> Dict[str, float]:
-        """Return ``{task_name: exp(-clamp(log_var_i, -1.0, 3.0))}`` as Python floats."""
+        """Return ``{task_name: multiplier}`` as Python floats (``1.0`` for ``fixed_unit_tasks``)."""
         with torch.no_grad():
             vals = torch.exp(-self.clamped_log_vars()).detach().cpu().tolist()
-        return {name: float(v) for name, v in zip(self.task_names, vals)}
+        return {
+            name: (1.0 if name in self.fixed_unit_tasks else float(v))
+            for name, v in zip(self.task_names, vals)
+        }
 
     def weight_loss(
         self,
@@ -5505,6 +5527,8 @@ class LearnableTaskWeights(nn.Module):
         bw = float(base_weight)
         if (not active) or bw <= 0.0:
             return loss.new_zeros(())
+        if name in self.fixed_unit_tasks:
+            return bw * loss
         idx = self._name_to_idx[name]
         s_i = self.task_log_vars[idx].clamp(min=self.log_var_min, max=self.log_var_max).to(dtype=loss.dtype)
         return torch.exp(-s_i) * (bw * loss) + (0.5 * bw) * s_i

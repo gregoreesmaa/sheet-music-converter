@@ -196,12 +196,12 @@ def test_backward_gradient_flow_all_three_diff_hparams(use_diff_cross_attn: bool
     tw_grad = model.task_weights.task_log_vars.grad
     assert tw_grad is not None
     assert torch.isfinite(tw_grad).all()
-    for active_name in ("mtp", "router_sal", "sys_y", "sys_count", "staff_seg", "mode_gate"):
+    for active_name in ("mtp", "router_sal", "sys_y", "sys_count", "staff_seg"):
         idx = model.task_weights._name_to_idx[active_name]
         assert tw_grad[idx].abs().item() > 0.0, f"Expected non-zero grad for active task {active_name}"
-    for inactive_name in ("stroke_hog", "bd3_repair", "rect_smooth", "vprofile_struct"):
+    for inactive_name in ("mode_gate", "text_aux", "stroke_hog", "bd3_repair", "rect_smooth", "vprofile_struct"):
         idx = model.task_weights._name_to_idx[inactive_name]
-        assert tw_grad[idx].abs().item() == 0.0, f"Expected zero grad for inactive task {inactive_name}"
+        assert tw_grad[idx].abs().item() == 0.0, f"Expected zero grad for inactive/fixed task {inactive_name}"
 
     # 2. EXP-DIFF-02: every decoder layer (both YOCO producers and consumers) gets finite non-zero coordkey_log_scale grad
     for i, layer in enumerate(model.dec_layers):
@@ -227,16 +227,22 @@ def test_clamp_bounds_enforced() -> None:
         tw.task_log_vars.fill_(-100.0)
     assert torch.allclose(tw.clamped_log_vars(), torch.full_like(tw.task_log_vars, -1.0))
     mults_lo = tw.multipliers()
-    for v in mults_lo.values():
-        assert v == pytest.approx(math.exp(1.0), rel=1e-5)
-        assert v <= 2.7183
+    for name, v in mults_lo.items():
+        if name in tw.fixed_unit_tasks:
+            assert v == pytest.approx(1.0, abs=1e-7)
+        else:
+            assert v == pytest.approx(math.exp(1.0), rel=1e-5)
+            assert v <= 2.7183
 
     with torch.no_grad():
         tw.task_log_vars.fill_(100.0)
     assert torch.allclose(tw.clamped_log_vars(), torch.full_like(tw.task_log_vars, 3.0))
     mults_hi = tw.multipliers()
-    for v in mults_hi.values():
-        assert v == pytest.approx(math.exp(-3.0), rel=1e-5)
+    for name, v in mults_hi.items():
+        if name in tw.fixed_unit_tasks:
+            assert v == pytest.approx(1.0, abs=1e-7)
+        else:
+            assert v == pytest.approx(math.exp(-3.0), rel=1e-5)
 
     # EXP-DIFF-02: coordkey_scale in [0.1, 4.0]
     gqa = v2.GroupedQueryAttention(
@@ -406,3 +412,60 @@ def test_cli_flags_logging_and_strip_aux_heads() -> None:
     assert m_on.dec_layers[0].cross_attn.coordkey_log_scale is not None
     assert m_on.encoder.router.router_log_tau is not None
     assert m_on.encoder.router.router_thresh_bias is not None
+
+
+def test_learnable_task_weights_locks_mode_gate_and_text_aux_and_preserves_ckpt_compat() -> None:
+    """iter32 forensic fix: mode_gate & text_aux stay locked at 1.0x with iter32 strict=True shape compat."""
+    tw = v2.LearnableTaskWeights()
+    assert tw.task_log_vars.shape == (len(v2.LearnableTaskWeights.TASK_NAMES),)
+    assert tw.task_log_vars.shape == (11,)
+    assert "mode_gate" in tw.fixed_unit_tasks
+    assert "text_aux" in tw.fixed_unit_tasks
+
+    # Simulate loading an iter32 checkpoint where mode_gate slammed to -1.0 (2.73x) and text_aux drifted to +0.5
+    iter32_log_vars = torch.zeros(11, dtype=torch.float32)
+    iter32_log_vars[tw._name_to_idx["mode_gate"]] = -1.0
+    iter32_log_vars[tw._name_to_idx["text_aux"]] = 0.5
+    iter32_log_vars[tw._name_to_idx["mtp"]] = 0.4
+    tw.load_state_dict({"task_log_vars": iter32_log_vars}, strict=True)
+
+    # Effective multipliers for mode_gate & text_aux must remain exact 1.0 regardless of task_log_vars
+    mults = tw.multipliers()
+    assert tw.weight_for("mode_gate") == pytest.approx(1.0, abs=1e-7)
+    assert tw.weight_for("text_aux") == pytest.approx(1.0, abs=1e-7)
+    assert mults["mode_gate"] == pytest.approx(1.0, abs=1e-7)
+    assert mults["text_aux"] == pytest.approx(1.0, abs=1e-7)
+    assert tw.weight_for("mtp") == pytest.approx(math.exp(-0.4), rel=1e-5)
+
+    # weight_loss must return exact base_weight * loss with zero 0.5 * bw * s_i penalty and zero grad
+    mg_loss = torch.tensor(0.012, requires_grad=True)
+    ta_loss = torch.tensor(1.35, requires_grad=True)
+    mtp_loss = torch.tensor(0.80, requires_grad=True)
+    w_mg = tw.weight_loss("mode_gate", mg_loss, 0.10, active=True)
+    w_ta = tw.weight_loss("text_aux", ta_loss, 0.25, active=True)
+    w_mtp = tw.weight_loss("mtp", mtp_loss, 0.20, active=True)
+
+    assert w_mg.item() == pytest.approx(0.10 * 0.012, rel=1e-6, abs=1e-7)
+    assert w_ta.item() == pytest.approx(0.25 * 1.35, rel=1e-6, abs=1e-7)
+    expected_mtp = math.exp(-0.4) * (0.20 * 0.80) + 0.5 * 0.20 * 0.4
+    assert w_mtp.item() == pytest.approx(expected_mtp, rel=1e-5)
+
+    (w_mg + w_ta + w_mtp).backward()
+    assert tw.task_log_vars.grad is not None
+    assert tw.task_log_vars.grad[tw._name_to_idx["mode_gate"]].item() == 0.0
+    assert tw.task_log_vars.grad[tw._name_to_idx["text_aux"]].item() == 0.0
+    assert tw.task_log_vars.grad[tw._name_to_idx["mtp"]].abs().item() > 0.0
+
+
+def test_compute_aux_cooldown_scales_preserves_text_aux() -> None:
+    """iter32 forensic fix: WSD cooldown decays sys aux to 0.1x but keeps text_aux at 1.0x."""
+    # Before cooldown window
+    assert tv2.compute_aux_cooldown_scales(75, 100, 10, schedule="wsd", wsd_decay_frac=0.25) == (1.0, 1.0)
+    # Mid-cooldown window
+    s_mid, t_mid = tv2.compute_aux_cooldown_scales(88, 100, 10, schedule="wsd", wsd_decay_frac=0.25)
+    assert 0.1 < s_mid < 1.0
+    assert t_mid == pytest.approx(1.0, abs=1e-7)
+    # End of cooldown window (final 1,500 steps of 10k run)
+    s_end, t_end = tv2.compute_aux_cooldown_scales(10000, 10000, 500, schedule="wsd", wsd_decay_frac=0.15)
+    assert s_end == pytest.approx(0.1, rel=1e-6)
+    assert t_end == pytest.approx(1.0, abs=1e-7)
