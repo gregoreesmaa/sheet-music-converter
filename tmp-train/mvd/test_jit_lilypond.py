@@ -1,0 +1,900 @@
+#!/usr/bin/env python3
+"""Unit & end-to-end smoke tests for tmp-train/mvd/jit_lilypond.py."""
+from __future__ import annotations
+
+from dataclasses import replace
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+
+import numpy as np
+from PIL import Image
+import pytest
+
+MVD_DIR = Path(__file__).resolve().parent
+if str(MVD_DIR) not in sys.path:
+    sys.path.insert(0, str(MVD_DIR))
+
+import jit_lilypond as jl
+
+
+MINIMAL_MUSICXML = """<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE score-partwise PUBLIC "-//Recordare//DTD MusicXML 3.1 Partwise//EN"
+  "http://www.musicxml.org/dtds/partwise.dtd">
+<score-partwise version="3.1">
+  <work><work-title>JIT LilyPond Smoke</work-title></work>
+  <identification>
+    <creator type="composer">Test Composer</creator>
+  </identification>
+  <part-list>
+    <score-part id="P1"><part-name>Piano</part-name></score-part>
+  </part-list>
+  <part id="P1">
+    <measure number="1">
+      <attributes>
+        <divisions>2</divisions>
+        <key><fifths>1</fifths></key>
+        <time><beats>4</beats><beat-type>4</beat-type></time>
+        <clef><sign>G</sign><line>2</line></clef>
+      </attributes>
+      <note><pitch><step>G</step><octave>4</octave></pitch><duration>2</duration><type>quarter</type></note>
+      <note><pitch><step>A</step><octave>4</octave></pitch><duration>2</duration><type>quarter</type></note>
+      <note><pitch><step>B</step><octave>4</octave></pitch><duration>1</duration><type>eighth</type><beam number="1">begin</beam></note>
+      <note><pitch><step>C</step><octave>5</octave></pitch><duration>1</duration><type>eighth</type><beam number="1">end</beam></note>
+      <note><pitch><step>D</step><octave>5</octave></pitch><duration>2</duration><type>quarter</type></note>
+    </measure>
+    <measure number="2">
+      <note><pitch><step>E</step><octave>5</octave></pitch><duration>2</duration><type>quarter</type></note>
+      <note><pitch><step>D</step><octave>5</octave></pitch><duration>2</duration><type>quarter</type></note>
+      <note><pitch><step>B</step><octave>4</octave></pitch><duration>4</duration><type>half</type></note>
+    </measure>
+  </part>
+</score-partwise>
+"""
+
+
+def test_detect_lilypond_tools():
+    tools = jl.detect_lilypond_tools(probe_version=True)
+    assert tools is not None, "GNU LilyPond 2.24.4 should be detected on this machine"
+    assert Path(tools.lilypond_bin).is_file()
+    assert len(tools.musicxml2ly_cmd) >= 1
+    if os.name == "nt":
+        assert tools.python_bin is not None and Path(tools.python_bin).is_file()
+        assert tools.musicxml2ly_script is not None and Path(tools.musicxml2ly_script).is_file()
+        assert tools.musicxml2ly_script.lower().endswith("musicxml2ly.py")
+        assert tools.musicxml2ly_cmd == (tools.python_bin, tools.musicxml2ly_script)
+    assert tools.version is not None and tools.version.startswith("2.")
+
+
+def test_discover_lilypond_fonts_staged_and_filtering(tmp_path: Path):
+    # 1. Real staged directory (if present on this machine)
+    if jl.DEFAULT_LILYPOND_FONTS_DIR.is_dir():
+        fonts = jl.discover_lilypond_fonts(jl.DEFAULT_LILYPOND_FONTS_DIR)
+        slugs = [f.slug for f in fonts]
+        assert "emmentaler" in slugs
+        # 12 staged commercial-clean Feta fonts + emmentaler = 13
+        assert len(fonts) >= 13
+        assert "beethoven" in slugs
+        assert "gonville" in slugs
+        # Non-Feta SMuFL fonts and denied GPL fonts must NOT be included
+        assert "bravura" not in slugs
+        assert "ekmelos" not in slugs
+        assert "cadence" not in slugs
+        assert "lilyjazz" not in slugs
+        # Fonts without *-brace.otf fall back cleanly to emmentaler brace
+        by_slug = {f.slug: f for f in fonts}
+        assert by_slug["beethoven"].brace_slug == "beethoven"
+        assert by_slug["lilyboulez"].brace_slug == "emmentaler"
+
+    # 2. Synthetic directory license & Feta filtering test
+    good_dir = tmp_path / "cleanfeta"
+    good_dir.mkdir()
+    (good_dir / "cleanfeta-20.otf").write_bytes(b"OTTO")
+    (good_dir / "cleanfeta-brace.otf").write_bytes(b"OTTO")
+    (good_dir / "OFL.txt").write_text("SIL Open Font License 1.1", encoding="utf-8")
+
+    gpl_dir = tmp_path / "gplfeta"
+    gpl_dir.mkdir()
+    (gpl_dir / "gplfeta-20.otf").write_bytes(b"OTTO")
+    (gpl_dir / "LICENSE").write_text("GNU General Public License v3", encoding="utf-8")
+
+    denied_dir = tmp_path / "lilyjazz"
+    denied_dir.mkdir()
+    (denied_dir / "lilyjazz-20.otf").write_bytes(b"OTTO")
+    (denied_dir / "OFL.txt").write_text("SIL Open Font License 1.1", encoding="utf-8")
+
+    non_feta = tmp_path / "smuflonly"
+    non_feta.mkdir()
+    (non_feta / "SmuflOnly.otf").write_bytes(b"OTTO")
+    (non_feta / "OFL.txt").write_text("SIL Open Font License 1.1", encoding="utf-8")
+
+    synth_fonts = jl.discover_lilypond_fonts(fonts_dir=tmp_path, include_builtin=True)
+    synth_slugs = [f.slug for f in synth_fonts]
+    assert synth_slugs == ["emmentaler", "cleanfeta"]
+    assert synth_fonts[1].brace_slug == "cleanfeta"
+
+
+def test_inject_lilypond_style_guarantees():
+    raw_ly = (
+        '\\version "2.24.4"\n'
+        "\\header { title = \"Demo\" }\n"
+        "\\layout {\n"
+        "  \\context { \\Staff \\RemoveEmptyStaves }\n"
+        "  \\context { \\GrandStaff \\RemoveAllEmptyStaves }\n"
+        "}\n"
+        "\\score { \\new Staff { c'4 d' e' f' } \\layout {} }\n"
+    )
+    fonts = [
+        jl.LilyPondFont(
+            slug="beethoven",
+            name="Beethoven",
+            brace_slug="beethoven",
+            font_dir=Path(r"D:\tmp\fonts_10x\lilypond_fonts\beethoven"),
+            license="SIL-OFL-1.1",
+            style_world="classical_engraving",
+        )
+    ]
+    style_a = jl.sample_lilypond_style(seed=42, fonts=fonts, dpi=200)
+    style_b = jl.sample_lilypond_style(seed=42, fonts=fonts, dpi=200)
+    assert style_a == style_b
+
+    injected = jl.inject_lilypond_style(raw_ly, style_a)
+    assert "tagline = ##f" in injected
+    assert "RemoveEmptyStaves" not in injected
+    assert "RemoveAllEmptyStaves" not in injected
+    assert "\\pointAndClickOff" in injected
+    assert "#(set-global-staff-size " in injected
+    assert "#(set-paper-size " in injected
+    assert 'set-global-fonts' in injected
+    assert '#:music "beethoven"' in injected
+    assert "StaffSymbol.thickness" in injected
+    assert "Stem.thickness" in injected
+    assert "Beam.beam-thickness" in injected
+    # Footer tagline override appears after the original \header block
+    assert injected.rfind("tagline = ##f") > injected.find('title = "Demo"')
+
+
+def test_hard_timeout_kills_process():
+    with pytest.raises(subprocess.TimeoutExpired):
+        jl._run_with_hard_timeout(
+            [sys.executable, "-c", "import time; time.sleep(30)"],
+            timeout_sec=0.6,
+        )
+
+
+def test_render_musicxml_lilypond_smoke_e2e(tmp_path: Path):
+    tools = jl.detect_lilypond_tools(probe_version=True)
+    if tools is None:
+        pytest.skip("LilyPond not installed")
+
+    fonts = jl.discover_lilypond_fonts()
+    # Pick a staged Feta font if available so we exercise -I font_dir too
+    staged = [f for f in fonts if f.font_dir is not None]
+    test_fonts = [staged[0]] if staged else fonts
+
+    before_tmp = set(Path(tempfile.gettempdir()).glob("ly_jit_*"))
+    res = jl.render_musicxml_lilypond(
+        MINIMAL_MUSICXML,
+        seed=1337,
+        out_dir=tmp_path,
+        stem="smoke_e2e",
+        dpi=200,
+        tools=tools,
+        fonts=test_fonts,
+    )
+    after_tmp = set(Path(tempfile.gettempdir()).glob("ly_jit_*"))
+
+    assert res is not None, "End-to-end LilyPond render returned None"
+    assert after_tmp == before_tmp, "Isolated temp dir was not cleaned up"
+    assert res["n_pages"] == 1
+    assert res["renderer"] == "lilypond"
+    assert res["render_ms"] > 0
+
+    png_path = Path(res["page_paths"][0])
+    assert png_path.is_file()
+    with Image.open(png_path) as im:
+        assert im.mode == "RGB"
+        w, h = im.size
+        assert w >= 1024 and h >= 512
+        arr = np.asarray(im, dtype=np.uint8)
+
+    # White background check (corners must be pure white)
+    assert tuple(int(c) for c in arr[0, 0]) == (255, 255, 255)
+    assert tuple(int(c) for c in arr[-1, -1]) == (255, 255, 255)
+
+    # Non-blank ink check (significant dark notation pixels present)
+    dark_pixels = int((arr.mean(axis=2) < 180).sum())
+    assert dark_pixels > 500, f"Expected non-blank engraved score, got only {dark_pixels} dark px"
+
+    print(
+        f"\n[LilyPond E2E] version={res['lilypond_version']} font={res['meta']['font']} "
+        f"size={w}x{h} dark_px={dark_pixels} "
+        f"total={res['render_ms']}ms (m2l={res['musicxml2ly_ms']}ms, "
+        f"ly={res['lilypond_ms']}ms, ras={res['raster_ms']}ms)"
+    )
+
+
+TRIPLET_MUSICXML = """<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE score-partwise PUBLIC "-//Recordare//DTD MusicXML 3.1 Partwise//EN"
+  "http://www.musicxml.org/dtds/partwise.dtd">
+<score-partwise version="3.1">
+  <work><work-title>Triplet and Church Rest Smoke</work-title></work>
+  <part-list>
+    <score-part id="P1"><part-name>Violin</part-name></score-part>
+  </part-list>
+  <part id="P1">
+    <measure number="1">
+      <attributes>
+        <divisions>6</divisions>
+        <key><fifths>0</fifths></key>
+        <time><beats>4</beats><beat-type>4</beat-type></time>
+        <clef><sign>G</sign><line>2</line></clef>
+      </attributes>
+      <note>
+        <pitch><step>C</step><octave>5</octave></pitch>
+        <duration>2</duration><type>eighth</type>
+        <time-modification><actual-notes>3</actual-notes><normal-notes>2</normal-notes></time-modification>
+        <beam number="1">begin</beam>
+        <notations><tuplet type="start" bracket="yes"/></notations>
+      </note>
+      <note>
+        <pitch><step>D</step><octave>5</octave></pitch>
+        <duration>2</duration><type>eighth</type>
+        <time-modification><actual-notes>3</actual-notes><normal-notes>2</normal-notes></time-modification>
+        <beam number="1">continue</beam>
+      </note>
+      <note>
+        <pitch><step>E</step><octave>5</octave></pitch>
+        <duration>2</duration><type>eighth</type>
+        <time-modification><actual-notes>3</actual-notes><normal-notes>2</normal-notes></time-modification>
+        <beam number="1">end</beam>
+        <notations><tuplet type="stop"/></notations>
+      </note>
+      <note>
+        <pitch><step>F</step><octave>5</octave></pitch>
+        <duration>6</duration><type>quarter</type>
+      </note>
+      <note>
+        <pitch><step>G</step><octave>5</octave></pitch>
+        <duration>4</duration><type>quarter</type>
+        <time-modification><actual-notes>3</actual-notes><normal-notes>2</normal-notes></time-modification>
+        <notations><tuplet type="start" bracket="yes"/></notations>
+      </note>
+      <note>
+        <pitch><step>A</step><octave>5</octave></pitch>
+        <duration>4</duration><type>quarter</type>
+        <time-modification><actual-notes>3</actual-notes><normal-notes>2</normal-notes></time-modification>
+      </note>
+      <note>
+        <pitch><step>B</step><octave>5</octave></pitch>
+        <duration>4</duration><type>quarter</type>
+        <time-modification><actual-notes>3</actual-notes><normal-notes>2</normal-notes></time-modification>
+        <notations><tuplet type="stop"/></notations>
+      </note>
+    </measure>
+    <measure number="2">
+      <attributes>
+        <measure-style><multiple-rest>4</multiple-rest></measure-style>
+      </attributes>
+      <note><rest measure="yes"/><duration>24</duration></note>
+    </measure>
+    <measure number="3">
+      <note><rest measure="yes"/><duration>24</duration></note>
+    </measure>
+    <measure number="4">
+      <note><rest measure="yes"/><duration>24</duration></note>
+    </measure>
+    <measure number="5">
+      <note><rest measure="yes"/><duration>24</duration></note>
+    </measure>
+  </part>
+</score-partwise>
+"""
+
+
+def test_tuplet_style_and_church_rests_sampling_distribution():
+    fonts = [
+        jl.LilyPondFont(
+            slug="emmentaler",
+            name="Emmentaler",
+            brace_slug="emmentaler",
+            font_dir=None,
+            license="GPL-3.0-with-font-exception",
+            style_world="standard_lilypond",
+        )
+    ]
+    n = 2000
+    vis_counts = {"##t": 0, "#'if-no-beam": 0, "##f": 0}
+    slur_true = 0
+    dir_counts = {None: 0, "#UP": 0, "#DOWN": 0}
+    txt_counts = {"default": 0, "fraction": 0, "fraction_note": 0}
+    shape_counts = {"#'italic": 0, "#'upright": 0}
+    series_counts = {"#'medium": 0, "#'bold": 0}
+    church_true = 0
+
+    for seed in range(n):
+        st = jl.sample_lilypond_style(seed=seed, fonts=fonts, dpi=200)
+        ts = st.tuplet_style
+        assert 0.8 <= ts.thickness <= 2.2
+        assert 0.0 <= ts.edge_height <= 1.2
+        assert 0.0 <= ts.bracket_flare <= 0.45
+        assert 0.6 <= ts.padding <= 1.8
+        assert -2.0 <= ts.font_size <= 2.0
+
+        vis_counts[ts.bracket_visibility] += 1
+        slur_true += int(ts.tuplet_slur)
+        dir_counts[ts.direction] += 1
+        txt_counts[ts.number_text_mode] += 1
+        shape_counts[ts.font_shape] += 1
+        series_counts[ts.font_series] += 1
+        church_true += int(st.church_rests)
+
+    assert abs(vis_counts["##t"] / n - 0.35) < 0.04
+    assert abs(vis_counts["#'if-no-beam"] / n - 0.45) < 0.04
+    assert abs(vis_counts["##f"] / n - 0.20) < 0.04
+    assert abs(slur_true / n - 0.25) < 0.04
+    assert abs(dir_counts[None] / n - 0.60) < 0.04
+    assert abs(dir_counts["#UP"] / n - 0.20) < 0.04
+    assert abs(dir_counts["#DOWN"] / n - 0.20) < 0.04
+    assert abs(txt_counts["default"] / n - 0.65) < 0.04
+    assert abs(txt_counts["fraction"] / n - 0.25) < 0.04
+    assert abs(txt_counts["fraction_note"] / n - 0.10) < 0.03
+    assert abs(shape_counts["#'italic"] / n - 0.55) < 0.04
+    assert abs(shape_counts["#'upright"] / n - 0.45) < 0.04
+    assert series_counts["#'medium"] > 700 and series_counts["#'bold"] > 700
+    assert abs(church_true / n - 0.25) < 0.04
+
+
+def test_inject_tuplet_style_and_church_rests_modes():
+    raw_ly = '\\version "2.24.4"\n\\score { \\new Staff { \\tuplet 3/2 { c\'8 d\' e\' } } \\layout {} }\n'
+    fonts = [
+        jl.LilyPondFont(
+            slug="emmentaler",
+            name="Emmentaler",
+            brace_slug="emmentaler",
+            font_dir=None,
+            license="GPL-3.0-with-font-exception",
+            style_world="standard_lilypond",
+        )
+    ]
+    base = jl.sample_lilypond_style(seed=7, fonts=fonts, dpi=200)
+
+    # Mode 1: tuplet-slur + append-note-wrapper + upright/bold + #UP + church rests (#8)
+    s_slur = replace(
+        base,
+        tuplet_style=jl.TupletStyle(
+            bracket_visibility="##t",
+            tuplet_slur=True,
+            thickness=1.85,
+            edge_height=0.95,
+            bracket_flare=0.35,
+            padding=1.40,
+            direction="#UP",
+            number_text_mode="fraction_note",
+            font_shape="#'upright",
+            font_series="#'bold",
+            font_size=1.25,
+        ),
+        church_rests=True,
+    )
+    ly_slur = jl.inject_lilypond_style(raw_ly, s_slur)
+    assert "\\context {\n    \\Voice\n" in ly_slur
+    assert "\\override TupletBracket.bracket-visibility = ##t" in ly_slur
+    assert "\\override TupletBracket.tuplet-slur = ##t" in ly_slur
+    assert "\\override TupletBracket.thickness = #1.85" in ly_slur
+    assert "\\override TupletBracket.edge-height = #'(0.95 . 0.95)" in ly_slur
+    assert "\\override TupletBracket.bracket-flare = #'(0.35 . 0.35)" in ly_slur
+    assert "\\override TupletBracket.padding = #1.40" in ly_slur
+    assert "\\override TupletBracket.direction = #UP" in ly_slur
+    assert (
+        "\\override TupletNumber.text = "
+        "#(tuplet-number::append-note-wrapper tuplet-number::calc-fraction-text (ly:make-duration 3 0))"
+    ) in ly_slur
+    assert "\\override TupletNumber.font-shape = #'upright" in ly_slur
+    assert "\\override TupletNumber.font-series = #'bold" in ly_slur
+    assert "\\override TupletNumber.font-size = #1.25" in ly_slur
+    assert "\\override MultiMeasureRest.expand-limit = #8" in ly_slur
+
+    # Mode 2: calc-fraction-text + #'if-no-beam + #DOWN + italic/medium + H-bar (#1)
+    s_frac = replace(
+        base,
+        tuplet_style=jl.TupletStyle(
+            bracket_visibility="#'if-no-beam",
+            tuplet_slur=False,
+            thickness=0.90,
+            edge_height=0.0,
+            bracket_flare=0.0,
+            padding=0.65,
+            direction="#DOWN",
+            number_text_mode="fraction",
+            font_shape="#'italic",
+            font_series="#'medium",
+            font_size=-1.50,
+        ),
+        church_rests=False,
+    )
+    ly_frac = jl.inject_lilypond_style(raw_ly, s_frac)
+    assert "\\override TupletBracket.bracket-visibility = #'if-no-beam" in ly_frac
+    assert "\\override TupletBracket.tuplet-slur = ##f" in ly_frac
+    assert "\\override TupletBracket.direction = #DOWN" in ly_frac
+    assert "\\override TupletNumber.text = #tuplet-number::calc-fraction-text" in ly_frac
+    assert "\\override TupletNumber.font-shape = #'italic" in ly_frac
+    assert "\\override TupletNumber.font-series = #'medium" in ly_frac
+    assert "\\override MultiMeasureRest.expand-limit = #1" in ly_frac
+
+    # Mode 3: neutral direction + default denominator text -> neither override emitted
+    s_def = replace(
+        base,
+        tuplet_style=jl.TupletStyle(
+            bracket_visibility="##f",
+            tuplet_slur=False,
+            direction=None,
+            number_text_mode="default",
+        ),
+        church_rests=False,
+    )
+    ly_def = jl.inject_lilypond_style(raw_ly, s_def)
+    assert "\\override TupletBracket.bracket-visibility = ##f" in ly_def
+    assert "TupletBracket.direction" not in ly_def
+    assert "TupletNumber.text" not in ly_def
+
+
+def test_render_musicxml_triplet_all_tuplet_modes_e2e(tmp_path: Path):
+    tools = jl.detect_lilypond_tools(probe_version=True)
+    if tools is None:
+        pytest.skip("LilyPond not installed")
+
+    builtin_only = [
+        jl.LilyPondFont(
+            slug="emmentaler",
+            name="Emmentaler",
+            brace_slug="emmentaler",
+            font_dir=None,
+            license="GPL-3.0-with-font-exception",
+            style_world="standard_lilypond",
+        )
+    ]
+    base = jl.sample_lilypond_style(seed=101, fonts=builtin_only, dpi=200)
+
+    modes = [
+        (
+            "slur_fracnote_upright_bold_church",
+            replace(
+                base,
+                tuplet_style=jl.TupletStyle(
+                    bracket_visibility="##t",
+                    tuplet_slur=True,
+                    thickness=1.9,
+                    edge_height=0.8,
+                    bracket_flare=0.3,
+                    padding=1.2,
+                    direction="#UP",
+                    number_text_mode="fraction_note",
+                    font_shape="#'upright",
+                    font_series="#'bold",
+                    font_size=1.0,
+                ),
+                church_rests=True,
+            ),
+        ),
+        (
+            "ifnobeam_fraction_italic_medium_hbar",
+            replace(
+                base,
+                tuplet_style=jl.TupletStyle(
+                    bracket_visibility="#'if-no-beam",
+                    tuplet_slur=False,
+                    thickness=1.1,
+                    edge_height=0.5,
+                    bracket_flare=0.1,
+                    padding=0.8,
+                    direction="#DOWN",
+                    number_text_mode="fraction",
+                    font_shape="#'italic",
+                    font_series="#'medium",
+                    font_size=-1.0,
+                ),
+                church_rests=False,
+            ),
+        ),
+        (
+            "hidden_default_neutral_upright_bold",
+            replace(
+                base,
+                tuplet_style=jl.TupletStyle(
+                    bracket_visibility="##f",
+                    tuplet_slur=False,
+                    thickness=0.85,
+                    edge_height=0.0,
+                    bracket_flare=0.0,
+                    padding=0.6,
+                    direction=None,
+                    number_text_mode="default",
+                    font_shape="#'upright",
+                    font_series="#'bold",
+                    font_size=0.0,
+                ),
+                church_rests=True,
+            ),
+        ),
+    ]
+
+    # 1. Verify raw LilyPond 2.24.4 compilation with --loglevel=WARN produces zero
+    #    syntax, Guile, or property type-check errors/warnings on musicxml2ly output.
+    xml_file = tmp_path / "triplet.musicxml"
+    xml_file.write_text(TRIPLET_MUSICXML, encoding="utf-8")
+    raw_ly = tmp_path / "triplet_raw.ly"
+    m2l_res = jl._run_with_hard_timeout(
+        [
+            *tools.musicxml2ly_cmd,
+            "--no-page-layout",
+            "--nd",
+            "--nrp",
+            "--loglevel=ERROR",
+            "-o",
+            str(raw_ly),
+            str(xml_file),
+        ],
+        timeout_sec=10.0,
+        cwd=tmp_path,
+    )
+    assert m2l_res.returncode == 0 and raw_ly.is_file()
+    raw_ly_text = raw_ly.read_text(encoding="utf-8")
+
+    for name, style_cfg in modes:
+        styled_ly = tmp_path / f"{name}.ly"
+        styled_ly.write_text(jl.inject_lilypond_style(raw_ly_text, style_cfg), encoding="utf-8")
+        ly_res = jl._run_with_hard_timeout(
+            [
+                tools.lilypond_bin,
+                "-dbackend=svg",
+                "-dno-point-and-click",
+                "--loglevel=WARN",
+                "-o",
+                str(tmp_path / f"chk_{name}"),
+                str(styled_ly),
+            ],
+            timeout_sec=15.0,
+            cwd=tmp_path,
+        )
+        assert ly_res.returncode == 0, f"LilyPond failed for {name}: {ly_res.stderr}"
+        # Filter out benign 'ignoring unsupported formats (pdf)' emitted when -dbackend=svg is set
+        bad_lines = [
+            ln
+            for ln in (ly_res.stderr or "").splitlines()
+            if ln.strip() and "ignoring unsupported formats" not in ln.lower()
+        ]
+        assert not bad_lines, f"Unexpected LilyPond/Guile warnings for {name}: {bad_lines}"
+
+        # 2. Verify full end-to-end render_musicxml_lilypond + metadata recording
+        out_sub = tmp_path / f"e2e_{name}"
+        res = jl.render_musicxml_lilypond(
+            TRIPLET_MUSICXML,
+            seed=101,
+            out_dir=out_sub,
+            stem=name,
+            dpi=200,
+            tools=tools,
+            style_override=style_cfg,
+        )
+        assert res is not None, f"render_musicxml_lilypond returned None for {name}"
+        assert res["n_pages"] >= 1
+        assert res["meta"]["church_rests"] is style_cfg.church_rests
+        assert res["meta"]["tuplet_style"]["tuplet_slur"] is style_cfg.tuplet_style.tuplet_slur
+        assert res["meta"]["tuplet_style"]["number_text_mode"] == style_cfg.tuplet_style.number_text_mode
+        assert res["meta"]["tuplet_style"]["bracket_visibility"] == style_cfg.tuplet_style.bracket_visibility
+        assert res["meta"]["tuplet_style"]["font_shape"] == style_cfg.tuplet_style.font_shape
+        assert res["meta"]["tuplet_style"]["font_series"] == style_cfg.tuplet_style.font_series
+        png_path = Path(res["page_paths"][0])
+        assert png_path.is_file()
+        with Image.open(png_path) as im:
+            arr = np.asarray(im, dtype=np.uint8)
+            assert int((arr.mean(axis=2) < 180).sum()) > 500
+
+
+def test_v63_optical_staff_size_and_engraving_distributions():
+    fonts = [
+        jl.LilyPondFont(
+            slug="emmentaler",
+            name="Emmentaler",
+            brace_slug="emmentaler",
+            font_dir=None,
+            license="GPL-3.0-with-font-exception",
+            style_world="standard_lilypond",
+        )
+    ]
+    n = 2000
+    min_staff = 999.0
+    max_staff = 0.0
+    flat_beam = 0
+    french_beam = 0
+    flag_counts = {
+        "default": 0,
+        "#modern-straight-flag": 0,
+        "#old-straight-flag": 0,
+        "#flat-flag": 0,
+    }
+    rect_trem = 0
+    dashed_slur = 0
+    key_cancel_false = 0
+    numeric_ts = 0
+    classical_rest = 0
+    reh_counts = {
+        "#format-mark-box-letters": 0,
+        "#format-mark-circle-letters": 0,
+        "#format-mark-letters": 0,
+    }
+    bnum_counts = {"system_start": 0, "every_1": 0, "every_5": 0, "every_10": 0}
+    slash_sep = 0
+    extra_nat = 0
+    acc_whiteout = 0
+    avoid_slur_seen = set()
+    stem_shift_seen = set()
+    pedal_seen = set()
+    merge_diff = 0
+
+    for seed in range(n):
+        st = jl.sample_lilypond_style(seed=seed, fonts=fonts, dpi=200)
+        min_staff = min(min_staff, st.staff_size)
+        max_staff = max(max_staff, st.staff_size)
+        assert 11.0 <= st.staff_size <= 26.0
+        assert st.beam_damping == 100000.0 or (0.6 <= st.beam_damping <= 2.5)
+        assert 0.85 <= st.stem_length_fraction <= 1.18
+        assert 0.15 <= st.stem_tremolo_slope <= 0.50
+        assert 1.0 <= st.slur_thickness <= 2.2
+        assert 1.2 <= st.slur_height_limit <= 3.0
+        assert -0.8 <= st.slur_eccentricity <= 0.8
+        assert 1.0 <= st.tie_thickness <= 2.2
+        assert 0.8 <= st.tie_height_limit <= 1.8
+        assert 0.4 <= st.hairpin_height <= 1.0
+        assert 1.0 <= st.volta_bracket_thickness <= 2.2
+        assert 1.2 <= st.volta_bracket_edge_height <= 2.6
+        assert 0.18 <= st.ledger_length_fraction <= 0.45
+
+        flat_beam += int(st.beam_damping >= 1000.0)
+        french_beam += int(st.beam_french_beaming)
+        flag_counts[st.flag_stencil] += 1
+        rect_trem += int(st.stem_tremolo_style == "#'rectangle")
+        dashed_slur += int(st.slur_dashed)
+        key_cancel_false += int(not st.print_key_cancellation)
+        numeric_ts += int(st.numeric_time_signature)
+        classical_rest += int(st.rest_style == "#'classical")
+        reh_counts[st.rehearsal_mark_formatter] += 1
+        bnum_counts[st.bar_number_visibility] += 1
+        slash_sep += int(st.system_separator_slash)
+        extra_nat += int(st.extra_natural)
+        acc_whiteout += int(st.accidental_whiteout)
+        avoid_slur_seen.add(st.script_avoid_slur)
+        stem_shift_seen.add(st.script_toward_stem_shift)
+        pedal_seen.add(st.pedal_sustain_style)
+        merge_diff += int(st.merge_differently_headed)
+
+        if seed < 20:
+            mv6 = jl.build_lilypond_micro_v6(st)
+            assert mv6["schema"] == "micro_v6"
+            assert mv6["renderer"] == "jit_lilypond"
+            assert mv6["hide_empty_staves"] is False
+            assert mv6["gt_invariance_ok"] is True
+            for req_k in (
+                "m0_bracket", "m1_beam_slope", "m1_french_beaming", "m1_flag_style",
+                "m2_slur_curve", "m2_slur_line", "m2_hairpin_aperture",
+                "m3_key_cancel", "m3_meter_style", "m4_qrest_style", "m4_mmrest_style",
+                "m5_caut_acc", "m5_acc_whiteout", "m6_staccato", "m7_pedal_style",
+                "m9_notehead_var", "m9_unison_mode", "m10_divider", "m10_mnum", "m10_reh_style",
+            ):
+                assert req_k in mv6
+
+    # Full 11.0..26.0 pt range spanning all 8 Emmentaler optical masters (E1)
+    assert min_staff <= 11.2, f"Expected min staff_size <= 11.2, got {min_staff}"
+    assert max_staff >= 25.8, f"Expected max staff_size >= 25.8, got {max_staff}"
+
+    assert abs(flat_beam / n - 0.12) < 0.03
+    assert abs(french_beam / n - 0.20) < 0.035
+    assert abs(flag_counts["#modern-straight-flag"] / n - 0.15) < 0.03
+    assert abs(flag_counts["#old-straight-flag"] / n - 0.08) < 0.025
+    assert abs(flag_counts["#flat-flag"] / n - 0.05) < 0.02
+    assert abs(rect_trem / n - 0.30) < 0.04
+    assert abs(dashed_slur / n - 0.05) < 0.02
+    assert abs(key_cancel_false / n - 0.35) < 0.04
+    assert abs(numeric_ts / n - 0.50) < 0.04
+    assert abs(classical_rest / n - 0.15) < 0.03
+    assert all(c > 200 for c in reh_counts.values())
+    assert all(c > 180 for c in bnum_counts.values())
+    assert abs(slash_sep / n - 0.25) < 0.04
+    assert abs(extra_nat / n - 0.35) < 0.04
+    assert abs(acc_whiteout / n - 0.15) < 0.03
+    assert avoid_slur_seen == {"#'inside", "#'outside", "#'around"}
+    assert stem_shift_seen == {0.0, 0.5, 1.0}
+    assert pedal_seen == {"#'text", "#'bracket", "#'mixed"}
+    assert abs(merge_diff / n - 0.50) < 0.04
+
+
+def test_v63_lilypond_all_overrides_zero_warnings_e2e(tmp_path: Path):
+    tools = jl.detect_lilypond_tools(probe_version=True)
+    if tools is None:
+        pytest.skip("LilyPond not installed")
+
+    builtin_only = [
+        jl.LilyPondFont(
+            slug="emmentaler",
+            name="Emmentaler",
+            brace_slug="emmentaler",
+            font_dir=None,
+            license="GPL-3.0-with-font-exception",
+            style_world="standard_lilypond",
+        )
+    ]
+    base = jl.sample_lilypond_style(seed=2026, fonts=builtin_only, dpi=200)
+
+    rich_ly = r"""\version "2.24.4"
+\score {
+  \new GrandStaff <<
+    \new Staff {
+      \key d \major \time 4/4
+      \mark \default
+      c''8( d'' e'' f'') g''4:16-. r4 |
+      \key c \major
+      cis''4~ cis''4\< c''4\! r4 |
+      \repeat volta 2 { c''4 d'' e'' f'' }
+      \alternative { { g''1 } { c''1 } }
+    }
+    \new Staff {
+      \clef bass \key d \major
+      c2\sustainOn g2\sustainOff |
+      \key c \major
+      c1 |
+      \repeat volta 2 { c4 d e f }
+      \alternative { { g1 } { c1 } }
+    }
+  >>
+  \layout {}
+}
+"""
+
+    extreme_styles = [
+        (
+            "opt11_flat_modern_rect_dashed_classical_box_ev1",
+            replace(
+                base,
+                staff_size=11.0,
+                beam_damping=100000.0,
+                beam_french_beaming=True,
+                stem_length_fraction=0.85,
+                flag_stencil="#modern-straight-flag",
+                stem_tremolo_slope=0.18,
+                stem_tremolo_style="#'rectangle",
+                slur_thickness=2.20,
+                slur_height_limit=3.00,
+                slur_eccentricity=0.75,
+                slur_dashed=True,
+                tie_thickness=2.10,
+                tie_height_limit=1.75,
+                hairpin_height=0.45,
+                print_key_cancellation=False,
+                numeric_time_signature=True,
+                rest_style="#'classical",
+                volta_bracket_thickness=2.10,
+                volta_bracket_edge_height=2.50,
+                rehearsal_mark_formatter="#format-mark-box-letters",
+                bar_number_visibility="every_1",
+                system_separator_slash=True,
+                extra_natural=True,
+                accidental_whiteout=True,
+                script_avoid_slur="#'inside",
+                script_toward_stem_shift=0.0,
+                pedal_sustain_style="#'mixed",
+                ledger_length_fraction=0.44,
+                merge_differently_headed=True,
+            ),
+        ),
+        (
+            "opt26_steep_oldstraight_circle_ev5_bracket",
+            replace(
+                base,
+                staff_size=26.0,
+                beam_damping=0.65,
+                beam_french_beaming=False,
+                stem_length_fraction=1.18,
+                flag_stencil="#old-straight-flag",
+                stem_tremolo_slope=0.48,
+                stem_tremolo_style="default",
+                slur_thickness=1.05,
+                slur_height_limit=1.25,
+                slur_eccentricity=-0.75,
+                slur_dashed=False,
+                tie_thickness=1.05,
+                tie_height_limit=0.85,
+                hairpin_height=0.98,
+                print_key_cancellation=True,
+                numeric_time_signature=False,
+                rest_style="default",
+                volta_bracket_thickness=1.05,
+                volta_bracket_edge_height=1.25,
+                rehearsal_mark_formatter="#format-mark-circle-letters",
+                bar_number_visibility="every_5",
+                system_separator_slash=False,
+                extra_natural=False,
+                accidental_whiteout=False,
+                script_avoid_slur="#'outside",
+                script_toward_stem_shift=1.0,
+                pedal_sustain_style="#'bracket",
+                ledger_length_fraction=0.19,
+                merge_differently_headed=False,
+            ),
+        ),
+        (
+            "opt18_damped_flatflag_plain_ev10_text",
+            replace(
+                base,
+                staff_size=18.0,
+                beam_damping=2.45,
+                beam_french_beaming=True,
+                stem_length_fraction=1.02,
+                flag_stencil="#flat-flag",
+                stem_tremolo_slope=0.30,
+                stem_tremolo_style="#'rectangle",
+                slur_dashed=False,
+                rehearsal_mark_formatter="#format-mark-letters",
+                bar_number_visibility="every_10",
+                system_separator_slash=True,
+                script_avoid_slur="#'around",
+                script_toward_stem_shift=0.5,
+                pedal_sustain_style="#'text",
+            ),
+        ),
+    ]
+
+    for name, st in extreme_styles:
+        styled_ly = tmp_path / f"{name}.ly"
+        styled_ly.write_text(jl.inject_lilypond_style(rich_ly, st), encoding="utf-8")
+        ly_res = jl._run_with_hard_timeout(
+            [
+                tools.lilypond_bin,
+                "-dbackend=svg",
+                "-dno-point-and-click",
+                "--loglevel=WARN",
+                "-o",
+                str(tmp_path / f"out_{name}"),
+                str(styled_ly),
+            ],
+            timeout_sec=15.0,
+            cwd=tmp_path,
+        )
+        assert ly_res.returncode == 0, f"LilyPond failed for {name}: {ly_res.stderr}"
+        bad_lines = [
+            ln
+            for ln in (ly_res.stderr or "").splitlines()
+            if ln.strip() and "ignoring unsupported formats" not in ln.lower()
+        ]
+        assert not bad_lines, f"Unexpected LilyPond/Guile warnings for {name}: {bad_lines}"
+
+    # Verify render_musicxml_lilypond attaches canonical meta["micro_v6"]
+    res = jl.render_musicxml_lilypond(
+        MINIMAL_MUSICXML,
+        seed=2026,
+        out_dir=tmp_path / "e2e_v63",
+        stem="v63_meta",
+        dpi=200,
+        tools=tools,
+        style_override=extreme_styles[0][1],
+    )
+    assert res is not None
+    mv6 = res["meta"]["micro_v6"]
+    assert mv6["schema"] == "micro_v6"
+    assert mv6["renderer"] == "jit_lilypond"
+    assert mv6["hide_empty_staves"] is False
+    assert mv6["gt_invariance_ok"] is True
+    assert mv6["m1_beam_slope"] == "flat"
+    assert mv6["m1_french_beaming"] is True
+    assert mv6["m1_flag_style"] == "modern-straight-flag"
+    assert mv6["m2_slur_line"] == "dashed"
+    assert mv6["m3_key_cancel"] is False
+    assert mv6["m3_meter_style"] == "numeric"
+    assert mv6["m4_qrest_style"] == "classical"
+    assert mv6["m5_acc_whiteout"] is True
+    assert mv6["m7_pedal_style"] == "mixed"
+    assert mv6["m10_divider"] == "slash"
+    assert mv6["m10_mnum"] == "every_1"
+    assert mv6["m10_reh_style"] == "box"

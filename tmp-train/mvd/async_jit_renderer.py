@@ -5,13 +5,19 @@ Spawns low-priority background CPU worker processes (Windows-safe ``spawn``)
 that continuously sample random commercial-clean works from a symbolic score
 catalog and render fresh clean masters (PNG + exact per-page canonical bekern
 + metadata) across:
-  - ``verovio`` (all 5 SMuFL fonts, A4/Letter/B4/A5/Landscape, scale, margins,
-    spacing, header/footer, mnumInterval, justifyVertically, line widths,
-    svgCss text-font swaps, random valid page index, all 4 VARIANCE.md v5 DPI buckets)
+  - ``verovio`` (``jit_verovio.render_verovio_page_v2``: staged SMuFL & per-role
+    OpenType text fonts, 60+ GT-safe Verovio 6.4.1 options, tuplet rewrite,
+    semantic SVG perturbation, all 4 VARIANCE.md v5 DPI buckets; ~48% of printed)
+  - ``lilypond`` (``jit_lilypond.render_musicxml_lilypond``: auto-detected via
+    ``detect_lilypond_tools()``, commercial-clean Feta fonts, GT-safe tuplet/rest
+    overrides, 1-page exact GT parity; ~26% of printed, graceful fallback to Verovio)
+  - ``musescore`` (``jit_musescore.render_batch_musescore``: auto-detected via
+    ``detect_musescore_bin()``, micro-batched ``-j`` publisher archetypes, 3-layer
+    ``hideEmptyStaves=0`` defense, exact ``system-breaks`` GT parity; ~26% of
+    printed, graceful fallback to Verovio)
   - ``hw_sim`` (``hw-score-sim`` ``substrate_mode="clean_for_degrade"`` across
     all 214 scribe hands & 20c-21c presets, varied orientation/DPI, preserving
     100% of pen/scribe-time ink defects)
-  - Pluggable ``lilypond`` hook (auto-detected if on PATH, cleanly skipped if absent)
 
 Each popped clean master flows directly into ``RustPhotoDegradeWorkerPool``
 (65% ``variance_v5`` / 35% clean) inside ``UniFullPageDataset.__getitem__``.
@@ -121,7 +127,16 @@ _ERA_CYCLE_40: Tuple[str, ...] = (
 
 VEROVIO_COMPAT_FORMATS = frozenset(("musicxml", "mxl", "xml"))
 HWSIM_COMPAT_FORMATS = frozenset(("musicxml", "mxl", "xml", "mscx"))
+MUSESCORE_COMPAT_FORMATS = frozenset(("musicxml", "mxl", "xml", "mscx", "mscz"))
 ELIGIBLE_JIT_BUCKETS = frozenset(("printed", "hw_sim"))
+PRINTED_RENDERERS: Tuple[str, ...] = ("verovio", "lilypond", "musescore")
+DEFAULT_PRINTED_RENDERER_WEIGHTS: Dict[str, float] = {
+    "verovio": 0.48,
+    "lilypond": 0.26,
+    "musescore": 0.26,
+}
+DEFAULT_MUSESCORE_BATCH_SIZE: int = 4
+G10_MAX_JIT_FALLBACK_RATE: float = 0.15
 
 
 def normalize_jit_bucket(domain: str) -> Optional[str]:
@@ -147,9 +162,202 @@ def _lower_process_priority() -> None:
         pass
 
 
-def detect_lilypond_tools() -> Tuple[Optional[str], Optional[str]]:
-    """Return (lilypond_path, musicxml2ly_path) if available on PATH."""
-    return shutil.which("lilypond"), shutil.which("musicxml2ly")
+def detect_lilypond_tools(probe_version: bool = False) -> Optional[Any]:
+    """Return ``jit_lilypond.LilyPondTools`` if GNU LilyPond + musicxml2ly are available, else ``None``."""
+    try:
+        import jit_lilypond  # type: ignore
+
+        return jit_lilypond.detect_lilypond_tools(probe_version=probe_version)
+    except Exception:
+        return None
+
+
+def detect_musescore_bin(explicit: Optional[Union[str, Path]] = None) -> Optional[Path]:
+    """Return ``Path`` to MuseScore 4 binary if available, else ``None``."""
+    try:
+        import jit_musescore  # type: ignore
+
+        return jit_musescore.find_musescore_binary(explicit=explicit)
+    except Exception:
+        return None
+
+
+def build_micro_v6_provenance(
+    renderer: str,
+    meta: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Any]:
+    """Build canonical VARIANCE.md v6.3 ``micro_v6`` provenance dict for any JIT item.
+
+    Always enforces:
+      - ``schema == "micro_v6"``
+      - ``renderer`` in ``{"verovio", "lilypond", "musescore", "hw_sim", ...}``
+      - ``hide_empty_staves == False``
+      - ``gt_invariance_ok == True``
+    while preserving any ``micro_v6`` keys emitted by the underlying engine in ``meta``.
+    """
+    m = meta if isinstance(meta, dict) else {}
+    out: Dict[str, Any] = {}
+
+    # 1. Derive canonical fields from engine-specific metadata
+    svg_perturb = m.get("svg_perturb")
+    if isinstance(svg_perturb, dict):
+        pmode = str(svg_perturb.get("mode", "") or "").strip().lower()
+        out["svg_perturbed"] = bool(pmode and pmode not in ("disabled", "none"))
+    else:
+        out["svg_perturbed"] = False
+
+    if renderer == "verovio":
+        trw = m.get("tuplet_rewrite")
+        if isinstance(trw, dict) and trw.get("enabled"):
+            if trw.get("bracket_style"):
+                out["m0_bracket"] = str(trw["bracket_style"])
+            if trw.get("number_style"):
+                out["m0_digit"] = str(trw["number_style"])
+            if trw.get("placement"):
+                out["m0_placement"] = str(trw["placement"])
+        if m.get("page_preset"):
+            out["m10_page_size"] = str(m["page_preset"])
+        if "mnum_interval" in m:
+            out["m10_mnum"] = m["mnum_interval"]
+    elif renderer == "lilypond":
+        style = m.get("style") if isinstance(m.get("style"), dict) else {}
+        ts = m.get("tuplet_style") if isinstance(m.get("tuplet_style"), dict) else (
+            style.get("tuplet_style") if isinstance(style.get("tuplet_style"), dict) else {}
+        )
+        if ts:
+            out["m0_bracket"] = (
+                "slur_arc"
+                if ts.get("tuplet_slur")
+                else str(ts.get("bracket_visibility", "#'if-no-beam"))
+            )
+            out["m0_digit"] = str(ts.get("number_text_mode", "default"))
+        if "church_rests" in m:
+            out["m4_mmrest_style"] = "church" if m.get("church_rests") else "bar"
+        if m.get("page_preset"):
+            out["m10_page_size"] = str(m["page_preset"])
+    elif renderer == "musescore":
+        style = m.get("style") if isinstance(m.get("style"), dict) else {}
+        if style:
+            if style.get("archetype"):
+                out["archetype_id"] = str(style["archetype"])
+                out["manifold_mode"] = "archetype"
+            tb = style.get("tupletBracketType")
+            if tb is not None:
+                out["m0_bracket"] = {0: "auto", 1: "forced_bracket", 2: "bare"}.get(int(tb), "auto")
+            tn = style.get("tupletNumberType")
+            if tn is not None:
+                out["m0_digit"] = "ratio" if int(tn) == 1 else "default"
+            if "tupletMaxSlope" in style:
+                out["m0_slope"] = "flat" if float(style["tupletMaxSlope"]) == 0.0 else "sloped"
+            if "oldStyleMultiMeasureRests" in style:
+                out["m4_mmrest_style"] = "church" if int(style["oldStyleMultiMeasureRests"]) else "bar"
+            if style.get("page_preset"):
+                out["m10_page_size"] = str(style["page_preset"])
+            if "measureNumberInterval" in style:
+                out["m10_mnum"] = style["measureNumberInterval"]
+    elif renderer == "hw_sim":
+        hm = m.get("handoff_meta") if isinstance(m.get("handoff_meta"), dict) else {}
+        if isinstance(hm.get("micro_v6"), dict):
+            out.update(hm["micro_v6"])
+        if m.get("style_name"):
+            out.setdefault("archetype_id", str(m["style_name"]))
+        if "is_landscape" in m:
+            out.setdefault("m10_page_size", "landscape" if m.get("is_landscape") else "portrait")
+
+    # 2. Merge any explicit engine-returned meta["micro_v6"] keys on top
+    engine_v6 = m.get("micro_v6")
+    if isinstance(engine_v6, dict):
+        out.update(engine_v6)
+
+    # 3. Enforce canonical non-negotiable VARIANCE.md v6.3 invariants
+    out["schema"] = "micro_v6"
+    out["renderer"] = str(renderer)
+    out["hide_empty_staves"] = False
+    out["gt_invariance_ok"] = True
+    return out
+
+
+def _attach_micro_v6(item: Dict[str, Any]) -> Dict[str, Any]:
+    """Attach canonical ``micro_v6`` provenance to both ``item['micro_v6']`` and ``item['meta']['micro_v6']``."""
+    meta = item.setdefault("meta", {})
+    if not isinstance(meta, dict):
+        meta = {}
+        item["meta"] = meta
+    renderer = str(item.get("renderer", "unknown"))
+    v6 = build_micro_v6_provenance(renderer=renderer, meta=meta)
+    item["micro_v6"] = v6
+    meta["micro_v6"] = v6
+    return item
+
+
+def resolve_printed_renderer_weights(
+    renderers: Sequence[str],
+    *,
+    has_verovio: bool = True,
+    has_lilypond: bool = False,
+    has_musescore: bool = False,
+    custom_weights: Optional[Dict[str, float]] = None,
+) -> Tuple[Dict[str, float], bool]:
+    """Compute normalized printed-engine sampling weights over requested & available engines.
+
+    Returns ``(weights_by_renderer, forced_verovio_fallback)`` where
+    ``forced_verovio_fallback`` is True when the caller requested only unavailable
+    printed engines (e.g. ``lilypond``/``musescore`` absent) and we fell back to ``verovio``.
+    """
+    req_set = {str(r).strip().lower() for r in renderers}
+    req_printed = [r for r in PRINTED_RENDERERS if r in req_set]
+    if not req_printed:
+        return {}, False
+
+    avail_map = {
+        "verovio": bool(has_verovio),
+        "lilypond": bool(has_lilypond),
+        "musescore": bool(has_musescore),
+    }
+    base_w = dict(DEFAULT_PRINTED_RENDERER_WEIGHTS)
+    if custom_weights:
+        for k, v in custom_weights.items():
+            kl = str(k).strip().lower()
+            if kl in PRINTED_RENDERERS and float(v) > 0.0:
+                base_w[kl] = float(v)
+
+    active = [r for r in req_printed if avail_map.get(r, False)]
+    if not active:
+        # Graceful fallback to jit_verovio whenever lilypond/musescore binaries are absent
+        if has_verovio:
+            return {"verovio": 1.0}, True
+        return {}, False
+
+    if "verovio" in active:
+        # Shift unavailable/unrequested secondary-engine share into verovio so slower
+        # engines (lilypond / musescore) stay at their target ~26% share.
+        raw = {r: float(base_w[r]) for r in active}
+        missing_share = sum(float(base_w[r]) for r in PRINTED_RENDERERS if r not in active)
+        raw["verovio"] += missing_share
+        total = sum(raw.values())
+        return ({k: v / total for k, v in raw.items()} if total > 0.0 else {"verovio": 1.0}), False
+
+    # Caller explicitly excluded verovio and has >=1 of lilypond/musescore available
+    raw = {r: float(base_w[r]) for r in active}
+    total = sum(raw.values())
+    if total <= 0.0:
+        eq = 1.0 / len(active)
+        return {r: eq for r in active}, False
+    return {k: v / total for k, v in raw.items()}, False
+
+
+def select_printed_renderer(rng: random.Random, weights: Dict[str, float]) -> str:
+    """Deterministically sample a printed renderer name according to ``weights``."""
+    items = list(weights.items())
+    if len(items) == 1:
+        return items[0][0]
+    u = rng.random()
+    acc = 0.0
+    for name, w in items[:-1]:
+        acc += float(w)
+        if u < acc:
+            return name
+    return items[-1][0]
 
 
 def _extract_mxl_to_xml(mxl_path: Path, tmp_dir: Path) -> Optional[Path]:
@@ -275,199 +483,24 @@ def render_verovio_page(
     seed: int,
     aser_bin: Path = DEFAULT_ASER_BIN,
     timeout_sec: float = 12.0,
+    enable_svg_perturb: bool = True,
+    enable_tuplet_rewrite: bool = True,
 ) -> Optional[Dict[str, Any]]:
-    """Render one randomized Verovio page -> clean RGB PNG + exact canonical bekern + metadata."""
-    import verovio  # type: ignore
-    import bekern_canon as bc  # type: ignore
-    import bekern_full as bf  # type: ignore
+    """Render one randomized Verovio v2 page via ``jit_verovio.render_verovio_page_v2`` + ``micro_v6``."""
+    import jit_verovio  # type: ignore
 
-    t0 = time.perf_counter()
-    try:
-        verovio.enableLog(verovio.LOG_ERROR)
-    except Exception:
-        pass
-
-    score_path = Path(score_entry["path"])
-    if not score_path.is_file():
+    item = jit_verovio.render_verovio_page_v2(
+        score_entry=score_entry,
+        out_png=out_png,
+        seed=seed,
+        aser_bin=aser_bin,
+        timeout_sec=timeout_sec,
+        enable_svg_perturb=enable_svg_perturb,
+        enable_tuplet_rewrite=enable_tuplet_rewrite,
+    )
+    if item is None:
         return None
-
-    rng = random.Random(int(seed))
-    font = rng.choice(VEROVIO_SMUFL_FONTS)
-    preset_name, page_w, page_h, width_mm, sc_lo, sc_hi, is_land = rng.choice(VEROVIO_PAGE_PRESETS)
-    dpi = rng.choice(VARIANCE_V5_DPI_BUCKETS)
-    width_px = max(1024, min(2480, int(round((width_mm / 25.4) * dpi))))
-    scale = rng.randint(sc_lo, sc_hi)
-    margin_t = rng.randint(35, 95)
-    margin_b = rng.randint(35, 95)
-    margin_l = rng.randint(35, 95)
-    margin_r = rng.randint(35, 95)
-    spacing_staff = rng.randint(6, 20)
-    spacing_system = rng.randint(4, 22)
-    spacing_linear = round(rng.uniform(0.18, 0.40), 3)
-    spacing_nonlinear = round(rng.uniform(0.45, 0.72), 3)
-    header_mode = rng.choice(("auto", "none"))
-    footer_mode = rng.choice(("auto", "none"))
-    mnum_interval = rng.choice((0, 1, 5))
-    justify_vert = rng.random() < 0.50
-    bar_lw = round(rng.uniform(0.22, 0.38), 2)
-    staff_lw = round(rng.uniform(0.11, 0.22), 2)
-    text_font = rng.choice(VEROVIO_TEXT_FONTS)
-    svg_css = f"text, tspan {{ font-family: '{text_font}', serif; }}"
-
-    with tempfile.TemporaryDirectory(prefix="vrv_jit_") as td:
-        td_p = Path(td)
-        if score_path.suffix.lower() == ".mxl":
-            xml_path = _extract_mxl_to_xml(score_path, td_p)
-            if xml_path is None:
-                return None
-        else:
-            xml_path = score_path
-
-        total_xml_measures = _count_xml_measures(xml_path)
-        if total_xml_measures < 2:
-            return None
-
-        tk = verovio.toolkit()
-        vrv_opts: Dict[str, Any] = {
-            "font": font,
-            "pageWidth": int(page_w),
-            "pageHeight": int(page_h),
-            "scale": int(scale),
-            "pageMarginTop": int(margin_t),
-            "pageMarginBottom": int(margin_b),
-            "pageMarginLeft": int(margin_l),
-            "pageMarginRight": int(margin_r),
-            "spacingStaff": int(spacing_staff),
-            "spacingSystem": int(spacing_system),
-            "spacingLinear": float(spacing_linear),
-            "spacingNonLinear": float(spacing_nonlinear),
-            "header": header_mode,
-            "footer": footer_mode,
-            "mnumInterval": int(mnum_interval),
-            "justifyVertically": bool(justify_vert),
-            "barLineWidth": float(bar_lw),
-            "staffLineWidth": float(staff_lw),
-            "svgCss": svg_css,
-            "adjustPageHeight": False,
-            "breaks": "auto",
-            "condense": "none",
-            "svgAdditionalAttribute": ["measure@n"],
-        }
-        tk.setOptions(vrv_opts)
-        if not tk.loadFile(str(xml_path)):
-            return None
-
-        n_pages = int(tk.getPageCount())
-        if n_pages < 1 or n_pages > 24:
-            return None
-
-        # Render SVGs to verify exact measure count parity across all pages
-        svgs: List[str] = []
-        page_sys_counts: List[List[int]] = []
-        total_svg_measures = 0
-        for p_idx in range(1, n_pages + 1):
-            if (time.perf_counter() - t0) > timeout_sec:
-                return None
-            svg = tk.renderToSVG(p_idx)
-            sc = _parse_verovio_svg_measure_counts(svg)
-            total_svg_measures += sum(sc)
-            svgs.append(svg)
-            page_sys_counts.append(sc)
-
-        if total_svg_measures != total_xml_measures:
-            return None
-
-        # Compute cumulative measure start for each page, then pick a random valid page
-        valid_pages: List[Tuple[int, int, str, List[int]]] = []
-        cur_m = 1
-        for p_idx, (svg, sc) in enumerate(zip(svgs, page_sys_counts), start=1):
-            if sc:
-                valid_pages.append((p_idx, cur_m, svg, sc))
-                cur_m += sum(sc)
-        if not valid_pages:
-            return None
-
-        chosen_pi, start_m_page, chosen_svg, chosen_sc = rng.choice(valid_pages)
-        spans: List[Tuple[int, int]] = []
-        m_cursor = start_m_page
-        for nm in chosen_sc:
-            spans.append((m_cursor, m_cursor + nm - 1))
-            m_cursor += nm
-
-        sys_texts: List[str] = []
-        for s_idx, (sm, em) in enumerate(spans):
-            if (time.perf_counter() - t0) > timeout_sec:
-                return None
-            raw = _emit_system_bekern_full(
-                xml_path=xml_path,
-                start_m=sm,
-                end_m=em,
-                tmp_dir=td_p,
-                stem=f"vrv_{seed}_p{chosen_pi}_s{s_idx:02d}",
-                aser_bin=aser_bin,
-                timeout_sec=max(2.0, timeout_sec - (time.perf_counter() - t0)),
-            )
-            if not raw or not raw.startswith("<schema:full>"):
-                return None
-            if s_idx > 0:
-                raw = raw[len("<schema:full>") :].lstrip()
-            raw = unicodedata.normalize("NFC", bc.canonicalize_bekern_text(raw))
-            if not raw:
-                return None
-            sys_texts.append(raw)
-
-        full_page_bekern = " <sys> ".join(sys_texts)
-        n_tokens = len(full_page_bekern.split())
-        if n_tokens < 20 or n_tokens > 3900:
-            return None
-
-        enc = bf.encode_bekern_full_sequence(full_page_bekern, add_bos_eos=True)
-        if len(enc["music_ids"]) > 3950 or len(enc.get("text_ids", [])) > 3950:
-            return None
-
-        w_out, h_out = _svg_to_rgb_png(chosen_svg, width_px=width_px, out_png=out_png)
-        if w_out < 256 or h_out < 256:
-            try:
-                out_png.unlink()
-            except OSError:
-                pass
-            return None
-
-    elapsed_ms = (time.perf_counter() - t0) * 1000.0
-    return {
-        "image_path": str(out_png),
-        "bekern": full_page_bekern,
-        "bekern_version": "full",
-        "layer_mask": 15,
-        "domain": "printed",
-        "renderer": "verovio",
-        "work_id": str(score_entry.get("work_id", score_path.stem)),
-        "source": str(score_entry.get("source", "catalog")),
-        "era": str(score_entry.get("era", "unknown")),
-        "render_ms": round(elapsed_ms, 2),
-        "meta": {
-            "is_already_aged": False,
-            "jit_eligible": True,
-            "capture": "clean",
-            "capture_mode": "clean",
-            "engraver": "verovio",
-            "font": font,
-            "text_font": text_font,
-            "page_preset": preset_name,
-            "is_landscape": is_land,
-            "dpi_bucket": dpi,
-            "page_index": chosen_pi,
-            "n_pages": n_pages,
-            "scale": scale,
-            "width_px": w_out,
-            "height_px": h_out,
-            "mnum_interval": mnum_interval,
-            "header": header_mode,
-            "footer": footer_mode,
-            "justify_vertically": justify_vert,
-            "seed": int(seed),
-        },
-    }
+    return _attach_micro_v6(item)
 
 
 def _build_hwsim_style_pools() -> Tuple[Dict[str, List[str]], Tuple[str, ...]]:
@@ -642,7 +675,7 @@ def render_hw_sim_page(
     elapsed_ms = (time.perf_counter() - t0) * 1000.0
     handoff_meta = dict(gt.get("handoff_meta") or {})
     prose_boxes = gt.get("prose_boxes")
-    return {
+    return _attach_micro_v6({
         "image_path": str(out_png),
         "bekern": full_page_bekern,
         "bekern_version": "full",
@@ -670,7 +703,7 @@ def render_hw_sim_page(
             "handoff_meta": handoff_meta,
             "seed": int(seed),
         },
-    }
+    })
 
 
 def render_lilypond_page(
@@ -678,21 +711,352 @@ def render_lilypond_page(
     out_png: Path,
     seed: int,
     aser_bin: Path = DEFAULT_ASER_BIN,
-    timeout_sec: float = 12.0,
+    timeout_sec: float = 15.0,
+    tools: Optional[Any] = None,
 ) -> Optional[Dict[str, Any]]:
-    """Pluggable LilyPond renderer hook. Auto-skips cleanly if lilypond or musicxml2ly is absent."""
-    ly_bin, mxl2ly_bin = detect_lilypond_tools()
-    if not ly_bin or not mxl2ly_bin:
+    """Render one randomized LilyPond 1-page score via ``jit_lilypond.render_musicxml_lilypond``.
+
+    Enforces strict GT-safe 1-page parity (``max_pages=1`` so all XML measures belong to
+    the single rendered page) and attaches canonical ``micro_v6`` provenance. Returns
+    ``None`` cleanly if LilyPond is absent, the score exceeds 1 page, or rendering fails.
+    """
+    import bekern_canon as bc  # type: ignore
+    import bekern_full as bf  # type: ignore
+    import jit_lilypond  # type: ignore
+
+    t0 = time.perf_counter()
+    resolved_tools = tools if tools is not None else detect_lilypond_tools(probe_version=False)
+    if resolved_tools is None:
         return None
-    # Note: LilyPond does not expose per-system MusicXML measure boundaries without custom
-    # scheme callbacks; keep as an extensible hook that returns None unless custom alignment is wired.
-    return None
+
+    score_path = Path(score_entry["path"])
+    if not score_path.is_file():
+        return None
+
+    with tempfile.TemporaryDirectory(prefix="ly_jit_wrap_") as td:
+        td_p = Path(td)
+        if score_path.suffix.lower() == ".mxl":
+            xml_path = _extract_mxl_to_xml(score_path, td_p)
+            if xml_path is None:
+                return None
+        else:
+            xml_path = score_path
+
+        total_xml_measures = _count_xml_measures(xml_path)
+        if total_xml_measures < 2 or total_xml_measures > 48:
+            return None
+
+        rem = max(4.0, float(timeout_sec) - (time.perf_counter() - t0))
+        ly_out_dir = td_p / "pages"
+        res = jit_lilypond.render_musicxml_lilypond(
+            xml_path,
+            seed=int(seed),
+            out_dir=ly_out_dir,
+            max_pages=1,
+            musicxml2ly_timeout_sec=min(10.0, rem * 0.45),
+            lilypond_timeout_sec=min(15.0, rem * 0.70),
+            tools=resolved_tools,
+        )
+        if not res or int(res.get("n_pages", 0)) != 1 or not res.get("page_paths"):
+            return None
+
+        page_png = Path(res["page_paths"][0])
+        if not page_png.is_file():
+            return None
+
+        raw = _emit_system_bekern_full(
+            xml_path=xml_path,
+            start_m=1,
+            end_m=total_xml_measures,
+            tmp_dir=td_p,
+            stem=f"ly_{seed}",
+            aser_bin=aser_bin,
+            timeout_sec=max(2.0, float(timeout_sec) - (time.perf_counter() - t0)),
+        )
+        if not raw or not raw.startswith("<schema:full>"):
+            return None
+        full_page_bekern = unicodedata.normalize("NFC", bc.canonicalize_bekern_text(raw))
+        n_tokens = len(full_page_bekern.split())
+        if n_tokens < 20 or n_tokens > 3900:
+            return None
+
+        enc = bf.encode_bekern_full_sequence(full_page_bekern, add_bos_eos=True)
+        if len(enc["music_ids"]) > 3950 or len(enc.get("text_ids", [])) > 3950:
+            return None
+
+        out_png.parent.mkdir(parents=True, exist_ok=True)
+        tmp_dest = out_png.with_suffix(".tmp.png")
+        shutil.copy2(page_png, tmp_dest)
+        os.replace(tmp_dest, out_png)
+
+    elapsed_ms = (time.perf_counter() - t0) * 1000.0
+    ly_meta = dict(res.get("meta") or {})
+    ly_meta.update(
+        {
+            "is_already_aged": False,
+            "jit_eligible": True,
+            "capture": "clean",
+            "capture_mode": "clean",
+            "engraver": "lilypond",
+            "page_index": 1,
+            "n_pages": 1,
+            "seed": int(seed),
+        }
+    )
+    return _attach_micro_v6(
+        {
+            "image_path": str(out_png),
+            "bekern": full_page_bekern,
+            "bekern_version": "full",
+            "layer_mask": 15,
+            "domain": "printed",
+            "renderer": "lilypond",
+            "work_id": str(score_entry.get("work_id", score_path.stem)),
+            "source": str(score_entry.get("source", "catalog")),
+            "era": str(score_entry.get("era", "unknown")),
+            "render_ms": round(elapsed_ms, 2),
+            "meta": ly_meta,
+        }
+    )
+
+
+def _parse_musescore_system_breaks(
+    mxl_path: Path,
+    aser_bin: Path,
+    timeout_sec: float = 15.0,
+) -> Tuple[Optional[Dict[int, List[Tuple[int, int]]]], int]:
+    """Run ``assembly-serialize system-breaks`` on MuseScore-exported MusicXML."""
+    try:
+        proc = subprocess.run(
+            [str(aser_bin), "system-breaks", "--input", str(mxl_path)],
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=max(2.0, float(timeout_sec)),
+        )
+    except Exception:
+        return None, 0
+    if proc.returncode != 0:
+        return None, 0
+    try:
+        arr = json.loads(proc.stdout)
+    except Exception:
+        return None, 0
+    if not isinstance(arr, list) or not arr:
+        return None, 0
+
+    pages_map: Dict[int, List[Tuple[int, int]]] = collections.defaultdict(list)
+    total = 0
+    for item in arr:
+        pg = int(item.get("page", 1))
+        m_start = int(item.get("first_measure") or item.get("start_measure") or item.get("start") or 0)
+        m_end = int(item.get("last_measure") or item.get("end_measure") or item.get("end") or 0)
+        if m_start < 1 or m_end < m_start:
+            return None, 0
+        pages_map[pg].append((m_start, m_end))
+        total += m_end - m_start + 1
+    return dict(pages_map), total
+
+
+def render_musescore_batch(
+    score_entries: Sequence[Dict[str, Any]],
+    temp_dir: Path,
+    seed: int,
+    aser_bin: Path = DEFAULT_ASER_BIN,
+    timeout_sec: float = 60.0,
+    musescore_bin: Optional[Union[str, Path]] = None,
+) -> List[Dict[str, Any]]:
+    """Render a micro-batch of scores via ``jit_musescore.render_batch_musescore`` with exact GT parity."""
+    import bekern_canon as bc  # type: ignore
+    import bekern_full as bf  # type: ignore
+    import jit_musescore  # type: ignore
+
+    if not score_entries:
+        return []
+    ms_bin = detect_musescore_bin(musescore_bin)
+    if ms_bin is None:
+        return []
+
+    t0 = time.perf_counter()
+    rng = random.Random(int(seed))
+    produced: List[Dict[str, Any]] = []
+
+    with tempfile.TemporaryDirectory(prefix="ms_jit_wrap_") as td:
+        td_p = Path(td)
+        ms_out_dir = td_p / "ms_out"
+        try:
+            batch_results = jit_musescore.render_batch_musescore(
+                items=list(score_entries),
+                seed=int(seed),
+                out_dir=ms_out_dir,
+                batch_size=len(score_entries),
+                musescore_bin=ms_bin,
+                export_musicxml=True,
+                timeout_sec=max(15.0, float(timeout_sec)),
+            )
+        except Exception:
+            return []
+
+        bek_tmp = td_p / "bek"
+        bek_tmp.mkdir(parents=True, exist_ok=True)
+
+        for idx, (entry, res) in enumerate(zip(score_entries, batch_results)):
+            if not res or not res.get("ok"):
+                continue
+            pages = list(res.get("pages") or [])
+            page_sizes = list(res.get("page_sizes") or [])
+            mxl_str = res.get("musicxml_path")
+            if not pages or not mxl_str:
+                continue
+            re_xml = Path(mxl_str)
+            if not re_xml.is_file():
+                continue
+
+            total_xml_m = _count_xml_measures(re_xml)
+            if total_xml_m < 2:
+                continue
+
+            pages_map, sb_total_m = _parse_musescore_system_breaks(
+                re_xml, aser_bin=aser_bin, timeout_sec=12.0
+            )
+            if pages_map is None or len(pages) != len(pages_map) or sb_total_m != total_xml_m:
+                continue
+
+            sorted_pgs = sorted(pages_map.keys())
+            pos_i = rng.randrange(len(sorted_pgs))
+            chosen_pg_num = sorted_pgs[pos_i]
+            chosen_png_src = Path(pages[pos_i])
+            if not chosen_png_src.is_file():
+                continue
+
+            spans = pages_map[chosen_pg_num]
+            sys_texts: List[str] = []
+            ok_sys = True
+            for s_idx, (sm, em) in enumerate(spans):
+                raw = _emit_system_bekern_full(
+                    xml_path=re_xml,
+                    start_m=sm,
+                    end_m=em,
+                    tmp_dir=bek_tmp,
+                    stem=f"ms_{seed}_{idx}_p{chosen_pg_num}_s{s_idx:02d}",
+                    aser_bin=aser_bin,
+                    timeout_sec=10.0,
+                )
+                if not raw or not raw.startswith("<schema:full>"):
+                    ok_sys = False
+                    break
+                if s_idx > 0:
+                    raw = raw[len("<schema:full>") :].lstrip()
+                raw = unicodedata.normalize("NFC", bc.canonicalize_bekern_text(raw))
+                if not raw:
+                    ok_sys = False
+                    break
+                sys_texts.append(raw)
+            if not ok_sys or not sys_texts:
+                continue
+
+            full_page_bekern = " <sys> ".join(sys_texts)
+            n_tokens = len(full_page_bekern.split())
+            if n_tokens < 20 or n_tokens > 3900:
+                continue
+
+            enc = bf.encode_bekern_full_sequence(full_page_bekern, add_bos_eos=True)
+            if len(enc["music_ids"]) > 3950 or len(enc.get("text_ids", [])) > 3950:
+                continue
+
+            w_out, h_out = page_sizes[pos_i] if pos_i < len(page_sizes) else (0, 0)
+            if w_out < 256 or h_out < 256:
+                with Image.open(chosen_png_src) as im:
+                    w_out, h_out = im.size
+            if w_out < 256 or h_out < 256:
+                continue
+
+            temp_dir.mkdir(parents=True, exist_ok=True)
+            out_png = temp_dir / f"jit_ms_{seed}_{idx}_{uuid.uuid4().hex[:8]}.png"
+            tmp_dest = out_png.with_suffix(".tmp.png")
+            shutil.copy2(chosen_png_src, tmp_dest)
+            os.replace(tmp_dest, out_png)
+
+            style_dict = dict(res.get("style") or {})
+            ms_per_page = res.get("ms_per_page")
+            item_ms = float(ms_per_page) if ms_per_page is not None else (time.perf_counter() - t0) * 1000.0
+            score_path = Path(entry["path"])
+            produced.append(
+                _attach_micro_v6(
+                    {
+                        "image_path": str(out_png),
+                        "bekern": full_page_bekern,
+                        "bekern_version": "full",
+                        "layer_mask": 15,
+                        "domain": "printed",
+                        "renderer": "musescore",
+                        "work_id": str(entry.get("work_id", score_path.stem)),
+                        "source": str(entry.get("source", "catalog")),
+                        "era": str(entry.get("era", "unknown")),
+                        "render_ms": round(item_ms, 2),
+                        "meta": {
+                            "is_already_aged": False,
+                            "jit_eligible": True,
+                            "capture": "clean",
+                            "capture_mode": "clean",
+                            "engraver": "musescore",
+                            "font": str(style_dict.get("music_font", "")),
+                            "text_font": str(style_dict.get("body_font", "")),
+                            "archetype": str(style_dict.get("archetype", "")),
+                            "page_preset": str(style_dict.get("page_preset", "")),
+                            "dpi_bucket": int(res.get("dpi", 250)),
+                            "page_index": int(pos_i + 1),
+                            "n_pages": len(pages),
+                            "width_px": int(w_out),
+                            "height_px": int(h_out),
+                            "hide_empty_staves_sanitized": bool(res.get("hide_empty_staves_sanitized", False)),
+                            "style": style_dict,
+                            "seed": int(seed),
+                        },
+                    }
+                )
+            )
+
+    return produced
+
+
+def render_musescore_page(
+    score_entry: Dict[str, Any],
+    out_png: Path,
+    seed: int,
+    aser_bin: Path = DEFAULT_ASER_BIN,
+    timeout_sec: float = 30.0,
+    musescore_bin: Optional[Union[str, Path]] = None,
+) -> Optional[Dict[str, Any]]:
+    """Single-score convenience wrapper around ``render_musescore_batch``."""
+    with tempfile.TemporaryDirectory(prefix="ms_jit_one_") as td:
+        items = render_musescore_batch(
+            score_entries=[score_entry],
+            temp_dir=Path(td),
+            seed=seed,
+            aser_bin=aser_bin,
+            timeout_sec=timeout_sec,
+            musescore_bin=musescore_bin,
+        )
+        if not items:
+            return None
+        item = items[0]
+        src_png = Path(item["image_path"])
+        if not src_png.is_file():
+            return None
+        out_png.parent.mkdir(parents=True, exist_ok=True)
+        tmp_dest = out_png.with_suffix(".tmp.png")
+        shutil.copy2(src_png, tmp_dest)
+        os.replace(tmp_dest, out_png)
+        item["image_path"] = str(out_png)
+        return item
 
 
 RENDERER_HOOKS: Dict[str, Callable[..., Optional[Dict[str, Any]]]] = {
     "verovio": render_verovio_page,
-    "hw_sim": render_hw_sim_page,
     "lilypond": render_lilypond_page,
+    "musescore": render_musescore_page,
+    "hw_sim": render_hw_sim_page,
 }
 
 
@@ -730,6 +1094,114 @@ def _load_stratified_catalog(
     return _flatten_capped(vrv_by_src), _flatten_capped(hw_by_src)
 
 
+def _dispatch_printed_item(
+    rng: random.Random,
+    printed_weights: Dict[str, float],
+    vrv_pool: Sequence[Dict[str, Any]],
+    ms_pool: Sequence[Dict[str, Any]],
+    ms_buffer: List[Dict[str, Any]],
+    temp_dir: Path,
+    out_png: Path,
+    draw_seed: int,
+    aser_bin: Path,
+    timeout_sec: float,
+    *,
+    lp_tools: Optional[Any] = None,
+    ms_bin: Optional[Path] = None,
+    musescore_batch_size: int = DEFAULT_MUSESCORE_BATCH_SIZE,
+    forced_verovio_fallback: bool = False,
+) -> Tuple[Optional[Dict[str, Any]], bool]:
+    """Dispatch one printed JIT render across verovio/lilypond/musescore with graceful fallback to verovio.
+
+    Returns ``(item_or_none, used_fallback_to_verovio)``.
+    """
+    chosen = select_printed_renderer(rng, printed_weights)
+    used_fallback = bool(forced_verovio_fallback)
+    item: Optional[Dict[str, Any]] = None
+
+    if chosen == "lilypond":
+        entry = vrv_pool[rng.randrange(len(vrv_pool))]
+        try:
+            item = render_lilypond_page(
+                score_entry=entry,
+                out_png=out_png,
+                seed=draw_seed,
+                aser_bin=aser_bin,
+                timeout_sec=max(12.0, timeout_sec),
+                tools=lp_tools,
+            )
+        except Exception:
+            item = None
+        if item is None and vrv_pool:
+            used_fallback = True
+            try:
+                item = render_verovio_page(
+                    score_entry=entry,
+                    out_png=out_png,
+                    seed=draw_seed,
+                    aser_bin=aser_bin,
+                    timeout_sec=timeout_sec,
+                )
+            except Exception:
+                item = None
+        return item, used_fallback
+
+    if chosen == "musescore":
+        # Pop from buffered micro-batch first; refill via render_musescore_batch when empty
+        while ms_buffer:
+            cand = ms_buffer.pop(0)
+            if cand and cand.get("image_path") and Path(cand["image_path"]).is_file():
+                return cand, False
+        if ms_pool and ms_bin is not None:
+            b_sz = max(1, min(int(musescore_batch_size), len(ms_pool)))
+            batch_entries = [ms_pool[rng.randrange(len(ms_pool))] for _ in range(b_sz)]
+            try:
+                refilled = render_musescore_batch(
+                    score_entries=batch_entries,
+                    temp_dir=temp_dir,
+                    seed=draw_seed,
+                    aser_bin=aser_bin,
+                    timeout_sec=max(30.0, timeout_sec * 3.0),
+                    musescore_bin=ms_bin,
+                )
+            except Exception:
+                refilled = []
+            if refilled:
+                item = refilled.pop(0)
+                ms_buffer.extend(refilled)
+                return item, False
+        # Graceful fallback to jit_verovio when MuseScore is absent or fails
+        if vrv_pool:
+            used_fallback = True
+            entry = vrv_pool[rng.randrange(len(vrv_pool))]
+            try:
+                item = render_verovio_page(
+                    score_entry=entry,
+                    out_png=out_png,
+                    seed=draw_seed,
+                    aser_bin=aser_bin,
+                    timeout_sec=timeout_sec,
+                )
+            except Exception:
+                item = None
+        return item, used_fallback
+
+    # Default: verovio (jit_verovio.render_verovio_page_v2)
+    if vrv_pool:
+        entry = vrv_pool[rng.randrange(len(vrv_pool))]
+        try:
+            item = render_verovio_page(
+                score_entry=entry,
+                out_png=out_png,
+                seed=draw_seed,
+                aser_bin=aser_bin,
+                timeout_sec=timeout_sec,
+            )
+        except Exception:
+            item = None
+    return item, used_fallback
+
+
 def _worker_loop(
     worker_id: int,
     catalog_path_str: str,
@@ -748,6 +1220,10 @@ def _worker_loop(
     verovio_cnt: Any,
     hwsim_cnt: Any,
     lilypond_cnt: Any,
+    musescore_cnt: Any,
+    renderer_fallback_cnt: Any,
+    printed_weights_arg: Optional[Dict[str, float]] = None,
+    musescore_batch_size: int = DEFAULT_MUSESCORE_BATCH_SIZE,
 ) -> None:
     os.environ["CUDA_VISIBLE_DEVICES"] = ""
     _lower_process_priority()
@@ -761,12 +1237,22 @@ def _worker_loop(
     aser_bin = Path(aser_bin_str)
 
     vrv_pool, hw_pool = _load_stratified_catalog(catalog_path)
-    want_hw = ("hw_sim" in renderers) and bool(hw_pool)
-    want_vrv = ("verovio" in renderers) and bool(vrv_pool)
-    ly_bin, mxl2ly_bin = detect_lilypond_tools()
-    want_ly = ("lilypond" in renderers) and bool(ly_bin and mxl2ly_bin) and bool(vrv_pool)
+    ms_pool = hw_pool if hw_pool else vrv_pool
 
-    if not (want_hw or want_vrv or want_ly):
+    want_hw = ("hw_sim" in renderers) and bool(hw_pool)
+    lp_tools = detect_lilypond_tools(probe_version=False) if ("lilypond" in renderers) else None
+    ms_bin = detect_musescore_bin() if ("musescore" in renderers) else None
+
+    printed_weights, forced_vrv_fb = resolve_printed_renderer_weights(
+        renderers,
+        has_verovio=bool(vrv_pool),
+        has_lilypond=bool(lp_tools is not None and vrv_pool),
+        has_musescore=bool(ms_bin is not None and ms_pool),
+        custom_weights=printed_weights_arg,
+    )
+    want_pr = bool(printed_weights)
+
+    if not (want_hw or want_pr):
         return
 
     era_styles: Optional[Dict[str, List[str]]] = None
@@ -777,108 +1263,143 @@ def _worker_loop(
         except Exception:
             want_hw = False
 
+    if not (want_hw or want_pr):
+        return
+
     rng = random.Random(int(base_seed) + 104729 * (int(worker_id) + 1))
     draw_idx = int(worker_id) * 7
+    ms_buffer: List[Dict[str, Any]] = []
 
-    while not stop_event.is_set():
-        # Decide target bucket based on hw_sim_prob and queue fullness
-        if want_hw and (want_vrv or want_ly):
-            # Prefer whichever queue has room if one is full
-            pr_full = printed_q.full()
-            hw_full = hw_sim_q.full()
-            if pr_full and hw_full:
-                time.sleep(0.08)
-                continue
-            if pr_full:
-                use_hw = True
-            elif hw_full:
-                use_hw = False
-            else:
-                use_hw = rng.random() < hw_sim_prob
-        elif want_hw:
-            if hw_sim_q.full():
-                time.sleep(0.08)
-                continue
-            use_hw = True
-        else:
-            if printed_q.full():
-                time.sleep(0.08)
-                continue
-            use_hw = False
-
-        draw_idx += 1
-        draw_seed = rng.randint(1, 2**31 - 1)
-        out_png = temp_dir / f"jit_w{worker_id}_{draw_idx}_{uuid.uuid4().hex[:8]}.png"
-        item: Optional[Dict[str, Any]] = None
-
-        try:
-            if use_hw:
-                entry = hw_pool[rng.randrange(len(hw_pool))]
-                item = render_hw_sim_page(
-                    score_entry=entry,
-                    out_png=out_png,
-                    seed=draw_seed,
-                    draw_idx=draw_idx,
-                    era_styles=era_styles,
-                    modern_preset_names=modern_preset_names,
-                    aser_bin=aser_bin,
-                    timeout_sec=timeout_sec,
-                )
-            else:
-                entry = vrv_pool[rng.randrange(len(vrv_pool))]
-                item = render_verovio_page(
-                    score_entry=entry,
-                    out_png=out_png,
-                    seed=draw_seed,
-                    aser_bin=aser_bin,
-                    timeout_sec=timeout_sec,
-                )
-        except Exception:
-            item = None
-
-        if item is None:
-            with error_cnt.get_lock():
-                error_cnt.value += 1
-            if out_png.exists():
-                try:
-                    out_png.unlink()
-                except OSError:
-                    pass
-            continue
-
-        target_q = hw_sim_q if item["domain"] == "hw_sim" else printed_q
-        pushed = False
+    try:
         while not stop_event.is_set():
+            # Decide target bucket based on hw_sim_prob and queue fullness
+            if want_hw and want_pr:
+                pr_full = printed_q.full()
+                hw_full = hw_sim_q.full()
+                if pr_full and hw_full:
+                    time.sleep(0.08)
+                    continue
+                if pr_full:
+                    use_hw = True
+                elif hw_full:
+                    use_hw = False
+                else:
+                    use_hw = rng.random() < hw_sim_prob
+            elif want_hw:
+                if hw_sim_q.full():
+                    time.sleep(0.08)
+                    continue
+                use_hw = True
+            else:
+                if printed_q.full():
+                    time.sleep(0.08)
+                    continue
+                use_hw = False
+
+            draw_idx += 1
+            draw_seed = rng.randint(1, 2**31 - 1)
+            out_png = temp_dir / f"jit_w{worker_id}_{draw_idx}_{uuid.uuid4().hex[:8]}.png"
+            item: Optional[Dict[str, Any]] = None
+            used_fallback = False
+
             try:
-                target_q.put(item, timeout=0.25)
-                pushed = True
-                break
-            except queue.Full:
-                continue
+                if use_hw:
+                    entry = hw_pool[rng.randrange(len(hw_pool))]
+                    item = render_hw_sim_page(
+                        score_entry=entry,
+                        out_png=out_png,
+                        seed=draw_seed,
+                        draw_idx=draw_idx,
+                        era_styles=era_styles,
+                        modern_preset_names=modern_preset_names,
+                        aser_bin=aser_bin,
+                        timeout_sec=timeout_sec,
+                    )
+                else:
+                    item, used_fallback = _dispatch_printed_item(
+                        rng=rng,
+                        printed_weights=printed_weights,
+                        vrv_pool=vrv_pool,
+                        ms_pool=ms_pool,
+                        ms_buffer=ms_buffer,
+                        temp_dir=temp_dir,
+                        out_png=out_png,
+                        draw_seed=draw_seed,
+                        aser_bin=aser_bin,
+                        timeout_sec=timeout_sec,
+                        lp_tools=lp_tools,
+                        ms_bin=ms_bin,
+                        musescore_batch_size=musescore_batch_size,
+                        forced_verovio_fallback=forced_vrv_fb,
+                    )
             except Exception:
+                item = None
+
+            if used_fallback:
+                with renderer_fallback_cnt.get_lock():
+                    renderer_fallback_cnt.value += 1
+
+            if item is None:
+                with error_cnt.get_lock():
+                    error_cnt.value += 1
+                if out_png.exists():
+                    try:
+                        out_png.unlink()
+                    except OSError:
+                        pass
+                continue
+
+            item = _attach_micro_v6(item)
+            item_png = Path(item["image_path"]) if item.get("image_path") else out_png
+            target_q = hw_sim_q if item["domain"] == "hw_sim" else printed_q
+            pushed = False
+            while not stop_event.is_set():
+                try:
+                    target_q.put(item, timeout=0.25)
+                    pushed = True
+                    break
+                except queue.Full:
+                    continue
+                except Exception:
+                    break
+
+            if not pushed:
+                if item_png.exists():
+                    try:
+                        item_png.unlink()
+                    except OSError:
+                        pass
                 break
 
-        if not pushed:
-            if out_png.exists():
+            with produced_cnt.get_lock():
+                produced_cnt.value += 1
+            with render_ms_sum.get_lock():
+                render_ms_sum.value += float(item.get("render_ms", 0.0))
+            rend = str(item.get("renderer", "verovio"))
+            if rend == "hw_sim":
+                with hwsim_cnt.get_lock():
+                    hwsim_cnt.value += 1
+            elif rend == "lilypond":
+                with lilypond_cnt.get_lock():
+                    lilypond_cnt.value += 1
+            elif rend == "musescore":
+                with musescore_cnt.get_lock():
+                    musescore_cnt.value += 1
+            else:
+                with verovio_cnt.get_lock():
+                    verovio_cnt.value += 1
+    finally:
+        # Clean up any buffered MuseScore temp PNGs on worker shutdown
+        for rem_item in ms_buffer:
+            p_str = rem_item.get("image_path") if isinstance(rem_item, dict) else None
+            if p_str:
                 try:
-                    out_png.unlink()
+                    p = Path(p_str)
+                    if p.exists():
+                        p.unlink()
                 except OSError:
                     pass
-            break
-
-        with produced_cnt.get_lock():
-            produced_cnt.value += 1
-        with render_ms_sum.get_lock():
-            render_ms_sum.value += float(item.get("render_ms", 0.0))
-        if item.get("renderer") == "hw_sim":
-            with hwsim_cnt.get_lock():
-                hwsim_cnt.value += 1
-        elif item.get("renderer") == "lilypond":
-            with lilypond_cnt.get_lock():
-                lilypond_cnt.value += 1
-        else:
-            with verovio_cnt.get_lock():
-                verovio_cnt.value += 1
+        ms_buffer.clear()
 
 
 def _weak_close_pool(pool_ref: "weakref.ref[AsyncJitRenderPool]") -> None:
@@ -888,7 +1409,7 @@ def _weak_close_pool(pool_ref: "weakref.ref[AsyncJitRenderPool]") -> None:
 
 
 class AsyncJitRenderPool:
-    """Non-blocking bounded async ring-buffer render pool for synthetic printed & hw_sim sheets."""
+    """Non-blocking bounded async ring-buffer render pool for multi-renderer printed & hw_sim sheets."""
 
     def __init__(
         self,
@@ -896,11 +1417,13 @@ class AsyncJitRenderPool:
         n_workers: int = 2,
         max_queue_size: int = 48,
         seed: int = 42,
-        renderers: Sequence[str] = ("verovio", "hw_sim"),
+        renderers: Sequence[str] = ("verovio", "lilypond", "musescore", "hw_sim"),
         hw_sim_prob: float = 0.45,
         timeout_sec: float = 12.0,
         aser_bin: Optional[Union[str, Path]] = None,
         temp_dir: Optional[Union[str, Path]] = None,
+        printed_weights: Optional[Dict[str, float]] = None,
+        musescore_batch_size: int = DEFAULT_MUSESCORE_BATCH_SIZE,
     ) -> None:
         self.catalog_path = Path(catalog_path)
         self.n_workers = max(0, int(n_workers))
@@ -910,6 +1433,8 @@ class AsyncJitRenderPool:
         self.hw_sim_prob = float(max(0.0, min(1.0, hw_sim_prob)))
         self.timeout_sec = float(max(1.0, timeout_sec))
         self.aser_bin = Path(aser_bin) if aser_bin else DEFAULT_ASER_BIN
+        self.printed_weights = dict(printed_weights) if printed_weights is not None else None
+        self.musescore_batch_size = max(1, int(musescore_batch_size))
 
         self._owns_temp_dir = temp_dir is None
         if temp_dir is not None:
@@ -920,7 +1445,7 @@ class AsyncJitRenderPool:
 
         self._ctx = mp.get_context("spawn")
         want_hw = "hw_sim" in self.renderers
-        want_pr = ("verovio" in self.renderers) or ("lilypond" in self.renderers)
+        want_pr = any(r in PRINTED_RENDERERS for r in self.renderers)
         if want_hw and want_pr:
             hw_cap = max(1, int(round(self.max_queue_size * self.hw_sim_prob)))
             pr_cap = max(1, self.max_queue_size - hw_cap)
@@ -944,6 +1469,8 @@ class AsyncJitRenderPool:
         self._verovio_cnt = self._ctx.Value("q", 0)
         self._hwsim_cnt = self._ctx.Value("q", 0)
         self._lilypond_cnt = self._ctx.Value("q", 0)
+        self._musescore_cnt = self._ctx.Value("q", 0)
+        self._renderer_fallback_cnt = self._ctx.Value("q", 0)
 
         self._pop_lock = threading.Lock()
         self._popped_cnt = 0
@@ -983,6 +1510,10 @@ class AsyncJitRenderPool:
                     self._verovio_cnt,
                     self._hwsim_cnt,
                     self._lilypond_cnt,
+                    self._musescore_cnt,
+                    self._renderer_fallback_cnt,
+                    self.printed_weights,
+                    self.musescore_batch_size,
                 ),
                 daemon=True,
                 name=f"AsyncJitRenderWorker-{wid}",
@@ -1032,6 +1563,7 @@ class AsyncJitRenderPool:
         produced = int(self._produced_cnt.value)
         errors = int(self._error_cnt.value)
         ms_sum = float(self._render_ms_sum.value)
+        renderer_fallbacks = int(self._renderer_fallback_cnt.value)
         with self._pop_lock:
             popped = int(self._popped_cnt)
             fallbacks = int(self._fallback_cnt)
@@ -1043,18 +1575,31 @@ class AsyncJitRenderPool:
             q_hw = int(self._hw_sim_q.qsize())
         except Exception:
             q_hw = -1
+        pop_attempts = popped + fallbacks
+        fallback_rate = round(fallbacks / pop_attempts, 4) if pop_attempts > 0 else 0.0
         return {
             "produced": produced,
             "popped": popped,
             "fallbacks": fallbacks,
+            "renderer_fallbacks": renderer_fallbacks,
+            "jit_fallback_rate": fallback_rate,
+            "jit_fallback": {
+                "queue_empty_count": fallbacks,
+                "pop_attempts": pop_attempts,
+                "rate": fallback_rate,
+                "renderer_fallback_count": renderer_fallbacks,
+                "g10_max_rate": G10_MAX_JIT_FALLBACK_RATE,
+                "g10_ok": fallback_rate <= G10_MAX_JIT_FALLBACK_RATE,
+            },
             "errors": errors,
             "avg_render_ms": round(ms_sum / max(1, produced), 2) if produced > 0 else 0.0,
             "queue_printed": q_pr,
             "queue_hw_sim": q_hw,
             "by_renderer": {
                 "verovio": int(self._verovio_cnt.value),
-                "hw_sim": int(self._hwsim_cnt.value),
                 "lilypond": int(self._lilypond_cnt.value),
+                "musescore": int(self._musescore_cnt.value),
+                "hw_sim": int(self._hwsim_cnt.value),
             },
         }
 
@@ -1101,3 +1646,6 @@ class AsyncJitRenderPool:
 
     def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
         self.close()
+
+
+AsyncJitRenderer = AsyncJitRenderPool

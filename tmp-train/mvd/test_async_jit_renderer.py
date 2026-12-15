@@ -21,6 +21,7 @@ from __future__ import annotations
 import json
 import os
 from pathlib import Path
+import random
 import sys
 import time
 from typing import Any, Dict, List, Optional
@@ -362,10 +363,16 @@ def test_real_e2e_verovio_and_hwsim_into_real_rust_degrade(tmp_path: Path) -> No
     assert vrv_item["bekern"].startswith("<schema:full>")
     assert len(vrv_item["bekern"].split()) >= 20
     assert vrv_item["meta"]["font"] in ajr.VEROVIO_SMUFL_FONTS
-    assert vrv_item["meta"]["text_font"] in ajr.VEROVIO_TEXT_FONTS
+    assert isinstance(vrv_item["meta"]["text_font"], str) and bool(vrv_item["meta"]["text_font"].strip())
+    assert vrv_item["meta"]["engraver"] == "verovio_v2"
     assert vrv_item["meta"]["dpi_bucket"] in ajr.VARIANCE_V5_DPI_BUCKETS
     assert vrv_item["meta"]["is_already_aged"] is False
     assert vrv_item["meta"]["jit_eligible"] is True
+    assert vrv_item["micro_v6"]["schema"] == "micro_v6"
+    assert vrv_item["micro_v6"]["renderer"] == "verovio"
+    assert vrv_item["micro_v6"]["hide_empty_staves"] is False
+    assert vrv_item["micro_v6"]["gt_invariance_ok"] is True
+    assert vrv_item["meta"]["micro_v6"] == vrv_item["micro_v6"]
 
     # 2) hw_sim clean_for_degrade master render
     hw_png = tmp_path / "e2e_hwsim.png"
@@ -387,6 +394,10 @@ def test_real_e2e_verovio_and_hwsim_into_real_rust_degrade(tmp_path: Path) -> No
     assert hw_item["meta"]["is_already_aged"] is False
     assert hw_item["meta"]["jit_eligible"] is True
     assert isinstance(hw_item["meta"].get("handoff_meta"), dict)
+    assert hw_item["micro_v6"]["schema"] == "micro_v6"
+    assert hw_item["micro_v6"]["renderer"] == "hw_sim"
+    assert hw_item["micro_v6"]["hide_empty_staves"] is False
+    assert hw_item["micro_v6"]["gt_invariance_ok"] is True
 
     # 3) Pipe BOTH clean masters through REAL RustPhotoDegradeWorkerPool (variance_v5)
     rust_pool = rdw.RustPhotoDegradeWorkerPool()
@@ -437,12 +448,19 @@ def test_async_pool_live_worker_lifecycle(tmp_path: Path) -> None:
         assert got_item is not None, f"Background worker did not produce an item within 25s: {pool.stats()}"
         assert Path(got_item["image_path"]).is_file()
         assert got_item["bekern"].startswith("<schema:full>")
+        assert got_item["micro_v6"]["schema"] == "micro_v6"
+        assert got_item["micro_v6"]["hide_empty_staves"] is False
+        assert got_item["micro_v6"]["gt_invariance_ok"] is True
         pool.release_item(got_item)
         assert not Path(got_item["image_path"]).exists()
         st = pool.stats()
         assert st["produced"] >= 1
         assert st["popped"] >= 1
         assert st["avg_render_ms"] > 0.0
+        assert set(st["by_renderer"].keys()) == {"verovio", "lilypond", "musescore", "hw_sim"}
+        assert "jit_fallback" in st
+        assert "rate" in st["jit_fallback"]
+        assert "renderer_fallback_count" in st["jit_fallback"]
     finally:
         pool.close()
     assert not temp_dir.exists(), "Temp dir was not cleaned up on pool.close()"
@@ -491,3 +509,378 @@ def test_catalog_license_allowlist_and_quarantine() -> None:
     assert qf.reason_if_blocked(r"D:\tmp\_QUARANTINE_DO_NOT_TRAIN\foo.mxl") is not None
     assert qf.reason_if_blocked(r"D:\tmp\northstar-eval-pack-v0.3\foo.mxl") is not None
     assert qf.reason_if_blocked(r"D:\tmp\mozart-k458.musicxml") is not None
+
+
+def test_printed_renderer_weights_and_availability_fallback() -> None:
+    """Printed weights default to 48/26/26 and gracefully shift unavailable share to verovio."""
+    # All 3 available -> 48% verovio / 26% lilypond / 26% musescore
+    w_all, fb = ajr.resolve_printed_renderer_weights(
+        ("verovio", "lilypond", "musescore", "hw_sim"),
+        has_verovio=True,
+        has_lilypond=True,
+        has_musescore=True,
+    )
+    assert fb is False
+    assert pytest.approx(w_all["verovio"], abs=1e-6) == 0.48
+    assert pytest.approx(w_all["lilypond"], abs=1e-6) == 0.26
+    assert pytest.approx(w_all["musescore"], abs=1e-6) == 0.26
+
+    # Empirical 2000-draw check matches 48/26/26 within tolerance
+    rng = random.Random(12345)
+    counts = {"verovio": 0, "lilypond": 0, "musescore": 0}
+    for _ in range(2000):
+        counts[ajr.select_printed_renderer(rng, w_all)] += 1
+    assert 0.43 <= counts["verovio"] / 2000.0 <= 0.53
+    assert 0.21 <= counts["lilypond"] / 2000.0 <= 0.31
+    assert 0.21 <= counts["musescore"] / 2000.0 <= 0.31
+
+    # LilyPond absent -> verovio absorbs 26% -> 74/26
+    w_no_lp, fb = ajr.resolve_printed_renderer_weights(
+        ("verovio", "lilypond", "musescore"),
+        has_verovio=True,
+        has_lilypond=False,
+        has_musescore=True,
+    )
+    assert fb is False
+    assert set(w_no_lp.keys()) == {"verovio", "musescore"}
+    assert pytest.approx(w_no_lp["verovio"], abs=1e-6) == 0.74
+    assert pytest.approx(w_no_lp["musescore"], abs=1e-6) == 0.26
+
+    # MuseScore absent -> verovio absorbs 26% -> 74/26
+    w_no_ms, fb = ajr.resolve_printed_renderer_weights(
+        ("verovio", "lilypond", "musescore"),
+        has_verovio=True,
+        has_lilypond=True,
+        has_musescore=False,
+    )
+    assert fb is False
+    assert set(w_no_ms.keys()) == {"verovio", "lilypond"}
+    assert pytest.approx(w_no_ms["verovio"], abs=1e-6) == 0.74
+    assert pytest.approx(w_no_ms["lilypond"], abs=1e-6) == 0.26
+
+    # Both absent -> verovio 100%
+    w_only_vrv, fb = ajr.resolve_printed_renderer_weights(
+        ("verovio", "lilypond", "musescore"),
+        has_verovio=True,
+        has_lilypond=False,
+        has_musescore=False,
+    )
+    assert fb is False
+    assert w_only_vrv == {"verovio": 1.0}
+
+    # Caller requested only lilypond/musescore, both absent -> forced graceful fallback to verovio
+    w_forced, fb = ajr.resolve_printed_renderer_weights(
+        ("lilypond", "musescore"),
+        has_verovio=True,
+        has_lilypond=False,
+        has_musescore=False,
+    )
+    assert fb is True
+    assert w_forced == {"verovio": 1.0}
+
+
+def test_micro_v6_provenance_contract_across_all_renderers() -> None:
+    """Every renderer emits canonical micro_v6 with enforced GT-safety invariants and merged engine fields."""
+    # Verovio v2 with svg_perturb + tuplet_rewrite + engine micro_v6 fields
+    vrv = ajr._attach_micro_v6(
+        {
+            "renderer": "verovio",
+            "meta": {
+                "page_preset": "A4",
+                "mnum_interval": 5,
+                "svg_perturb": {"mode": "metal_plate"},
+                "tuplet_rewrite": {"enabled": True, "bracket_style": "curved", "number_style": "ratio"},
+                "micro_v6": {"m1_french_beaming": True, "hide_empty_staves": True},  # invariant must override
+            },
+        }
+    )
+    assert vrv["micro_v6"] == vrv["meta"]["micro_v6"]
+    assert vrv["micro_v6"]["schema"] == "micro_v6"
+    assert vrv["micro_v6"]["renderer"] == "verovio"
+    assert vrv["micro_v6"]["hide_empty_staves"] is False
+    assert vrv["micro_v6"]["gt_invariance_ok"] is True
+    assert vrv["micro_v6"]["svg_perturbed"] is True
+    assert vrv["micro_v6"]["m0_bracket"] == "curved"
+    assert vrv["micro_v6"]["m0_digit"] == "ratio"
+    assert vrv["micro_v6"]["m1_french_beaming"] is True
+    assert vrv["micro_v6"]["m10_page_size"] == "A4"
+
+    # LilyPond
+    lp = ajr._attach_micro_v6(
+        {
+            "renderer": "lilypond",
+            "meta": {
+                "page_preset": "Letter",
+                "church_rests": True,
+                "tuplet_style": {"tuplet_slur": True, "number_text_mode": "fraction"},
+            },
+        }
+    )
+    assert lp["micro_v6"]["schema"] == "micro_v6"
+    assert lp["micro_v6"]["renderer"] == "lilypond"
+    assert lp["micro_v6"]["hide_empty_staves"] is False
+    assert lp["micro_v6"]["gt_invariance_ok"] is True
+    assert lp["micro_v6"]["m0_bracket"] == "slur_arc"
+    assert lp["micro_v6"]["m0_digit"] == "fraction"
+    assert lp["micro_v6"]["m4_mmrest_style"] == "church"
+
+    # MuseScore
+    ms = ajr._attach_micro_v6(
+        {
+            "renderer": "musescore",
+            "meta": {
+                "style": {
+                    "archetype": "henle",
+                    "page_preset": "b4",
+                    "tupletBracketType": 1,
+                    "tupletNumberType": 1,
+                    "tupletMaxSlope": 0.0,
+                    "oldStyleMultiMeasureRests": 1,
+                    "measureNumberInterval": 5,
+                }
+            },
+        }
+    )
+    assert ms["micro_v6"]["schema"] == "micro_v6"
+    assert ms["micro_v6"]["renderer"] == "musescore"
+    assert ms["micro_v6"]["archetype_id"] == "henle"
+    assert ms["micro_v6"]["manifold_mode"] == "archetype"
+    assert ms["micro_v6"]["m0_bracket"] == "forced_bracket"
+    assert ms["micro_v6"]["m0_digit"] == "ratio"
+    assert ms["micro_v6"]["m0_slope"] == "flat"
+    assert ms["micro_v6"]["m4_mmrest_style"] == "church"
+    assert ms["micro_v6"]["hide_empty_staves"] is False
+    assert ms["micro_v6"]["gt_invariance_ok"] is True
+
+    # hw_sim preserves handoff_meta.micro_v6
+    hw = ajr._attach_micro_v6(
+        {
+            "renderer": "hw_sim",
+            "meta": {
+                "style_name": "modern_ballpoint",
+                "is_landscape": True,
+                "handoff_meta": {"micro_v6": {"m0_bracket": "split_curved_arc"}},
+            },
+        }
+    )
+    assert hw["micro_v6"]["schema"] == "micro_v6"
+    assert hw["micro_v6"]["renderer"] == "hw_sim"
+    assert hw["micro_v6"]["m0_bracket"] == "split_curved_arc"
+    assert hw["micro_v6"]["m10_page_size"] == "landscape"
+    assert hw["micro_v6"]["hide_empty_staves"] is False
+    assert hw["micro_v6"]["gt_invariance_ok"] is True
+
+
+def test_multi_renderer_dispatch_and_graceful_fallback_to_verovio(tmp_path: Path) -> None:
+    """Printed dispatcher routes to verovio/lilypond/musescore, amortizes MS batches, and falls back to verovio on failure."""
+    dummy_entry = {"path": str(tmp_path / "dummy.musicxml"), "work_id": "w1", "format": "musicxml"}
+
+    def _fake_vrv(score_entry: Dict[str, Any], out_png: Path, seed: int, **kwargs: Any) -> Dict[str, Any]:
+        _make_clean_sheet().save(out_png)
+        return ajr._attach_micro_v6(
+            {
+                "image_path": str(out_png),
+                "bekern": "<schema:full> clef-G-2 quarter C 4 bar",
+                "domain": "printed",
+                "renderer": "verovio",
+                "work_id": "w1",
+                "render_ms": 12.0,
+                "meta": {"engraver": "verovio_v2"},
+            }
+        )
+
+    def _fake_lp(score_entry: Dict[str, Any], out_png: Path, seed: int, **kwargs: Any) -> Dict[str, Any]:
+        _make_clean_sheet().save(out_png)
+        return ajr._attach_micro_v6(
+            {
+                "image_path": str(out_png),
+                "bekern": "<schema:full> clef-G-2 quarter C 4 bar",
+                "domain": "printed",
+                "renderer": "lilypond",
+                "work_id": "w1",
+                "render_ms": 25.0,
+                "meta": {"engraver": "lilypond"},
+            }
+        )
+
+    ms_batch_calls = 0
+
+    def _fake_ms_batch(score_entries: Any, temp_dir: Path, seed: int, **kwargs: Any) -> List[Dict[str, Any]]:
+        nonlocal ms_batch_calls
+        ms_batch_calls += 1
+        out: List[Dict[str, Any]] = []
+        for idx, _e in enumerate(score_entries):
+            p = temp_dir / f"ms_{ms_batch_calls}_{idx}.png"
+            _make_clean_sheet().save(p)
+            out.append(
+                ajr._attach_micro_v6(
+                    {
+                        "image_path": str(p),
+                        "bekern": "<schema:full> clef-G-2 quarter C 4 bar",
+                        "domain": "printed",
+                        "renderer": "musescore",
+                        "work_id": f"w_ms_{idx}",
+                        "render_ms": 30.0,
+                        "meta": {"engraver": "musescore"},
+                    }
+                )
+            )
+        return out
+
+    ms_buf: List[Dict[str, Any]] = []
+    rng = random.Random(99)
+    seen_renderers: Dict[str, int] = {"verovio": 0, "lilypond": 0, "musescore": 0}
+
+    with (
+        mock.patch.object(ajr, "render_verovio_page", side_effect=_fake_vrv),
+        mock.patch.object(ajr, "render_lilypond_page", side_effect=_fake_lp),
+        mock.patch.object(ajr, "render_musescore_batch", side_effect=_fake_ms_batch),
+    ):
+        # 1) All 3 engines active -> all 3 produce items, and MuseScore batches are buffered
+        for i in range(40):
+            it, fb = ajr._dispatch_printed_item(
+                rng=rng,
+                printed_weights={"verovio": 0.48, "lilypond": 0.26, "musescore": 0.26},
+                vrv_pool=[dummy_entry, dummy_entry, dummy_entry, dummy_entry],
+                ms_pool=[dummy_entry, dummy_entry, dummy_entry, dummy_entry],
+                ms_buffer=ms_buf,
+                temp_dir=tmp_path,
+                out_png=tmp_path / f"out_{i}.png",
+                draw_seed=1000 + i,
+                aser_bin=ajr.DEFAULT_ASER_BIN,
+                timeout_sec=10.0,
+                lp_tools=object(),
+                ms_bin=Path("fake_ms.exe"),
+                musescore_batch_size=4,
+            )
+            assert it is not None
+            assert fb is False
+            assert it["micro_v6"]["schema"] == "micro_v6"
+            seen_renderers[it["renderer"]] += 1
+
+        assert seen_renderers["verovio"] > 0
+        assert seen_renderers["lilypond"] > 0
+        assert seen_renderers["musescore"] > 0
+        # Batching amortized calls: fewer batch launches than total musescore items produced
+        assert ms_batch_calls < seen_renderers["musescore"]
+
+    # 2) LilyPond failure -> graceful fallback to verovio with used_fallback=True
+    with (
+        mock.patch.object(ajr, "render_verovio_page", side_effect=_fake_vrv),
+        mock.patch.object(ajr, "render_lilypond_page", return_value=None),
+    ):
+        it, fb = ajr._dispatch_printed_item(
+            rng=random.Random(1),
+            printed_weights={"lilypond": 1.0},
+            vrv_pool=[dummy_entry],
+            ms_pool=[dummy_entry],
+            ms_buffer=[],
+            temp_dir=tmp_path,
+            out_png=tmp_path / "fb_lp.png",
+            draw_seed=2001,
+            aser_bin=ajr.DEFAULT_ASER_BIN,
+            timeout_sec=10.0,
+            lp_tools=object(),
+            ms_bin=None,
+        )
+        assert it is not None
+        assert it["renderer"] == "verovio"
+        assert fb is True
+
+    # 3) MuseScore absent or batch failure -> graceful fallback to verovio with used_fallback=True
+    with (
+        mock.patch.object(ajr, "render_verovio_page", side_effect=_fake_vrv),
+        mock.patch.object(ajr, "render_musescore_batch", side_effect=RuntimeError("ms crash")),
+    ):
+        it, fb = ajr._dispatch_printed_item(
+            rng=random.Random(2),
+            printed_weights={"musescore": 1.0},
+            vrv_pool=[dummy_entry],
+            ms_pool=[dummy_entry],
+            ms_buffer=[],
+            temp_dir=tmp_path,
+            out_png=tmp_path / "fb_ms.png",
+            draw_seed=2002,
+            aser_bin=ajr.DEFAULT_ASER_BIN,
+            timeout_sec=10.0,
+            lp_tools=None,
+            ms_bin=Path("fake_ms.exe"),
+        )
+        assert it is not None
+        assert it["renderer"] == "verovio"
+        assert fb is True
+
+
+def test_pool_defaults_alias_and_g10_fallback_stats(tmp_path: Path) -> None:
+    """AsyncJitRenderer alias, default 4-engine roster, and G10 jit_fallback stats contract."""
+    assert ajr.AsyncJitRenderer is ajr.AsyncJitRenderPool
+    cat_path = tmp_path / "empty_cat2.jsonl"
+    cat_path.write_text("", encoding="utf-8")
+
+    pool = ajr.AsyncJitRenderer(catalog_path=cat_path, n_workers=0, max_queue_size=8, seed=7).start()
+    try:
+        assert pool.renderers == ("verovio", "lilypond", "musescore", "hw_sim")
+        st0 = pool.stats()
+        assert set(st0["by_renderer"].keys()) == {"verovio", "lilypond", "musescore", "hw_sim"}
+        assert st0["jit_fallback"]["rate"] == 0.0
+        assert st0["jit_fallback"]["g10_ok"] is True
+
+        # Trigger empty-queue fallback -> rate becomes 1.0 (> 0.15 -> g10_ok False)
+        assert pool.try_pop("printed") is None
+        st1 = pool.stats()
+        assert st1["fallbacks"] == 1
+        assert st1["jit_fallback"]["queue_empty_count"] == 1
+        assert st1["jit_fallback"]["pop_attempts"] == 1
+        assert pytest.approx(st1["jit_fallback"]["rate"], abs=1e-6) == 1.0
+        assert st1["jit_fallback"]["g10_ok"] is False
+    finally:
+        pool.close()
+
+
+def test_real_e2e_lilypond_and_musescore_wrappers(tmp_path: Path) -> None:
+    """Real E2E smoke test of render_lilypond_page and render_musescore_page when binaries are installed."""
+    if not ajr.DEFAULT_ASER_BIN.is_file():
+        pytest.skip(f"assembly-serialize binary missing: {ajr.DEFAULT_ASER_BIN}")
+    score_entry = _find_sample_catalog_score()
+
+    lp_tools = ajr.detect_lilypond_tools(probe_version=False)
+    if lp_tools is not None:
+        lp_png = tmp_path / "e2e_lilypond.png"
+        lp_item = ajr.render_lilypond_page(
+            score_entry=score_entry,
+            out_png=lp_png,
+            seed=20261216,
+            aser_bin=ajr.DEFAULT_ASER_BIN,
+            timeout_sec=25.0,
+            tools=lp_tools,
+        )
+        if lp_item is not None:
+            assert lp_png.is_file()
+            assert lp_item["domain"] == "printed"
+            assert lp_item["renderer"] == "lilypond"
+            assert lp_item["bekern"].startswith("<schema:full>")
+            assert lp_item["micro_v6"]["schema"] == "micro_v6"
+            assert lp_item["micro_v6"]["renderer"] == "lilypond"
+            assert lp_item["micro_v6"]["hide_empty_staves"] is False
+            assert lp_item["micro_v6"]["gt_invariance_ok"] is True
+
+    ms_bin = ajr.detect_musescore_bin()
+    if ms_bin is not None:
+        ms_png = tmp_path / "e2e_musescore.png"
+        ms_item = ajr.render_musescore_page(
+            score_entry=score_entry,
+            out_png=ms_png,
+            seed=20261217,
+            aser_bin=ajr.DEFAULT_ASER_BIN,
+            timeout_sec=45.0,
+            musescore_bin=ms_bin,
+        )
+        assert ms_item is not None, f"MuseScore render failed on {score_entry}"
+        assert ms_png.is_file()
+        assert ms_item["domain"] == "printed"
+        assert ms_item["renderer"] == "musescore"
+        assert ms_item["bekern"].startswith("<schema:full>")
+        assert ms_item["micro_v6"]["schema"] == "micro_v6"
+        assert ms_item["micro_v6"]["renderer"] == "musescore"
+        assert ms_item["micro_v6"]["hide_empty_staves"] is False
+        assert ms_item["micro_v6"]["gt_invariance_ok"] is True

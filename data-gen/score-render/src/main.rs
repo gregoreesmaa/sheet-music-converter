@@ -84,7 +84,7 @@ struct Config {
     /// Score-text fonts to render with (musescore backend only); empty = paired "<music> Text" or as-is.
     /// Combined with musescore_fonts as a full cross product.
     musescore_text_fonts: Vec<String>,
-    /// Paper sizes in European/US presets (`a3`, `a3_land`, `a4`, `a4_land`, `a5`, `a5_land`, `b4`, `folio`, `letter`, `letter_land`, `tabloid`, `tabloid_land`, `octavo`, or `WxH` in mm).
+    /// Paper sizes in European/US presets (`a3`, `a3_land`, `a4`, `a4_land`, `a5`, `a5_land`, `b4`, `folio`, `letter`, `letter_land`, `tabloid`, `tabloid_land`, `octavo`, `march_card`, `pew_6x9`, `oblong_9x6`, `concert_9x12`, or `WxH` in mm).
     musescore_page_sizes: Vec<String>,
     /// Disable `-j` job-file batching (one MuseScore launch per group).
     no_batch: bool,
@@ -702,6 +702,10 @@ fn parse_page_size(spec: &str) -> Result<PageSizeSpec, String> {
         "tabloid" => Ok(PageSizeSpec { name: "tabloid".into(), width_mm: 279.0, height_mm: 432.0, spatium_mm: None }),
         "tabloid_land" | "tabloid-land" | "ledger" => Ok(PageSizeSpec { name: "tabloid_land".into(), width_mm: 432.0, height_mm: 279.0, spatium_mm: None }),
         "octavo" | "choral_octavo" | "choral-octavo" => Ok(PageSizeSpec { name: "octavo".into(), width_mm: 171.0, height_mm: 267.0, spatium_mm: None }),
+        "march_card" | "march-card" => Ok(PageSizeSpec { name: "march_card".into(), width_mm: 171.0, height_mm: 133.0, spatium_mm: None }),
+        "pew_6x9" | "pew-6x9" => Ok(PageSizeSpec { name: "pew_6x9".into(), width_mm: 152.0, height_mm: 229.0, spatium_mm: None }),
+        "oblong_9x6" | "oblong-9x6" => Ok(PageSizeSpec { name: "oblong_9x6".into(), width_mm: 229.0, height_mm: 152.0, spatium_mm: None }),
+        "concert_9x12" | "concert-9x12" => Ok(PageSizeSpec { name: "concert_9x12".into(), width_mm: 229.0, height_mm: 305.0, spatium_mm: None }),
         other => {
             let parts: Vec<&str> = other.split('x').collect();
             if parts.len() == 2 {
@@ -711,12 +715,13 @@ fn parse_page_size(spec: &str) -> Result<PageSizeSpec, String> {
                     return Ok(PageSizeSpec { name: format!("{}x{}mm", w.round() as u32, h.round() as u32), width_mm: w, height_mm: h, spatium_mm: None });
                 }
             }
-            Err(format!("unknown --musescore-page-sizes spec {spec:?} (use a3, a3_land, a4, a4_land, a5, a5_land, b4, folio, letter, letter_land, tabloid, tabloid_land, octavo, or WxH in mm)"))
+            Err(format!("unknown --musescore-page-sizes spec {spec:?} (use a3, a3_land, a4, a4_land, a5, a5_land, b4, folio, letter, letter_land, tabloid, tabloid_land, octavo, march_card, pew_6x9, oblong_9x6, concert_9x12, or WxH in mm)"))
         }
     }
 }
 
-/// EXP-V3-08: 13 realistic publisher engraving geometry keys (Henle/Peters/Breitkopf/Durand/RealBook/Dorico/LilyPond).
+/// EXP-V3-08: 14 realistic publisher engraving geometry keys (Henle/Peters/Breitkopf/Durand/RealBook/Dorico/LilyPond).
+/// Validated against MuseScore 4.70 schema (`<beamMinLen>` + `<beamNoSlope>` replace dead `<beamMaxSlope>`).
 #[derive(Debug, Clone, PartialEq)]
 struct EngravingGeometry {
     staff_line_width: f64,
@@ -726,7 +731,8 @@ struct EngravingGeometry {
     ledger_line_length: f64,
     beam_width: f64,
     beam_distance: f64,
-    beam_max_slope: f64,
+    beam_min_len: f64,
+    beam_no_slope: u8,
     slur_mid_width: f64,
     slur_end_width: f64,
     measure_spacing: f64,
@@ -767,7 +773,8 @@ fn sample_engraving_geometry(seed: u64, stem: &str) -> EngravingGeometry {
         ledger_line_length: r(&mut st, 0.25, 0.42),
         beam_width: r(&mut st, 0.45, 0.58),
         beam_distance: r(&mut st, 0.25, 0.40),
-        beam_max_slope: (splitmix64_uniform(&mut st, 8.0, 18.0) * 10.0).round() / 10.0,
+        beam_min_len: r(&mut st, 1.05, 1.55),
+        beam_no_slope: if splitmix64_uniform(&mut st, 0.0, 1.0) < 0.12 { 1 } else { 0 },
         slur_mid_width: r(&mut st, 0.18, 0.28),
         slur_end_width: r(&mut st, 0.05, 0.11),
         measure_spacing: r(&mut st, 1.00, 1.55),
@@ -786,7 +793,8 @@ impl EngravingGeometry {
              \x20   <ledgerLineLength>{:.3}</ledgerLineLength>\n\
              \x20   <beamWidth>{:.3}</beamWidth>\n\
              \x20   <beamDistance>{:.3}</beamDistance>\n\
-             \x20   <beamMaxSlope>{:.1}</beamMaxSlope>\n\
+             \x20   <beamMinLen>{:.3}</beamMinLen>\n\
+             \x20   <beamNoSlope>{}</beamNoSlope>\n\
              \x20   <slurMidWidth>{:.3}</slurMidWidth>\n\
              \x20   <slurEndWidth>{:.3}</slurEndWidth>\n\
              \x20   <measureSpacing>{:.3}</measureSpacing>\n\
@@ -799,7 +807,8 @@ impl EngravingGeometry {
             self.ledger_line_length,
             self.beam_width,
             self.beam_distance,
-            self.beam_max_slope,
+            self.beam_min_len,
+            self.beam_no_slope,
             self.slur_mid_width,
             self.slur_end_width,
             self.measure_spacing,
@@ -810,7 +819,7 @@ impl EngravingGeometry {
 
     fn to_json(&self) -> String {
         format!(
-            "{{\"staffLineWidth\": {:.3}, \"stemWidth\": {:.3}, \"barWidth\": {:.3}, \"ledgerLineWidth\": {:.3}, \"ledgerLineLength\": {:.3}, \"beamWidth\": {:.3}, \"beamDistance\": {:.3}, \"beamMaxSlope\": {:.1}, \"slurMidWidth\": {:.3}, \"slurEndWidth\": {:.3}, \"measureSpacing\": {:.3}, \"minMeasureWidth\": {:.2}, \"bracketWidth\": {:.3}}}",
+            "{{\"staffLineWidth\": {:.3}, \"stemWidth\": {:.3}, \"barWidth\": {:.3}, \"ledgerLineWidth\": {:.3}, \"ledgerLineLength\": {:.3}, \"beamWidth\": {:.3}, \"beamDistance\": {:.3}, \"beamMinLen\": {:.3}, \"beamNoSlope\": {}, \"slurMidWidth\": {:.3}, \"slurEndWidth\": {:.3}, \"measureSpacing\": {:.3}, \"minMeasureWidth\": {:.2}, \"bracketWidth\": {:.3}}}",
             self.staff_line_width,
             self.stem_width,
             self.bar_width,
@@ -818,7 +827,8 @@ impl EngravingGeometry {
             self.ledger_line_length,
             self.beam_width,
             self.beam_distance,
-            self.beam_max_slope,
+            self.beam_min_len,
+            self.beam_no_slope,
             self.slur_mid_width,
             self.slur_end_width,
             self.measure_spacing,
@@ -2154,6 +2164,14 @@ mod tests {
             ("tabloid_land", "tabloid_land", 432.0, 279.0),
             ("tabloid-land", "tabloid_land", 432.0, 279.0),
             ("octavo", "octavo", 171.0, 267.0),
+            ("march_card", "march_card", 171.0, 133.0),
+            ("march-card", "march_card", 171.0, 133.0),
+            ("pew_6x9", "pew_6x9", 152.0, 229.0),
+            ("pew-6x9", "pew_6x9", 152.0, 229.0),
+            ("oblong_9x6", "oblong_9x6", 229.0, 152.0),
+            ("oblong-9x6", "oblong_9x6", 229.0, 152.0),
+            ("concert_9x12", "concert_9x12", 229.0, 305.0),
+            ("concert-9x12", "concert_9x12", 229.0, 305.0),
         ];
         for (raw, expected_name, w_mm, h_mm) in cases {
             let spec = parse_page_size(raw).unwrap_or_else(|e| panic!("failed for {raw}: {e}"));
@@ -2427,7 +2445,8 @@ mod tests {
             assert!((0.25..=0.42).contains(&g.ledger_line_length));
             assert!((0.45..=0.58).contains(&g.beam_width));
             assert!((0.25..=0.40).contains(&g.beam_distance));
-            assert!((8.0..=18.0).contains(&g.beam_max_slope));
+            assert!((1.05..=1.55).contains(&g.beam_min_len));
+            assert!(g.beam_no_slope <= 1);
             assert!((0.18..=0.28).contains(&g.slur_mid_width));
             assert!((0.05..=0.11).contains(&g.slur_end_width));
             assert!((1.00..=1.55).contains(&g.measure_spacing));
@@ -2440,11 +2459,13 @@ mod tests {
         assert!(!base_mss.contains("<staffLineWidth>"));
         assert!(!base_mss.contains("<bracketWidth>"));
 
-        // Some(geom) emits all 13 valid XML tags
+        // Some(geom) emits all 14 valid MS4.70 XML tags (no dead <beamMaxSlope>)
         let pert_mss = combo_style_mss_with_page_and_geom(Some("Bravura"), Some("Edwin"), None, Some(&g1));
+        assert!(!pert_mss.contains("<beamMaxSlope>"), "dead MS4.70 tag <beamMaxSlope> must not be emitted");
+        assert!(!pert_mss.contains("<dontHidStavesInFirstSystm>"), "legacy typo tag must not be emitted");
         for tag in [
             "staffLineWidth", "stemWidth", "barWidth", "ledgerLineWidth",
-            "ledgerLineLength", "beamWidth", "beamDistance", "beamMaxSlope",
+            "ledgerLineLength", "beamWidth", "beamDistance", "beamMinLen", "beamNoSlope",
             "slurMidWidth", "slurEndWidth", "measureSpacing", "minMeasureWidth",
             "bracketWidth",
         ] {
@@ -2452,7 +2473,7 @@ mod tests {
             assert!(pert_mss.contains(&format!("</{tag}>")), "missing </{tag}>");
         }
         let gj = g1.to_json();
-        assert!(gj.contains("\"staffLineWidth\":") && gj.contains("\"bracketWidth\":"));
+        assert!(gj.contains("\"staffLineWidth\":") && gj.contains("\"beamMinLen\":") && gj.contains("\"beamNoSlope\":") && gj.contains("\"bracketWidth\":"));
     }
 
     #[test]

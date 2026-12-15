@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import os
 import re
 import sys
@@ -2145,6 +2146,321 @@ def build_gap_report(summary: Dict[str, Any]) -> List[Dict[str, Any]]:
     return gaps
 
 
+# ---------------------------------------------------------------------------
+# VARIANCE.md v6.3 Micro-Variation (M0-M10) & G2/G3/G5/G7/G10 Auditor
+# ---------------------------------------------------------------------------
+
+MICRO_V6_MIN_ENTROPY_ROWS = 5000
+MICRO_V6_ENTROPY_THRESHOLD = 0.25
+_MICRO_V6_FAMILY_PREFIX_RE = re.compile(r"^m(10|[0-9])_")
+_MICRO_V6_SKIP_KNOB_KEYS = frozenset({
+    "schema",
+    "hide_empty_staves",
+    "gt_invariance_ok",
+    "svg_perturbed",
+    "spatial_v6",
+    "intra_page_v6",
+    "context_g5",
+    "phys_v7",
+    "sym_v7",
+})
+
+
+def _normalized_shannon_entropy(counter: Counter) -> float:
+    """Compute normalized Shannon entropy H_norm(k) in [0.0, 1.0].
+
+    Returns 0.0 when <= 1 distinct value is observed (frozen / dead knob).
+    """
+    total = sum(counter.values())
+    k = len(counter)
+    if total <= 0 or k <= 1:
+        return 0.0
+    h = 0.0
+    for c in counter.values():
+        if c > 0:
+            p = c / total
+            h -= p * math.log2(p)
+    max_h = math.log2(k)
+    return min(1.0, max(0.0, h / max_h)) if max_h > 0.0 else 0.0
+
+
+def audit_micro_v6(
+    rows: Iterable[Dict[str, Any]],
+    *,
+    mode: str = "warn",
+    min_entropy_rows: int = MICRO_V6_MIN_ENTROPY_ROWS,
+    entropy_threshold: float = MICRO_V6_ENTROPY_THRESHOLD,
+) -> Dict[str, Any]:
+    """Audit VARIANCE.md v6.3 `micro_v6` + `spatial_v6`/`context_g5`/`phys_v7` metadata.
+
+    - Gracefully skips legacy v4/v5 rows lacking `micro_v6` and v6.3 meta sub-dicts (0 false positives).
+    - Fires immediate per-row `[P0-Manifest CI]` on:
+      * `hide_empty_staves == True`
+      * `gt_invariance_ok == False`
+      * `spatial_v6.min_onset_gap_sp < 0.9`
+      * `spatial_v6.onset_inversions > 0`
+      * `spatial_v6.max_core_occlusion_frac > 0.35`
+      * `context_g5.non_gt_text_leak == True`
+      * `context_g5.erased_noteheads == True`
+      * `phys_v7.double_transfer == True` on `real_hw_*`
+    - Computes normalized Shannon entropy H_norm(k) across all observed `micro_v6`
+      categorical knobs (G10 dead-knob detector: flags any active knob with 0%
+      variant or H_norm < 0.25 when n_micro_v6 >= min_entropy_rows).
+    - Reports M0-M10 empirical distributions.
+    """
+    total = 0
+    n_micro_v6 = 0
+    n_legacy_skipped = 0
+
+    sub_dict_counts: Counter = Counter()
+    knob_counters: Dict[str, Counter] = defaultdict(Counter)
+
+    p0_counts: Counter = Counter()
+    p0_samples: Dict[str, List[str]] = defaultdict(list)
+
+    phys_polarity_inv_count = 0
+    phys_clean_anchor_count = 0
+
+    def _record_p0(key: str, tag: str) -> None:
+        p0_counts[key] += 1
+        if len(p0_samples[key]) < 10:
+            p0_samples[key].append(tag)
+
+    for idx, row in enumerate(rows):
+        total += 1
+        if not isinstance(row, dict):
+            n_legacy_skipped += 1
+            continue
+
+        mv6 = row.get("micro_v6") if isinstance(row.get("micro_v6"), dict) else None
+        spatial = (
+            row.get("spatial_v6")
+            if isinstance(row.get("spatial_v6"), dict)
+            else (mv6.get("spatial_v6") if mv6 and isinstance(mv6.get("spatial_v6"), dict) else None)
+        )
+        intra = (
+            row.get("intra_page_v6")
+            if isinstance(row.get("intra_page_v6"), dict)
+            else (mv6.get("intra_page_v6") if mv6 and isinstance(mv6.get("intra_page_v6"), dict) else None)
+        )
+        ctx = (
+            row.get("context_g5")
+            if isinstance(row.get("context_g5"), dict)
+            else (mv6.get("context_g5") if mv6 and isinstance(mv6.get("context_g5"), dict) else None)
+        )
+        phys = (
+            row.get("phys_v7")
+            if isinstance(row.get("phys_v7"), dict)
+            else (mv6.get("phys_v7") if mv6 and isinstance(mv6.get("phys_v7"), dict) else None)
+        )
+        sym = (
+            row.get("sym_v7")
+            if isinstance(row.get("sym_v7"), dict)
+            else (mv6.get("sym_v7") if mv6 and isinstance(mv6.get("sym_v7"), dict) else None)
+        )
+
+        has_top_level_guard = (row.get("hide_empty_staves") is True) or (row.get("gt_invariance_ok") is False)
+        if (
+            mv6 is None
+            and spatial is None
+            and intra is None
+            and ctx is None
+            and phys is None
+            and sym is None
+            and not has_top_level_guard
+        ):
+            n_legacy_skipped += 1
+            continue
+
+        tag = f"row {idx}:{row.get('source_id') or row.get('image') or 'unknown'}"
+
+        if spatial is not None:
+            sub_dict_counts["spatial_v6"] += 1
+        if intra is not None:
+            sub_dict_counts["intra_page_v6"] += 1
+        if ctx is not None:
+            sub_dict_counts["context_g5"] += 1
+        if phys is not None:
+            sub_dict_counts["phys_v7"] += 1
+        if sym is not None:
+            sub_dict_counts["sym_v7"] += 1
+
+        # Immediate per-row [P0-Manifest CI] guards
+        if (mv6 is not None and mv6.get("hide_empty_staves") is True) or row.get("hide_empty_staves") is True:
+            _record_p0("micro_v6_hide_empty_staves", tag)
+        if (mv6 is not None and mv6.get("gt_invariance_ok") is False) or row.get("gt_invariance_ok") is False:
+            _record_p0("micro_v6_gt_invariance_failed", tag)
+
+        if spatial is not None:
+            min_gap = spatial.get("min_onset_gap_sp")
+            if min_gap is not None and not isinstance(min_gap, bool):
+                try:
+                    if float(min_gap) < 0.9:
+                        _record_p0("micro_v6_spatial_min_onset_gap", f"{tag} (gap={min_gap})")
+                except (TypeError, ValueError):
+                    pass
+            inv = spatial.get("onset_inversions")
+            if inv is not None and not isinstance(inv, bool):
+                try:
+                    if int(inv) > 0:
+                        _record_p0("micro_v6_spatial_onset_inversions", f"{tag} (inv={inv})")
+                except (TypeError, ValueError):
+                    pass
+            occ = spatial.get("max_core_occlusion_frac")
+            if occ is not None and not isinstance(occ, bool):
+                try:
+                    if float(occ) > 0.35:
+                        _record_p0("micro_v6_spatial_core_occlusion", f"{tag} (occ={occ})")
+                except (TypeError, ValueError):
+                    pass
+
+        if ctx is not None:
+            if ctx.get("non_gt_text_leak") is True:
+                _record_p0("micro_v6_context_non_gt_text_leak", tag)
+            if ctx.get("erased_noteheads") is True:
+                _record_p0("micro_v6_context_erased_noteheads", tag)
+
+        if phys is not None:
+            if phys.get("double_transfer") is True:
+                dom = infer_domain(row)
+                if dom in REAL_HW_DOMAINS:
+                    _record_p0("micro_v6_phys_real_hw_double_transfer", tag)
+            pol = phys.get("polarity")
+            if pol == -1:
+                phys_polarity_inv_count += 1
+            if phys.get("phi_clean_anchor") is True:
+                phys_clean_anchor_count += 1
+
+        if mv6 is not None:
+            n_micro_v6 += 1
+            for k, v in mv6.items():
+                if k in _MICRO_V6_SKIP_KNOB_KEYS or v is None or isinstance(v, dict):
+                    continue
+                if isinstance(v, (list, tuple)):
+                    if len(v) == 0:
+                        knob_counters[k]["none"] += 1
+                    else:
+                        for item in v:
+                            if item is not None:
+                                s = str(item).strip()
+                                if s:
+                                    knob_counters[k][s] += 1
+                elif isinstance(v, bool):
+                    knob_counters[k]["true" if v else "false"] += 1
+                elif isinstance(v, float):
+                    knob_counters[k][f"{v:.3g}"] += 1
+                else:
+                    s = str(v).strip()
+                    if s:
+                        knob_counters[k][s] += 1
+
+    entropy_gate_active = n_micro_v6 >= max(1, int(min_entropy_rows))
+    families: Dict[str, Dict[str, Any]] = {f"M{i}": {} for i in range(11)}
+    meta_distributions: Dict[str, Any] = {}
+    knob_entropy: Dict[str, Dict[str, Any]] = {}
+    dead_knobs: List[Dict[str, Any]] = []
+
+    for k in sorted(knob_counters.keys()):
+        ctr = knob_counters[k]
+        n_obs = sum(ctr.values())
+        n_unique = len(ctr)
+        h_norm = _normalized_shannon_entropy(ctr)
+        entry = {
+            "n_obs": n_obs,
+            "n_unique": n_unique,
+            "h_norm": round(h_norm, 4),
+            "distribution": _dist_dict(ctr, n_obs),
+        }
+        knob_entropy[k] = {
+            "n_obs": n_obs,
+            "n_unique": n_unique,
+            "h_norm": round(h_norm, 4),
+        }
+        m = _MICRO_V6_FAMILY_PREFIX_RE.match(k)
+        if m:
+            families[f"M{m.group(1)}"][k] = entry
+        else:
+            meta_distributions[k] = entry
+
+        if entropy_gate_active and n_obs >= 2:
+            if n_unique <= 1 or h_norm < entropy_threshold:
+                dead_knobs.append({
+                    "knob": k,
+                    "n_obs": n_obs,
+                    "n_unique": n_unique,
+                    "h_norm": round(h_norm, 4),
+                    "threshold": entropy_threshold,
+                    "reason": "frozen_single_value" if n_unique <= 1 else "low_entropy",
+                })
+
+    _P0_MESSAGES: Dict[str, str] = {
+        "micro_v6_hide_empty_staves": "rows have `micro_v6.hide_empty_staves == True` (banned by VARIANCE.md v6 GT-invariance).",
+        "micro_v6_gt_invariance_failed": "rows have `micro_v6.gt_invariance_ok == False` (GT-invariance violation).",
+        "micro_v6_spatial_min_onset_gap": "rows violate `spatial_v6.min_onset_gap_sp < 0.9` (G2 spatial floor).",
+        "micro_v6_spatial_onset_inversions": "rows have `spatial_v6.onset_inversions > 0` (G2 onset inversion).",
+        "micro_v6_spatial_core_occlusion": "rows violate `spatial_v6.max_core_occlusion_frac > 0.35` (G3 core occlusion cap).",
+        "micro_v6_context_non_gt_text_leak": "rows have `context_g5.non_gt_text_leak == True` (G5 text leak).",
+        "micro_v6_context_erased_noteheads": "rows have `context_g5.erased_noteheads == True` (G5 erased noteheads).",
+        "micro_v6_phys_real_hw_double_transfer": "real_hw_* rows have `phys_v7.double_transfer == True` (G7 zero double-transfer guard).",
+    }
+
+    p0_violations: List[Dict[str, Any]] = []
+    for code, msg_suffix in _P0_MESSAGES.items():
+        cnt = p0_counts.get(code, 0)
+        if cnt > 0:
+            p0_violations.append({
+                "code": code,
+                "count": cnt,
+                "message": f"{cnt} {msg_suffix}",
+                "samples": p0_samples[code],
+                "per_row": True,
+            })
+
+    if dead_knobs:
+        knob_names = ", ".join(d["knob"] for d in dead_knobs[:10])
+        p0_violations.append({
+            "code": "micro_v6_dead_knob_entropy",
+            "count": len(dead_knobs),
+            "message": (
+                f"{len(dead_knobs)} active `micro_v6` knobs failed G10 dead-knob / entropy guard "
+                f"(H_norm < {entropy_threshold} or 0% variant over n_micro_v6={n_micro_v6} >= {min_entropy_rows}): "
+                f"{knob_names}."
+            ),
+            "samples": dead_knobs[:20],
+            "per_row": False,
+        })
+
+    return {
+        "enabled": True,
+        "mode": mode,
+        "total_rows": total,
+        "n_micro_v6": n_micro_v6,
+        "n_legacy_skipped": n_legacy_skipped,
+        "entropy_gate_active": entropy_gate_active,
+        "min_entropy_rows": min_entropy_rows,
+        "entropy_threshold": entropy_threshold,
+        "p0_pass": len(p0_violations) == 0,
+        "p0_violation_count": len(p0_violations),
+        "p0_violations": p0_violations,
+        "dead_knob_count": len(dead_knobs),
+        "dead_knobs": dead_knobs,
+        "knob_entropy": knob_entropy,
+        "families": families,
+        "meta_distributions": meta_distributions,
+        "sub_dicts_present": {
+            k: sub_dict_counts.get(k, 0)
+            for k in ("spatial_v6", "intra_page_v6", "context_g5", "phys_v7", "sym_v7")
+        },
+        "phys_v7_summary": {
+            "rows": sub_dict_counts.get("phys_v7", 0),
+            "polarity_inverted_count": phys_polarity_inv_count,
+            "polarity_inverted_share": _pct(phys_polarity_inv_count, sub_dict_counts.get("phys_v7", 0)),
+            "phi_clean_anchor_count": phys_clean_anchor_count,
+            "phi_clean_anchor_share": _pct(phys_clean_anchor_count, sub_dict_counts.get("phys_v7", 0)),
+        },
+    }
+
+
 def audit_rows(
     rows: Iterable[Dict[str, Any]],
     name: str = "manifest",
@@ -2158,6 +2474,9 @@ def audit_rows(
     joint_coverage_mode: str = "warn",
     min_joint_rows: int = DEFAULT_MIN_JOINT_ROWS,
     v5_10d: bool = False,
+    v6_micro_mode: str = "warn",
+    knob_entropy: bool = False,
+    knob_entropy_min_rows: int = MICRO_V6_MIN_ENTROPY_ROWS,
     check_pixels: bool = True,
     pixel_sample_n: int = 200,
     canon_sample_n: int = 500,
@@ -2174,6 +2493,9 @@ def audit_rows(
     jc_mode = str(joint_coverage_mode or "warn").strip().lower()
     if jc_mode not in ("off", "warn", "strict"):
         jc_mode = "warn"
+    v6_mode = str(v6_micro_mode or "warn").strip().lower()
+    if v6_mode not in ("off", "warn", "strict"):
+        v6_mode = "warn"
 
     v5_acc = None
     if v5_10d:
@@ -3456,6 +3778,7 @@ def audit_rows(
                 if cnt < 1:
                     zero_cell_blind_spots.append({"kind": "staff_band_x_orientation", "key": f"{band}:{ori}", "pages": cnt, "min_pages": 1})
 
+        joint_p0_fail_reasons: List[str] = []
         if tier_nst_mismatch_count > 0:
             add_p1(
                 1,
@@ -3464,14 +3787,37 @@ def audit_rows(
                 tier_nst_mismatch_samples,
             )
         if hw_sim_percussion_fallback_count > 0:
-            add_p1(
+            msg_perc_fb = (
+                f"{hw_sim_percussion_fallback_count} `hw_sim` percussion rows fell back to `clef-G-2` "
+                f"without `clef-p-2`/`lines-1..4`."
+            )
+            add_p0(
                 1,
                 "hw_sim_percussion_fallback",
-                f"{hw_sim_percussion_fallback_count} `hw_sim` percussion rows fell back to `clef-G-2` without `clef-p-2`/`lines-1..4`.",
+                msg_perc_fb,
                 hw_sim_percussion_fallback_samples,
             )
+            if jc_mode == "strict":
+                joint_p0_fail_reasons.append("hw_sim_percussion_fallback")
+            else:
+                # Preserve legacy warn-mode p1 visibility alongside P0 enforcement.
+                add_p1(
+                    1,
+                    "hw_sim_percussion_fallback",
+                    msg_perc_fb,
+                    hw_sim_percussion_fallback_samples,
+                )
 
-        joint_p0_fail_reasons: List[str] = []
+        multirest_eq1_count = v4_primitive_counts.get("multirest_eq1", 0)
+        if multirest_eq1_count > 0:
+            add_p0(
+                1,
+                "degenerate_multirest_eq1",
+                f"{multirest_eq1_count} pages contain degenerate `<multirest> 1` (banned by VARIANCE.md §0.3 / §1.2).",
+            )
+            if jc_mode == "strict":
+                joint_p0_fail_reasons.append("degenerate_multirest_eq1")
+
         if tab_empty_fret_fail:
             msg_tab = (
                 f"TAB empty-fret rate is {tab_empty_fret_rate*100:.2f}% "
@@ -3593,9 +3939,67 @@ def audit_rows(
             },
         }
 
+    # -----------------------------------------------------------------------
+    # VARIANCE.md v5 10D Hypercube Finalization & Exit-2 P0 Wiring
+    # -----------------------------------------------------------------------
+    v5_report = v5_acc.finalize() if v5_acc is not None else None
+    if v5_report is not None:
+        for hv in v5_report.get("hygiene", {}).get("p0_violations", []):
+            vcode = str(hv.get("code") or "v5_hygiene_violation")
+            add_p0(1, vcode, f"VARIANCE.md v5 hygiene P0 violation: {vcode} ({hv}).", hv)
+        if v5_report.get("enforce_p0"):
+            t2_zc = int(v5_report.get("t2_covering_array", {}).get("zero_cells_count", 0))
+            if t2_zc > 0:
+                add_p0(
+                    1,
+                    "v5_t2_zero_cells",
+                    f"VARIANCE.md v5 10D has {t2_zc} zero-coverage t=2 cells (total={total} >= min_joint_rows={min_joint_rows}).",
+                    v5_report.get("t2_covering_array", {}).get("top_zero_cells", [])[:20],
+                )
+            t3_defs = v5_report.get("t3_risk_slices", {}).get("deficits", [])
+            if t3_defs:
+                add_p0(
+                    1,
+                    "v5_t3_slice_deficits",
+                    f"VARIANCE.md v5 10D has {len(t3_defs)} under-covered t=3 risk slices.",
+                    t3_defs[:15],
+                )
+
+    # -----------------------------------------------------------------------
+    # VARIANCE.md v6.3 Micro-Variation (M0-M10) & G2/G3/G5/G7/G10 Audit
+    # -----------------------------------------------------------------------
+    if v6_mode == "off":
+        micro_v6_audit: Dict[str, Any] = {
+            "enabled": False,
+            "mode": "off",
+            "p0_pass": True,
+            "n_micro_v6": 0,
+            "n_legacy_skipped": total,
+            "p0_violations": [],
+            "dead_knobs": [],
+        }
+    else:
+        micro_v6_audit = audit_micro_v6(
+            row_list,
+            mode=v6_mode,
+            min_entropy_rows=knob_entropy_min_rows,
+        )
+        for v6v in micro_v6_audit.get("p0_violations", []):
+            code = str(v6v.get("code", ""))
+            msg = str(v6v.get("message", ""))
+            samples = v6v.get("samples")
+            if v6v.get("per_row", True):
+                add_p0(2, code, msg, samples)
+            else:
+                # Corpus-level G10 dead-knob entropy blocker
+                if v6_mode == "strict" or knob_entropy:
+                    add_p0(2, code, msg, samples)
+                else:
+                    add_p1(2, code, msg, samples)
+
     summary: Dict[str, Any] = {
         "name": name,
-        "schema_version": "variance_v4",
+        "schema_version": "variance_v6.3",
         "row_count": total,
         "p0_pass": len(p0_blockers) == 0,
         "p0_blocker_count": len(p0_blockers),
@@ -3687,7 +4091,8 @@ def audit_rows(
         },
         "font_diversity_v4": font_diversity_v4,
         "joint_coverage_v4": joint_coverage_v4,
-        "variance_v5_10d": v5_acc.finalize() if v5_acc is not None else None,
+        "variance_v5_10d": v5_report,
+        "micro_v6_audit": micro_v6_audit,
     }
     summary["gap_report"] = build_gap_report(summary)
     return summary
@@ -3763,6 +4168,18 @@ def render_markdown(report: Dict[str, Any]) -> str:
                 f"text={fd.get('unique_text_fonts', 0)} unique "
                 f"(distinctive={fd.get('distinctive_text_font_share', 0.0)*100:.1f}%, "
                 f"max_single={fd.get('max_single_text_font_share', 0.0)*100:.1f}%)"
+            )
+        mv6 = sec.get("micro_v6_audit")
+        if isinstance(mv6, dict) and mv6.get("enabled") and (
+            mv6.get("n_micro_v6", 0) > 0 or mv6.get("p0_violation_count", 0) > 0
+        ):
+            mv6_verdict = "PASS" if mv6.get("p0_pass", True) else "FAIL"
+            lines.append(
+                f"- **Micro-Variation v6.3 (`{mv6.get('mode')}`):** {mv6_verdict} | "
+                f"n_micro_v6={mv6.get('n_micro_v6', 0):,} "
+                f"(legacy_skipped={mv6.get('n_legacy_skipped', 0):,}) | "
+                f"dead_knobs={mv6.get('dead_knob_count', 0)} "
+                f"(entropy_gate={'ON' if mv6.get('entropy_gate_active') else 'OFF'})"
             )
         if sec.get("p0_blockers"):
             lines.append("- **[P0] Hard Blockers (Exit 2):**")
@@ -3917,6 +4334,23 @@ def main(argv: Optional[List[str]] = None) -> int:
         default="",
         help="Write prioritized VARIANCE.md v5 10D deficit auto-planner JSON to this path (implies --v5-10d).",
     )
+    ap.add_argument(
+        "--v6-micro",
+        choices=("off", "warn", "strict"),
+        default=None,
+        help="VARIANCE.md v6.3 micro_v6 & G2/G3/G5/G7/G10 audit mode (default: warn, or strict when --strict is also passed; gracefully skips legacy rows lacking micro_v6).",
+    )
+    ap.add_argument(
+        "--knob-entropy",
+        action="store_true",
+        help="Enforce G10 dead-knob Shannon entropy guard (H_norm >= 0.25) as a [P0] blocker.",
+    )
+    ap.add_argument(
+        "--knob-entropy-min-rows",
+        type=int,
+        default=MICRO_V6_MIN_ENTROPY_ROWS,
+        help="Minimum micro_v6 rows required to activate G10 dead-knob entropy guard (default 5000).",
+    )
     ap.add_argument("--no-check-pixels", action="store_true", help="Disable PIL pixel-hygiene spot check on local files.")
     ap.add_argument("--pixel-sample-n", type=int, default=200, help="Max local images to spot-check for pixel hygiene.")
     ap.add_argument("--canon-sample-n", type=int, default=500, help="Max rows to spot-check for bekern_canon idempotency.")
@@ -3945,6 +4379,9 @@ def main(argv: Optional[List[str]] = None) -> int:
     all_rows: List[Dict[str, Any]] = []
     any_p0_fail = False
     any_joint_p0_fail = False
+    any_v6_p0_fail = False
+
+    effective_v6_micro = args.v6_micro if args.v6_micro is not None else ("strict" if args.strict else "warn")
 
     audit_kwargs = dict(
         read_image_dims=args.read_image_dims,
@@ -3956,6 +4393,9 @@ def main(argv: Optional[List[str]] = None) -> int:
         joint_coverage_mode=args.joint_coverage_mode,
         min_joint_rows=args.min_joint_rows,
         v5_10d=bool(args.v5_10d or args.emit_deficits),
+        v6_micro_mode=effective_v6_micro,
+        knob_entropy=bool(args.knob_entropy),
+        knob_entropy_min_rows=int(args.knob_entropy_min_rows),
         check_pixels=not args.no_check_pixels,
         pixel_sample_n=args.pixel_sample_n,
         canon_sample_n=args.canon_sample_n,
@@ -3980,6 +4420,8 @@ def main(argv: Optional[List[str]] = None) -> int:
                 any_p0_fail = True
             if not rep.get("joint_coverage_v4", {}).get("p0_pass", True):
                 any_joint_p0_fail = True
+            if not rep.get("micro_v6_audit", {}).get("p0_pass", True):
+                any_v6_p0_fail = True
         else:
             # In multi-manifest mode, corpus-ratio & joint-coverage P0 gates are evaluated on COMBINED_ALL_MANIFESTS;
             # only non-ratio per-row P0 blockers on individual shards fail directly.
@@ -3989,8 +4431,14 @@ def main(argv: Optional[List[str]] = None) -> int:
                     code not in CORPUS_RATIO_P0_CODES
                     and not code.startswith("domain_p_eff_band:")
                     and not code.startswith("joint_v4_")
+                    and not code.startswith("v5_t2_")
+                    and not code.startswith("v5_t3_")
+                    and code != "micro_v6_dead_knob_entropy"
                 ):
                     any_p0_fail = True
+            for v6v in rep.get("micro_v6_audit", {}).get("p0_violations", []):
+                if v6v.get("per_row", True):
+                    any_v6_p0_fail = True
 
     combined = (
         audit_rows(all_rows, name="COMBINED_ALL_MANIFESTS", **audit_kwargs)
@@ -4002,6 +4450,8 @@ def main(argv: Optional[List[str]] = None) -> int:
             any_p0_fail = True
         if not combined.get("joint_coverage_v4", {}).get("p0_pass", True):
             any_joint_p0_fail = True
+        if not combined.get("micro_v6_audit", {}).get("p0_pass", True):
+            any_v6_p0_fail = True
 
     full_report = {
         "manifests": manifest_reports,
@@ -4035,6 +4485,8 @@ def main(argv: Optional[List[str]] = None) -> int:
     if args.strict and any_p0_fail:
         return 2
     if args.joint_coverage_mode == "strict" and any_joint_p0_fail:
+        return 2
+    if effective_v6_micro == "strict" and any_v6_p0_fail:
         return 2
     return 0
 
