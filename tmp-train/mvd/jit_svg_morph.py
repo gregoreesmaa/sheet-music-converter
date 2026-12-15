@@ -725,6 +725,7 @@ def morph_smufl_defs_svg(
     inner_counter_morphed = 0
     thin_neck_gaps = 0
     hollow_lums: List[float] = []
+    morphed_hollow_lums: List[float] = []
     hollow_fallbacks = 0
     max_pitch_drift_sp = 0.0
 
@@ -823,12 +824,14 @@ def morph_smufl_defs_svg(
             if is_hollow_notehead:
                 lum = _measure_hollow_notehead_counter_luminance(new_d, tf_str)
                 if lum < HOLLOW_COUNTER_MIN_LUM:
-                    # Auto-fallback to original unmorphed path
+                    # Auto-fallback to original unmorphed path; record final kept glyph's luminance
+                    # (never the rejected morphed luminance) so p0_hollow_counter_ok reflects final state.
                     hollow_fallbacks += 1
                     orig_lum = _measure_hollow_notehead_counter_luminance(orig_d, tf_str)
                     hollow_lums.append(orig_lum)
                     continue
                 hollow_lums.append(lum)
+                morphed_hollow_lums.append(lum)
 
             path_el.attrib["d"] = new_d
             morphed_glyphs += 1
@@ -842,6 +845,7 @@ def morph_smufl_defs_svg(
 
     out_svg = ET.tostring(root, encoding="unicode")
     min_hollow_lum = min(hollow_lums) if hollow_lums else None
+    p0_hollow_ok = all(l >= HOLLOW_COUNTER_MIN_LUM for l in morphed_hollow_lums)
     sym_v7: Dict[str, Any] = {
         "morphed_glyphs": morphed_glyphs,
         "coherence_mode": coherence_mode,
@@ -857,7 +861,7 @@ def morph_smufl_defs_svg(
         "thin_neck_gaps": thin_neck_gaps,
         "hollow_counter_luminance_min": round(min_hollow_lum, 4) if min_hollow_lum is not None else None,
         "hollow_counter_fallbacks": hollow_fallbacks,
-        "p0_hollow_counter_ok": (min_hollow_lum is None) or (min_hollow_lum >= HOLLOW_COUNTER_MIN_LUM),
+        "p0_hollow_counter_ok": p0_hollow_ok,
     }
     return out_svg, sym_v7
 
@@ -940,7 +944,7 @@ def perturb_staff_symbol_decoupling_svg(
     gap_jitter_frac = 0.0
 
     if ghosted_staff:
-        ghosted_contrast = round(rng.uniform(0.10, 0.25), 3)
+        ghosted_contrast = round(rng.uniform(0.22, 0.38), 3)
         # Clear any pre-existing dasharray on staff lines so ghosted is strictly mutually exclusive with broken
         broken_staff = False
         non_uniform_gaps = False

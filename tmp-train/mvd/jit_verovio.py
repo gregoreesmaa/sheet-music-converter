@@ -451,6 +451,7 @@ def _build_per_role_svg_css(
     harm_weight = rng.choice(("normal", "bold", "600"))
     harm_style = "italic" if (text_style == "jazz_copyist" and rng.random() < 0.35) else "normal"
     fb_style = "italic" if rng.random() < 0.20 else "normal"
+    fb_letter_spacing = round(rng.uniform(-0.5, 1.5), 2)
 
     if not registry.has_staged_text_fonts:
         # Graceful fallback when D:\tmp\fonts_10x is absent: use Verovio's bundled Liberation text
@@ -463,7 +464,8 @@ def _build_per_role_svg_css(
         dynam_g = "serif"
         tempo_g = alt_g if rng.random() < 0.40 else base_g
         harm_g = "sans-serif" if rng.random() < 0.65 else "serif"
-        fb_g = "serif" if rng.random() < 0.70 else "sans-serif"
+        # NEVER override .fb / .fb text font-family with a non-SMuFL font:
+        # Verovio places SMuFL accidental codepoints inside .fb <text>/<tspan>.
         css = (
             f"text {{ font-family: {base_g}; }} "
             f".pgHead text, .pgFoot text {{ font-family: {title_g}; }} "
@@ -472,7 +474,7 @@ def _build_per_role_svg_css(
             f".dynam text {{ font-family: {dynam_g}; }} "
             f".tempo text, .dir text, .label text, .mNum text {{ font-family: {tempo_g}; }} "
             f".harm text {{ font-family: {harm_g}; font-weight: {harm_weight}; font-style: {harm_style}; }} "
-            f".fb text {{ font-family: {fb_g}; font-style: {fb_style}; }}"
+            f".fb text {{ font-style: {fb_style}; letter-spacing: {fb_letter_spacing}px; }}"
         )
         return (
             css,
@@ -485,7 +487,6 @@ def _build_per_role_svg_css(
                 "dynamics": dynam_g,
                 "tempo": tempo_g,
                 "harm": harm_g,
-                "fb": fb_g,
             },
             True,
         )
@@ -524,8 +525,10 @@ def _build_per_role_svg_css(
     for idx in range(n_distinct_roles):
         chosen_fams.append(_pick_distinct(role_pools[idx % len(role_pools)]))
 
-    # Assign the 2-6 distinct families across all 7 named roles (guaranteeing all chosen_fams appear)
-    role_keys = ("title", "composer", "lyrics", "dynamics", "tempo", "harm", "fb")
+    # Assign the 2-6 distinct families across all 6 text roles (guaranteeing all chosen_fams appear).
+    # Note: .fb (figured bass) is intentionally excluded from non-SMuFL font overrides so SMuFL
+    # accidentals inside .fb <text>/<tspan> always resolve to the embedded SMuFL music font.
+    role_keys = ("title", "composer", "lyrics", "dynamics", "tempo", "harm")
     role_map_tf: Dict[str, TextFontFamily] = {}
     role_order = list(role_keys)
     rng.shuffle(role_order)
@@ -542,12 +545,11 @@ def _build_per_role_svg_css(
     dynamics_fam = role_map_tf["dynamics"]
     tempo_fam = role_map_tf["tempo"]
     harm_fam = role_map_tf["harm"]
-    fb_fam = role_map_tf["fb"]
 
     # Deduplicate font files passed to resvg_py (cap to <= 18 files for fast loading)
     seen_paths: set[str] = set()
     font_files: List[str] = []
-    for tf in (base_fam, title_fam, composer_fam, lyrics_fam, dynamics_fam, tempo_fam, harm_fam, fb_fam):
+    for tf in (base_fam, title_fam, composer_fam, lyrics_fam, dynamics_fam, tempo_fam, harm_fam):
         for fp in tf.files:
             s = str(fp)
             if s not in seen_paths:
@@ -555,7 +557,7 @@ def _build_per_role_svg_css(
                 font_files.append(s)
 
     # Style `text` elements (NOT `tspan !important`) so child `<tspan>` inherits the role font
-    # while explicit `<tspan font-family="Bravura">` SMuFL metronome/dynamic glyphs stay intact.
+    # while explicit `<tspan font-family="Bravura">` SMuFL metronome/dynamic/figured-bass glyphs stay intact.
     b_q = _escape_css_family(base_fam.family)
     t_q = _escape_css_family(title_fam.family)
     c_q = _escape_css_family(composer_fam.family)
@@ -563,7 +565,6 @@ def _build_per_role_svg_css(
     d_q = _escape_css_family(dynamics_fam.family)
     tp_q = _escape_css_family(tempo_fam.family)
     h_q = _escape_css_family(harm_fam.family)
-    fb_q = _escape_css_family(fb_fam.family)
 
     css = (
         f"text {{ font-family: '{b_q}', serif; }} "
@@ -573,7 +574,7 @@ def _build_per_role_svg_css(
         f".dynam text {{ font-family: '{d_q}', '{b_q}', serif; }} "
         f".tempo text, .dir text, .label text, .mNum text {{ font-family: '{tp_q}', '{b_q}', serif; }} "
         f".harm text {{ font-family: '{h_q}', '{b_q}', sans-serif; font-weight: {harm_weight}; font-style: {harm_style}; }} "
-        f".fb text {{ font-family: '{fb_q}', '{b_q}', serif; font-style: {fb_style}; }}"
+        f".fb text {{ font-style: {fb_style}; letter-spacing: {fb_letter_spacing}px; }}"
     )
     roles = {
         "base": base_fam.family,
@@ -583,7 +584,6 @@ def _build_per_role_svg_css(
         "dynamics": dynamics_fam.family,
         "tempo": tempo_fam.family,
         "harm": harm_fam.family,
-        "fb": fb_fam.family,
     }
     return css, font_files, roles, False
 
@@ -613,6 +613,23 @@ def sample_verovio_options(
     svg_css, font_files, text_roles, use_liberation = _build_per_role_svg_css(
         rng, reg, text_style=mf.text_style
     )
+
+    # Also pass the matching staged SMuFL font file(s) to resvg_py so inline
+    # `<tspan font-family="Bravura|Leipzig|...">` glyphs (figured-bass accidentals,
+    # metronome notes, etc.) resolve to the true SMuFL font instead of a Windows
+    # fallback font (resvg ignores CSS @font-face data: woff2 URLs).
+    if reg.has_staged_smufl_fonts:
+        want_smufl = {font.lower(), font_fallback.lower()}
+        seen_ff = set(font_files)
+        matched_stems: set[str] = set()
+        for sp_path in reg.staged_smufl_files:
+            stem_l = sp_path.stem.lower()
+            if stem_l in want_smufl and stem_l not in matched_stems:
+                s_path = str(sp_path)
+                if s_path not in seen_ff:
+                    font_files.append(s_path)
+                    seen_ff.add(s_path)
+                matched_stems.add(stem_l)
 
     # Margin sampling centered on manifold's page_margin_mean
     m_base = mf.page_margin_mean
@@ -653,7 +670,7 @@ def sample_verovio_options(
         "condense": "none",  # NEVER condense/hide empty staves vs bekern GT
         # Headers, footers, measure numbers, system dividers
         "header": rng.choice(("auto", "none")),
-        "footer": rng.choice(("auto", "none")),
+        "footer": "none",  # NEVER "auto"/"encoded" (eliminates "MEI engraved with Verovio" footer fingerprint, G9)
         "mnumInterval": rng.choice((0, 1, 5, 10)),
         "systemDivider": rng.choice(("auto", "none", "left", "left-right")),
         "svgAdditionalAttribute": ["measure@n"],

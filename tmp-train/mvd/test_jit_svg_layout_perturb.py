@@ -115,9 +115,10 @@ def test_g2_spatial_rhythm_warp_and_p0_guards(rich_svg: str) -> None:
 
         assert spatial["onset_inversions"] == 0
         assert spatial["min_onset_gap_sp"] >= 0.90
+        assert spatial["warp_amplitude"] <= 0.35
         assert spatial["n_measures_warped"] >= 2
         if not spatial["warp_clamped"]:
-            assert spatial["bar_w_cv"] >= 0.22
+            assert spatial["bar_w_cv"] >= 0.15
 
         # Verify prose_gt_boxes exact co-transform (valid monotonic normalized boxes preserved)
         out_boxes = spatial["prose_gt_boxes"]
@@ -221,6 +222,43 @@ def test_m2_to_m10_l3_and_notation_and_zero_l2_leaks(rich_svg: str) -> None:
 
     assert jazz_hits >= 10
     assert len(all_distractors) >= 20
+
+
+def test_m10_no_empty_floating_gray_callout_box(rich_svg: str) -> None:
+    """Regression: never draw an empty floating gray rectangle in corner margin; only tint existing <g class='reh'>."""
+    for seed in range(25):
+        svg_out, meta = lp.perturb_l3_and_notation_svg(rich_svg, random.Random(500 + seed))
+        # rich_svg has no <g class="reh">, so no shaded callout box should ever be drawn
+        assert meta["m10_shaded_callout"] is False
+        root = ET.fromstring(svg_out)
+        for el in root.iter():
+            if el.tag.endswith("g") and "m10-non-gt-distractors" in el.attrib.get("class", "").split():
+                rects = [ch for ch in el if ch.tag.endswith("rect")]
+                assert rects == [], "Empty floating rect found inside m10-non-gt-distractors"
+            if el.tag.endswith("rect"):
+                assert el.attrib.get("fill") != "#e8e8e8", "Legacy empty gray box #e8e8e8 must never be emitted"
+
+    # When an existing <g class="reh"> IS present, shaded callout highlights it (never empty margin box)
+    svg_with_reh = rich_svg.replace(
+        "</svg>",
+        '<g class="reh"><text x="1000" y="600">A</text></g></svg>',
+    )
+    reh_hits = 0
+    for seed in range(30):
+        svg_out, meta = lp.perturb_l3_and_notation_svg(svg_with_reh, random.Random(900 + seed))
+        if meta["m10_shaded_callout"]:
+            reh_hits += 1
+            root = ET.fromstring(svg_out)
+            reh_gs = [
+                el for el in root.iter()
+                if el.tag.endswith("g") and "reh" in el.attrib.get("class", "").split()
+            ]
+            assert any(
+                ch.tag.endswith("rect") and ch.attrib.get("class") == "m10-reh-highlight"
+                for rg in reh_gs
+                for ch in rg
+            )
+    assert reh_hits >= 3
 
 
 def test_g5_context_furniture_rehearsal_and_prose_gt_boxes(rich_svg: str) -> None:

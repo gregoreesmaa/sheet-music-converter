@@ -1197,3 +1197,68 @@ def test_verovio_manifold_harm_css_dynam_crowded_and_canonical_micro_v6(
     assert 35 <= dyn_single_hits <= 75  # ~35% of 150
     assert 22 <= crowded_hits <= 55  # ~25% of 150
     assert min(hp_sizes) <= 1.95 and max(hp_sizes) >= 4.30
+
+
+def test_figured_bass_css_preserves_smufl_and_footer_always_none(tmp_path: Path) -> None:
+    """Regression: .fb text must NEVER override font-family to a non-SMuFL font, and footer must always be 'none'."""
+    import verovio  # type: ignore
+
+    fb_musicxml = """<?xml version="1.0" encoding="UTF-8"?>
+<score-partwise version="3.1">
+  <part-list><score-part id="P1"><part-name>Continuo</part-name></score-part></part-list>
+  <part id="P1">
+    <measure number="1">
+      <attributes>
+        <divisions>2</divisions>
+        <time><beats>4</beats><beat-type>4</beat-type></time>
+        <clef><sign>F</sign><line>4</line></clef>
+      </attributes>
+      <figured-bass>
+        <figure><prefix>sharp</prefix><figure-number>6</figure-number></figure>
+        <figure><prefix>natural</prefix><figure-number>4</figure-number></figure>
+      </figured-bass>
+      <note><pitch><step>C</step><octave>3</octave></pitch><duration>4</duration><type>half</type></note>
+      <figured-bass>
+        <figure><prefix>flat</prefix><figure-number>7</figure-number></figure>
+        <figure><prefix>sharp</prefix></figure>
+      </figured-bass>
+      <note><pitch><step>G</step><octave>3</octave></pitch><duration>4</duration><type>half</type></note>
+    </measure>
+  </part>
+</score-partwise>"""
+
+    fb_rule_re = re.compile(r"\.fb\s+text\s*\{([^}]*)\}")
+    registries = [jit_verovio.FontRegistry(fonts_root=None)]
+    if jit_verovio.DEFAULT_FONTS_10X_DIR.is_dir():
+        registries.append(jit_verovio.discover_staged_fonts(jit_verovio.DEFAULT_FONTS_10X_DIR))
+
+    for reg in registries:
+        for seed in range(1, 31):
+            opts, aux = jit_verovio.sample_verovio_options(random.Random(seed), font_registry=reg)
+            # G9: Never emit "MEI engraved with Verovio" footer
+            assert opts["footer"] == "none", f"footer must always be 'none', got {opts['footer']!r}"
+            # .fb text must never set font-family to a plain non-SMuFL font
+            m = fb_rule_re.search(opts["svgCss"])
+            assert m is not None, f"Missing .fb text rule in svgCss: {opts['svgCss']}"
+            assert "font-family" not in m.group(1), (
+                f".fb text must not override font-family (corrupts SMuFL accidentals): {m.group(0)}"
+            )
+            assert "fb" not in aux["text_roles"]
+            if reg.has_staged_smufl_fonts:
+                stems = {Path(fp).stem.lower() for fp in aux["font_files"]}
+                assert opts["font"].lower() in stems, (
+                    f"Active SMuFL font {opts['font']!r} missing from resvg font_files: {stems}"
+                )
+
+    # Render figured bass end-to-end and verify zero Verovio footer text + clean RGB PNG
+    reg = registries[-1]
+    opts, aux = jit_verovio.sample_verovio_options(random.Random(42), font_registry=reg)
+    tk = verovio.toolkit()
+    assert tk.setOptions(opts) is True
+    assert tk.loadData(fb_musicxml) is True
+    svg = tk.renderToSVG(1)
+    assert "MEI engraved with Verovio" not in svg
+    assert 'class="pgFoot"' not in svg
+    out_png = tmp_path / "fb_clean.png"
+    jit_verovio.render_svg_to_rgb_png(svg, width_px=1024, out_png=out_png, font_files=aux["font_files"])
+    _assert_valid_white_bg_rgb_png(out_png)

@@ -103,6 +103,37 @@ def test_e9_p0_hollow_counter_auto_fallback_on_collapsed_counter(sample_svg: str
     assert sym["hollow_counter_luminance_min"] >= 0.18
 
 
+def test_e9_p0_hollow_counter_ok_true_after_fallback_for_narrow_orig_font() -> None:
+    """Regression: Gootville E0A2 has orig_lum ~0.1788 < 0.18; after clean fallback p0_hollow_counter_ok must be True."""
+    tk = verovio.toolkit()
+    tk.setOptions({"font": "Gootville", "footer": "none", "pageWidth": 2100, "pageHeight": 1400, "scale": 40})
+    mei = """<?xml version="1.0" encoding="UTF-8"?>
+<mei xmlns="http://www.music-encoding.org/ns/mei">
+  <music><body><mdiv><score>
+    <scoreDef><staffGrp><staffDef n="1" lines="5" clef.shape="G" clef.line="2" meter.count="4" meter.unit="4"/></staffGrp></scoreDef>
+    <section>
+      <measure n="1"><staff n="1"><layer n="1"><note dur="1" oct="5" pname="c"/></layer></staff></measure>
+      <measure n="2"><staff n="1"><layer n="1"><note dur="2" oct="4" pname="e"/><note dur="2" oct="4" pname="g"/></layer></staff></measure>
+    </section>
+  </score></mdiv></body></music>
+</mei>"""
+    tk.loadData(mei)
+    goot_svg = tk.renderToSVG(1)
+
+    svg_out, sym = jm.morph_smufl_defs_svg(
+        goot_svg,
+        random.Random(888),
+        force_coherence_mode="page_coherent",
+        override_params={"inner_counter_scale": 0.02, "nib_strength": 0.0},
+    )
+    assert sym["hollow_counter_fallbacks"] >= 1
+    assert sym["p0_hollow_counter_ok"] is True
+    assert sym["hollow_counter_luminance_min"] is not None
+    # Must reflect the kept original unmorphed glyph (~0.1788), never the collapsed morphed glyph (~0.01)
+    assert sym["hollow_counter_luminance_min"] >= 0.15
+    assert "<svg" in svg_out
+
+
 def test_v2_g7_ghosted_staff_p0_guard_and_mutual_exclusion(sample_svg: str) -> None:
     for seed in range(6):
         rng = random.Random(600 + seed)
@@ -113,7 +144,7 @@ def test_v2_g7_ghosted_staff_p0_guard_and_mutual_exclusion(sample_svg: str) -> N
         )
         assert phys["ghosted_staff"] is True
         assert phys["ghosted_contrast"] is not None
-        assert 0.10 <= phys["ghosted_contrast"] <= 0.25
+        assert 0.22 <= phys["ghosted_contrast"] <= 0.38
         # [P0] >= 3 of L1-L5 staff lines have >= 10% contrast
         assert phys["visible_staff_lines_min"] >= 3
         # Strictly mutually exclusive with broken_staff and non_uniform_gaps

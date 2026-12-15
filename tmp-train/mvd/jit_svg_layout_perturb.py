@@ -55,14 +55,14 @@ XLINK_NS = "http://www.w3.org/1999/xlink"
 ET.register_namespace("", SVG_NS)
 ET.register_namespace("xlink", XLINK_NS)
 
-# Allowed M10 non-GT distractor tokens (STRICTLY NEVER bare 1-5 or bowings ⊓ / V)
+# Allowed M10 non-GT distractor tokens (STRICTLY NEVER bare 1-5 or bowings ⊓ / V; pure ASCII for 0-tofu)
 ALLOWED_M10_DISTRACTORS: Tuple[str, ...] = (
     "0",
-    "①",
-    "②",
-    "③",
-    "④",
-    "⑤",
+    "(1)",
+    "(2)",
+    "(3)",
+    "(4)",
+    "(5)",
     "p",
     "i",
     "m",
@@ -696,8 +696,13 @@ def perturb_spatial_rhythm_svg(
     *,
     force_regime: Optional[str] = None,
     min_onset_gap_floor_sp: float = 0.90,
+    max_warp_amplitude: float = 0.35,
 ) -> Tuple[str, Dict[str, Any]]:
     """Apply G2 piecewise monotonic horizontal rhythm warp with ``[P0]`` onset guard.
+
+    ``max_warp_amplitude`` is strictly capped at ``<= 0.35`` for realistic engraving
+    spacing (prevents figured-bass collisions and over-squeezed beams while still
+    achieving ``bar_w_cv >= 0.15`` and ``min_onset_gap_sp >= 0.90``).
 
     Returns ``(svg_out, spatial_v6_dict)``.
     """
@@ -705,6 +710,7 @@ def perturb_spatial_rhythm_svg(
     staff_sp = _estimate_staff_space(root)
     vb = _get_viewbox(root)
     margin_off = _get_page_margin_offset(root)
+    alpha_cap = max(0.0, min(0.35, float(max_warp_amplitude)))
 
     regimes = ("cramped", "stretched", "pre_barline_cramp", "mixed_cv")
     regime = force_regime if force_regime in regimes else rng.choice(regimes)
@@ -732,22 +738,23 @@ def perturb_spatial_rhythm_svg(
 
         # Build monotonic knot sequence from measure boundaries + intra-measure pre-barline knots
         n_m = len(spans)
-        # Generate measure width scale factors ensuring bar_w_cv >= 0.22 when >= 2 measures
+        # Generate measure width scale factors so blended warp (alpha <= 0.35) achieves
+        # realistic engraving variation (bar_w_cv >= 0.15) without colliding glyphs
         if n_m >= 2:
             raw_factors: List[float] = []
             for idx in range(n_m):
                 if regime == "cramped":
-                    f = rng.uniform(0.62, 0.85) if (idx % 2 == 0) else rng.uniform(1.08, 1.38)
+                    f = rng.uniform(0.54, 0.64) if (idx % 2 == 0) else rng.uniform(1.36, 1.50)
                 elif regime == "stretched":
-                    f = rng.uniform(1.18, 1.48) if (idx % 2 == 0) else rng.uniform(0.66, 0.88)
+                    f = rng.uniform(1.36, 1.52) if (idx % 2 == 0) else rng.uniform(0.54, 0.64)
                 else:
-                    f = rng.uniform(0.60, 0.82) if (idx % 2 == 0) else rng.uniform(1.15, 1.45)
+                    f = rng.uniform(0.54, 0.64) if (idx % 2 == 0) else rng.uniform(1.36, 1.50)
                 raw_factors.append(f)
-            # Ensure CV >= 0.24 before clamping
-            if _compute_cv(raw_factors) < 0.24:
-                raw_factors = [0.68 if (i % 2 == 0) else 1.32 for i in range(n_m)]
+            # Ensure strong enough raw factor spread so alpha <= 0.35 still yields bar_w_cv >= 0.15
+            if _compute_cv(raw_factors) < 0.44:
+                raw_factors = [0.55 if (i % 2 == 0) else 1.45 for i in range(n_m)]
         else:
-            raw_factors = [rng.uniform(0.78, 0.92) if regime == "cramped" else rng.uniform(1.08, 1.24)]
+            raw_factors = [rng.uniform(0.74, 0.88) if regime == "cramped" else rng.uniform(1.12, 1.28)]
 
         # Normalize total width so system stays inside page width
         orig_widths = [max(1.0, x1 - x0) for x0, x1 in spans]
@@ -782,20 +789,20 @@ def perturb_spatial_rhythm_svg(
             dst_knots.append(cur_dst)
 
         # [P0-Renderer CI] guard: verify min_onset_gap_sp >= 0.90 and onset_inversions == 0
-        # Binary-search alpha in [0.0, 1.0] if full warp violates guard
+        # Binary-search alpha in [0.0, alpha_cap] (strictly <= 0.35) if capped warp violates guard
         orig_min_gap, _ = _eval_onset_guard(onsets, lambda x: x, staff_sp)
         effective_floor = min(min_onset_gap_floor_sp, orig_min_gap) if orig_min_gap < min_onset_gap_floor_sp else min_onset_gap_floor_sp
 
-        wf_full = _build_piecewise_linear_warp(src_knots, dst_knots, alpha=1.0)
+        wf_full = _build_piecewise_linear_warp(src_knots, dst_knots, alpha=alpha_cap)
         gap_full, inv_full = _eval_onset_guard(onsets, wf_full, staff_sp)
 
         if inv_full == 0 and gap_full >= effective_floor:
-            alpha = 1.0
+            alpha = alpha_cap
             wf = wf_full
             min_gap_sp, inv = gap_full, inv_full
         else:
             any_clamped = True
-            lo_a, hi_a = 0.0, 1.0
+            lo_a, hi_a = 0.0, alpha_cap
             best_a = 0.0
             for _ in range(14):
                 mid_a = 0.5 * (lo_a + hi_a)
@@ -1160,10 +1167,29 @@ def _inject_visual_ossia(
     scale = round(rng.uniform(0.58, 0.78), 3)
     n_bars = rng.randint(1, 3)
 
-    # Place near top-right whitespace above first system (or safe margin band)
+    # Place in collision-free whitespace (either well above first staff or well below last staff)
     ossia_w = staff_sp * 6.5 * n_bars
+    ossia_h = 4.0 * staff_sp * scale
     ox = max(vb_x + staff_sp * 2.0, vb_w * 0.52)
-    oy = max(vb_y + staff_sp * 1.2, staff_sp * 1.5)
+    staff_ys: List[float] = []
+    for st in root.iter():
+        if (st.tag == "g" or st.tag.endswith("}g")) and "staff" in (st.attrib.get("class") or "").split():
+            sb = _element_bbox(st, staff_sp)
+            if sb is not None:
+                staff_ys.extend([sb[1], sb[3]])
+    oy: Optional[float] = None
+    if staff_ys:
+        top_y = min(staff_ys)
+        bot_y = max(staff_ys)
+        # Prefer bottom whitespace below last staff if roomy, else top whitespace above first staff
+        if (vb_y + vb_h) - (bot_y + staff_sp * 3.5 + ossia_h) >= staff_sp * 1.5:
+            oy = bot_y + staff_sp * 3.5
+        elif top_y - (vb_y + staff_sp * 2.0 + ossia_h) >= staff_sp * 1.5:
+            oy = vb_y + staff_sp * 1.5
+    else:
+        oy = max(vb_y + staff_sp * 1.2, staff_sp * 1.5)
+    if oy is None:
+        return False
 
     g = ET.Element(_svg_tag("g"))
     g.attrib["class"] = "ossia-visual-only"
@@ -1579,20 +1605,29 @@ def perturb_l3_and_notation_svg(
         dist_g.append(t_el)
         injected_distractors.append(tok)
 
-    # Shaded callout box in corner margin
-    has_shaded_callout = rng.random() < 0.45
-    if has_shaded_callout:
-        cx = vb_x + vb_w * 0.05
-        cy = vb_y + vb_h * 0.91
-        cb = ET.Element(_svg_tag("rect"))
-        cb.attrib["x"] = f"{cx:.1f}"
-        cb.attrib["y"] = f"{cy:.1f}"
-        cb.attrib["width"] = f"{staff_sp * 4.5:.1f}"
-        cb.attrib["height"] = f"{staff_sp * 1.4:.1f}"
-        cb.attrib["fill"] = "#e8e8e8"
-        cb.attrib["stroke"] = "#555555"
-        cb.attrib["stroke-width"] = "12"
-        dist_g.append(cb)
+    # Subtle pale highlight tint behind an existing rehearsal/section mark ONLY
+    # (NEVER draw an empty floating gray rectangle in the page margin).
+    has_shaded_callout = False
+    if rng.random() < 0.45:
+        reh_targets = [
+            el for el in root.iter()
+            if el.tag.endswith("g") and "reh" in el.attrib.get("class", "").split()
+        ]
+        for reh_el in reh_targets:
+            rbb = _element_bbox(reh_el, staff_sp)
+            if rbb is not None:
+                pad = staff_sp * 0.24
+                cb = ET.Element(_svg_tag("rect"))
+                cb.attrib["class"] = "m10-reh-highlight"
+                cb.attrib["x"] = f"{rbb[0] - pad:.1f}"
+                cb.attrib["y"] = f"{rbb[1] - pad:.1f}"
+                cb.attrib["width"] = f"{(rbb[2] - rbb[0]) + 2 * pad:.1f}"
+                cb.attrib["height"] = f"{(rbb[3] - rbb[1]) + 2 * pad:.1f}"
+                cb.attrib["fill"] = "#f2f0e6"
+                cb.attrib["fill-opacity"] = "0.45"
+                cb.attrib["stroke"] = "none"
+                reh_el.insert(0, cb)
+                has_shaded_callout = True
 
     pm.append(dist_g)
 
