@@ -112,7 +112,11 @@ resolves to the WSL stub and fails. Each crate also runs standalone —
 - **Mandatory RLVR in Current Training Process:** Post-SFT `RLVR`
   (`--rlvr-grpo` on `rlvr_megacorp_unlabeled_10k.tar` + `OMR-NorthStar v0.3`
   gating) MUST be integrated as a standard stage of every flagship training
-  cycle (`iter31` post-SFT / `iter32+`), not deferred indefinitely.
+  cycle (`iter31` post-SFT / `iter32+`), not deferred indefinitely. For
+  `iter33+`, `train_uni_v2.py` has **hardcoded in-process automatic post-SFT
+  RLVR** (`--auto-post-sft-rlvr`, auto-enabled by default on `>= 4k`-step
+  `v3_rebalanced_140m` runs and passed by `iter_recipe.py`'s `iter33`
+  `s2_full`), so manual second-command chaining is no longer needed.
 - **Strictly Standalone Single-Page Decoding (No Cross-Sheet `<prev_state>` Dependency):**
   Per explicit user decision (2026-12-14), a proper OMR solution MUST decode
   every single page completely standalone without relying on multiple sheets or

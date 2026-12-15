@@ -46,8 +46,10 @@ import argparse
 from collections import deque
 from concurrent.futures import Future, ThreadPoolExecutor
 import contextlib
+import copy
 from dataclasses import asdict
 import functools
+import gc
 import json
 import math
 import os
@@ -5367,6 +5369,26 @@ def _apply_top_p_filtering(logits: torch.Tensor, top_p: float) -> torch.Tensor:
     return out
 
 
+def _mask_rlvr_dead_logits_(
+    logits: torch.Tensor,
+    pad_id: int,
+    bos_id: int,
+    *,
+    is_bekern_full: bool = False,
+) -> torch.Tensor:
+    """In-place mask pad/bos and bekern-full dead tokens (747/748) to ``-inf``."""
+    v_sz = int(logits.shape[-1])
+    if 0 <= int(pad_id) < v_sz:
+        logits[..., int(pad_id)] = float("-inf")
+    if 0 <= int(bos_id) < v_sz:
+        logits[..., int(bos_id)] = float("-inf")
+    if is_bekern_full or bekern_full.is_bekern_full_vocab_size(v_sz):
+        for _dead_tid in (bekern_full.PREV_STATE_OPEN_ID, bekern_full.PREV_STATE_CLOSE_ID):
+            if 0 <= int(_dead_tid) < v_sz:
+                logits[..., int(_dead_tid)] = float("-inf")
+    return logits
+
+
 def rlvr_grpo_step(
     model: UniOMRv2Net,
     ref_model: UniOMRv2Net,
@@ -5487,14 +5509,12 @@ def rlvr_grpo_step(
                         staves_emitted_offset = staves_emitted_offset + (cur_1d == staff_def_id).to(torch.float32)
                         rollout_extra["staves_emitted_offset"] = staves_emitted_offset
                 step_logits = logits_step[:, -1, :].float()
-                step_logits[:, pad_id] = float("-inf")
-                step_logits[:, bos_id] = float("-inf")
-                if bool(getattr(model.cfg, "bekern_full", False)) or bekern_full.is_bekern_full_vocab_size(
-                    int(step_logits.shape[-1])
-                ):
-                    for _dead_tid in (bekern_full.PREV_STATE_OPEN_ID, bekern_full.PREV_STATE_CLOSE_ID):
-                        if 0 <= _dead_tid < int(step_logits.shape[-1]):
-                            step_logits[:, _dead_tid] = float("-inf")
+                _mask_rlvr_dead_logits_(
+                    step_logits,
+                    pad_id,
+                    bos_id,
+                    is_bekern_full=bool(getattr(model.cfg, "bekern_full", False)),
+                )
 
                 raw_log_probs = F.log_softmax(step_logits, dim=-1)
                 scaled_logits = _apply_top_p_filtering(step_logits / temp, float(top_p))
@@ -5595,9 +5615,9 @@ def rlvr_grpo_step(
             model.train()
 
     safe_tgt_out = torch.where(tgt_out == pad_id, torch.full_like(tgt_out, eos_id), tgt_out)
+    is_bf_vocab = bool(getattr(model.cfg, "bekern_full", False))
     logits_theta_f = logits_theta.float()
-    logits_theta_f[..., pad_id] = float("-inf")
-    logits_theta_f[..., bos_id] = float("-inf")
+    _mask_rlvr_dead_logits_(logits_theta_f, pad_id, bos_id, is_bekern_full=is_bf_vocab)
     logp_theta = (
         F.log_softmax(logits_theta_f, dim=-1)
         .gather(2, safe_tgt_out.unsqueeze(-1))
@@ -5623,8 +5643,7 @@ def rlvr_grpo_step(
             out_extra=ref_extra,
         )
         logits_ref_f = logits_ref.float()
-        logits_ref_f[..., pad_id] = float("-inf")
-        logits_ref_f[..., bos_id] = float("-inf")
+        _mask_rlvr_dead_logits_(logits_ref_f, pad_id, bos_id, is_bekern_full=is_bf_vocab)
         logp_ref = (
             F.log_softmax(logits_ref_f, dim=-1)
             .gather(2, safe_tgt_out.unsqueeze(-1))
@@ -5668,6 +5687,107 @@ def rlvr_grpo_step(
         "gen_len_mean": float(valid_mask.sum().item() / n_total),
     }
     return losses, stats
+
+
+DEFAULT_POST_SFT_RLVR_TAR = r"D:\tmp\rlvr_megacorp_unlabeled_10k.tar"
+
+
+def should_run_auto_post_sft_rlvr(args: argparse.Namespace) -> bool:
+    """Return True iff the automatic in-process post-SFT RLVR stage should run.
+
+    Hard safety guards (always False):
+      - Already inside an RLVR run (``args.rlvr_grpo``) -> prevents recursion.
+      - ``args.train_prose_head_only``, ``args.perf_gate``, or ``args.dry_run``.
+      - ``args.post_sft_rlvr_steps <= 0``.
+
+    Tri-state ``args.auto_post_sft_rlvr``:
+      - ``False`` (``--no-auto-post-sft-rlvr``): explicitly disabled.
+      - ``True``  (``--auto-post-sft-rlvr``): explicitly forced (even on tiny runs).
+      - ``None``  (default): auto-enabled on flagship ``v3_rebalanced_140m`` runs
+        with ``steps >= 4000``.
+    """
+    if bool(getattr(args, "rlvr_grpo", False)):
+        return False
+    if bool(getattr(args, "train_prose_head_only", False)):
+        return False
+    if bool(getattr(args, "perf_gate", False)):
+        return False
+    if bool(getattr(args, "dry_run", False)):
+        return False
+    rlvr_steps = int(getattr(args, "post_sft_rlvr_steps", 400) or 0)
+    if rlvr_steps <= 0:
+        return False
+
+    flag = getattr(args, "auto_post_sft_rlvr", None)
+    if flag is False:
+        return False
+    if flag is True:
+        return True
+    # Tri-state default (None): auto-enable on flagship >= 4k-step v3_rebalanced_140m runs.
+    return (
+        int(getattr(args, "steps", 0) or 0) >= 4000
+        and str(getattr(args, "preset", "") or "") == "v3_rebalanced_140m"
+    )
+
+
+def build_post_sft_rlvr_args(
+    args: argparse.Namespace,
+    sft_ema_ckpt: Union[str, Path],
+) -> argparse.Namespace:
+    """Derive an in-process RLVR-GRPO ``Namespace`` from the completed SFT ``args``."""
+    rlvr_args = copy.deepcopy(args)
+    ckpt_str = str(sft_ema_ckpt)
+    rlvr_steps = max(1, int(getattr(args, "post_sft_rlvr_steps", 400) or 400))
+    rlvr_lr = float(getattr(args, "post_sft_rlvr_lr", 1e-5))
+
+    rlvr_args.rlvr_grpo = True
+    rlvr_args.auto_post_sft_rlvr = False  # Hard recursion guard
+    rlvr_args.init_from = ckpt_str
+    rlvr_args.rlvr_ref_ckpt = ckpt_str
+    rlvr_args.resume = None
+    rlvr_args.steps = rlvr_steps
+    rlvr_args.lr = rlvr_lr
+    rlvr_args.muon_lr = rlvr_lr
+    rlvr_args.out_dir = (
+        os.path.join(str(args.out_dir), "rlvr")
+        if getattr(args, "out_dir", None)
+        else None
+    )
+
+    # Disable SFT-only KD teacher & online HPO during the post-SFT RLVR stage
+    # (rlvr_ref_model already anchors reverse KL to the exact SFT EMA checkpoint).
+    rlvr_args.teacher_ckpt = None
+    rlvr_args.kd_prob = 0.0
+    rlvr_args.online_hpo_every = 0
+    rlvr_args.ema_milestone_steps = ""
+
+    # Scale warmup / eval / best_min_step safely to the shorter RLVR horizon.
+    cur_warmup = int(getattr(args, "warmup_steps", 25) or 0)
+    rlvr_args.warmup_steps = min(cur_warmup, max(1, rlvr_steps // 10)) if cur_warmup > 0 else 0
+    cur_eval = int(getattr(args, "eval_every", 0) or 0)
+    if cur_eval > 0:
+        rlvr_args.eval_every = min(cur_eval, max(1, rlvr_steps // 2))
+    cur_best_min = int(getattr(args, "best_min_step", 0) or 0)
+    if cur_best_min > 0:
+        rlvr_args.best_min_step = min(cur_best_min, max(1, rlvr_steps // 4))
+
+    # Resolve manifest: explicit --post-sft-rlvr-manifest, else companion JSONL for
+    # DEFAULT_POST_SFT_RLVR_TAR if present, cleanly falling back to --fullpage-manifest.
+    explicit_manifest = getattr(args, "post_sft_rlvr_manifest", None)
+    if explicit_manifest:
+        exp_p = Path(str(explicit_manifest))
+        if exp_p.suffix.lower() == ".tar":
+            sib_jsonl = exp_p.with_suffix(".jsonl")
+            if sib_jsonl.is_file():
+                rlvr_args.fullpage_manifest = str(sib_jsonl)
+        else:
+            rlvr_args.fullpage_manifest = str(explicit_manifest)
+    else:
+        default_jsonl = Path(DEFAULT_POST_SFT_RLVR_TAR).with_suffix(".jsonl")
+        if default_jsonl.is_file():
+            rlvr_args.fullpage_manifest = str(default_jsonl)
+
+    return rlvr_args
 
 
 # ---------------------------------------------------------------------------
@@ -10387,8 +10507,11 @@ def run_train_v2(args: argparse.Namespace) -> Dict[str, Any]:
                 raise ckpt_err
             print(f"[WARN] Async checkpoint save failed during unwind: {ckpt_err}", flush=True)
 
+    saved_latest_path: Optional[Path] = None
+    saved_ema_latest_path: Optional[Path] = None
+    saved_final_ema_step_path: Optional[Path] = None
     if out_dir is not None and not args.dry_run:
-        atomic_save_v2_latest(
+        saved_latest_path, saved_ema_latest_path = atomic_save_v2_latest(
             out_dir,
             model,
             cfg,
@@ -10411,6 +10534,13 @@ def run_train_v2(args: argparse.Namespace) -> Dict[str, Any]:
             preset=str(getattr(args, "preset", "") or ""),
         )
         _atomic_write_json(out_dir / "train_log.json", history)
+        for _cand in (
+            out_dir / f"uni_omr_v2_ema_step{int(steps):06d}.pt",
+            out_dir / f"uni_omr_v2_ema_step{int(steps)}.pt",
+        ):
+            if _cand.is_file():
+                saved_final_ema_step_path = _cand
+                break
 
     if qat_ctrl is not None:
         qat_ctrl.detach()
@@ -10442,16 +10572,49 @@ def run_train_v2(args: argparse.Namespace) -> Dict[str, Any]:
             flush=True,
         )
 
+    opt_mode = opt.mode
+    param_summary = model.param_summary()
+    post_sft_rlvr_result: Optional[Dict[str, Any]] = None
+    if should_run_auto_post_sft_rlvr(args) and out_dir is not None:
+        sft_ema_ckpt_path = (
+            saved_final_ema_step_path
+            or saved_ema_latest_path
+            or saved_latest_path
+        )
+        if sft_ema_ckpt_path is not None:
+            sft_ema_ckpt = str(sft_ema_ckpt_path)
+            rlvr_args = build_post_sft_rlvr_args(args, sft_ema_ckpt)
+            print(
+                f"[UniOMRv2 post-SFT RLVR] starting hardcoded automatic RLVR stage "
+                f"(steps={int(rlvr_args.steps)}, ref={sft_ema_ckpt}, out_dir={rlvr_args.out_dir})",
+                flush=True,
+            )
+            del opt
+            if gpu_ema is not None:
+                del gpu_ema
+            if teacher_v1 is not None:
+                del teacher_v1
+            if pseudo_ref_model is not None:
+                del pseudo_ref_model
+            if rlvr_ref_model is not None:
+                del rlvr_ref_model
+            del model
+            gc.collect()
+            if device.type == "cuda":
+                torch.cuda.empty_cache()
+            post_sft_rlvr_result = run_train_v2(rlvr_args)
+
     return {
         "steps": steps,
         "history": history,
         "eval_history": eval_history,
         "best_val_ser": best_val_ser if eval_history else None,
         "best_ema_ser": best_ema_ser if eval_history else None,
-        "optimizer_mode": opt.mode,
+        "optimizer_mode": opt_mode,
         "strip_grad_accum": strip_grad_accum,
-        "params": model.param_summary(),
+        "params": param_summary,
         "perf_gate": perf_gate_summary,
+        "post_sft_rlvr": post_sft_rlvr_result,
     }
 
 
@@ -11433,6 +11596,38 @@ def build_arg_parser() -> argparse.ArgumentParser:
         type=str,
         default=None,
         help="Frozen reference checkpoint path for RLVR-GRPO KL anchor (defaults to --init-from; required with --rlvr-grpo --resume)",
+    )
+    # Hardcoded automatic in-process post-SFT RLVR (iter33+; tri-state default=None)
+    p.add_argument(
+        "--auto-post-sft-rlvr",
+        dest="auto_post_sft_rlvr",
+        action="store_true",
+        default=None,
+        help="Force automatic in-process post-SFT RLVR-GRPO stage after SFT finishes (default None: auto-enabled on >=4k-step v3_rebalanced_140m runs)",
+    )
+    p.add_argument(
+        "--no-auto-post-sft-rlvr",
+        dest="auto_post_sft_rlvr",
+        action="store_false",
+        help="Disable automatic in-process post-SFT RLVR-GRPO stage",
+    )
+    p.add_argument(
+        "--post-sft-rlvr-steps",
+        type=int,
+        default=400,
+        help="Number of steps for the automatic post-SFT RLVR stage (default: 400)",
+    )
+    p.add_argument(
+        "--post-sft-rlvr-lr",
+        type=float,
+        default=1e-5,
+        help="Learning rate (and Muon LR) for the automatic post-SFT RLVR stage (default: 1e-5)",
+    )
+    p.add_argument(
+        "--post-sft-rlvr-manifest",
+        type=str,
+        default=None,
+        help="Optional manifest path for the automatic post-SFT RLVR stage (default None: companion JSONL of D:\\tmp\\rlvr_megacorp_unlabeled_10k.tar if present, else reuse --fullpage-manifest)",
     )
     # Online HPO Controller (100% opt-in, default 0 = off -> bit-identical)
     p.add_argument(

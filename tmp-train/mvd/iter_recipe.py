@@ -717,6 +717,40 @@ def recipe_iter31() -> Recipe:
     )
 
 
+def recipe_iter33() -> Recipe:
+    """Iter 33+: Two-Gear UniOMR-144M (v3_rebalanced_140m) with hardcoded in-process automatic post-SFT RLVR."""
+    base = recipe_iter31()
+    s2 = copy.deepcopy(base.stage("s2_full"))
+    s2.notes = (
+        "Iter 33+ flagship SFT + built-in automatic in-process post-SFT RLVR "
+        "(--auto-post-sft-rlvr --post-sft-rlvr-steps 400 --post-sft-rlvr-lr 1e-5): "
+        "RLVR runs automatically inside the main run_train_v2() invocation right after "
+        "final SFT EMA checkpointing (no manual second-command chaining needed)."
+    )
+    s2.flags.update(
+        {
+            "--auto-post-sft-rlvr": True,
+            "--post-sft-rlvr-steps": 400,
+            "--post-sft-rlvr-lr": 1.0e-5,
+        }
+    )
+    return Recipe(
+        tag="iter33",
+        preset="v3_rebalanced_140m",
+        description=(
+            "Iter 33+ Two-Gear UniOMR-144M (v3_rebalanced_140m): flagship SFT with hardcoded "
+            "automatic in-process post-SFT RLVR (--auto-post-sft-rlvr --post-sft-rlvr-steps 400) "
+            "built directly into s2_full (no manual second-command chaining)."
+        ),
+        stages=[
+            s2,
+            _make_rlvr_stage(preset="v3_rebalanced_140m", steps=400),
+            _make_prose_refresh_stage(preset="v3_rebalanced_140m", steps=2000),
+        ],
+        gates="iter16b",
+    )
+
+
 RECIPES = {
     "iter16a": recipe_iter16a,
     "iter16b": recipe_iter16b,
@@ -726,6 +760,7 @@ RECIPES = {
     "iter31": recipe_iter31,
     "iter31_rlvr": recipe_iter31_rlvr,
     "iter31_prose_refresh": recipe_iter31_prose_refresh,
+    "iter33": recipe_iter33,
 }
 
 
