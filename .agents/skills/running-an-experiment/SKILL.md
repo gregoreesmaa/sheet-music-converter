@@ -11,7 +11,7 @@ Cross-references:
 - **Mandatory pre-launch perf gate (flagship `iter` runs):** `.agents/skills/optimize-training-perf/SKILL.md`
 - Cloud round-robin routing & platform rules: `.agents/skills/test-in-cloud/SKILL.md`
 - Provider playbooks: `cloud-colab`, `cloud-kaggle`, `cloud-huggingface`, `cloud-modal`
-- Mandatory post-eval forensic loop: `.agents/skills/learn-from-suite31/SKILL.md`
+- Mandatory post-eval forensic loop: `.agents/skills/learn-from-northstar/SKILL.md` (`suite31_hw` deprecated 2026-12-13)
 
 ---
 
@@ -29,6 +29,9 @@ experiments/YYYY-MM-DDTHH-MM-<kebab-slug>/
 - Timestamp uses local ISO-like minute precision with hyphens (Windows-safe, no colons):
   `YYYY-MM-DDTHH-MM-<short-slug>` — e.g., `2026-11-26T00-39-cut-rism-real-ink`.
 - **1 variable per experiment:** Isolate a single architectural, optimizer, loss, or data hypothesis against a named baseline commit SHA (`git rev-parse --short HEAD`).
+- **Hyperparameter Discipline Rule (MANDATORY — Differentiable-First or HPO):** Whenever you add or modify ANY hyperparameter (loss weight, temperature, scaling factor, drop/aug probability, sampling/bucket weight, LR multiplier, decode/router threshold):
+  1. **First ask: Can it be made differentiable and learned end-to-end during normal training?** (e.g., clamped `nn.Parameter` / log-variance task weights, learnable temperature/scale, soft gate — with stability bounds so it cannot collapse). If YES, make it differentiable rather than hardcoding a static magic number.
+  2. **If NOT differentiable** (discrete schedule, optimizer/regularization/data/decode knob): **wire it into our active HPO loop** — either **in-training online HPO** (`--online-hpo-every 1000 --online-hpo-eta 0.35 --online-hpo-arms ...` + `G10` `DeficitJitController` outer-loop re-weighting) OR **post-training decode/threshold HPO** (`EXP-HPO-01..04`). Every flagship training run MUST actively run HPO during and/or after training (record active HPO arms and any newly added differentiable parameters explicitly in `PLAN.md`).
 - **Never commit weights, logs >1 MB, or secrets** into `experiments/` — store weights/shards on Hugging Face (`gregoreesmaa/sheet-music-converter-omr`) or `D:\tmp\`, and link them from `PLAN.md` and `OUTCOME.md`.
 - **Zero-Prior-Context Handoff Rule (MANDATORY):** Every experiment folder MUST be 100% self-contained so a fresh agent or human with **zero prior conversation context** can walk into `experiments/YYYY-MM-DDTHH-MM-<slug>/`, read `README.md` + `PLAN.md`, and immediately monitor, cancel, resume, evaluate, or take over the run without notice. Always place the experiment's exact launcher script (e.g., `run_modal.py` or `kaggle_kernel/`), exact status/log/resume/eval copy-paste commands, exact live cloud IDs (`app_id`, URL, kernel slug, HF repo paths), and exact baseline numbers directly inside the folder!
 

@@ -28,13 +28,22 @@
 
 #### `ACTIVE NOW` / `DEFER-BLOCKED` (Task 10 Active Now; Jan 2027 Calendar Gate Locked)
 - [ ] **Task 10 (`Phase 4.3` — ACTIVE NOW):** Mandatory 20-step RTX 4080S perf gate (`optimize-training-perf`, `<= 2.24 MP`, `VRAM <= 13.8 GB`) → `12k–18k`-step Two-Gear `144M` Pure SFT + WSD + Gear-1 `iter29_s2` BF16 KD on Local RTX 4080S (`0.00` Dec CU) → **`OMR-NorthStar v0.3` (`261p`) ONLY** forensic loop (`learn-from-northstar`) → `<= 90 MB` WebGPU INT4 & `<= 155 MB` static NPU INT8 promotion.
+- [x] **VARIANCE.md v6.4 Cross-Repo Rollout (`2026-12-15`):** Verified & pushed across `sheet-music-converter` (`master @ 701f3eb`), `doc-photo-degrade @ bc817a2`, and `hw-score-sim @ a1f62f9`.
+- [ ] **`iter33 -> iter34` `ACT-NOW` Forensic Fixes & `32k` WSD Run (`2026-12-15`, `0.00` Dec Colab CU):**
+  - **(B) `mscz-rs/src/decode.rs:2325`:** Fix dead-code `<schema:full>` multirest trailing-rest swallower (`5` CFs).
+  - **(C) Inference & Preprocessing:** Within-system tail-bar loop trimmer (`7` CFs, `-12.6` `Δ_engraver`), `--eos-retry` fix + `<eos>` suppression (`lindaraja`, `percussion-03`), landscape short-edge `>= 1152` floor (`mozart-k421/k387/k464`).
+  - **(A) `iter34` (`32k` WSD, `4k` milestones):** Warm-start from clean pre-RLVR `iter32_10k_ema`, gentler LR (`2e-4`/`1e-4`, `warmup=1000`), cap `--online-jit-render-prob 0.20` (4-engine `48/26/26` + `hw-score-sim` + `iter33_northstar_deficits.json`), full `VARIANCE.md v6.4` + calibrated halved `G11`.
 - [ ] **Jan-2027 Colab A100/H100 Burst:** `DEFER-BLOCKED` until `2027-01-01` per Customer Decision #5 preserving `301.79 CU` in Dec 2026.
+- [ ] **`omr-northstar v0.4` Asset/Scorer Fixes (`DEFER-BLOCKED` until v0.4 cut):** `aloha-oe` MS4/LP mismatch, `fiddle-strathspey` sticky note & `1/32` `S_play`, and `manifest.json` HWM `sp=11.0` metadata fix (keep v0.3 dev-v1 frozen for apples-to-apples continuity).
+- [ ] **`vocab-v2` Expressive Additions (`DEFER-BLOCKED` until next schema bump):** Add sustain pedal (`ped`/`*ped`) and `detached-legato` tokens.
+- [ ] **`mscz-rs` Variable-Staff French-Score Spine Binding (`DEFER-BLOCKED`):** Scoped compiler follow-up after `decode.rs:2325` multirest fix.
 
 #### `DROP` (Explicit Evidence-Backed Rejections)
 - **`DROP`:** **`suite31_hw` benchmark evaluation & `.agents/skills/learn-from-suite31/SKILL.md` loop** (explicit user decision `2026-12-13`: **`OMR-NorthStar v0.3` ONLY** is the sole canonical benchmark; `OMR-NorthStar v0.3` strictly subsumes `suite31_hw` without legacy GT corruption or pre-`<schema:full>` `tokF1` noise. Keep `tmp-train/mvd/eval_uni_suite31.py` intact only for helper functions imported by `eval_uni_northstar_infer.py`, and preserve historical `suite31_hw` metrics strictly for provenance).
 - **`DROP`:** `bekern-v3` `1024..4095` subword BPE cold-reset (`docs/BEKERN_V3_RFC.md`) and `2026-12-07` `UniOMR-v3 DEFERRED` freeze — superseded by unified `750+259=1009` `bekern-full` non-shifting append + surgical `iter29_s2 -> 144M` warm-start (`cos_sim 0.81–0.99`).
 - **`DROP`:** Separate external `export_text_decoder_onnx.py` / `hydrateLayer3TextSpans` ONNX graph (replaced by fused `1006`/`1009` transient-KV decoder) & bundled multilingual prose OCR (deferred downstream per Customer Decision #4).
 - **`DROP`:** **Multi-sheet / cross-page `<prev_state>` dependency** (explicit user decision `2026-12-14`: a proper OMR solution MUST decode every single page completely standalone without relying on multiple sheets or prior-page `<prev_state>` carryover; always use boundary-tolerant single-page decoding and `pseudo_consensus_filter.py` `standalone_page_only=True`).
+- **`DROP`:** `gated_no_dewarp_retry` heuristic (`iter33` 6-scout audit: `0/7` adoption across all `261` NorthStar v0.3 pages, zero score impact, low ROI).
 - **`DROP`:** Bitmap/image-sliced reflow, 2D `AnyRes` grid tiling, generic natural-image ViTs, `MixStyle2d` (`ov-24`), `SoftBandCrossAttn` (`EXP-V3-04`), SVD across nonlinear `SwiGLU`/`GELU`, and legacy post-WSD proxy RLVR (`EXP-L6c`/`EXP-L5d` — superseded by mandatory post-SFT `--rlvr-grpo` on `rlvr_megacorp_unlabeled_10k.tar` + `OMR-NorthStar v0.3` gating).
 
 ### 20-Agent Undertraining Audit → 18 Deduplicated Idea Dispositions (`2026-12-13`)

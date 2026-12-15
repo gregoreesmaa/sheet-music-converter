@@ -29,19 +29,23 @@ EXPECTED_ITER34_FLAGS: Dict[str, Any] = {
     "--auto-post-sft-rlvr": True,
     "--post-sft-rlvr-steps": 400,
     "--post-sft-rlvr-lr": 1.0e-5,
-    # Full VARIANCE.md v6.4 stack (32k WSD, 4k checkpoints, calibrated halved G11)
+    # Full VARIANCE.md v6.4 stack + iter33 NorthStar autopsy learnings (32k WSD, gentler LR, 4k checkpoints, calibrated halved G11)
     "--steps": 32000,
+    "--muon-lr": 2.0e-4,
+    "--lr": 1.0e-4,
+    "--warmup-steps": 1000,
     "--ema-milestone-steps": "4000,8000,12000,16000,20000,24000,28000,32000",
     "--keep-ema-milestones": 10,
     "--online-rust-degrade": True,
     "--online-rust-degrade-profile-mix": "variance_v5",
     "--dedup-offline-photos": True,
     "--online-jit-render": True,
+    "--online-jit-render-prob": 0.20,
     "--online-jit-render-catalog": r"D:\tmp\symbolic_score_catalog_iter33.jsonl",
     "--online-jit-v64-perturb": True,
     "--online-jit-sym-perturb-prob": 0.18,
     "--online-jit-cutmix-prob": 0.12,
-    "--online-jit-deficit-json": r"D:\tmp\v63_deficits_v6_r1_jit.json",
+    "--online-jit-deficit-json": r"D:\tmp\iter33_northstar_deficits.json",
     "--enable-g6-visual-aug": True,
     "--enable-g9-loader-parity": True,
     "--g11-batch-fda-prob": 0.10,
@@ -103,14 +107,18 @@ def test_iter34_recipe_resolves_and_all_flags_parse(tmp_path: Path) -> None:
         assert parsed.online_rust_degrade_profile_mix == "variance_v5"
         assert parsed.dedup_offline_photos is True
         assert parsed.online_jit_render is True
+        assert parsed.online_jit_render_prob == pytest.approx(0.20)
         assert parsed.online_jit_render_catalog == r"D:\tmp\symbolic_score_catalog_iter33.jsonl"
         assert parsed.online_jit_v64_perturb is True
         assert parsed.online_jit_sym_perturb_prob == pytest.approx(0.18)
         assert parsed.online_jit_cutmix_prob == pytest.approx(0.12)
-        assert parsed.online_jit_deficit_json == r"D:\tmp\v63_deficits_v6_r1_jit.json"
+        assert parsed.online_jit_deficit_json == r"D:\tmp\iter33_northstar_deficits.json"
         assert parsed.enable_g6_visual_aug is True
         assert parsed.enable_g9_loader_parity is True
         assert parsed.steps == 32000
+        assert parsed.muon_lr == pytest.approx(2.0e-4)
+        assert parsed.lr == pytest.approx(1.0e-4)
+        assert parsed.warmup_steps == 1000
         assert parsed.ema_milestone_steps == "4000,8000,12000,16000,20000,24000,28000,32000"
         assert parsed.keep_ema_milestones == 10
         assert parsed.g11_batch_fda_prob == pytest.approx(0.10)

@@ -47,6 +47,8 @@ from dual_verifier import (
 )
 
 EMPTY_VALID_MUSICXML = ns_runner.EMPTY_VALID_MUSICXML
+DEFAULT_LANDSCAPE_MIN_SHORT_EDGE = 1152
+EOS_RETRY_HARD_PENALTY = 1e9
 
 _ABSTENTION_SPECIAL_TOKENS = frozenset(
     {
@@ -263,6 +265,276 @@ def count_note_tokens(tokens: Sequence[str]) -> int:
     return sum(1 for t in tokens if t in decode_flags.NOTEHEAD_TOKENS)
 
 
+def upscale_landscape_short_edge(
+    img: Image.Image,
+    *,
+    min_short_edge: int = DEFAULT_LANDSCAPE_MIN_SHORT_EDGE,
+    max_long_edge: int = 2048,
+) -> Tuple[Image.Image, bool]:
+    """Proportionally upscale low-resolution landscape pages (``W > H`` and ``H < min_short_edge``).
+
+    Portrait/square pages (``W <= H``), landscape pages already meeting ``min_short_edge``,
+    and disabled calls (``min_short_edge <= 0``) are returned untouched with ``False``.
+    Dimensions are rounded to multiples of 16 and capped at ``max_long_edge`` so extreme
+    panoramic strips cannot blow up VRAM.
+    """
+    floor_h = int(min_short_edge or 0)
+    if floor_h <= 0:
+        return img, False
+    orig_w, orig_h = img.size
+    if orig_w <= orig_h or orig_h <= 0 or orig_h >= floor_h:
+        return img, False
+    ceiling = max(floor_h, int(max_long_edge or 2048))
+    scale = float(floor_h) / float(orig_h)
+    raw_w = float(orig_w) * scale
+    raw_h = float(floor_h)
+    if raw_w > float(ceiling):
+        scale = float(ceiling) / float(orig_w)
+        raw_w = float(ceiling)
+        raw_h = float(orig_h) * scale
+    target_w = uni_omr._round_mult16(raw_w, min_val=16, max_val=ceiling)
+    target_h = uni_omr._round_mult16(raw_h, min_val=16, max_val=ceiling)
+    if target_h <= orig_h and target_w <= orig_w:
+        return img, False
+    rgb = img if img.mode == "RGB" else img.convert("RGB")
+    return rgb.resize((target_w, target_h), Image.Resampling.LANCZOS), True
+
+
+def prepare_eval_pil(
+    work_rgb: Image.Image,
+    *,
+    max_dim: int,
+    min_max_dim: int = 0,
+    area_budget: bool = False,
+    max_edge: int = 2048,
+    landscape_min_short_edge: int = DEFAULT_LANDSCAPE_MIN_SHORT_EDGE,
+    raw_decode: bool = False,
+) -> Tuple[Image.Image, bool]:
+    """Resize a page image for evaluation, applying landscape short-edge upscaling when active."""
+    if not raw_decode and int(landscape_min_short_edge or 0) > 0:
+        up_im, did_up = upscale_landscape_short_edge(
+            work_rgb,
+            min_short_edge=int(landscape_min_short_edge),
+            max_long_edge=max(int(max_dim), int(max_edge)),
+        )
+        if did_up:
+            return up_im, True
+    pil_im = uni_omr._resize_fullpage_pil(
+        work_rgb,
+        int(max_dim),
+        min_max_dim=int(min_max_dim),
+        area_budget=bool(area_budget),
+        max_edge=int(max_edge),
+    )
+    return pil_im, False
+
+
+def trim_trailing_bar_repetition_loop(
+    hyp_toks: Sequence[str],
+    *,
+    min_repeats: int = 3,
+    max_period_bars: int = 6,
+    min_replay_bars: int = 3,
+) -> Tuple[list[str], int]:
+    """Trim verbatim trailing bar-loop or earlier-system replay tails inside the final ``<sys>``.
+
+    Active only when ``not raw_decode``. Handles two post-EOS hallucination modes cleanly:
+      1. **Within-final-system bar/phrase loop:** a trailing 1..``max_period_bars``-bar
+         sequence repeats verbatim ``>= min_repeats`` (default 3) consecutive times at the
+         end of the final ``<sys>``. Keeps the first occurrence and trims the redundant
+         ``(reps - 1) * period`` trailing bars.
+      2. **Earlier-system verbatim suffix replay:** an exact ``>= min_replay_bars`` (default 3)
+         bar suffix of the final ``<sys>`` matches a contiguous slice of an earlier ``<sys>``
+         verbatim (e.g. 5-bar system replay after the visible score ends). Trims the replayed
+         suffix (and drops the preceding ``<sys>`` if the entire final system was a replay).
+
+    Safety invariants:
+      - NEVER touches empty/NC abstentions.
+      - NEVER trims legitimate 2x musical repeats (requires ``>= 3`` consecutive repeats
+        within-system or ``>= 3`` bars matching an earlier system).
+      - Requires musical notehead content so pure rest runs are untouched.
+
+    Returns ``(trimmed_tokens, n_trimmed_bars)``.
+    """
+    tok_list = list(hyp_toks)
+    if not tok_list or is_empty_abstention(tok_list):
+        return tok_list, 0
+
+    min_rep = max(3, int(min_repeats))
+    max_per = max(1, int(max_period_bars))
+    min_rpl = max(3, int(min_replay_bars))
+
+    # Each entry: (sys_idx, start_tok_idx, end_tok_idx, preceding_sys_sep_idx_or_None, norm_tuple)
+    measures: list[Tuple[int, int, int, Optional[int], Tuple[str, ...]]] = []
+    in_text_span = False
+    sys_idx = 0
+    cur_start = 0
+    pending_sys_sep: Optional[int] = None
+    cur_body: list[str] = []
+
+    for idx, tok in enumerate(tok_list):
+        if in_text_span:
+            cur_body.append(tok)
+            if tok in ("</text_span>", "</txt>"):
+                in_text_span = False
+            continue
+        if (
+            tok.startswith("<")
+            and tok.endswith(">")
+            and tok not in decode_flags._NON_TEXT_STRUCT_TAGS
+            and not tok.startswith("<schema:")
+        ):
+            in_text_span = True
+            cur_body.append(tok)
+            continue
+        if tok == "<sys>":
+            if cur_body:
+                norm_tail = decode_flags._normalize_measure_for_loop(cur_body)
+                if norm_tail:
+                    measures.append((sys_idx, cur_start, idx, pending_sys_sep, norm_tail))
+                    pending_sys_sep = None
+            sys_idx += 1
+            pending_sys_sep = idx
+            cur_start = idx + 1
+            cur_body = []
+            continue
+        if decode_flags.is_barline_token(tok):
+            norm = decode_flags._normalize_measure_for_loop(cur_body)
+            measures.append((sys_idx, cur_start, idx + 1, pending_sys_sep, norm))
+            pending_sys_sep = None
+            cur_start = idx + 1
+            cur_body = []
+        else:
+            cur_body.append(tok)
+
+    if cur_body:
+        norm_tail = decode_flags._normalize_measure_for_loop(cur_body)
+        if norm_tail:
+            measures.append((sys_idx, cur_start, len(tok_list), pending_sys_sep, norm_tail))
+
+    if not measures:
+        return tok_list, 0
+
+    last_sys_idx = measures[-1][0]
+    final_sys_meas = [m for m in measures if m[0] == last_sys_idx]
+    n_final = len(final_sys_meas)
+
+    # Pass 1: within-final-<sys> trailing bar or multi-bar sequence (period 1..6) repeating >= 3x.
+    best_trim_bars = 0
+    best_period = 0
+    for period in range(1, max_per + 1):
+        if n_final < period * min_rep:
+            continue
+        unit = [m[4] for m in final_sys_meas[n_final - period :]]
+        if any(not u for u in unit):
+            continue
+        if not any(decode_flags._measure_note_count(u) > 0 for u in unit):
+            continue
+        reps = 1
+        while (reps + 1) * period <= n_final:
+            prev_slice = [
+                m[4]
+                for m in final_sys_meas[n_final - (reps + 1) * period : n_final - reps * period]
+            ]
+            if prev_slice != unit:
+                break
+            reps += 1
+        if reps >= min_rep:
+            trim_bars = (reps - 1) * period
+            if trim_bars > best_trim_bars or (
+                trim_bars == best_trim_bars and (best_period == 0 or period < best_period)
+            ):
+                best_trim_bars = trim_bars
+                best_period = period
+
+    if best_trim_bars > 0:
+        cut_meas = final_sys_meas[n_final - best_trim_bars]
+        cut_tok_idx = cut_meas[3] if cut_meas[3] is not None else cut_meas[1]
+        return tok_list[:cut_tok_idx], best_trim_bars
+
+    # Pass 2: exact >= 3-bar suffix in final <sys> replaying a contiguous slice of an earlier <sys>.
+    if last_sys_idx > 0 and n_final >= min_rpl:
+        earlier_by_sys: Dict[int, list[Tuple[str, ...]]] = {}
+        for m in measures:
+            if m[0] < last_sys_idx:
+                earlier_by_sys.setdefault(m[0], []).append(m[4])
+        for k in range(n_final, min_rpl - 1, -1):
+            suffix_meas = final_sys_meas[n_final - k :]
+            suffix_norms = [m[4] for m in suffix_meas]
+            if any(not u for u in suffix_norms):
+                continue
+            if sum(decode_flags._measure_note_count(u) for u in suffix_norms) < 2:
+                continue
+            matched_earlier = False
+            for es_norms in earlier_by_sys.values():
+                if len(es_norms) < k:
+                    continue
+                for start_j in range(len(es_norms) - k + 1):
+                    if es_norms[start_j : start_j + k] == suffix_norms:
+                        matched_earlier = True
+                        break
+                if matched_earlier:
+                    break
+            if matched_earlier:
+                cut_meas = suffix_meas[0]
+                cut_tok_idx = cut_meas[3] if cut_meas[3] is not None else cut_meas[1]
+                return tok_list[:cut_tok_idx], k
+
+    return tok_list, 0
+
+
+def should_suppress_eos_on_retry(
+    cur_sys: int,
+    sys_count_pred: Optional[float],
+    *,
+    n_tokens: int = 0,
+    max_len: int = 4096,
+) -> bool:
+    """Return True when ``eos_retry`` should hard-suppress ``<eos>`` at the current decode step.
+
+    Suppresses ``<eos>`` until ``cur_sys >= round(sys_count_pred) - 1`` (or safe token cap
+    ``max_len - 128``), while strictly requiring ``sys_count_pred >= 2.0`` and ``cur_sys >= 1``
+    so 0/24 negative-control pages can ever suppress ``<eos>``.
+    """
+    if sys_count_pred is None:
+        return False
+    p_sys = float(sys_count_pred)
+    if not math.isfinite(p_sys) or p_sys < 2.0:
+        return False
+    if int(cur_sys) < 1:
+        return False
+    cap = max(1, int(max_len) - 128)
+    if int(n_tokens) >= cap:
+        return False
+    min_target_sys = max(1, int(round(p_sys)) - 1)
+    return int(cur_sys) < min_target_sys
+
+
+def apply_eos_retry_suppression(
+    logits_1d: torch.Tensor,
+    *,
+    eos_id: int,
+    cur_sys: int,
+    sys_count_pred: Optional[float],
+    n_tokens: int = 0,
+    max_len: int = 4096,
+    penalty: float = EOS_RETRY_HARD_PENALTY,
+) -> torch.Tensor:
+    """Hard-suppress ``<eos>`` logit (default ``-1e9``) on ``eos_retry`` until target systems reached."""
+    if not should_suppress_eos_on_retry(
+        cur_sys,
+        sys_count_pred,
+        n_tokens=n_tokens,
+        max_len=max_len,
+    ):
+        return logits_1d
+    if 0 <= int(eos_id) < int(logits_1d.shape[-1]):
+        adj = logits_1d.clone()
+        adj[int(eos_id)] = adj[int(eos_id)] - float(penalty)
+        return adj
+    return logits_1d
+
+
 def should_trigger_eos_retry(
     cand: Mapping[str, Any],
     *,
@@ -316,14 +588,23 @@ def build_eos_retry_dec_args(
     dec_args: Any,
     *,
     retry_eos_penalty: float = 20.0,
+    hard_suppress_eos: bool = False,
 ) -> SimpleNamespace:
-    """Clone ``dec_args`` with stronger early-EOS penalty for a single sys-recovery retry."""
+    """Clone ``dec_args`` with stronger early-EOS penalty for a single sys-recovery retry.
+
+    When ``hard_suppress_eos=True``, applies hard ``<eos>`` suppression (``1e9`` penalty)
+    so greedy retry decodes past a premature ``<eos>`` instead of repeating the identical
+    truncated output.
+    """
     cloned = SimpleNamespace(**vars(dec_args))
     cloned.suppress_early_eos = True
-    cloned.eos_penalty = max(
+    eff_penalty = max(
         float(getattr(dec_args, "eos_penalty", 8.0)) * 2.5,
         float(retry_eos_penalty),
     )
+    if hard_suppress_eos:
+        eff_penalty = max(eff_penalty, float(EOS_RETRY_HARD_PENALTY))
+    cloned.eos_penalty = eff_penalty
     cloned.eos_min_sys_gap = 1
     cloned.eos_min_tokens_per_sys = 0
     return cloned
@@ -609,6 +890,16 @@ def build_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
         type=int,
         default=1280,
         help="Upscale floor for low-res pages (max(W, H) < min_max_dim upscaled via LANCZOS, capped at --max-dim; default: 1280; pass 0 to disable).",
+    )
+    ap.add_argument(
+        "--landscape-min-short-edge",
+        type=int,
+        default=DEFAULT_LANDSCAPE_MIN_SHORT_EDGE,
+        help=(
+            "Upscale floor for landscape pages (W > H and H < N upscaled proportionally via LANCZOS, "
+            "capped by max(--max-dim, --area-budget-max-edge); default: 1152; pass 0 to disable; "
+            "disabled automatically under --raw-decode)."
+        ),
     )
     ap.add_argument(
         "--area-budget",
@@ -969,11 +1260,16 @@ def _decode_view_candidate(
         toks_clean, tail_loop_trimmed_bars = decode_flags.trim_verbatim_tail_measure_loop(
             toks_clean, truncated=True
         )
+    tail_bar_loop_trimmed_bars = 0
+    if not skip_dup_trunc:
+        toks_clean, tail_bar_loop_trimmed_bars = trim_trailing_bar_repetition_loop(toks_clean)
     hyp_toks, _ = E.stitch_uni_tokens(toks_clean, skip_dup_sys_trunc=skip_dup_trunc)
     # No reference bekern on NorthStar: only no_eos/rest-bar are measurable.
     pf = decode_flags.decode_flags(hit_eos=hit_eos, hyp_toks=hyp_toks)
     if tail_loop_trimmed_bars > 0:
         pf["tail_loop_trimmed_bars"] = int(tail_loop_trimmed_bars)
+    if tail_bar_loop_trimmed_bars > 0:
+        pf["tail_bar_loop_trimmed_bars"] = int(tail_bar_loop_trimmed_bars)
     pf["rest_bar_hyp_unreferenced"] = int(pf.get("rest_bar_hyp", 0) or 0)
     pf["rest_bar_excess_unreferenced"] = True
     mtp_acc = (
@@ -1009,6 +1305,8 @@ def main() -> int:
         tempfile.tempdir = _tmp_base
     args = build_args()
     E.apply_raw_decode_overrides(args)
+    if bool(getattr(args, "raw_decode", False)):
+        args.landscape_min_short_edge = 0
     if bool(getattr(args, "no_cudnn", sys.platform == "win32")) and not bool(getattr(args, "use_cudnn", False)):
         torch.backends.cudnn.enabled = False
     device = torch.device(args.device)
@@ -1198,6 +1496,31 @@ def main() -> int:
                     work_rgb, _ = preprocess_dewarp.oemer_staffline_vertical_dewarp(
                         work_rgb, deskew_min_angle_deg=1.0
                     )
+            page_work_rgb = work_rgb
+            page_dec_args = dec_args
+            _land_min_h = (
+                0
+                if bool(getattr(args, "raw_decode", False))
+                else int(getattr(args, "landscape_min_short_edge", DEFAULT_LANDSCAPE_MIN_SHORT_EDGE) or 0)
+            )
+            if _land_min_h > 0:
+                _up_rgb, _did_up = upscale_landscape_short_edge(
+                    work_rgb,
+                    min_short_edge=_land_min_h,
+                    max_long_edge=max(
+                        int(args.max_dim),
+                        int(getattr(args, "area_budget_max_edge", 2048) or 2048),
+                    ),
+                )
+                if _did_up:
+                    page_work_rgb = _up_rgb
+                    pre_meta["landscape_upscaled"] = {
+                        "orig_wh": [work_rgb.width, work_rgb.height],
+                        "upscaled_wh": [_up_rgb.width, _up_rgb.height],
+                    }
+                    if _up_rgb.width > int(dec_args.max_dim):
+                        page_dec_args = SimpleNamespace(**vars(dec_args))
+                        page_dec_args.max_dim = int(_up_rgb.width)
             if bool(getattr(args, "two_gear", False)):
                 _tg_use_bf16 = amp_dtype == torch.bfloat16
                 _tg_amp_ctx = (
@@ -1207,10 +1530,10 @@ def main() -> int:
                 )
                 with _tg_amp_ctx:
                     tg_res = E.decode_two_gear_page(
-                        work_rgb=work_rgb,
+                        work_rgb=page_work_rgb,
                         model=model,
                         cfg=cfg,
-                        args=dec_args,
+                        args=page_dec_args,
                         device=device,
                         use_bf16=_tg_use_bf16,
                         eos_id=eos_id,
@@ -1221,17 +1544,24 @@ def main() -> int:
                 tg_toks = list(tg_res["tokens"])
                 if bool(args.all_rest_gate):
                     tg_toks, _ = decode_flags.filter_all_rest_systems(tg_toks)
-                skip_dup_trunc = bool(getattr(dec_args, "raw_decode", False))
+                skip_dup_trunc = bool(getattr(page_dec_args, "raw_decode", False))
                 tg_toks_clean = list(tg_toks) if skip_dup_trunc else E.truncate_duplicate_trailing_systems(tg_toks)
                 tg_tail_loop_trimmed_bars = 0
                 if not skip_dup_trunc and not bool(tg_res["hit_eos"]):
                     tg_toks_clean, tg_tail_loop_trimmed_bars = decode_flags.trim_verbatim_tail_measure_loop(
                         tg_toks_clean, truncated=True
                     )
+                tg_tail_bar_loop_trimmed_bars = 0
+                if not skip_dup_trunc:
+                    tg_toks_clean, tg_tail_bar_loop_trimmed_bars = trim_trailing_bar_repetition_loop(
+                        tg_toks_clean
+                    )
                 tg_hyp_toks, _ = E.stitch_uni_tokens(tg_toks_clean, skip_dup_sys_trunc=skip_dup_trunc)
                 tg_pf = decode_flags.decode_flags(hit_eos=bool(tg_res["hit_eos"]), hyp_toks=tg_hyp_toks)
                 if tg_tail_loop_trimmed_bars > 0:
                     tg_pf["tail_loop_trimmed_bars"] = int(tg_tail_loop_trimmed_bars)
+                if tg_tail_bar_loop_trimmed_bars > 0:
+                    tg_pf["tail_bar_loop_trimmed_bars"] = int(tg_tail_bar_loop_trimmed_bars)
                 tg_pf["rest_bar_hyp_unreferenced"] = int(tg_pf.get("rest_bar_hyp", 0) or 0)
                 tg_pf["rest_bar_excess_unreferenced"] = True
                 tg_mtp = tg_res.get("mtp_stats")
@@ -1258,8 +1588,8 @@ def main() -> int:
                 }
             else:
                 pil_im = uni_omr._resize_fullpage_pil(
-                    work_rgb,
-                    int(args.max_dim),
+                    page_work_rgb,
+                    int(page_dec_args.max_dim),
                     min_max_dim=int(args.min_max_dim),
                     area_budget=bool(getattr(args, "area_budget", False)),
                     max_edge=int(getattr(args, "area_budget_max_edge", 2048) or 2048),
@@ -1269,7 +1599,7 @@ def main() -> int:
                     pil_im=pil_im,
                     model=model,
                     cfg=cfg,
-                    dec_args=dec_args,
+                    dec_args=page_dec_args,
                     device=device,
                     eos_id=eos_id,
                     all_rest_gate=bool(args.all_rest_gate),
@@ -1320,18 +1650,30 @@ def main() -> int:
                         toks_clean = _retry_cand["toks"]
                         pf = dict(_retry_cand["pf"])
                         active_pil = _retry_pil
-            if use_eos_retry and active_pil is not None:
+            if use_eos_retry:
                 if should_trigger_eos_retry(
                     selected_cand,
                     min_frac=float(getattr(args, "eos_retry_min_frac", 0.15)),
                 ):
+                    _eos_retry_pil = (
+                        active_pil
+                        if active_pil is not None
+                        else uni_omr._resize_fullpage_pil(
+                            page_work_rgb,
+                            int(page_dec_args.max_dim),
+                            min_max_dim=int(args.min_max_dim),
+                            area_budget=bool(getattr(args, "area_budget", False)),
+                            max_edge=int(getattr(args, "area_budget_max_edge", 2048) or 2048),
+                        )
+                    )
                     _eos_retry_args = build_eos_retry_dec_args(
-                        dec_args,
+                        page_dec_args,
                         retry_eos_penalty=float(getattr(args, "eos_retry_penalty", 20.0)),
+                        hard_suppress_eos=True,
                     )
                     _eos_retry_cand = _decode_view_candidate(
                         view_name="eos_retry",
-                        pil_im=active_pil,
+                        pil_im=_eos_retry_pil,
                         model=model,
                         cfg=cfg,
                         dec_args=_eos_retry_args,

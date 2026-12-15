@@ -759,26 +759,31 @@ def recipe_iter34() -> Recipe:
     s2.milestones = (4000, 8000, 12000, 16000, 20000, 24000, 28000, 32000)
     s2.notes = (
         "Iter 34 flagship 32k SFT (4k milestone checkpoints for per-checkpoint OMR-NorthStar v0.3 eval + 6-scout learning) "
-        "+ built-in automatic in-process post-SFT RLVR + full VARIANCE.md v6.4 stack: "
-        "online Rust photo-degrade (variance_v5), offline photo dedup, async JIT rendering (v64 SVG perturb, "
-        "sym perturb 0.18, G4 CutMix 0.12, DeficitJitController), G6 visual aug, G9 loader parity, "
-        "calibrated halved G11 trainer invariance (avoids regularization trap on 256k page-views), "
+        "+ built-in automatic in-process post-SFT RLVR + full VARIANCE.md v6.4 stack + iter33 NorthStar autopsy fixes: "
+        "gentler LR/longer warmup (muon_lr=2e-4, lr=1e-4, warmup=1000 to eliminate iter33 warm-start LR-shock), "
+        "online Rust photo-degrade (variance_v5), offline photo dedup, capped async JIT rendering (prob=0.20, 4-engine + hw-score-sim, "
+        "v64 SVG perturb, sym perturb 0.18, G4 CutMix 0.12, closed-loop G10 DeficitJitController from iter33_northstar_deficits.json), "
+        "G6 visual aug, G9 loader parity, calibrated halved G11 trainer invariance (avoids regularization trap on 256k page-views), "
         "online HPO (every=1000, eta=0.35), and G10 stream telemetry (interval=500)."
     )
     s2.flags.update(
         {
             "--steps": 32000,
+            "--muon-lr": 2.0e-4,
+            "--lr": 1.0e-4,
+            "--warmup-steps": 1000,
             "--ema-milestone-steps": "4000,8000,12000,16000,20000,24000,28000,32000",
             "--keep-ema-milestones": 10,
             "--online-rust-degrade": True,
             "--online-rust-degrade-profile-mix": "variance_v5",
             "--dedup-offline-photos": True,
             "--online-jit-render": True,
+            "--online-jit-render-prob": 0.20,
             "--online-jit-render-catalog": r"D:\tmp\symbolic_score_catalog_iter33.jsonl",
             "--online-jit-v64-perturb": True,
             "--online-jit-sym-perturb-prob": 0.18,
             "--online-jit-cutmix-prob": 0.12,
-            "--online-jit-deficit-json": r"D:\tmp\v63_deficits_v6_r1_jit.json",
+            "--online-jit-deficit-json": r"D:\tmp\iter33_northstar_deficits.json",
             "--enable-g6-visual-aug": True,
             "--enable-g9-loader-parity": True,
             "--g11-batch-fda-prob": 0.10,
