@@ -29,7 +29,10 @@ EXPECTED_ITER34_FLAGS: Dict[str, Any] = {
     "--auto-post-sft-rlvr": True,
     "--post-sft-rlvr-steps": 400,
     "--post-sft-rlvr-lr": 1.0e-5,
-    # Full VARIANCE.md v6.4 stack
+    # Full VARIANCE.md v6.4 stack (32k WSD, 4k checkpoints, calibrated halved G11)
+    "--steps": 32000,
+    "--ema-milestone-steps": "4000,8000,12000,16000,20000,24000,28000,32000",
+    "--keep-ema-milestones": 10,
     "--online-rust-degrade": True,
     "--online-rust-degrade-profile-mix": "variance_v5",
     "--dedup-offline-photos": True,
@@ -41,13 +44,13 @@ EXPECTED_ITER34_FLAGS: Dict[str, Any] = {
     "--online-jit-deficit-json": r"D:\tmp\v63_deficits_v6_r1_jit.json",
     "--enable-g6-visual-aug": True,
     "--enable-g9-loader-parity": True,
-    "--g11-batch-fda-prob": 0.18,
-    "--g11-local-band-mixstyle-prob": 0.50,
-    "--g11-style-norm-drop-prob": 0.15,
+    "--g11-batch-fda-prob": 0.10,
+    "--g11-local-band-mixstyle-prob": 0.25,
+    "--g11-style-norm-drop-prob": 0.10,
     "--g11-online-polarity-prob": 0.015,
-    "--g11-enc-patch-drop-prob": 0.10,
-    "--g11-style-adv-weight": 0.05,
-    "--g11-dual-view-prob": 0.15,
+    "--g11-enc-patch-drop-prob": 0.05,
+    "--g11-style-adv-weight": 0.02,
+    "--g11-dual-view-prob": 0.08,
     "--g11-visual-group-dro": True,
     "--online-hpo-every": 1000,
     "--online-hpo-eta": 0.35,
@@ -63,6 +66,7 @@ def test_iter34_recipe_resolves_and_all_flags_parse(tmp_path: Path) -> None:
     assert rec.preset == "v3_rebalanced_140m"
 
     st = rec.stage("s2_full")
+    assert st.steps == 32000
     for k, expected in EXPECTED_ITER34_FLAGS.items():
         assert k in st.flags, f"missing expected iter34 flag {k}"
         if isinstance(expected, float):
@@ -106,13 +110,16 @@ def test_iter34_recipe_resolves_and_all_flags_parse(tmp_path: Path) -> None:
         assert parsed.online_jit_deficit_json == r"D:\tmp\v63_deficits_v6_r1_jit.json"
         assert parsed.enable_g6_visual_aug is True
         assert parsed.enable_g9_loader_parity is True
-        assert parsed.g11_batch_fda_prob == pytest.approx(0.18)
-        assert parsed.g11_local_band_mixstyle_prob == pytest.approx(0.50)
-        assert parsed.g11_style_norm_drop_prob == pytest.approx(0.15)
+        assert parsed.steps == 32000
+        assert parsed.ema_milestone_steps == "4000,8000,12000,16000,20000,24000,28000,32000"
+        assert parsed.keep_ema_milestones == 10
+        assert parsed.g11_batch_fda_prob == pytest.approx(0.10)
+        assert parsed.g11_local_band_mixstyle_prob == pytest.approx(0.25)
+        assert parsed.g11_style_norm_drop_prob == pytest.approx(0.10)
         assert parsed.g11_online_polarity_prob == pytest.approx(0.015)
-        assert parsed.g11_enc_patch_drop_prob == pytest.approx(0.10)
-        assert parsed.g11_style_adv_weight == pytest.approx(0.05)
-        assert parsed.g11_dual_view_prob == pytest.approx(0.15)
+        assert parsed.g11_enc_patch_drop_prob == pytest.approx(0.05)
+        assert parsed.g11_style_adv_weight == pytest.approx(0.02)
+        assert parsed.g11_dual_view_prob == pytest.approx(0.08)
         assert parsed.g11_visual_group_dro is True
         assert parsed.online_hpo_every == 1000
         assert parsed.online_hpo_eta == pytest.approx(0.35)

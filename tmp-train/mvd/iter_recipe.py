@@ -752,18 +752,24 @@ def recipe_iter33() -> Recipe:
 
 
 def recipe_iter34() -> Recipe:
-    """Iter 34: Two-Gear UniOMR-144M (v3_rebalanced_140m) with full VARIANCE.md v6.4 stack + auto post-SFT RLVR."""
+    """Iter 34: Two-Gear UniOMR-144M (v3_rebalanced_140m) 32k WSD w/ 4k checkpoints + full VARIANCE.md v6.4 stack + auto post-SFT RLVR."""
     base = recipe_iter33()
     s2 = copy.deepcopy(base.stage("s2_full"))
+    s2.steps = 32000
+    s2.milestones = (4000, 8000, 12000, 16000, 20000, 24000, 28000, 32000)
     s2.notes = (
-        "Iter 34 flagship SFT + built-in automatic in-process post-SFT RLVR + full VARIANCE.md v6.4 stack: "
+        "Iter 34 flagship 32k SFT (4k milestone checkpoints for per-checkpoint OMR-NorthStar v0.3 eval + 6-scout learning) "
+        "+ built-in automatic in-process post-SFT RLVR + full VARIANCE.md v6.4 stack: "
         "online Rust photo-degrade (variance_v5), offline photo dedup, async JIT rendering (v64 SVG perturb, "
         "sym perturb 0.18, G4 CutMix 0.12, DeficitJitController), G6 visual aug, G9 loader parity, "
-        "G11 trainer invariance (FDA/MixStyle/StyleNormDrop/Polarity/EncPatchDrop/StyleAdv/DualView/GroupDRO), "
+        "calibrated halved G11 trainer invariance (avoids regularization trap on 256k page-views), "
         "online HPO (every=1000, eta=0.35), and G10 stream telemetry (interval=500)."
     )
     s2.flags.update(
         {
+            "--steps": 32000,
+            "--ema-milestone-steps": "4000,8000,12000,16000,20000,24000,28000,32000",
+            "--keep-ema-milestones": 10,
             "--online-rust-degrade": True,
             "--online-rust-degrade-profile-mix": "variance_v5",
             "--dedup-offline-photos": True,
@@ -775,13 +781,13 @@ def recipe_iter34() -> Recipe:
             "--online-jit-deficit-json": r"D:\tmp\v63_deficits_v6_r1_jit.json",
             "--enable-g6-visual-aug": True,
             "--enable-g9-loader-parity": True,
-            "--g11-batch-fda-prob": 0.18,
-            "--g11-local-band-mixstyle-prob": 0.50,
-            "--g11-style-norm-drop-prob": 0.15,
+            "--g11-batch-fda-prob": 0.10,
+            "--g11-local-band-mixstyle-prob": 0.25,
+            "--g11-style-norm-drop-prob": 0.10,
             "--g11-online-polarity-prob": 0.015,
-            "--g11-enc-patch-drop-prob": 0.10,
-            "--g11-style-adv-weight": 0.05,
-            "--g11-dual-view-prob": 0.15,
+            "--g11-enc-patch-drop-prob": 0.05,
+            "--g11-style-adv-weight": 0.02,
+            "--g11-dual-view-prob": 0.08,
             "--g11-visual-group-dro": True,
             "--online-hpo-every": 1000,
             "--online-hpo-eta": 0.35,
