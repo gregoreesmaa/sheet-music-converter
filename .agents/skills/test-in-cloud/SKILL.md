@@ -40,6 +40,10 @@ description: >-
    - Whenever **ANY** agent discovers a new platform quirk, CLI flag change, quota ceiling, GPU dtype gotcha, rate limit, or failure mode on Colab, Modal, Kaggle, or Hugging Face, **IMMEDIATELY amend that provider's `SKILL.md`** under `## Empirical Learnings & Gotchas` before moving on.
    - Do not leave hard-won cloud debugging lessons buried in chat logs.
 
+6. **Hyperparameter Discipline Rule (Differentiable-First or Active HPO — MANDATORY):**
+   - Whenever adding a hyperparameter to any local or cloud training/eval recipe, first ask whether it can be made **differentiable** (bounded `nn.Parameter` learned end-to-end in training).
+   - If not differentiable, wire it into **online in-training HPO** (`--online-hpo-every` / `--online-hpo-arms` / `DeficitJitController`) and/or **post-training HPO** (`EXP-HPO-01..04`) so HPO runs diligently during or after every flagship training session.
+
 ---
 
 ## Round-Robin Compute Pool & Routing Table

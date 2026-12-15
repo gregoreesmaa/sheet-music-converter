@@ -27,7 +27,7 @@ Before launching any 24k–64k flagship run (or after changing data loading, aug
 | **GPU util %** | `nvidia-smi` / `torch.cuda.Event` busy fraction | **`>= 85%`** | **`< 85%`** → fix Axis 1 or Axis 3 before launching |
 | **Peak VRAM** | `torch.cuda.max_memory_allocated()` + `reserved` | **Windows 4080S: `<= 13.8 GB`**; **A100-40GB: `<= 36 GB`**; **H100-80GB: `<= 72 GB`** | **`> 13.8 GB` on Windows 4080S** (WDDM silently swaps to system RAM!) |
 
-**Gate Rule:** If ANY metric hits **Hard Fail**, **DO NOT launch the full run**. Diagnose along the 3 axes below, fix, pass the Parity Gate (§4), and re-run the 20-step perf gate until GREEN.
+**Gate Rule:** If ANY metric hits **Hard Fail**, **DO NOT launch the full run**. Diagnose along the 3 axes below, fix, pass the Parity Gate (§4), and re-run the 20-step perf gate until GREEN. Also confirm **Hyperparameter Discipline** before launch: any newly added continuous hyperparameters were evaluated for differentiable parameterization first, and active HPO (`--online-hpo-every > 0`, `DeficitJitController`, and/or post-training HPO) is wired and verified active in the training session.
 
 ---
 
