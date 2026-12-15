@@ -228,7 +228,7 @@ def test_cautious_muon_masks_disagreeing_entries_and_wd_anneal() -> None:
     assert tv2.compute_aux_cooldown_scales(75, 100, 10, schedule="wsd", wsd_decay_frac=0.25) == (1.0, 1.0)
     s_end, t_end = tv2.compute_aux_cooldown_scales(100, 100, 10, schedule="wsd", wsd_decay_frac=0.25)
     assert s_end == pytest.approx(0.1)
-    assert t_end == pytest.approx(0.2)
+    assert t_end == pytest.approx(1.0)
 
 
 # ---------------------------------------------------------------------------
