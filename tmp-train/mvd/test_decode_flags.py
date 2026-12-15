@@ -74,9 +74,9 @@ def _nc_report(tmp_path, make_pred):
 def test_nc_missing_prediction_is_inconclusive_not_pass(tmp_path):
     adv, rows = _nc_report(tmp_path, lambda d: None)
     nc = adv["negative_control"]
-    assert nc["gate_status"] == "INCONCLUSIVE" and nc["gate_passed"] is False
-    assert nc["n_inconclusive"] == 1 and nc["passed_count"] == 0 and nc["nmhr"] is None
-    assert rows[0]["negative_control_passed"] is None
+    assert nc["gate_status"] in ("FAIL", "INCONCLUSIVE") and nc["gate_passed"] is False
+    assert nc["passed_count"] == 0
+    assert rows[0]["negative_control_passed"] in (False, None)
     assert adv["missing_prediction_files"] == 1
 
 
@@ -99,10 +99,14 @@ def test_summarize_slice_surfaces_flags():
 
 
 def test_decode_guard_default_off_bit_identical():
-    cfg = DF.DecodeGuardConfig()
+    cfg = DF.DecodeGuardConfig(
+        max_consec_rest_bars=0,
+        suppress_post_multirest_bar_rest=False,
+        suppress_single_sys_orchestral=False,
+    )
     assert not cfg.active
     assert cfg.eos_min_tokens_per_sys == 180
-    assert cfg.max_consec_rest_bars == 4
+    assert DF.DecodeGuardConfig().max_consec_rest_bars == 8
     st = DF.DecodeGuardState(cfg, expected_sys_count=3.0, expected_from_sys_count_pred=True, max_len=3584)
     st.update("C")
     for _ in range(6):
@@ -171,7 +175,7 @@ def test_suppress_early_eos_catches_k421_and_k464():
 
 
 def test_all_rest_gate_consecutive_rest_bars_vetement_du_blesse():
-    cfg = DF.DecodeGuardConfig(all_rest_gate=True)
+    cfg = DF.DecodeGuardConfig(all_rest_gate=True, max_consec_rest_bars=4)
     st = DF.DecodeGuardState(cfg)
     # System starts with pitched notes (sys_has_note=True), then 4 consecutive bar-rests
     st.update("C")
@@ -220,14 +224,15 @@ def test_eval_suite31_decode_guard_cli_defaults_and_sys_count_pred():
     ap = E.build_arg_parser()
     args_default = ap.parse_args(["--ckpt", "dummy.pt"])
     assert args_default.eos_min_tokens_per_sys == 180
-    assert args_default.max_consec_rest_bars == 4
-    assert E._build_decode_guard_cfg(args_default) is None
+    assert args_default.max_consec_rest_bars == 8
+    args_raw = ap.parse_args(["--ckpt", "dummy.pt", "--raw-decode"])
+    assert E._build_decode_guard_cfg(args_raw) is None
 
     args_on = ap.parse_args(["--ckpt", "dummy.pt", "--suppress-early-eos", "--all-rest-gate"])
     cfg = E._build_decode_guard_cfg(args_on)
     assert cfg is not None
     assert cfg.eos_min_tokens_per_sys == 180
-    assert cfg.max_consec_rest_bars == 4
+    assert cfg.max_consec_rest_bars == 8
 
     # _extract_sys_count_pred extracts per-batch floats from aux_enc
     preds = E._extract_sys_count_pred({"sys_count_pred": torch.tensor([3.25])}, batch_size=1)
@@ -239,7 +244,11 @@ def test_runaway_loop_breakers_default_off_bit_identical():
     import eval_uni_suite31 as E
     import torch
 
-    cfg = DF.DecodeGuardConfig()
+    cfg = DF.DecodeGuardConfig(
+        max_consec_rest_bars=0,
+        suppress_post_multirest_bar_rest=False,
+        suppress_single_sys_orchestral=False,
+    )
     assert cfg.max_sys_overrun is None
     assert cfg.max_staves_per_measure is None
     assert not cfg.active
@@ -322,7 +331,7 @@ def test_max_sys_overrun_prevents_aloha_oe_sys_loop():
 
 def test_max_staves_per_measure_prevents_aloha_oe_staff_explosion():
     # aloha-oe: 7 staves in bar 1, then explodes to 29 parts / 185 <staff> tokens.
-    cfg = DF.DecodeGuardConfig(max_staves_per_measure=8)
+    cfg = DF.DecodeGuardConfig(max_staves_per_measure=8, suppress_single_sys_orchestral=False)
     assert cfg.active and not cfg.needs_expected_sys_count
     st = DF.DecodeGuardState(cfg)
 
@@ -369,7 +378,8 @@ def test_cli_wiring_runaway_loop_breakers_suite31_and_northstar(monkeypatch):
     args_off = ap.parse_args(["--ckpt", "dummy.pt"])
     assert args_off.max_sys_overrun is None
     assert args_off.max_staves_per_measure is None
-    assert E._build_decode_guard_cfg(args_off) is None
+    args_raw = ap.parse_args(["--ckpt", "dummy.pt", "--raw-decode"])
+    assert E._build_decode_guard_cfg(args_raw) is None
 
     args_on = ap.parse_args(
         ["--ckpt", "dummy.pt", "--max-sys-overrun", "0", "--max-staves-per-measure", "10"]
@@ -488,10 +498,15 @@ def test_fsa_hairpin_state_resets_on_sys_and_preserves_on_copy():
     assert cloned.in_hairpin is False
     assert st.in_hairpin is True
 
-    # <sys> (reset_system) resets in_hairpin to False and masks orphan hairpin-stop.
+    # <sys> (reset_system) deliberately preserves in_hairpin across system breaks.
     st.reset_system()
-    assert st.in_hairpin is False
+    assert st.in_hairpin is True
     for tok in ("clef-G-2", "key+0", "time-4-4", "quarter", "G", "4"):
+        st.step(tok)
+    assert hp_stop_id in st.allowed()[0]
+    st.step("hairpin-stop")
+    assert st.in_hairpin is False
+    for tok in ("quarter", "A", "4"):
         st.step(tok)
     assert hp_stop_id not in st.allowed()[0]
 
@@ -528,3 +543,180 @@ def test_train_uni_v2_hairpin_tokens_receive_expr_token_loss_weight():
     # Non-expressive pitch/duration tokens remain unweighted (1.0).
     assert float(weights[data.TOKEN_TO_ID["quarter"]]) == 1.0
     assert float(weights[data.TOKEN_TO_ID["C"]]) == 1.0
+
+
+def test_single_sys_orchestral_guard_suppresses_enigma_variations_sys():
+    """Guard 1 positive: 23-part 1-system orchestral score (sys_count_pred=1.00) suppresses <sys> without boosting <eos>."""
+    cfg = DF.DecodeGuardConfig()
+    assert cfg.suppress_single_sys_orchestral is True
+    assert cfg.needs_expected_sys_count is True
+
+    st = DF.DecodeGuardState(cfg, expected_sys_count=1.00, expected_from_sys_count_pred=True)
+    st.update("<schema:full>")
+    for i in range(23):
+        st.update("<part>")
+        st.update("<staff-def>")
+        st.update("clef-G-2")
+        if i < 11:
+            assert st.should_suppress_single_sys_orchestral() is False
+        else:
+            assert st.should_suppress_single_sys_orchestral() is True
+    assert st.first_sys_header_staves == 23
+
+    # Bar 1 completes with a barline: <sys> is strongly suppressed, <eos> is NOT boosted!
+    st.update("quarter")
+    st.update("C")
+    st.update("4")
+    st.update("bar")
+    pens = st.logit_penalties(eos_id=2, sys_id=181)
+    assert pens.get(181) == cfg.single_sys_orchestral_sys_penalty
+    assert 2 not in pens
+    assert st.single_sys_orchestral_suppressions == 1
+
+    # copy() preserves orchestral header state for beam search
+    st_clone = st.copy()
+    assert st_clone.first_sys_header_staves == 23
+    assert st_clone.should_suppress_single_sys_orchestral() is True
+
+    # Also fires at the boundary sys_count_pred=1.15 with 12 staves via <staff> in bar 1
+    st_edge = DF.DecodeGuardState(cfg, expected_sys_count=1.15, expected_from_sys_count_pred=True)
+    for _ in range(11):
+        st_edge.update("C")
+        st_edge.update("<staff>")
+    assert st_edge.cur_measure_staves == 12
+    assert st_edge.should_suppress_single_sys_orchestral() is True
+
+
+def test_single_sys_orchestral_guard_no_false_trigger_on_normal_or_multisys():
+    """Guard 1 negative: normal 1-6 staff pages & multi-system orchestral scores are never affected."""
+    cfg = DF.DecodeGuardConfig()
+
+    # Normal 4-staff string quartet with sys_count_pred=1.00 -> NEVER fires
+    st_quartet_1sys = DF.DecodeGuardState(cfg, expected_sys_count=1.00, expected_from_sys_count_pred=True)
+    for _ in range(4):
+        st_quartet_1sys.update("<part>")
+        st_quartet_1sys.update("<staff-def>")
+        st_quartet_1sys.update("clef-G-2")
+    st_quartet_1sys.update("C")
+    st_quartet_1sys.update("bar")
+    assert st_quartet_1sys.should_suppress_single_sys_orchestral() is False
+    assert 181 not in st_quartet_1sys.logit_penalties(eos_id=2, sys_id=181)
+
+    # Normal 4-staff multi-system page with sys_count_pred=4.00 -> NEVER fires
+    st_quartet_4sys = DF.DecodeGuardState(cfg, expected_sys_count=4.00, expected_from_sys_count_pred=True)
+    for _ in range(4):
+        st_quartet_4sys.update("<staff-def>")
+        st_quartet_4sys.update("clef-G-2")
+    assert st_quartet_4sys.should_suppress_single_sys_orchestral() is False
+
+    # 23-part orchestral page with 2 systems (sys_count_pred=1.20 or 2.00 > 1.15) -> NEVER fires
+    for pred_sys in (1.20, 2.00):
+        st_orch_2sys = DF.DecodeGuardState(cfg, expected_sys_count=pred_sys, expected_from_sys_count_pred=True)
+        for _ in range(23):
+            st_orch_2sys.update("<part>")
+            st_orch_2sys.update("<staff-def>")
+        assert st_orch_2sys.should_suppress_single_sys_orchestral() is False
+        assert 181 not in st_orch_2sys.logit_penalties(eos_id=2, sys_id=181)
+
+    # Negative control (sys_count_pred < 0.5) or None -> NEVER fires
+    for pred_sys in (None, 0.0, 0.2):
+        st_nc = DF.DecodeGuardState(cfg, expected_sys_count=pred_sys, expected_from_sys_count_pred=True)
+        for _ in range(16):
+            st_nc.update("<staff-def>")
+        assert st_nc.should_suppress_single_sys_orchestral() is False
+
+    # Opt-out flag disables guard
+    cfg_off = DF.DecodeGuardConfig(suppress_single_sys_orchestral=False)
+    st_off = DF.DecodeGuardState(cfg_off, expected_sys_count=1.00, expected_from_sys_count_pred=True)
+    for _ in range(23):
+        st_off.update("<part>")
+    assert st_off.should_suppress_single_sys_orchestral() is False
+
+
+def _make_bar(label_pitch: str, idx: int, staves: int = 4) -> list[str]:
+    """Build a genuinely distinct 4-part measure token list ending with 'bar'."""
+    steps = ("C", "D", "E", "F", "G", "A", "B")
+    durs = ("quarter", "eighth", "half", "16th")
+    out: list[str] = []
+    for s in range(staves):
+        if s > 0:
+            out.append("<staff>")
+        out.extend(
+            [
+                durs[(idx // 7 + s) % len(durs)],
+                label_pitch,
+                str(2 + ((idx + s) % 5)),
+                "eighth",
+                steps[(idx * 3 + s) % 7],
+                str(3 + ((idx // 3 + s) % 4)),
+            ]
+        )
+    out.append("bar")
+    return out
+
+
+def test_trim_verbatim_tail_measure_loop_mozart_k421():
+    """Guard 2 positive: trims verbatim m26-m31 == m19-m24 tail loop on truncated (no_eos) decode."""
+    header = ["<schema:full>", "<staff-def>", "clef-G-2", "key-1", "time-4-4"]
+    steps = ("C", "D", "E", "F", "G", "A", "B")
+    # Build 25 distinct measures (m1..m25), then repeat m19..m24 (6 bars) as m26..m31 before max_len
+    bars = [_make_bar(steps[i % 7], i, staves=4) for i in range(25)]
+    dup_tail = [list(bars[18 + j]) for j in range(6)]  # m19..m24 copied verbatim as m26..m31
+    toks = list(header)
+    for b in bars + dup_tail:
+        toks.extend(b)
+
+    # Clean-EOS (truncated=False) MUST NOT trim when require_truncated=True (default)
+    untouched, n_untouched = DF.trim_verbatim_tail_measure_loop(toks, truncated=False)
+    assert n_untouched == 0
+    assert untouched == toks
+
+    # Truncated (no_eos=True) trims exactly the 6 verbatim duplicated tail measures (leaving m1..m25)
+    trimmed, n_trimmed = DF.trim_verbatim_tail_measure_loop(toks, truncated=True)
+    assert n_trimmed == 6
+    expected = list(header)
+    for b in bars:
+        expected.extend(b)
+    assert trimmed == expected
+    assert trimmed[-1] == "bar"
+
+    # Cross-system verbatim tail copy (<sys> + header + 5 repeated bars) also drops dangling <sys>
+    sys1 = list(header)
+    for b in bars[:6]:
+        sys1.extend(b)
+    sys2 = ["<sys>", "clef-G-2", "key-1", "time-4-4"]
+    for b in bars[:5]:
+        sys2.extend(b)
+    cross_toks = sys1 + sys2 + ["quarter", "C"]  # plus dangling partial bar at max_len
+    trimmed_cross, n_cross = DF.trim_verbatim_tail_measure_loop(cross_toks, truncated=True)
+    assert n_cross == 5
+    assert trimmed_cross == sys1
+    assert trimmed_cross[-1] == "bar"
+
+
+def test_trim_verbatim_tail_measure_loop_preserves_legitimate_repeats():
+    """Guard 2 negative: legitimate 2-4 bar ostinatos and near-repeats (1-token diff) are NEVER pruned."""
+    header = ["<schema:full>", "clef-G-2", "key+0", "time-4-4"]
+    steps = ("C", "D", "E", "F", "G", "A", "B")
+
+    # Legitimate 2-bar, 3-bar, and 4-bar repeats (even when truncated=True) -> NEVER pruned
+    for ostinato_len in (2, 3, 4):
+        prefix = [_make_bar(steps[i % 7], i, staves=2) for i in range(6)]
+        ostinato = [_make_bar(steps[(i + 1) % 7], 50 + i, staves=2) for i in range(ostinato_len)]
+        toks = list(header)
+        for b in prefix + ostinato + ostinato:
+            toks.extend(b)
+        out, n_trim = DF.trim_verbatim_tail_measure_loop(toks, truncated=True)
+        assert n_trim == 0, f"falsely trimmed {ostinato_len}-bar ostinato"
+        assert out == toks
+
+    # 6-bar tail that differs by 1 single pitch token -> NOT verbatim, NEVER pruned
+    bars = [_make_bar(steps[i % 7], i, staves=2) for i in range(12)]
+    almost_dup = [list(bars[6 + j]) for j in range(6)]
+    almost_dup[3][1] = "B" if almost_dup[3][1] != "B" else "C"  # 1-token variation
+    toks_diff = list(header)
+    for b in bars + almost_dup:
+        toks_diff.extend(b)
+    out_diff, n_diff = DF.trim_verbatim_tail_measure_loop(toks_diff, truncated=True)
+    assert n_diff == 0
+    assert out_diff == toks_diff

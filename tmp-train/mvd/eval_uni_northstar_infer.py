@@ -964,9 +964,16 @@ def _decode_view_candidate(
         toks, _ = decode_flags.filter_all_rest_systems(toks)
     skip_dup_trunc = bool(getattr(dec_args, "raw_decode", False))
     toks_clean = list(toks) if skip_dup_trunc else E.truncate_duplicate_trailing_systems(toks)
+    tail_loop_trimmed_bars = 0
+    if not skip_dup_trunc and not hit_eos:
+        toks_clean, tail_loop_trimmed_bars = decode_flags.trim_verbatim_tail_measure_loop(
+            toks_clean, truncated=True
+        )
     hyp_toks, _ = E.stitch_uni_tokens(toks_clean, skip_dup_sys_trunc=skip_dup_trunc)
     # No reference bekern on NorthStar: only no_eos/rest-bar are measurable.
     pf = decode_flags.decode_flags(hit_eos=hit_eos, hyp_toks=hyp_toks)
+    if tail_loop_trimmed_bars > 0:
+        pf["tail_loop_trimmed_bars"] = int(tail_loop_trimmed_bars)
     pf["rest_bar_hyp_unreferenced"] = int(pf.get("rest_bar_hyp", 0) or 0)
     pf["rest_bar_excess_unreferenced"] = True
     mtp_acc = (
@@ -1216,8 +1223,15 @@ def main() -> int:
                     tg_toks, _ = decode_flags.filter_all_rest_systems(tg_toks)
                 skip_dup_trunc = bool(getattr(dec_args, "raw_decode", False))
                 tg_toks_clean = list(tg_toks) if skip_dup_trunc else E.truncate_duplicate_trailing_systems(tg_toks)
+                tg_tail_loop_trimmed_bars = 0
+                if not skip_dup_trunc and not bool(tg_res["hit_eos"]):
+                    tg_toks_clean, tg_tail_loop_trimmed_bars = decode_flags.trim_verbatim_tail_measure_loop(
+                        tg_toks_clean, truncated=True
+                    )
                 tg_hyp_toks, _ = E.stitch_uni_tokens(tg_toks_clean, skip_dup_sys_trunc=skip_dup_trunc)
                 tg_pf = decode_flags.decode_flags(hit_eos=bool(tg_res["hit_eos"]), hyp_toks=tg_hyp_toks)
+                if tg_tail_loop_trimmed_bars > 0:
+                    tg_pf["tail_loop_trimmed_bars"] = int(tg_tail_loop_trimmed_bars)
                 tg_pf["rest_bar_hyp_unreferenced"] = int(tg_pf.get("rest_bar_hyp", 0) or 0)
                 tg_pf["rest_bar_excess_unreferenced"] = True
                 tg_mtp = tg_res.get("mtp_stats")

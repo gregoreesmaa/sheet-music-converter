@@ -158,6 +158,10 @@ class DecodeGuardConfig:
     cross_sys_loop_break_boost: float = 30.0
     suppress_post_multirest_bar_rest: bool = True
     post_multirest_bar_rest_penalty: float = 50.0
+    suppress_single_sys_orchestral: bool = True
+    single_sys_orchestral_max_sys_pred: float = 1.15
+    single_sys_orchestral_min_staves: int = 12
+    single_sys_orchestral_sys_penalty: float = 50.0
     max_lyrics_per_notehead: int = 0
     lyric_overrun_penalty: float = 50.0
 
@@ -165,6 +169,7 @@ class DecodeGuardConfig:
     def needs_expected_sys_count(self) -> bool:
         return bool(
             self.suppress_early_eos
+            or self.suppress_single_sys_orchestral
             or (self.max_sys_overrun is not None and int(self.max_sys_overrun) >= 0)
             or (self.safe_sys_ceil_overrun is not None and int(self.safe_sys_ceil_overrun) >= 0)
             or float(self.soft_sys_overrun_penalty) > 0.0
@@ -192,6 +197,7 @@ class DecodeGuardConfig:
                 and int(self.max_cross_sys_measure_repeat) > 0
             )
             or self.suppress_post_multirest_bar_rest
+            or self.suppress_single_sys_orchestral
             or int(self.max_lyrics_per_notehead) > 0
         )
 
@@ -228,12 +234,15 @@ class DecodeGuardState:
         self.cur_text_tag: Optional[str] = None
         self.cur_sys_staff_defs: int = 0
         self.cur_sys_header_clefs: int = 0
+        self.cur_sys_header_parts: int = 0
+        self.first_sys_header_staves: int = 0
         self.declared_header_staves: int = 0
         self.sys1_staves: int = 0
         self.early_eos_suppressions: int = 0
         self.all_rest_suppressions: int = 0
         self.consec_rest_bar_loop_breaks: int = 0
         self.sys_overrun_suppressions: int = 0
+        self.single_sys_orchestral_suppressions: int = 0
         self.soft_sys_overrun_penalties: int = 0
         self.staff_overrun_suppressions: int = 0
         self.in_sys_measure_loop_breaks: int = 0
@@ -276,12 +285,15 @@ class DecodeGuardState:
         clone.cur_text_tag = self.cur_text_tag
         clone.cur_sys_staff_defs = self.cur_sys_staff_defs
         clone.cur_sys_header_clefs = self.cur_sys_header_clefs
+        clone.cur_sys_header_parts = self.cur_sys_header_parts
+        clone.first_sys_header_staves = self.first_sys_header_staves
         clone.declared_header_staves = self.declared_header_staves
         clone.sys1_staves = self.sys1_staves
         clone.early_eos_suppressions = self.early_eos_suppressions
         clone.all_rest_suppressions = self.all_rest_suppressions
         clone.consec_rest_bar_loop_breaks = self.consec_rest_bar_loop_breaks
         clone.sys_overrun_suppressions = self.sys_overrun_suppressions
+        clone.single_sys_orchestral_suppressions = self.single_sys_orchestral_suppressions
         clone.soft_sys_overrun_penalties = self.soft_sys_overrun_penalties
         clone.staff_overrun_suppressions = self.staff_overrun_suppressions
         clone.in_sys_measure_loop_breaks = self.in_sys_measure_loop_breaks
@@ -388,6 +400,33 @@ class DecodeGuardState:
         if self.expected_sys_count is None or self.expected_sys_count < 1.5:
             return False
         return self.emitted_systems >= (int(round(self.expected_sys_count)) + 1)
+
+    def should_suppress_single_sys_orchestral(self) -> bool:
+        """Suppress spurious ``<sys>`` inside 1-system orchestral conductor scores.
+
+        Fires iff ``suppress_single_sys_orchestral`` is enabled, ``expected_sys_count``
+        is in ``[0.5, single_sys_orchestral_max_sys_pred]`` (default ``<= 1.15``), AND
+        the first-system header/measure already has ``>= single_sys_orchestral_min_staves``
+        staves/parts (default ``>= 12``). Zero impact on normal 1-6 staff pages or
+        multi-system orchestral pages (``sys_count_pred > 1.15``).
+        """
+        if not self.cfg.suppress_single_sys_orchestral:
+            return False
+        if self.expected_sys_count is None:
+            return False
+        exp = float(self.expected_sys_count)
+        if exp < 0.5 or exp > float(self.cfg.single_sys_orchestral_max_sys_pred):
+            return False
+        min_staves = int(self.cfg.single_sys_orchestral_min_staves)
+        if min_staves <= 0:
+            return False
+        first_sys_staves = max(
+            int(self.first_sys_header_staves),
+            int(self.declared_header_staves),
+            int(self.sys1_staves),
+            int(self.cur_measure_staves) if self.n_sys_sep == 0 else 0,
+        )
+        return first_sys_staves >= min_staves
 
     def should_break_consec_rest_bar_loop(self) -> bool:
         """Learn23-02/04 + Learn23-4k6k-03: break consecutive whole-measure pure-rest runs (`>= max_consec_rest_bars`) at barlines.
@@ -585,9 +624,19 @@ class DecodeGuardState:
                     float(self.cfg.post_multirest_bar_rest_penalty),
                 )
                 self.post_multirest_bar_rest_suppressions += 1
+        if self.should_suppress_single_sys_orchestral():
+            if sys_id is not None and float(self.cfg.single_sys_orchestral_sys_penalty) > 0.0:
+                penalties[int(sys_id)] = max(
+                    penalties.get(int(sys_id), 0.0),
+                    float(self.cfg.single_sys_orchestral_sys_penalty),
+                )
+                self.single_sys_orchestral_suppressions += 1
         if self.should_suppress_sys():
             if sys_id is not None and self.cfg.sys_overrun_penalty > 0.0:
-                penalties[int(sys_id)] = float(self.cfg.sys_overrun_penalty)
+                penalties[int(sys_id)] = max(
+                    penalties.get(int(sys_id), 0.0),
+                    float(self.cfg.sys_overrun_penalty),
+                )
                 self.sys_overrun_suppressions += 1
             if (
                 self.last_tok_is_barline
@@ -613,6 +662,7 @@ class DecodeGuardState:
                 bool(allow_sys)
                 and sys_id is not None
                 and not self.should_suppress_sys()
+                and not self.should_suppress_single_sys_orchestral()
                 and not self.should_soft_penalize_sys()
                 and (
                     self.expected_sys_count is None
@@ -639,6 +689,7 @@ class DecodeGuardState:
                 bool(allow_sys)
                 and sys_id is not None
                 and not self.should_suppress_sys()
+                and not self.should_suppress_single_sys_orchestral()
                 and (
                     self.expected_sys_count is None
                     or self.expected_sys_count <= 0.0
@@ -661,6 +712,7 @@ class DecodeGuardState:
                 and sys_id is not None
                 and self.cross_sys_consecutive_breaks < 1
                 and not self.should_suppress_sys()
+                and not self.should_suppress_single_sys_orchestral()
                 and (
                     self.expected_sys_count is None
                     or self.expected_sys_count <= 0.0
@@ -746,10 +798,23 @@ class DecodeGuardState:
             self.in_header = True
             self.cur_sys_staff_defs = 0
             self.cur_sys_header_clefs = 0
+            self.cur_sys_header_parts = 0
             self.sys_measures.clear()
             self.cur_measure_toks.clear()
             # Preserve just_closed_multirest across <sys> so trailing bar-rest spam
             # on the next system after <multirest> stays blocked until real content appears.
+            self.last_tok_is_barline = False
+        elif tok_str == "<part>":
+            if self.in_header:
+                self.cur_sys_header_parts += 1
+                if self.n_sys_sep == 0:
+                    self.first_sys_header_staves = max(
+                        self.first_sys_header_staves,
+                        self.cur_sys_staff_defs,
+                        self.cur_sys_header_clefs,
+                        self.cur_sys_header_parts,
+                    )
+            self.cur_measure_toks.append(tok_str)
             self.last_tok_is_barline = False
         elif tok_str == "<staff-def>":
             if self.in_header:
@@ -759,6 +824,13 @@ class DecodeGuardState:
                     self.cur_sys_staff_defs,
                     self.cur_sys_header_clefs,
                 )
+                if self.n_sys_sep == 0:
+                    self.first_sys_header_staves = max(
+                        self.first_sys_header_staves,
+                        self.cur_sys_staff_defs,
+                        self.cur_sys_header_clefs,
+                        self.cur_sys_header_parts,
+                    )
             self.cur_measure_toks.append(tok_str)
             self.last_tok_is_barline = False
         elif tok_str.startswith("clef-") and self.in_header:
@@ -768,6 +840,13 @@ class DecodeGuardState:
                 self.cur_sys_staff_defs,
                 self.cur_sys_header_clefs,
             )
+            if self.n_sys_sep == 0:
+                self.first_sys_header_staves = max(
+                    self.first_sys_header_staves,
+                    self.cur_sys_staff_defs,
+                    self.cur_sys_header_clefs,
+                    self.cur_sys_header_parts,
+                )
             self.cur_measure_toks.append(tok_str)
             self.last_tok_is_barline = False
         elif tok_str == "<staff>":
@@ -960,6 +1039,104 @@ def filter_all_rest_systems(
             out.append("<sys>")
         out.extend(sys_toks)
     return out, dropped
+
+
+def trim_verbatim_tail_measure_loop(
+    tokens: Sequence[str],
+    *,
+    truncated: bool = False,
+    min_repeat_bars: int = 5,
+    max_period_bars: int = 24,
+    require_truncated: bool = True,
+) -> Tuple[List[str], int]:
+    """Trim a verbatim multi-measure tail repeat loop (e.g. ``m26-m31 == m19-m24`` before ``max_len``).
+
+    Conservative by design so legitimate musical repeats (2-4 bar ostinatos) are NEVER pruned:
+      * Requires ``truncated=True`` (i.e. ``no_eos`` / hit ``max_len``) when ``require_truncated=True``.
+      * Requires at least ``min_repeat_bars`` (default ``5``) consecutive trailing complete measures
+        to match an immediately preceding block of period ``P >= min_repeat_bars`` **token-for-token**
+        (after stripping only system-header declarations so cross-system tail copies also match).
+      * Requires the repeated tail block to contain at least one notehead token (not empty).
+      * Trims cleanly at the measure boundary (and drops any preceding ``<sys>`` separator if the
+        trimmed tail begins at the start of a system, plus any dangling partial-bar tail after
+        the final barline).
+
+    Returns ``(trimmed_tokens, n_trimmed_bars)``.
+    """
+    tok_list = list(tokens)
+    if not tok_list:
+        return [], 0
+    if require_truncated and not truncated:
+        return tok_list, 0
+    min_bars = max(1, int(min_repeat_bars))
+    max_period = max(min_bars, int(max_period_bars))
+
+    # Parse complete measures while tracking text spans and <sys> separators.
+    # Each entry: (start_tok_idx, preceding_sys_sep_idx_or_None, normalized_measure_tuple)
+    measures: List[Tuple[int, Optional[int], Tuple[str, ...]]] = []
+    in_text_span = False
+    cur_start = 0
+    pending_sys_sep: Optional[int] = None
+    cur_body: List[str] = []
+
+    for idx, tok in enumerate(tok_list):
+        if in_text_span:
+            cur_body.append(tok)
+            if tok in ("</text_span>", "</txt>"):
+                in_text_span = False
+            continue
+        if (
+            tok.startswith("<")
+            and tok.endswith(">")
+            and tok not in _NON_TEXT_STRUCT_TAGS
+            and not tok.startswith("<schema:")
+        ):
+            in_text_span = True
+            cur_body.append(tok)
+            continue
+        if tok == "<sys>":
+            pending_sys_sep = idx
+            cur_start = idx + 1
+            cur_body = []
+            continue
+        if is_barline_token(tok):
+            norm = _normalize_measure_for_loop(cur_body)
+            measures.append((cur_start, pending_sys_sep, norm))
+            pending_sys_sep = None
+            cur_start = idx + 1
+            cur_body = []
+        else:
+            cur_body.append(tok)
+
+    n_meas = len(measures)
+    if n_meas < 2 * min_bars:
+        return tok_list, 0
+
+    best_trim_len = 0
+    best_period = 0
+    upper_p = min(max_period, n_meas - min_bars)
+    for period in range(min_bars, upper_p + 1):
+        matched = 0
+        while matched < n_meas - period:
+            a = measures[n_meas - 1 - matched][2]
+            b = measures[n_meas - 1 - matched - period][2]
+            if not a or a != b:
+                break
+            matched += 1
+        if matched >= min_bars and matched > best_trim_len:
+            # Verify the repeated tail actually contains musical notehead content.
+            tail_slice = measures[n_meas - matched :]
+            if any(_measure_note_count(m[2]) > 0 for m in tail_slice):
+                best_trim_len = matched
+                best_period = period
+
+    if best_trim_len < min_bars or best_period < min_bars:
+        return tok_list, 0
+
+    cut_meas_idx = n_meas - best_trim_len
+    start_idx, sys_sep_idx, _ = measures[cut_meas_idx]
+    cut_tok_idx = sys_sep_idx if sys_sep_idx is not None else start_idx
+    return tok_list[:cut_tok_idx], best_trim_len
 
 
 def decode_flags(
