@@ -209,12 +209,15 @@ def build_micro_v6_provenance(
     if renderer == "verovio":
         trw = m.get("tuplet_rewrite")
         if isinstance(trw, dict) and trw.get("enabled"):
-            if trw.get("bracket_style"):
-                out["m0_bracket"] = str(trw["bracket_style"])
-            if trw.get("number_style"):
-                out["m0_digit"] = str(trw["number_style"])
-            if trw.get("placement"):
-                out["m0_placement"] = str(trw["placement"])
+            b_val = trw.get("bracket_mode") or trw.get("bracket_style")
+            if b_val:
+                out["m0_bracket"] = str(b_val)
+            d_val = trw.get("num_mode") or trw.get("number_style")
+            if d_val:
+                out["m0_digit"] = str(d_val)
+            p_val = trw.get("placement_mode") or trw.get("placement")
+            if p_val:
+                out["m0_placement"] = str(p_val)
         if m.get("page_preset"):
             out["m10_page_size"] = str(m["page_preset"])
         if "mnum_interval" in m:
@@ -277,8 +280,17 @@ def build_micro_v6_provenance(
     return out
 
 
+CANONICAL_V64_META_KEYS: Tuple[str, ...] = (
+    "spatial_v6",
+    "intra_page_v6",
+    "context_g5",
+    "phys_v7",
+    "sym_v7",
+)
+
+
 def _attach_micro_v6(item: Dict[str, Any]) -> Dict[str, Any]:
-    """Attach canonical ``micro_v6`` provenance to both ``item['micro_v6']`` and ``item['meta']['micro_v6']``."""
+    """Attach canonical ``micro_v6`` and v6.4 provenance sub-dicts to both ``item`` and ``item['meta']``."""
     meta = item.setdefault("meta", {})
     if not isinstance(meta, dict):
         meta = {}
@@ -287,6 +299,21 @@ def _attach_micro_v6(item: Dict[str, Any]) -> Dict[str, Any]:
     v6 = build_micro_v6_provenance(renderer=renderer, meta=meta)
     item["micro_v6"] = v6
     meta["micro_v6"] = v6
+
+    # Propagate canonical v6.4 sub-dicts whenever emitted by SVG perturb, CutMix, SymPerturb, or hw_sim
+    svg_p = meta.get("svg_perturb") if isinstance(meta.get("svg_perturb"), dict) else {}
+    hm = meta.get("handoff_meta") if isinstance(meta.get("handoff_meta"), dict) else {}
+    for key in CANONICAL_V64_META_KEYS:
+        val = item.get(key)
+        if not isinstance(val, dict):
+            val = meta.get(key)
+        if not isinstance(val, dict):
+            val = svg_p.get(key)
+        if not isinstance(val, dict):
+            val = hm.get(key)
+        if isinstance(val, dict):
+            item[key] = val
+            meta[key] = val
     return item
 
 
@@ -477,6 +504,122 @@ def _emit_system_bekern_full(
     return txt or None
 
 
+def _maybe_apply_sym_perturb(
+    score_entry: Dict[str, Any],
+    tmp_dir: Path,
+    rng: random.Random,
+    sym_perturb_prob: float = 0.0,
+) -> Tuple[Dict[str, Any], Optional[Dict[str, Any]]]:
+    """Optionally apply GT-coupled pre-render MusicXML symbolic perturbation (G8).
+
+    Because downstream renderers both engrave and extract canonical ``bekern`` GT
+    from ``eff_entry['path']``, image and GT stay 100% paired with zero mismatch.
+    Returns ``(effective_score_entry, sym_v7_or_none)``.
+    """
+    if float(sym_perturb_prob) <= 0.0:
+        return score_entry, None
+    score_path = Path(score_entry["path"])
+    if not score_path.is_file():
+        return score_entry, None
+    sfx = score_path.suffix.lower()
+    if sfx not in (".musicxml", ".xml", ".mxl"):
+        return score_entry, None
+
+    try:
+        import jit_sym_perturb  # type: ignore
+
+        if sfx == ".mxl":
+            xml_src = _extract_mxl_to_xml(score_path, tmp_dir)
+            if xml_src is None:
+                return score_entry, None
+            raw_bytes = xml_src.read_bytes()
+        else:
+            raw_bytes = score_path.read_bytes()
+
+        xml_out, sym_v7 = jit_sym_perturb.perturb_musicxml_symbolic(
+            raw_bytes,
+            rng=rng,
+            p_apply=float(sym_perturb_prob),
+        )
+        if not sym_v7.get("active"):
+            return score_entry, sym_v7
+
+        pert_xml = tmp_dir / f"{score_path.stem}_sym_{uuid.uuid4().hex[:8]}.musicxml"
+        pert_xml.write_text(xml_out, encoding="utf-8")
+        eff_entry = dict(score_entry)
+        eff_entry["path"] = str(pert_xml)
+        eff_entry["format"] = "musicxml"
+        return eff_entry, sym_v7
+    except Exception:
+        return score_entry, None
+
+
+def maybe_apply_cutmix_to_pair(
+    page_a: Dict[str, Any],
+    page_b: Dict[str, Any],
+    out_png: Path,
+    rng: random.Random,
+    max_tokens: int = 3950,
+) -> Optional[Dict[str, Any]]:
+    """Stitch two rendered pool items via ``jit_system_cutmix.apply_system_cutmix`` (G4).
+
+    Preserves 0 duplicate ``<schema:full>`` tokens, exact ``prose_gt_boxes`` co-cropping,
+    and canonical ``intra_page_v6`` provenance.
+    """
+    try:
+        import jit_system_cutmix  # type: ignore
+
+        res = jit_system_cutmix.apply_system_cutmix(
+            page_a=page_a,
+            page_b=page_b,
+            rng=rng,
+            max_tokens=int(max_tokens),
+        )
+    except Exception:
+        return None
+    if res is None:
+        return None
+
+    stitched_img = res.get("img")
+    if stitched_img is None:
+        return None
+    out_png.parent.mkdir(parents=True, exist_ok=True)
+    tmp_p = out_png.with_suffix(".tmp.png")
+    stitched_img.save(tmp_p, format="PNG", compress_level=1)
+    os.replace(tmp_p, out_png)
+
+    w_out, h_out = stitched_img.size
+    base_meta = dict(page_a.get("meta") or {})
+    cutmix_meta = dict(res.get("meta") or {})
+    base_meta.update(cutmix_meta)
+    base_meta["width_px"] = int(w_out)
+    base_meta["height_px"] = int(h_out)
+    base_meta["intra_page_v6"] = dict(res["intra_page_v6"])
+
+    wa = str(page_a.get("work_id", "a"))
+    wb = str(page_b.get("work_id", "b"))
+    combined_item: Dict[str, Any] = {
+        "image_path": str(out_png),
+        "bekern": str(res["bekern"]),
+        "bekerns": list(res["bekerns"]),
+        "bekern_version": str(page_a.get("bekern_version", "full")),
+        "layer_mask": int(min(int(page_a.get("layer_mask", 15)), int(page_b.get("layer_mask", 15)))),
+        "domain": str(page_a.get("domain", "printed")),
+        "renderer": str(page_a.get("renderer", "verovio")),
+        "work_id": f"cutmix_{wa}_{wb}",
+        "source": str(page_a.get("source", "catalog")),
+        "era": str(page_a.get("era", "unknown")),
+        "render_ms": round(
+            float(page_a.get("render_ms", 0.0)) + float(page_b.get("render_ms", 0.0)),
+            2,
+        ),
+        "prose_gt_boxes": list(res.get("prose_gt_boxes") or []),
+        "intra_page_v6": dict(res["intra_page_v6"]),
+        "meta": base_meta,
+    }
+    return _attach_micro_v6(combined_item)
+
+
 def render_verovio_page(
     score_entry: Dict[str, Any],
     out_png: Path,
@@ -485,9 +628,33 @@ def render_verovio_page(
     timeout_sec: float = 12.0,
     enable_svg_perturb: bool = True,
     enable_tuplet_rewrite: bool = True,
+    sym_perturb_prob: float = 0.0,
 ) -> Optional[Dict[str, Any]]:
     """Render one randomized Verovio v2 page via ``jit_verovio.render_verovio_page_v2`` + ``micro_v6``."""
     import jit_verovio  # type: ignore
+
+    if float(sym_perturb_prob) > 0.0:
+        with tempfile.TemporaryDirectory(prefix="vrv_sym_") as sym_td:
+            eff_entry, sym_v7 = _maybe_apply_sym_perturb(
+                score_entry=score_entry,
+                tmp_dir=Path(sym_td),
+                rng=random.Random(int(seed) ^ 0x5A17C3),
+                sym_perturb_prob=float(sym_perturb_prob),
+            )
+            item = jit_verovio.render_verovio_page_v2(
+                score_entry=eff_entry,
+                out_png=out_png,
+                seed=seed,
+                aser_bin=aser_bin,
+                timeout_sec=timeout_sec,
+                enable_svg_perturb=enable_svg_perturb,
+                enable_tuplet_rewrite=enable_tuplet_rewrite,
+            )
+            if item is None:
+                return None
+            if isinstance(sym_v7, dict):
+                item["sym_v7"] = sym_v7
+            return _attach_micro_v6(item)
 
     item = jit_verovio.render_verovio_page_v2(
         score_entry=score_entry,
@@ -1110,6 +1277,7 @@ def _dispatch_printed_item(
     ms_bin: Optional[Path] = None,
     musescore_batch_size: int = DEFAULT_MUSESCORE_BATCH_SIZE,
     forced_verovio_fallback: bool = False,
+    sym_perturb_prob: float = 0.0,
 ) -> Tuple[Optional[Dict[str, Any]], bool]:
     """Dispatch one printed JIT render across verovio/lilypond/musescore with graceful fallback to verovio.
 
@@ -1190,12 +1358,16 @@ def _dispatch_printed_item(
     if vrv_pool:
         entry = vrv_pool[rng.randrange(len(vrv_pool))]
         try:
+            vrv_kwargs: Dict[str, Any] = {}
+            if float(sym_perturb_prob) > 0.0:
+                vrv_kwargs["sym_perturb_prob"] = float(sym_perturb_prob)
             item = render_verovio_page(
                 score_entry=entry,
                 out_png=out_png,
                 seed=draw_seed,
                 aser_bin=aser_bin,
                 timeout_sec=timeout_sec,
+                **vrv_kwargs,
             )
         except Exception:
             item = None
@@ -1224,6 +1396,8 @@ def _worker_loop(
     renderer_fallback_cnt: Any,
     printed_weights_arg: Optional[Dict[str, float]] = None,
     musescore_batch_size: int = DEFAULT_MUSESCORE_BATCH_SIZE,
+    sym_perturb_prob: float = 0.0,
+    cutmix_prob: float = 0.0,
 ) -> None:
     os.environ["CUDA_VISIBLE_DEVICES"] = ""
     _lower_process_priority()
@@ -1269,6 +1443,7 @@ def _worker_loop(
     rng = random.Random(int(base_seed) + 104729 * (int(worker_id) + 1))
     draw_idx = int(worker_id) * 7
     ms_buffer: List[Dict[str, Any]] = []
+    cutmix_donor_by_bucket: Dict[str, Dict[str, Any]] = {}
 
     try:
         while not stop_event.is_set():
@@ -1331,6 +1506,7 @@ def _worker_loop(
                         ms_bin=ms_bin,
                         musescore_batch_size=musescore_batch_size,
                         forced_verovio_fallback=forced_vrv_fb,
+                        sym_perturb_prob=float(sym_perturb_prob),
                     )
             except Exception:
                 item = None
@@ -1350,6 +1526,42 @@ def _worker_loop(
                 continue
 
             item = _attach_micro_v6(item)
+
+            # Optional G4 System-Level CutMix when enabled and a donor page is buffered for this bucket
+            if float(cutmix_prob) > 0.0:
+                bkt = "hw_sim" if item["domain"] == "hw_sim" else "printed"
+                donor = cutmix_donor_by_bucket.get(bkt)
+                if donor is None:
+                    cutmix_donor_by_bucket[bkt] = item
+                    continue
+                if rng.random() < float(cutmix_prob):
+                    cm_png = temp_dir / f"jit_cm_w{worker_id}_{draw_idx}_{uuid.uuid4().hex[:8]}.png"
+                    stitched = maybe_apply_cutmix_to_pair(
+                        page_a=donor,
+                        page_b=item,
+                        out_png=cm_png,
+                        rng=rng,
+                    )
+                    if stitched is not None:
+                        # Clean up consumed donor & item temp PNGs
+                        for old_it in (donor, item):
+                            old_p = old_it.get("image_path")
+                            if old_p:
+                                try:
+                                    op = Path(old_p)
+                                    if op.exists():
+                                        op.unlink()
+                                except OSError:
+                                    pass
+                        cutmix_donor_by_bucket.pop(bkt, None)
+                        item = stitched
+                    else:
+                        if cm_png.exists():
+                            try:
+                                cm_png.unlink()
+                            except OSError:
+                                pass
+
             item_png = Path(item["image_path"]) if item.get("image_path") else out_png
             target_q = hw_sim_q if item["domain"] == "hw_sim" else printed_q
             pushed = False
@@ -1389,8 +1601,8 @@ def _worker_loop(
                 with verovio_cnt.get_lock():
                     verovio_cnt.value += 1
     finally:
-        # Clean up any buffered MuseScore temp PNGs on worker shutdown
-        for rem_item in ms_buffer:
+        # Clean up any buffered MuseScore or CutMix donor temp PNGs on worker shutdown
+        for rem_item in list(ms_buffer) + list(cutmix_donor_by_bucket.values()):
             p_str = rem_item.get("image_path") if isinstance(rem_item, dict) else None
             if p_str:
                 try:
@@ -1400,6 +1612,7 @@ def _worker_loop(
                 except OSError:
                     pass
         ms_buffer.clear()
+        cutmix_donor_by_bucket.clear()
 
 
 def _weak_close_pool(pool_ref: "weakref.ref[AsyncJitRenderPool]") -> None:
@@ -1424,6 +1637,11 @@ class AsyncJitRenderPool:
         temp_dir: Optional[Union[str, Path]] = None,
         printed_weights: Optional[Dict[str, float]] = None,
         musescore_batch_size: int = DEFAULT_MUSESCORE_BATCH_SIZE,
+        sym_perturb_prob: float = 0.0,
+        cutmix_prob: float = 0.0,
+        micro_v6_weights: Optional[Dict[str, float]] = None,
+        var10_weights: Optional[Dict[str, float]] = None,
+        renderer_weights: Optional[Dict[str, float]] = None,
     ) -> None:
         self.catalog_path = Path(catalog_path)
         self.n_workers = max(0, int(n_workers))
@@ -1435,6 +1653,16 @@ class AsyncJitRenderPool:
         self.aser_bin = Path(aser_bin) if aser_bin else DEFAULT_ASER_BIN
         self.printed_weights = dict(printed_weights) if printed_weights is not None else None
         self.musescore_batch_size = max(1, int(musescore_batch_size))
+        self.sym_perturb_prob = float(max(0.0, min(1.0, sym_perturb_prob)))
+        self.cutmix_prob = float(max(0.0, min(1.0, cutmix_prob)))
+        self.micro_v6_weights = dict(micro_v6_weights) if micro_v6_weights is not None else None
+        self.var10_weights = dict(var10_weights) if var10_weights is not None else None
+        self.renderer_weights = dict(renderer_weights) if renderer_weights is not None else None
+        if self.printed_weights is None and self.renderer_weights is not None:
+            pw = {k: float(v) for k, v in self.renderer_weights.items() if k in PRINTED_RENDERERS and float(v) > 0.0}
+            if pw:
+                tot = sum(pw.values())
+                self.printed_weights = {k: v / tot for k, v in pw.items()}
 
         self._owns_temp_dir = temp_dir is None
         if temp_dir is not None:
@@ -1514,6 +1742,8 @@ class AsyncJitRenderPool:
                     self._renderer_fallback_cnt,
                     self.printed_weights,
                     self.musescore_batch_size,
+                    self.sym_perturb_prob,
+                    self.cutmix_prob,
                 ),
                 daemon=True,
                 name=f"AsyncJitRenderWorker-{wid}",

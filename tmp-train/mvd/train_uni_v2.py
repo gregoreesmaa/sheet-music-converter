@@ -58,6 +58,7 @@ import random
 import re
 import sys
 import time
+import zlib
 from typing import Any, Dict, Iterator, List, Mapping, Optional, Sequence, Tuple, Union
 
 import numpy as np
@@ -141,6 +142,9 @@ from rlvr_verifier import (  # noqa: E402
 from online_hpo import (  # noqa: E402
     OnlineHPOController,
     apply_bucket_weights_to_sampler,
+)
+from stream_variance_telemetry import (  # noqa: E402
+    StreamVarianceTelemetry,
 )
 
 
@@ -333,6 +337,19 @@ def _build_cfg_from_args(
         _on_res = bool(isinstance(_rcfg_diff, Mapping) and _rcfg_diff.get(_diff_flag, False))
         if _on_cli or _on_res:
             cfg_overrides[_diff_flag] = True
+    # G11 GPU Model Visual Invariance (strictly opt-in; default 0.0 / False)
+    if float(getattr(args, "g11_batch_fda_prob", 0.0) or 0.0) > 0.0:
+        cfg_overrides["g11_batch_fda_prob"] = float(args.g11_batch_fda_prob)
+    if float(getattr(args, "g11_local_band_mixstyle_prob", 0.0) or 0.0) > 0.0:
+        cfg_overrides["g11_local_band_mixstyle_prob"] = float(args.g11_local_band_mixstyle_prob)
+    if float(getattr(args, "g11_style_norm_drop_prob", 0.0) or 0.0) > 0.0:
+        cfg_overrides["g11_style_norm_drop_prob"] = float(args.g11_style_norm_drop_prob)
+    if float(getattr(args, "g11_online_polarity_prob", 0.0) or 0.0) > 0.0:
+        cfg_overrides["g11_polarity_aug_prob"] = float(args.g11_online_polarity_prob)
+    if float(getattr(args, "g11_enc_patch_drop_prob", 0.0) or 0.0) > 0.0:
+        cfg_overrides["g11_enc_patch_drop_prob"] = float(args.g11_enc_patch_drop_prob)
+    if float(getattr(args, "g11_style_adv_weight", 0.0) or 0.0) > 0.0:
+        cfg_overrides["g11_enable_style_adv_head"] = True
     vision_backbone = str(getattr(args, "vision_backbone", "aniso_hybrid") or "aniso_hybrid").strip().lower()
     if vision_backbone != "aniso_hybrid":
         cfg_overrides["vision_backbone"] = vision_backbone
@@ -3831,6 +3848,252 @@ def compute_logit_z_loss(
     return (z_sq * mask_f).sum() / denom
 
 
+def compute_g11_grl_lambda(
+    train_progress: float,
+    max_lambda: float = 1.0,
+    warmup_frac: float = 0.25,
+) -> float:
+    """Linear warmup schedule for G11 StyleAdversarialHead GRL ``lambda``."""
+    prog = max(0.0, min(1.0, float(train_progress)))
+    wf = max(1e-6, float(warmup_frac))
+    return float(max(0.0, max_lambda)) * min(1.0, prog / wf)
+
+
+def _bucket_sp_at_1024(sp_val: Any) -> str:
+    try:
+        v = float(sp_val)
+    except Exception:
+        return "unk"
+    if not math.isfinite(v) or v <= 0.0:
+        return "unk"
+    if v < 6.0:
+        return "lt6"
+    if v < 9.0:
+        return "6_9"
+    if v < 13.0:
+        return "9_13"
+    return "ge13"
+
+
+def extract_visual_group_key(
+    meta: Optional[Mapping[str, Any]],
+    domain: str = "",
+) -> str:
+    """Extract canonical ``(engraver_style, capture, contrast, sp@1024)`` key from ``stream_telemetry``."""
+    m: Mapping[str, Any] = meta if isinstance(meta, Mapping) else {}
+    var10: Mapping[str, Any] = m.get("var10") if isinstance(m.get("var10"), Mapping) else {}
+    engraver = str(
+        var10.get("engraver_style")
+        or var10.get("font")
+        or m.get("engraver_style")
+        or m.get("renderer")
+        or m.get("jit_engine")
+        or domain
+        or "unknown"
+    ).strip().lower() or "unknown"
+    capture = str(
+        var10.get("capture")
+        or m.get("capture_profile")
+        or ("photo" if bool(m.get("degrade_applied", False)) else "clean")
+    ).strip().lower() or "unknown"
+    contrast_raw = var10.get("contrast") or m.get("contrast_bucket") or m.get("contrast")
+    if contrast_raw is not None and str(contrast_raw).strip():
+        contrast = str(contrast_raw).strip().lower()
+    else:
+        jq = m.get("jpeg_q")
+        try:
+            jq_f = float(jq) if jq is not None else None
+        except Exception:
+            jq_f = None
+        contrast = "low" if (jq_f is not None and jq_f < 70.0) else "normal"
+    sp_bucket = str(var10.get("sp_bucket") or "").strip().lower()
+    if not sp_bucket:
+        sp_bucket = _bucket_sp_at_1024(
+            var10.get("sp@1024", var10.get("staff_space_px", m.get("staff_space_px")))
+        )
+    return f"{engraver}|{capture}|{contrast}|{sp_bucket}"
+
+
+def extract_g11_style_class_ids(
+    batch_stream_telemetry: Optional[Sequence[Optional[Mapping[str, Any]]]],
+    domains: Optional[Sequence[str]],
+    batch_size: int,
+    num_classes: int,
+    device: torch.device,
+) -> torch.Tensor:
+    """Deterministically map per-sample visual/style metadata into ``[0, num_classes - 1]``."""
+    nc = max(2, int(num_classes))
+    ids: List[int] = []
+    for i in range(int(batch_size)):
+        meta_i = (
+            batch_stream_telemetry[i]
+            if (batch_stream_telemetry is not None and i < len(batch_stream_telemetry))
+            else None
+        )
+        dom_i = str(domains[i]) if (domains is not None and i < len(domains)) else ""
+        key = extract_visual_group_key(meta_i, domain=dom_i)
+        ids.append(int(zlib.crc32(key.encode("utf-8")) % nc))
+    return torch.tensor(ids, device=device, dtype=torch.long)
+
+
+def extract_g11_neg_control_and_polarity(
+    batch_stream_telemetry: Optional[Sequence[Optional[Mapping[str, Any]]]],
+    domains: Optional[Sequence[str]],
+    has_content: torch.Tensor,
+    batch_size: int,
+    device: torch.device,
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    """Extract ``(is_neg_control[B], offline_polarity[B])`` tensors for G11 BatchFDA & OnlinePolarityAug."""
+    nc_list: List[bool] = []
+    pol_list: List[int] = []
+    hc_cpu = has_content.detach().cpu().tolist()
+    for i in range(int(batch_size)):
+        meta_i = (
+            batch_stream_telemetry[i]
+            if (batch_stream_telemetry is not None and i < len(batch_stream_telemetry))
+            else None
+        )
+        m: Mapping[str, Any] = meta_i if isinstance(meta_i, Mapping) else {}
+        var10: Mapping[str, Any] = m.get("var10") if isinstance(m.get("var10"), Mapping) else {}
+        dom_i = str(domains[i]).lower() if (domains is not None and i < len(domains)) else ""
+        src_i = str(m.get("source") or "").lower()
+        cap_i = str(m.get("capture_profile") or "").lower()
+        is_nc = (
+            ("neg_control" in dom_i)
+            or ("neg_control" in src_i)
+            or (cap_i == "neg_control")
+            or bool(var10.get("is_neg_control", False))
+            or (i < len(hc_cpu) and float(hc_cpu[i]) <= 0.0)
+        )
+        nc_list.append(bool(is_nc))
+        raw_pol = var10.get("polarity", m.get("polarity", 1))
+        try:
+            pol_i = int(raw_pol)
+        except Exception:
+            pol_i = 1
+        pol_list.append(-1 if pol_i == -1 else 1)
+    return (
+        torch.tensor(nc_list, device=device, dtype=torch.bool),
+        torch.tensor(pol_list, device=device, dtype=torch.long),
+    )
+
+
+def generate_gpu_photometric_view(images: torch.Tensor) -> torch.Tensor:
+    """Fast pure-PyTorch geometry-preserving photometric second view for G11 dual-view KL."""
+    orig_dtype = images.dtype
+    device = images.device
+    B, C, H, W = images.shape
+    with torch.no_grad():
+        xf = images.to(torch.float32)
+        # Mild contrast + brightness perturbation around per-image mean
+        mu = xf.mean(dim=(2, 3), keepdim=True)
+        contrast = torch.empty((B, 1, 1, 1), device=device, dtype=torch.float32).uniform_(0.82, 1.18)
+        bright = torch.empty((B, 1, 1, 1), device=device, dtype=torch.float32).uniform_(-0.08, 0.08)
+        v = (xf - mu) * contrast + mu + bright
+        # Mild gamma perturbation
+        gamma = torch.empty((B, 1, 1, 1), device=device, dtype=torch.float32).uniform_(0.80, 1.25)
+        v = v.clamp(1e-4, 1.0).pow(gamma)
+        # Mild channel tint (paper warmth/lighting shift)
+        if C == 3:
+            tint = torch.empty((B, 3, 1, 1), device=device, dtype=torch.float32).uniform_(-0.04, 0.04)
+            v = v + tint
+        # Mild smooth illumination gradient across H/W
+        gx = torch.empty((B, 1, 1, 1), device=device, dtype=torch.float32).uniform_(-0.06, 0.06)
+        gy = torch.empty((B, 1, 1, 1), device=device, dtype=torch.float32).uniform_(-0.06, 0.06)
+        rx = torch.linspace(-1.0, 1.0, W, device=device, dtype=torch.float32).view(1, 1, 1, W)
+        ry = torch.linspace(-1.0, 1.0, H, device=device, dtype=torch.float32).view(1, 1, H, 1)
+        v = v + gx * rx + gy * ry
+        # Mild additive sensor noise
+        sigma = float(torch.empty((), device=device, dtype=torch.float32).uniform_(0.005, 0.020).item())
+        v = (v + torch.randn_like(v) * sigma).clamp(0.0, 1.0)
+        return v.to(dtype=orig_dtype)
+
+
+class VisualGroupDRO:
+    """Opt-in capped Visual-Group-DRO (``w_g in [0.5, 2.5]``) EMA per-sample loss re-weighting.
+
+    Tracks EMA loss per ``(engraver_style, capture, contrast, sp@1024)`` group using
+    0 extra forward passes and ``< 1 MB`` memory.
+    """
+
+    def __init__(
+        self,
+        *,
+        w_min: float = 0.5,
+        w_max: float = 2.5,
+        ema_decay: float = 0.95,
+        eta: float = 0.25,
+        max_groups: int = 512,
+    ) -> None:
+        self.w_min = float(w_min)
+        self.w_max = float(max(self.w_min, w_max))
+        self.ema_decay = float(max(0.0, min(0.9999, ema_decay)))
+        self.eta = float(max(0.0, eta))
+        self.max_groups = max(16, int(max_groups))
+        self.group_loss_ema: Dict[str, float] = {}
+        self.group_weights: Dict[str, float] = {}
+        self.group_counts: Dict[str, int] = {}
+
+    def _recompute_weights(self) -> None:
+        if not self.group_loss_ema:
+            return
+        vals = list(self.group_loss_ema.values())
+        mean_loss = sum(vals) / float(len(vals))
+        raw: Dict[str, float] = {}
+        for g, ema_l in self.group_loss_ema.items():
+            # Clamp exponent argument for numerical safety
+            exponent = max(-10.0, min(10.0, self.eta * (ema_l - mean_loss)))
+            raw[g] = math.exp(exponent)
+        mean_raw = sum(raw.values()) / float(max(1, len(raw)))
+        norm = max(1e-8, mean_raw)
+        for g, r in raw.items():
+            w = r / norm
+            self.group_weights[g] = float(max(self.w_min, min(self.w_max, w)))
+
+    def get_weights(
+        self,
+        group_keys: Sequence[str],
+        *,
+        device: Optional[torch.device] = None,
+        dtype: torch.dtype = torch.float32,
+    ) -> torch.Tensor:
+        ws = [
+            float(max(self.w_min, min(self.w_max, self.group_weights.get(str(g), 1.0))))
+            for g in group_keys
+        ]
+        return torch.tensor(ws, device=device, dtype=dtype)
+
+    def update(
+        self,
+        group_keys: Sequence[str],
+        per_sample_losses: Sequence[float],
+    ) -> Dict[str, float]:
+        for g_raw, loss_raw in zip(group_keys, per_sample_losses):
+            try:
+                lv = float(loss_raw)
+            except Exception:
+                continue
+            if not math.isfinite(lv):
+                continue
+            g = str(g_raw)
+            if g not in self.group_loss_ema:
+                if len(self.group_loss_ema) >= self.max_groups:
+                    # Evict least-frequently-seen group to keep memory strictly bounded (< 1 MB)
+                    evict_g = min(self.group_counts, key=lambda k: self.group_counts.get(k, 0))
+                    self.group_loss_ema.pop(evict_g, None)
+                    self.group_weights.pop(evict_g, None)
+                    self.group_counts.pop(evict_g, None)
+                self.group_loss_ema[g] = lv
+                self.group_counts[g] = 1
+            else:
+                self.group_loss_ema[g] = (
+                    self.ema_decay * self.group_loss_ema[g] + (1.0 - self.ema_decay) * lv
+                )
+                self.group_counts[g] = self.group_counts.get(g, 0) + 1
+        self._recompute_weights()
+        return dict(self.group_weights)
+
+
 def forward_and_loss_v2(
     model: UniOMRv2Net,
     images: torch.Tensor,
@@ -3853,6 +4116,14 @@ def forward_and_loss_v2(
     cross_style_kl_weight: float = 0.0,
     cross_style_kl_temp: float = 1.0,
     paired_images: Optional[torch.Tensor] = None,
+    g11_style_adv_weight: float = 0.0,
+    g11_style_adv_warmup_frac: float = 0.25,
+    g11_stage: int = 2,
+    g11_train_progress: float = 0.0,
+    g11_dual_view_prob: float = 0.0,
+    g11_dual_view_weight: float = 0.20,
+    g11_visual_group_dro: Optional[VisualGroupDRO] = None,
+    batch_stream_telemetry: Optional[Sequence[Optional[Mapping[str, Any]]]] = None,
     kind: str = "fullpage",
     mtp_loss_weight: float = 0.30,
     saliency_loss_weight: float = 0.10,
@@ -4117,6 +4388,34 @@ def forward_and_loss_v2(
         else contextlib.nullcontext()
     )
 
+    # G11 GPU Model Visual Invariance pre-forward hooks (0 overhead when all G11 flags are off)
+    _g11_has_fda = getattr(model, "batch_fda", None) is not None
+    _g11_has_pol = getattr(model, "polarity_aug", None) is not None
+    _g11_has_adv = (float(g11_style_adv_weight) > 0.0) and (getattr(model, "style_adv_head", None) is not None)
+    if _g11_has_pol:
+        model.polarity_aug.set_schedule_state(
+            stage=int(g11_stage),
+            train_progress=float(g11_train_progress),
+        )
+    if _g11_has_adv:
+        _grl_max_lam = float(getattr(model.cfg, "g11_style_adv_lambda", 1.0))
+        _grl_lam = compute_g11_grl_lambda(
+            float(g11_train_progress),
+            max_lambda=_grl_max_lam,
+            warmup_frac=float(g11_style_adv_warmup_frac),
+        )
+        model.style_adv_head.set_lambda(_grl_lam)
+    g11_is_neg_control: Optional[torch.Tensor] = None
+    g11_offline_polarity: Optional[torch.Tensor] = None
+    if _g11_has_fda or _g11_has_pol or _g11_has_adv:
+        g11_is_neg_control, g11_offline_polarity = extract_g11_neg_control_and_polarity(
+            batch_stream_telemetry=batch_stream_telemetry,
+            domains=domains,
+            has_content=has_content,
+            batch_size=int(images.shape[0]),
+            device=images.device,
+        )
+
     with amp_ctx:
         with _skip_dead_aux_heads(
             model,
@@ -4138,7 +4437,11 @@ def forward_and_loss_v2(
             )
             if run_cass:
                 mem_levels, aux_enc, router_info = model.encode_image(
-                    images, return_aux=need_any_enc_aux, content_hw_px=eff_content_hw_px
+                    images,
+                    return_aux=need_any_enc_aux,
+                    content_hw_px=eff_content_hw_px,
+                    is_neg_control=g11_is_neg_control,
+                    offline_polarity=g11_offline_polarity,
                 )
                 mem_det = tuple(m.detach() for m in mem_levels)
                 coord_feat = router_info.get("coord_feat")
@@ -4264,6 +4567,8 @@ def forward_and_loss_v2(
                 }
                 if aux_enc.get("rect_dy") is not None:
                     out["rect_dy"] = aux_enc["rect_dy"]
+                if aux_enc.get("style_adv_logits") is not None:
+                    out["style_adv_logits"] = aux_enc["style_adv_logits"]
                 if aux_enc.get("vprofile_sys_pred") is not None:
                     out["vprofile_sys_pred"] = aux_enc["vprofile_sys_pred"]
                     out["vprofile_staves_pred"] = aux_enc["vprofile_staves_pred"]
@@ -4273,7 +4578,7 @@ def forward_and_loss_v2(
                     out["text_logits"] = text_logits
                 if "text_gate_logits" in cass_extra:
                     out["text_gate_logits"] = cass_extra["text_gate_logits"]
-                if model.bd3_repair_head is not None or model.cfg.bekern_full:
+                if model.bd3_repair_head is not None or model.cfg.bekern_full or float(g11_dual_view_prob) > 0.0:
                     out["mem_final"] = mem_levels[-1]
                 if model.cfg.bekern_full:
                     out["mem_levels"] = mem_levels
@@ -4293,6 +4598,8 @@ def forward_and_loss_v2(
                     return_mtp=(model.cfg.mtp_k > 1),
                     targets=tgt_out_for_loss,
                     content_hw_px=eff_content_hw_px,
+                    is_neg_control=g11_is_neg_control,
+                    offline_polarity=g11_offline_polarity,
                 )
 
         # Optional per-token CE upweighting on musical state tokens (time-*, key*, clef-*, tuplet-start-*)
@@ -4468,12 +4775,18 @@ def forward_and_loss_v2(
         # (prevents 2x CE backward VRAM and +old/-old cancellation noise), while keeping all aux
         # losses (saliency, sys_y, sys_count, staff_seg, stroke_hog, text_aux, text_gate, BD3) intact.
         _is_bf_dead_ce = bool(getattr(model.cfg, "bekern_full", False))
+        _g11_dro_std_per_sample = (
+            (g11_visual_group_dro is not None)
+            and (int(images.shape[0]) > 1)
+            and (sw_out is None)
+            and (not _is_bf_dead_ce)
+        )
         if sw_out is not None:
             out_for_compute_loss: Dict[str, Any] = dict(out)
             out_for_compute_loss["logits"] = out["logits"].detach()
             out_for_compute_loss["mtp_logits"] = []
             out_for_compute_loss.pop("mtp_logits_stacked", None)
-        elif _is_bf_dead_ce:
+        elif _is_bf_dead_ce or _g11_dro_std_per_sample:
             out_for_compute_loss = dict(out)
             out_for_compute_loss["logits"] = out["logits"].detach()
         else:
@@ -4550,7 +4863,27 @@ def forward_and_loss_v2(
                 w_bf = ce_token_weights.detach().float()[safe_t_bf] * bf_valid_bt.float()
             else:
                 w_bf = bf_valid_bt.float()
-            ce_bf = ((per_tok_bf * w_bf).sum() / w_bf.sum().clamp(min=1e-8)).to(dtype=losses["ce_loss"].dtype)
+            if g11_visual_group_dro is not None:
+                _dro_b_bf = int(bf_tgt.shape[0])
+                _dro_keys_bf = [
+                    extract_visual_group_key(
+                        batch_stream_telemetry[i]
+                        if (batch_stream_telemetry is not None and i < len(batch_stream_telemetry))
+                        else None,
+                        domain=(str(domains[i]) if (domains is not None and i < len(domains)) else ""),
+                    )
+                    for i in range(_dro_b_bf)
+                ]
+                _dro_w_bf = g11_visual_group_dro.get_weights(
+                    _dro_keys_bf, device=out["logits"].device, dtype=torch.float32
+                )
+                _per_sample_bf = (per_tok_bf * w_bf).sum(dim=1) / w_bf.sum(dim=1).clamp(min=1e-8)
+                g11_visual_group_dro.update(_dro_keys_bf, _per_sample_bf.detach().cpu().tolist())
+                ce_bf = (
+                    (per_tok_bf * w_bf * _dro_w_bf.unsqueeze(1)).sum() / w_bf.sum().clamp(min=1e-8)
+                ).to(dtype=losses["ce_loss"].dtype)
+            else:
+                ce_bf = ((per_tok_bf * w_bf).sum() / w_bf.sum().clamp(min=1e-8)).to(dtype=losses["ce_loss"].dtype)
             losses["loss"] = (losses["loss"] - losses["ce_loss"].detach()) + ce_bf
             losses["ce_loss"] = ce_bf
 
@@ -5291,6 +5624,166 @@ def forward_and_loss_v2(
         )
         losses["cross_style_kl_loss"] = cs_kl
         losses["loss"] = losses["loss"] + float(cross_style_kl_weight) * cs_kl
+
+    # G11 Visual-Group-DRO per-sample CE re-weighting for non-bekern_full-dead-ce paths (0 extra forward pass)
+    if (
+        g11_visual_group_dro is not None
+        and "ce_loss" in losses
+        and not ((sw_out is None) and _is_bf_dead_ce)
+    ):
+        _dro_b = int(tgt_out_for_loss.shape[0])
+        _dro_keys = [
+            extract_visual_group_key(
+                batch_stream_telemetry[i]
+                if (batch_stream_telemetry is not None and i < len(batch_stream_telemetry))
+                else None,
+                domain=(str(domains[i]) if (domains is not None and i < len(domains)) else ""),
+            )
+            for i in range(_dro_b)
+        ]
+        _dro_w = g11_visual_group_dro.get_weights(
+            _dro_keys, device=out["logits"].device, dtype=torch.float32
+        )
+        if _dro_b == 1:
+            _w0 = float(_dro_w[0].item())
+            g11_visual_group_dro.update(_dro_keys, [float(losses["ce_loss"].detach().item())])
+            losses["loss"] = losses["loss"] + (_w0 - 1.0) * losses["ce_loss"]
+            losses["ce_loss"] = losses["ce_loss"] * _w0
+        elif _g11_dro_std_per_sample:
+            _v_dro = int(out["logits"].shape[-1])
+            _ls_dro = float(max(0.0, min(0.5, label_smoothing)))
+            _tgt_dro = tgt_out_for_loss.to(dtype=torch.long)
+            _valid_dro = (_tgt_dro != pad_tok_eff) & (_tgt_dro >= 0) & (_tgt_dro < _v_dro)
+            _per_tok_dro = F.cross_entropy(
+                out["logits"].float().reshape(-1, _v_dro),
+                _tgt_dro.reshape(-1),
+                ignore_index=pad_tok_eff,
+                label_smoothing=_ls_dro,
+                reduction="none",
+            ).reshape_as(_tgt_dro)
+            _w_tok_dro = _valid_dro.float()
+            if ce_token_weights is not None:
+                _w_tok_dro = _w_tok_dro * ce_token_weights.detach().float()[_tgt_dro.clamp(0, _v_dro - 1)]
+            _per_sample_dro = (_per_tok_dro * _w_tok_dro).sum(dim=1) / _w_tok_dro.sum(dim=1).clamp(min=1e-8)
+            g11_visual_group_dro.update(_dro_keys, _per_sample_dro.detach().cpu().tolist())
+            _ce_dro = (
+                (_per_tok_dro * _w_tok_dro * _dro_w.unsqueeze(1)).sum()
+                / _w_tok_dro.sum().clamp(min=1e-8)
+            ).to(dtype=losses["ce_loss"].dtype)
+            losses["loss"] = (losses["loss"] - losses["ce_loss"].detach()) + _ce_dro
+            losses["ce_loss"] = _ce_dro
+        else:
+            # sw_out is active with B > 1: update EMA under no_grad and scale CE by batch mean DRO weight
+            with torch.no_grad():
+                _v_dro = int(out["logits"].shape[-1])
+                _tgt_dro = tgt_out_for_loss.to(dtype=torch.long)
+                _valid_dro = (_tgt_dro != pad_tok_eff) & (_tgt_dro >= 0) & (_tgt_dro < _v_dro)
+                _per_tok_ng = F.cross_entropy(
+                    out["logits"].detach().float().reshape(-1, _v_dro),
+                    _tgt_dro.reshape(-1),
+                    ignore_index=pad_tok_eff,
+                    reduction="none",
+                ).reshape_as(_tgt_dro)
+                _per_sample_ng = (_per_tok_ng * _valid_dro.float()).sum(dim=1) / _valid_dro.float().sum(dim=1).clamp(min=1e-8)
+            g11_visual_group_dro.update(_dro_keys, _per_sample_ng.cpu().tolist())
+            _w_mean = float(_dro_w.mean().item())
+            losses["loss"] = losses["loss"] + (_w_mean - 1.0) * losses["ce_loss"]
+            losses["ce_loss"] = losses["ce_loss"] * _w_mean
+
+    # G11 StyleAdversarialHead (GRL + 2-layer MLP on mean-pooled mem_final; 0 overhead when weight <= 0)
+    if float(g11_style_adv_weight) > 0.0 and out.get("style_adv_logits") is not None:
+        _adv_logits: torch.Tensor = out["style_adv_logits"]
+        _adv_targets = extract_g11_style_class_ids(
+            batch_stream_telemetry=batch_stream_telemetry,
+            domains=domains,
+            batch_size=int(_adv_logits.shape[0]),
+            num_classes=int(_adv_logits.shape[-1]),
+            device=_adv_logits.device,
+        )
+        _adv_loss = F.cross_entropy(_adv_logits.float(), _adv_targets).to(dtype=losses["loss"].dtype)
+        losses["style_adv_loss"] = _adv_loss
+        losses["loss"] = losses["loss"] + float(g11_style_adv_weight) * _adv_loss
+
+    # G11 Sub-batch-capped Online GPU Dual-View KL + optional mem_final cosine consistency
+    # Strictly capped at 1 sample per call/step when paired_images is absent (RTX 4080S VRAM <= 13.8 GB).
+    if (
+        float(g11_dual_view_prob) > 0.0
+        and paired_images is None
+        and int(images.shape[0]) >= 1
+        and (float(g11_dual_view_prob) >= 1.0 or random.random() < float(g11_dual_view_prob))
+    ):
+        _dv_idx = random.randrange(int(images.shape[0]))
+        _dv_img = generate_gpu_photometric_view(images[_dv_idx : _dv_idx + 1])
+        _dv_dec_in = (dec_in if run_cass else tgt_in)[_dv_idx : _dv_idx + 1]
+        _dv_chw = (
+            eff_content_hw_px[_dv_idx : _dv_idx + 1]
+            if (eff_content_hw_px is not None and int(eff_content_hw_px.shape[0]) > _dv_idx)
+            else None
+        )
+        with amp_ctx:
+            with _skip_dead_aux_heads(
+                model,
+                skip_sys_y=True,
+                skip_sys_count=not need_band_sys_count,
+                skip_staff_seg=(
+                    (not bool(getattr(model.cfg, "staff_geometry_field", False)))
+                    and (not bool(getattr(model.cfg, "enable_vprofile_struct_head", False)))
+                ),
+                skip_stroke_hog=True,
+            ):
+                _dv_mem, _dv_aux_enc, _dv_rinfo = model.encode_image(
+                    _dv_img,
+                    return_aux=need_band_sys_count,
+                    content_hw_px=_dv_chw,
+                )
+                _dv_extra: Dict[str, Any] = {}
+                if (
+                    _dv_aux_enc.get("vprofile_sys_pred") is not None
+                    and _dv_aux_enc.get("vprofile_staves_pred") is not None
+                ):
+                    _dv_extra["vprofile_struct"] = (
+                        _dv_aux_enc["vprofile_sys_pred"],
+                        _dv_aux_enc["vprofile_staves_pred"],
+                    )
+                if _dv_aux_enc.get("vprofile_sys_pred") is not None:
+                    _dv_extra["band_n_sys_est"] = _dv_aux_enc["vprofile_sys_pred"].detach()
+                elif _dv_aux_enc.get("sys_count_pred") is not None:
+                    _dv_extra["band_n_sys_est"] = _dv_aux_enc["sys_count_pred"].detach()
+                elif _dv_rinfo.get("sys_count_pred") is not None:
+                    _dv_extra["band_n_sys_est"] = _dv_rinfo["sys_count_pred"].detach()
+                if _dv_rinfo.get("mem_y_norm") is not None:
+                    _dv_extra["mem_y_norm"] = _dv_rinfo["mem_y_norm"]
+                _dv_logits, _, _, _, _ = model._decode_tokens_impl(
+                    _dv_dec_in,
+                    _dv_mem,
+                    return_mtp=False,
+                    return_aux=False,
+                    apply_tok_dropout=False,
+                    coord_feat=_dv_rinfo.get("coord_feat"),
+                    out_extra=_dv_extra,
+                )
+        _dv_mask = tgt_out[_dv_idx : _dv_idx + 1] != pad_tok_eff
+        _dv_kl = compute_cross_style_logit_kl(
+            s_logits_raw[_dv_idx : _dv_idx + 1],
+            _dv_logits,
+            mask=_dv_mask,
+            temp=float(cross_style_kl_temp),
+            stop_grad=True,
+        )
+        _dv_kl_w = float(cross_style_kl_weight) if float(cross_style_kl_weight) > 0.0 else float(g11_dual_view_weight)
+        _dv_total = _dv_kl_w * _dv_kl
+        _mem_a_all = out.get("mem_final")
+        if isinstance(_mem_a_all, torch.Tensor) and int(_mem_a_all.shape[0]) > _dv_idx:
+            _pa = _mem_a_all[_dv_idx : _dv_idx + 1].float().mean(dim=1)
+            _pb = _dv_mem[-1].float().mean(dim=1)
+            _cos_ab = (1.0 - F.cosine_similarity(_pa, _pb.detach(), dim=-1)).mean()
+            _cos_ba = (1.0 - F.cosine_similarity(_pb, _pa.detach(), dim=-1)).mean()
+            _dv_cos = 0.5 * (_cos_ab + _cos_ba)
+            losses["g11_dual_view_cos"] = _dv_cos
+            _dv_total = _dv_total + 0.05 * _dv_cos
+        losses["g11_dual_view_kl"] = _dv_kl
+        losses["g11_dual_view_loss"] = _dv_total.to(dtype=losses["loss"].dtype)
+        losses["loss"] = losses["loss"] + losses["g11_dual_view_loss"]
 
     return losses, out
 
@@ -7953,6 +8446,9 @@ def _build_datasets_and_iters(
             dedup_offline_photos=bool(getattr(args, "dedup_offline_photos", False)),
             online_jit_render_pool=jit_render_pool,
             online_jit_render_prob=float(getattr(args, "online_jit_render_prob", 0.50)),
+            enable_g6_visual_aug=bool(getattr(args, "enable_g6_visual_aug", False)),
+            enable_g9_loader_parity=bool(getattr(args, "enable_g9_loader_parity", False)),
+            load_paired_images=bool(getattr(args, "load_paired_images", False)),
         )
         if fp_train_ds.online_rust_degrade:
             print(
@@ -8371,6 +8867,141 @@ def _eval_online_hpo_val_losses(
         for b in bucket_sums
     }
     return float(total_loss / total_n), per_bucket
+
+
+def resolve_stream_telemetry_path(
+    stream_telemetry_path: Optional[str],
+    out_dir: Optional[Union[str, Path]],
+    *,
+    dry_run: bool = False,
+) -> Optional[Path]:
+    """Resolve G10 live stream telemetry JSONL output path.
+
+    - Explicit `"none"` / `""` (or `"off"`/`"false"`/`"null"`) disables telemetry.
+    - Explicit non-empty path is always respected.
+    - Default (`None`): `<out_dir>/stream_variance_telemetry.jsonl` when `out_dir` is set and not `dry_run`.
+    """
+    if stream_telemetry_path is not None:
+        raw = str(stream_telemetry_path).strip()
+        if raw == "" or raw.lower() in ("none", "off", "false", "null"):
+            return None
+        return Path(raw)
+    if out_dir is not None and not dry_run:
+        return Path(out_dir) / "stream_variance_telemetry.jsonl"
+    return None
+
+
+def record_batch_stream_telemetry(
+    telemetry: Optional[StreamVarianceTelemetry],
+    *,
+    step: int,
+    sample_ids: Sequence[str],
+    domains: Sequence[str],
+    batch_meta: Optional[Sequence[Optional[Mapping[str, Any]]]] = None,
+) -> int:
+    """Record every sample in a training batch into `StreamVarianceTelemetry` (<0.1 ms/sample)."""
+    if telemetry is None:
+        return 0
+    n = max(
+        len(sample_ids),
+        len(domains),
+        len(batch_meta) if batch_meta is not None else 0,
+    )
+    _clean_profiles = {"", "clean", "none", "identity", "raw", "clean_anchor", "clean_for_degrade"}
+    step_i = int(step)
+    for i in range(n):
+        sid = str(sample_ids[i]) if i < len(sample_ids) else ""
+        dom = str(domains[i]) if i < len(domains) else ""
+        meta = (
+            batch_meta[i]
+            if (batch_meta is not None and i < len(batch_meta) and isinstance(batch_meta[i], Mapping))
+            else None
+        )
+        if meta is not None:
+            degrade_applied = meta.get("degrade_applied")
+            is_photo: Optional[bool] = (
+                bool(degrade_applied)
+                if degrade_applied is not None
+                else (bool(meta["is_photo"]) if meta.get("is_photo") is not None else None)
+            )
+            cap_prof = meta.get("capture_profile")
+            if is_photo is True and (
+                cap_prof is None or str(cap_prof).strip().lower() in _clean_profiles
+            ):
+                cap_prof = "degraded"
+            elif cap_prof is None:
+                cap_prof = "degraded" if is_photo else "clean"
+            uid = str(meta.get("work_id") or meta.get("source_stem") or sid or "")
+            renderer = str(meta.get("jit_engine") or meta.get("renderer") or "disk")
+            source = str(meta.get("source") or dom or "")
+            telemetry.record(
+                step=step_i,
+                source=source,
+                renderer=renderer,
+                jit_fallback=bool(meta.get("jit_fallback", False)),
+                var10=meta.get("var10"),
+                micro_v6=meta.get("micro_v6"),
+                capture_profile=str(cap_prof),
+                jpeg_q=meta.get("jpeg_q"),
+                staff_space_px=meta.get("staff_space_px"),
+                sample_uid=uid,
+                is_photo=is_photo,
+            )
+        else:
+            telemetry.record(
+                step=step_i,
+                source=dom or "unknown",
+                renderer="disk",
+                jit_fallback=False,
+                capture_profile="clean",
+                sample_uid=sid,
+                is_photo=False,
+            )
+    return n
+
+
+def format_stream_telemetry_summary(summary: Mapping[str, Any], *, step: int) -> str:
+    """Format a concise G10 live stream telemetry summary log line."""
+    tot = int(summary.get("total_samples", 0))
+    win = int(summary.get("window_samples", 0))
+    emitted = int(summary.get("emitted_samples", 0))
+    fb_rate = float(summary.get("jit_fallback_rate", 0.0))
+    p_eff = float(summary.get("p_eff", 0.0))
+    rep_viol = int(summary.get("repeat_cap_violations", 0))
+    max_rep = int(summary.get("max_repeat_count", 0))
+    dead = list(summary.get("dead_knobs", []) or [])
+    knob_h = summary.get("knob_entropy") or {}
+    gates = summary.get("gates") or {}
+    g10_pass = bool(gates.get("g10_pass", True))
+    if dead:
+        dead_str = ",".join(f"{k}(H={float(knob_h.get(k, 0.0)):.3f})" for k in dead)
+    else:
+        dead_str = "none"
+    return (
+        f"[UniOMRv2 stream-telemetry @ step {int(step)}] g10={'PASS' if g10_pass else 'FAIL'} | "
+        f"samples={tot} (win={win}, emitted={emitted}) | "
+        f"jit_fallback_rate={fb_rate:.4f} | p_eff={p_eff:.4f} | "
+        f"repeat_cap_violations={rep_viol} (max_repeat={max_rep}) | "
+        f"dead_knobs={dead_str}"
+    )
+
+
+def maybe_log_stream_telemetry(
+    telemetry: Optional[StreamVarianceTelemetry],
+    *,
+    step: int,
+    interval: int,
+    force: bool = False,
+) -> Optional[Dict[str, Any]]:
+    """Flush and log live G10 stream telemetry summary every `interval` steps (or when `force=True`)."""
+    if telemetry is None:
+        return None
+    if force or (interval > 0 and step > 0 and (step % interval == 0)):
+        telemetry.flush()
+        snap = telemetry.summary()
+        print(format_stream_telemetry_summary(snap, step=step), flush=True)
+        return snap
+    return None
 
 
 def run_train_v2(args: argparse.Namespace) -> Dict[str, Any]:
@@ -8930,6 +9561,16 @@ def run_train_v2(args: argparse.Namespace) -> Dict[str, Any]:
     empty_cache_threshold_bytes = _compute_empty_cache_threshold_bytes(device)
 
     strip_mixer = StripDomainMixer(hw_frac=float(args.hw_frac))
+    stream_telemetry_interval = max(0, int(getattr(args, "stream_telemetry_interval", 500) or 0))
+    stream_telemetry_path = resolve_stream_telemetry_path(
+        getattr(args, "stream_telemetry_path", None),
+        out_dir,
+        dry_run=bool(args.dry_run),
+    )
+    stream_telemetry: Optional[StreamVarianceTelemetry] = None
+    stream_telemetry_final_summary: Optional[Dict[str, Any]] = None
+    last_stream_telemetry_step = int(start_step)
+    last_stream_telemetry_logged_step = -1
     has_any_strip = (strip_train_iter is not None) or (hw_strip_train_iter is not None)
     mix_strip_domains = (
         strip_train_iter is not None
@@ -8978,6 +9619,7 @@ def run_train_v2(args: argparse.Namespace) -> Dict[str, Any]:
         Optional[torch.Tensor],
         Optional[Dict[str, Any]],
         Optional[torch.Tensor],
+        Optional[Sequence[Optional[Mapping[str, Any]]]],
     ]:
         if not use_real_data:
             bs_syn = args.batch_size if want_fp else strip_batch_size
@@ -8990,7 +9632,16 @@ def run_train_v2(args: argparse.Namespace) -> Dict[str, Any]:
                 with_uv=False,
             )
             sids = [f"syn_{step_idx}_{micro_idx}_{i}" for i in range(bs_syn)]
-            return imgs, sq, sids, ("fullpage" if want_fp else "strip"), [""] * bs_syn, None, False, None, None, None, None, None
+            syn_doms = [""] * bs_syn
+            if stream_telemetry is not None:
+                record_batch_stream_telemetry(
+                    stream_telemetry,
+                    step=step_idx,
+                    sample_ids=sids,
+                    domains=syn_doms,
+                    batch_meta=None,
+                )
+            return imgs, sq, sids, ("fullpage" if want_fp else "strip"), syn_doms, None, False, None, None, None, None, None, None
 
         def _extract_paired_images(batch_dict: Dict[str, Any]) -> Optional[torch.Tensor]:
             p_raw = batch_dict.get("paired_images")
@@ -9083,12 +9734,22 @@ def run_train_v2(args: argparse.Namespace) -> Dict[str, Any]:
                 has_v1 = bool(is_v1.any())
                 is_v1 = is_v1.to(device, non_blocking=(device.type == "cuda"))
             lm, tbi, tbt, l3_packed = _extract_bekern_extras(b)
+            fp_sids = list(b.get("sample_ids", []))
+            fp_doms = list(b.get("domains", []))
+            if stream_telemetry is not None:
+                record_batch_stream_telemetry(
+                    stream_telemetry,
+                    step=step_idx,
+                    sample_ids=fp_sids,
+                    domains=fp_doms,
+                    batch_meta=b.get("stream_telemetry"),
+                )
             return (
                 imgs,
                 b["seq"].to(device, non_blocking=(device.type == "cuda")),
-                list(b.get("sample_ids", [])),
+                fp_sids,
                 "fullpage",
-                list(b.get("domains", [])),
+                fp_doms,
                 is_v1,
                 has_v1,
                 lm,
@@ -9096,6 +9757,7 @@ def run_train_v2(args: argparse.Namespace) -> Dict[str, Any]:
                 tbt,
                 l3_packed,
                 _extract_paired_images(b),
+                b.get("stream_telemetry"),
             )
 
         if mix_strip_domains:
@@ -9132,10 +9794,19 @@ def run_train_v2(args: argparse.Namespace) -> Dict[str, Any]:
                 has_v1 = bool(is_v1.any())
                 is_v1 = is_v1.to(device, non_blocking=(device.type == "cuda"))
             lm, tbi, tbt, l3_packed = _extract_bekern_extras(b)
+            ms_sids = list(b.get("sample_ids", []))
+            if stream_telemetry is not None:
+                record_batch_stream_telemetry(
+                    stream_telemetry,
+                    step=step_idx,
+                    sample_ids=ms_sids,
+                    domains=doms,
+                    batch_meta=b.get("stream_telemetry"),
+                )
             return (
                 imgs,
                 b["seq"].to(device, non_blocking=(device.type == "cuda")),
-                list(b.get("sample_ids", [])),
+                ms_sids,
                 kind,
                 doms,
                 is_v1,
@@ -9145,6 +9816,7 @@ def run_train_v2(args: argparse.Namespace) -> Dict[str, Any]:
                 tbt,
                 l3_packed,
                 _extract_paired_images(b),
+                b.get("stream_telemetry"),
             )
 
         if strip_train_iter is not None and hw_strip_train_iter is not None:
@@ -9165,12 +9837,22 @@ def run_train_v2(args: argparse.Namespace) -> Dict[str, Any]:
                 has_v1 = bool(is_v1.any())
                 is_v1 = is_v1.to(device, non_blocking=(device.type == "cuda"))
             lm, tbi, tbt, l3_packed = _extract_bekern_extras(b)
+            st_sids = list(b.get("sample_ids", []))
+            st_doms = list(b.get("domains", []))
+            if stream_telemetry is not None:
+                record_batch_stream_telemetry(
+                    stream_telemetry,
+                    step=step_idx,
+                    sample_ids=st_sids,
+                    domains=st_doms,
+                    batch_meta=b.get("stream_telemetry"),
+                )
             return (
                 imgs,
                 b["seq"].to(device, non_blocking=(device.type == "cuda")),
-                list(b.get("sample_ids", [])),
+                st_sids,
                 kind,
-                list(b.get("domains", [])),
+                st_doms,
                 is_v1,
                 has_v1,
                 lm,
@@ -9178,6 +9860,7 @@ def run_train_v2(args: argparse.Namespace) -> Dict[str, Any]:
                 tbt,
                 l3_packed,
                 _extract_paired_images(b),
+                b.get("stream_telemetry"),
             )
         it = hw_strip_train_iter if hw_strip_train_iter is not None else strip_train_iter
         kind = "hw_strip" if hw_strip_train_iter is not None else "strip"
@@ -9194,12 +9877,22 @@ def run_train_v2(args: argparse.Namespace) -> Dict[str, Any]:
             has_v1 = bool(is_v1.any())
             is_v1 = is_v1.to(device, non_blocking=(device.type == "cuda"))
         lm, tbi, tbt, l3_packed = _extract_bekern_extras(b)
+        st2_sids = list(b.get("sample_ids", []))
+        st2_doms = list(b.get("domains", []))
+        if stream_telemetry is not None:
+            record_batch_stream_telemetry(
+                stream_telemetry,
+                step=step_idx,
+                sample_ids=st2_sids,
+                domains=st2_doms,
+                batch_meta=b.get("stream_telemetry"),
+            )
         return (
             imgs,
             b["seq"].to(device, non_blocking=(device.type == "cuda")),
-            list(b.get("sample_ids", [])),
+            st2_sids,
             kind,
-            list(b.get("domains", [])),
+            st2_doms,
             is_v1,
             has_v1,
             lm,
@@ -9207,6 +9900,7 @@ def run_train_v2(args: argparse.Namespace) -> Dict[str, Any]:
             tbt,
             l3_packed,
             _extract_paired_images(b),
+            b.get("stream_telemetry"),
         )
 
     def _eval_prose_head_val(val_ds: Dataset, bs: int, step_label: Any) -> Dict[str, Any]:
@@ -9422,8 +10116,16 @@ def run_train_v2(args: argparse.Namespace) -> Dict[str, Any]:
         "sys_staff_bar_loss",
         "cross_style_kl_loss",
         "logit_z_loss",
+        "style_adv_loss",
+        "g11_dual_view_loss",
     )
     _kd_gate_acc_idx = _acc_keys.index("kd_gate_frac")
+    g11_style_adv_weight = float(getattr(args, "g11_style_adv_weight", 0.0) or 0.0)
+    g11_dual_view_prob = float(getattr(args, "g11_dual_view_prob", 0.0) or 0.0)
+    g11_visual_group_dro: Optional[VisualGroupDRO] = (
+        VisualGroupDRO() if bool(getattr(args, "g11_visual_group_dro", False)) else None
+    )
+    g11_stage = 1 if bekern_stage == 1 else 2
     aux_cooldown_decay = bool(getattr(args, "aux_cooldown_decay", True))
     ce_inv_freq_gamma = float(getattr(args, "ce_inv_freq_gamma", 0.0) or 0.0)
     ce_inv_freq_weights: Optional[torch.Tensor] = None
@@ -9620,8 +10322,23 @@ def run_train_v2(args: argparse.Namespace) -> Dict[str, Any]:
             flush=True,
         )
 
+    if stream_telemetry_path is not None:
+        stream_telemetry = StreamVarianceTelemetry(
+            out_path=stream_telemetry_path,
+            sample_rate=0.10,
+            seed=int(args.seed),
+            flush_every=4096,
+            append=bool(had_resume),
+        )
+        print(
+            f"[UniOMRv2 stream-telemetry] enabled: path={stream_telemetry_path} "
+            f"interval={stream_telemetry_interval} sample_rate=0.10",
+            flush=True,
+        )
+
     try:
         for step in range(start_step + 1, steps + 1):
+            last_stream_telemetry_step = step
             t_step_start = time.perf_counter()
             step_data_wait_s = 0.0
             step_frac = float(step) / float(max(1, steps))
@@ -9778,6 +10495,7 @@ def run_train_v2(args: argparse.Namespace) -> Dict[str, Any]:
             oom_hit = False
             accum_samples = 0
             micro = 0
+            step_dual_view_used = False
 
             while (accum_samples < target_fp_eff_bs) if use_dyn_step else (micro < step_ga):
                 _t_d0 = time.perf_counter()
@@ -9794,6 +10512,7 @@ def run_train_v2(args: argparse.Namespace) -> Dict[str, Any]:
                     batch_text_byte_targets,
                     batch_l3_packed,
                     batch_paired_images,
+                    batch_stream_telemetry,
                 ) = _next_batch(
                     step, micro, want_fp=step_is_fp
                 )
@@ -9884,6 +10603,12 @@ def run_train_v2(args: argparse.Namespace) -> Dict[str, Any]:
                         cross_style_kl_weight=cs_kl_w,
                         cross_style_kl_temp=float(getattr(args, "cross_style_kl_temp", 1.0)),
                         paired_images=batch_paired_images,
+                        g11_style_adv_weight=g11_style_adv_weight,
+                        g11_stage=g11_stage,
+                        g11_train_progress=step_frac,
+                        g11_dual_view_prob=(0.0 if step_dual_view_used else g11_dual_view_prob),
+                        g11_visual_group_dro=g11_visual_group_dro,
+                        batch_stream_telemetry=batch_stream_telemetry,
                         kind=kind,
                         mtp_loss_weight=float(args.mtp_loss_weight),
                         saliency_loss_weight=float(args.saliency_loss_weight),
@@ -9944,6 +10669,8 @@ def run_train_v2(args: argparse.Namespace) -> Dict[str, Any]:
                         kd_act_t = losses.get("kd_active", zero_s).detach().float()
                         kd_gate_num.add_(losses.get("kd_gate_frac", zero_s).detach().float() * kd_act_t, alpha=micro_w)
                         kd_gate_den.add_(kd_act_t, alpha=micro_w)
+                    if "g11_dual_view_loss" in losses:
+                        step_dual_view_used = True
                     rinfo = out["router_info"]
                     last_n_in = int(rinfo["n_in"])
                     last_n_out = int(rinfo["n_out"])
@@ -10131,6 +10858,20 @@ def run_train_v2(args: argparse.Namespace) -> Dict[str, Any]:
                         f"(ink_rec={last_row['train_ink_recall']:.3f})",
                         flush=True,
                     )
+
+            # Periodic G10 live stream variance telemetry flush & summary log
+            if (
+                stream_telemetry is not None
+                and stream_telemetry_interval > 0
+                and (step % stream_telemetry_interval == 0)
+            ):
+                maybe_log_stream_telemetry(
+                    stream_telemetry,
+                    step=step,
+                    interval=stream_telemetry_interval,
+                    force=True,
+                )
+                last_stream_telemetry_logged_step = step
 
             # Online HPO step (--online-hpo-every N, default 0 = off)
             if (
@@ -10502,6 +11243,21 @@ def run_train_v2(args: argparse.Namespace) -> Dict[str, Any]:
                 except Exception:
                     pass
                 jit_render_pool.close()
+            if stream_telemetry is not None:
+                try:
+                    if last_stream_telemetry_logged_step != last_stream_telemetry_step:
+                        stream_telemetry_final_summary = maybe_log_stream_telemetry(
+                            stream_telemetry,
+                            step=last_stream_telemetry_step,
+                            interval=stream_telemetry_interval,
+                            force=True,
+                        )
+                    else:
+                        stream_telemetry.flush()
+                        stream_telemetry_final_summary = stream_telemetry.summary()
+                except Exception:
+                    pass
+                stream_telemetry.close()
             if teacher_cache is not None:
                 teacher_cache.close()
         if ckpt_err is not None:
@@ -10617,6 +11373,7 @@ def run_train_v2(args: argparse.Namespace) -> Dict[str, Any]:
         "params": param_summary,
         "perf_gate": perf_gate_summary,
         "post_sft_rlvr": post_sft_rlvr_result,
+        "stream_telemetry": stream_telemetry_final_summary,
     }
 
 
@@ -11554,6 +12311,18 @@ def build_arg_parser() -> argparse.ArgumentParser:
     )
     p.add_argument("--log-every", type=int, default=10)
     p.add_argument("--out-dir", type=str, default=None)
+    p.add_argument(
+        "--stream-telemetry-path",
+        type=str,
+        default=None,
+        help="G10 live stream variance telemetry JSONL path (default: <out_dir>/stream_variance_telemetry.jsonl when --out-dir is set; set to 'none' or '' to disable)",
+    )
+    p.add_argument(
+        "--stream-telemetry-interval",
+        type=int,
+        default=500,
+        help="Flush and log G10 live stream variance telemetry summary every N steps (default: 500; 0 = final summary only)",
+    )
     p.add_argument("--seed", type=int, default=42)
     p.add_argument("--dry-run", action="store_true")
     p.add_argument(
@@ -11668,6 +12437,73 @@ def build_arg_parser() -> argparse.ArgumentParser:
         action="store_true",
         default=False,
         help="EXP-DIFF-03: Learnable InkTokenRouterV2 temperature tau in [0.25, 4.0] and thresh_bias in [-0.5, 0.5]",
+    )
+    # G6/G9 Loader flags & G11 GPU Model Visual Invariance (ALL strictly opt-in, default False / 0.0)
+    p.add_argument(
+        "--enable-g6-visual-aug",
+        action="store_true",
+        default=False,
+        help="Opt-in G6 online visual augmentation in UniFullPageDataset (default: False)",
+    )
+    p.add_argument(
+        "--enable-g9-loader-parity",
+        action="store_true",
+        default=False,
+        help="Opt-in G9 loader anti-fingerprint parity augmentation in UniFullPageDataset (default: False)",
+    )
+    p.add_argument(
+        "--load-paired-images",
+        action="store_true",
+        default=False,
+        help="Opt-in paired_image loading in UniFullPageDataset (default: False)",
+    )
+    p.add_argument(
+        "--g11-batch-fda-prob",
+        type=float,
+        default=0.0,
+        help="Opt-in G11 GPU BatchFDA2d probability (default: 0.0 = off)",
+    )
+    p.add_argument(
+        "--g11-local-band-mixstyle-prob",
+        type=float,
+        default=0.0,
+        help="Opt-in G11 LocalBandMixStyle probability (default: 0.0 = off)",
+    )
+    p.add_argument(
+        "--g11-style-norm-drop-prob",
+        type=float,
+        default=0.0,
+        help="Opt-in G11 StochasticStyleNormDrop2d probability (default: 0.0 = off)",
+    )
+    p.add_argument(
+        "--g11-online-polarity-prob",
+        type=float,
+        default=0.0,
+        help="Opt-in G11 OnlinePolarityAug probability (capped at 0.02; 0%% in Stage 1 & final 10%% cooldown; default: 0.0 = off)",
+    )
+    p.add_argument(
+        "--g11-enc-patch-drop-prob",
+        type=float,
+        default=0.0,
+        help="Opt-in G11 EncPatchDrop routed encoder token drop probability (default: 0.0 = off)",
+    )
+    p.add_argument(
+        "--g11-style-adv-weight",
+        type=float,
+        default=0.0,
+        help="Opt-in G11 StyleAdversarialHead GRL cross-entropy loss weight with linear lambda warmup (default: 0.0 = off)",
+    )
+    p.add_argument(
+        "--g11-dual-view-prob",
+        type=float,
+        default=0.0,
+        help="Opt-in G11 online GPU geometry-preserving second-view KL + optional mem_final cosine consistency probability, strictly capped at 1 sample/step (default: 0.0 = off)",
+    )
+    p.add_argument(
+        "--g11-visual-group-dro",
+        action="store_true",
+        default=False,
+        help="Opt-in G11 capped Visual-Group-DRO (w_g in [0.5, 2.5]) EMA per-sample CE re-weighting over (engraver_style, capture, contrast, sp@1024) (default: False)",
     )
     return p
 

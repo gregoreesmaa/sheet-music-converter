@@ -34,6 +34,11 @@ try:
 except Exception:  # pragma: no cover
     Image = None
 
+try:
+    import numpy as np  # type: ignore
+except Exception:  # pragma: no cover
+    np = None
+
 # Optional local bekern_canon import (same directory)
 _THIS_DIR = str(Path(__file__).resolve().parent)
 if _THIS_DIR not in sys.path:
@@ -408,6 +413,23 @@ _V4_CAESURA_RE = re.compile(r"\bcaesura\b")
 _V4_ORCH_DIR_RE = re.compile(r"\b(?:a2|a\s*2|div\.?|unis\.?)\b", re.IGNORECASE)
 _V4_FRAME_RE = re.compile(r"<frame>")
 
+# G7 corpus-level [P0-Manifest CI] thresholds (VARIANCE.md v6.3)
+PHYS_V7_POLARITY_INV_MAX = 0.04
+PHYS_V7_CLEAN_ANCHOR_MIN = 0.35
+
+# G9 Cross-Renderer Anti-Fingerprinting & G6 FFT HF/MF IQR thresholds (VARIANCE.md v6.3)
+G9_PRINTED_GEN_AUC_P0 = 0.75
+G9_PRINTED_GEN_AUC_P1 = 0.65
+G9_HW_SIM_VS_REAL_AUC_P0 = 0.82
+G9_HW_SIM_VS_REAL_AUC_P1 = 0.72
+G9_NEG_CONTROL_AUC_P0 = 0.60
+G9_LAYER_MASK_AUC_P0 = 0.60
+G9_PATCH16_AUC_P0 = 0.80
+G9_PATCH16_AUC_P1 = 0.72
+G9_NMI_VISUAL_18D_P0 = 0.15
+G9_NMI_GEN_LABELS_P0 = 0.10
+G6_FFT_HF_MF_IQR_MIN = 0.15
+
 # Corpus-ratio P0 codes evaluated on COMBINED_ALL_MANIFESTS in multi-manifest --strict mode
 CORPUS_RATIO_P0_CODES = frozenset({
     "pseudo_share_cap",
@@ -423,6 +445,8 @@ CORPUS_RATIO_P0_CODES = frozenset({
     "global_p_eff_band",
     "composer_cap_exceeded",
     "work_cap_exceeded",
+    "micro_v6_phys_polarity_cap_exceeded",
+    "micro_v6_phys_clean_anchor_floor",
 })
 
 # EvalBlocklist explicit tokens (§6.1 — suite31_hw 45p + NorthStar v0.2 + gate20 + mozart-k458)
@@ -2430,6 +2454,40 @@ def audit_micro_v6(
             "per_row": False,
         })
 
+    # G7 corpus-level [P0-Manifest CI] guards when phys_v7 is populated
+    n_phys_v7 = sub_dict_counts.get("phys_v7", 0)
+    if n_phys_v7 > 0:
+        pol_inv_share = phys_polarity_inv_count / n_phys_v7
+        clean_anchor_share = phys_clean_anchor_count / n_phys_v7
+        if pol_inv_share > PHYS_V7_POLARITY_INV_MAX:
+            p0_violations.append({
+                "code": "micro_v6_phys_polarity_cap_exceeded",
+                "count": phys_polarity_inv_count,
+                "share": round(pol_inv_share, 4),
+                "message": (
+                    f"G7 inverted polarity (`phys_v7.polarity == -1`) share is "
+                    f"{pol_inv_share*100:.2f}% ({phys_polarity_inv_count}/{n_phys_v7} > "
+                    f"{PHYS_V7_POLARITY_INV_MAX*100:.1f}% [P0-Manifest CI] cap)."
+                ),
+                "samples": [],
+                "per_row": False,
+                "corpus_p0": True,
+            })
+        if clean_anchor_share < PHYS_V7_CLEAN_ANCHOR_MIN:
+            p0_violations.append({
+                "code": "micro_v6_phys_clean_anchor_floor",
+                "count": phys_clean_anchor_count,
+                "share": round(clean_anchor_share, 4),
+                "message": (
+                    f"G7 clean anchor (`phys_v7.phi_clean_anchor == True`) share is "
+                    f"{clean_anchor_share*100:.2f}% ({phys_clean_anchor_count}/{n_phys_v7} < "
+                    f"{PHYS_V7_CLEAN_ANCHOR_MIN*100:.1f}% [P0-Manifest CI] floor)."
+                ),
+                "samples": [],
+                "per_row": False,
+                "corpus_p0": True,
+            })
+
     return {
         "enabled": True,
         "mode": mode,
@@ -2461,6 +2519,865 @@ def audit_micro_v6(
     }
 
 
+# ---------------------------------------------------------------------------
+# VARIANCE.md v6.3 G10 Stream Telemetry & G9 Anti-Fingerprinting + G6 FFT IQR
+# ---------------------------------------------------------------------------
+
+VISUAL_18D_NAMES: Tuple[str, ...] = (
+    "mean_luma",
+    "std_luma",
+    "p05_luma",
+    "p50_luma",
+    "p95_luma",
+    "ink_frac",
+    "bg_clip_frac",
+    "margin_top_luma",
+    "margin_bot_luma",
+    "margin_left_luma",
+    "margin_right_luma",
+    "grad_h_mean",
+    "grad_v_mean",
+    "grad_anisotropy",
+    "laplacian_energy",
+    "fft_lf_ratio",
+    "fft_mf_ratio",
+    "fft_hf_mf_ratio",
+)
+
+
+def audit_stream_telemetry(
+    stream_path: Union[str, Path],
+    *,
+    min_samples: int = 5000,
+    entropy_threshold: float = 0.25,
+    jit_fallback_max: float = 0.15,
+    p_eff_bounds: Tuple[float, float] = (0.55, 0.68),
+    repeat_cap: int = 4,
+    expected_variants: Optional[Dict[str, Any]] = None,
+    window_size: int = 100_000,
+) -> Dict[str, Any]:
+    """Replay `stream_telemetry.jsonl` via `stream_variance_telemetry.audit_stream_telemetry_jsonl`
+    and evaluate G10 `[P0-Stream CI]` gates.
+    """
+    import stream_variance_telemetry as svt  # type: ignore
+
+    summary = svt.audit_stream_telemetry_jsonl(
+        stream_path,
+        min_samples=int(min_samples),
+        entropy_threshold=float(entropy_threshold),
+        expected_variants=expected_variants,
+        window_size=int(window_size),
+    )
+
+    win_n = int(summary.get("window_samples", 0))
+    jit_fb = float(summary.get("jit_fallback_rate", 0.0))
+    p_eff = float(summary.get("p_eff", 0.0))
+    max_rep = int(summary.get("max_repeat_count", 0))
+    dead_knobs = list(summary.get("dead_knobs", []))
+
+    p_eff_min, p_eff_max = float(p_eff_bounds[0]), float(p_eff_bounds[1])
+    p0_violations: List[Dict[str, Any]] = []
+
+    if jit_fb > float(jit_fallback_max):
+        p0_violations.append({
+            "code": "stream_jit_fallback_rate",
+            "value": round(jit_fb, 6),
+            "threshold": float(jit_fallback_max),
+            "message": (
+                f"[P0-Stream CI] JIT fallback rate is {jit_fb*100:.2f}% "
+                f"(> {jit_fallback_max*100:.1f}% cap)."
+            ),
+        })
+    if win_n > 0 and not (p_eff_min <= p_eff <= p_eff_max):
+        p0_violations.append({
+            "code": "stream_p_eff_band",
+            "value": round(p_eff, 6),
+            "bounds": [p_eff_min, p_eff_max],
+            "message": (
+                f"[P0-Stream CI] Post-sampler p_eff is {p_eff*100:.2f}% "
+                f"(outside [{p_eff_min*100:.1f}%, {p_eff_max*100:.1f}%])."
+            ),
+        })
+    if max_rep > int(repeat_cap):
+        p0_violations.append({
+            "code": "stream_repeat_cap",
+            "value": max_rep,
+            "threshold": int(repeat_cap),
+            "message": (
+                f"[P0-Stream CI] Max per-epoch sample repeat count is {max_rep}x "
+                f"(> {repeat_cap}x cap)."
+            ),
+        })
+    if dead_knobs:
+        p0_violations.append({
+            "code": "stream_dead_knob_entropy",
+            "count": len(dead_knobs),
+            "dead_knobs": dead_knobs,
+            "threshold": float(entropy_threshold),
+            "min_samples": int(min_samples),
+            "message": (
+                f"[P0-Stream CI] {len(dead_knobs)} dead micro_v6 knob(s) detected "
+                f"(H_norm < {entropy_threshold} or 0% variant over >= {min_samples} rows): "
+                f"{', '.join(dead_knobs[:10])}."
+            ),
+        })
+
+    return {
+        "enabled": True,
+        "stream_path": str(stream_path),
+        "p0_pass": len(p0_violations) == 0,
+        "p0_violation_count": len(p0_violations),
+        "p0_violations": p0_violations,
+        "summary": summary,
+    }
+
+
+def _load_gray_float_array(img_or_path: Any, max_dim: int = 512) -> Optional[Any]:
+    """Load an image path, PIL.Image, or 2D numpy array as float32 grayscale in [0, 1]."""
+    if np is None:
+        return None
+    if isinstance(img_or_path, np.ndarray):
+        arr = img_or_path.astype(np.float32)
+        if arr.ndim == 3:
+            arr = arr[..., :3].mean(axis=2)
+        if arr.max() > 1.5:
+            arr = arr / 255.0
+        return np.clip(arr, 0.0, 1.0)
+    if Image is None:
+        return None
+    try:
+        if isinstance(img_or_path, (str, Path)):
+            p = Path(img_or_path)
+            if not p.is_file():
+                return None
+            with Image.open(p) as im:
+                g = im.convert("L")
+                if max(g.size) > max_dim:
+                    scale = max_dim / float(max(g.size))
+                    nw = max(32, int(round(g.size[0] * scale)))
+                    nh = max(32, int(round(g.size[1] * scale)))
+                    g = g.resize((nw, nh), Image.Resampling.BILINEAR)
+                return np.asarray(g, dtype=np.float32) / 255.0
+        elif hasattr(img_or_path, "convert"):
+            g = img_or_path.convert("L")
+            if max(g.size) > max_dim:
+                scale = max_dim / float(max(g.size))
+                nw = max(32, int(round(g.size[0] * scale)))
+                nh = max(32, int(round(g.size[1] * scale)))
+                g = g.resize((nw, nh), Image.Resampling.BILINEAR)
+            return np.asarray(g, dtype=np.float32) / 255.0
+    except Exception:
+        return None
+    return None
+
+
+def extract_visual_18d_features(img_or_arr: Any, max_dim: int = 512) -> Optional[List[float]]:
+    """Fast CPU 18-D visual feature extractor for G9 anti-fingerprinting & G6 FFT HF/MF IQR."""
+    arr = _load_gray_float_array(img_or_arr, max_dim=max_dim)
+    if arr is None or arr.ndim != 2 or arr.shape[0] < 16 or arr.shape[1] < 16:
+        return None
+
+    h, w = arr.shape
+    mean_luma = float(arr.mean())
+    std_luma = float(arr.std())
+    p05, p50, p95 = [float(x) for x in np.percentile(arr, (5.0, 50.0, 95.0))]
+    ink_frac = float(np.mean(arr < (p50 - 0.15)))
+    bg_clip_frac = float(np.mean(arr >= 0.99))
+
+    mh = max(1, int(round(h * 0.05)))
+    mw = max(1, int(round(w * 0.05)))
+    margin_top = float(arr[:mh, :].mean())
+    margin_bot = float(arr[h - mh :, :].mean())
+    margin_left = float(arr[:, :mw].mean())
+    margin_right = float(arr[:, w - mw :].mean())
+
+    gx = np.abs(arr[:, 1:] - arr[:, :-1])
+    gy = np.abs(arr[1:, :] - arr[:-1, :])
+    grad_h = float(gx.mean())
+    grad_v = float(gy.mean())
+    grad_aniso = float((grad_v - grad_h) / (grad_v + grad_h + 1e-6))
+
+    lap = np.abs(
+        arr[1:-1, 1:-1] * 4.0
+        - arr[:-2, 1:-1]
+        - arr[2:, 1:-1]
+        - arr[1:-1, :-2]
+        - arr[1:-1, 2:]
+    )
+    lap_energy = float(lap.mean())
+
+    # 2D FFT radial power spectrum on 128x128 center/strided view for speed
+    fh = min(128, h)
+    fw = min(128, w)
+    ys = np.linspace(0, h - 1, fh).astype(np.int32)
+    xs = np.linspace(0, w - 1, fw).astype(np.int32)
+    sub = arr[np.ix_(ys, xs)]
+    sub = sub - float(sub.mean())
+    spec = np.abs(np.fft.fft2(sub)) ** 2
+    fy = np.fft.fftfreq(fh)[:, None]
+    fx = np.fft.fftfreq(fw)[None, :]
+    rad = np.sqrt(fx * fx + fy * fy)
+
+    tot_pow = float(spec[rad >= 0.02].sum()) + 1e-12
+    lf_pow = float(spec[(rad >= 0.02) & (rad < 0.12)].sum())
+    mf_pow = float(spec[(rad >= 0.12) & (rad < 0.30)].sum())
+    hf_pow = float(spec[(rad >= 0.30) & (rad <= 0.50)].sum())
+
+    fft_lf_ratio = lf_pow / tot_pow
+    fft_mf_ratio = mf_pow / tot_pow
+    fft_hf_mf_ratio = hf_pow / (mf_pow + 1e-8)
+
+    return [
+        mean_luma,
+        std_luma,
+        p05,
+        p50,
+        p95,
+        ink_frac,
+        bg_clip_frac,
+        margin_top,
+        margin_bot,
+        margin_left,
+        margin_right,
+        grad_h,
+        grad_v,
+        grad_aniso,
+        lap_energy,
+        fft_lf_ratio,
+        fft_mf_ratio,
+        fft_hf_mf_ratio,
+    ]
+
+
+def extract_patch16_descriptors(
+    img_or_arr: Any,
+    *,
+    n_patches: int = 8,
+    max_dim: int = 512,
+) -> List[List[float]]:
+    """Extract deterministic 16x16 local crop descriptors (24-D each) for G9 Patch-16 probe."""
+    arr = _load_gray_float_array(img_or_arr, max_dim=max_dim)
+    if arr is None or arr.ndim != 2 or arr.shape[0] < 16 or arr.shape[1] < 16:
+        return []
+
+    h, w = arr.shape
+    gh = max(1, h // 16)
+    gw = max(1, w // 16)
+    candidates: List[Tuple[float, int, int]] = []
+    step_r = max(1, gh // 6)
+    step_c = max(1, gw // 6)
+    for r in range(0, gh, step_r):
+        y0 = min(h - 16, r * 16)
+        for c in range(0, gw, step_c):
+            x0 = min(w - 16, c * 16)
+            patch = arr[y0 : y0 + 16, x0 : x0 + 16]
+            candidates.append((float(patch.std()), y0, x0))
+
+    if not candidates:
+        return []
+    # Prefer informative ink/edge patches deterministically
+    candidates.sort(key=lambda t: (-t[0], t[1], t[2]))
+    chosen = candidates[: max(1, int(n_patches))]
+
+    out: List[List[float]] = []
+    for _, y0, x0 in chosen:
+        p = arr[y0 : y0 + 16, x0 : x0 + 16]
+        # 4x4 pooled block means (16 dims)
+        pooled = p.reshape(4, 4, 4, 4).mean(axis=(1, 3)).ravel()
+        gx = float(np.abs(p[:, 1:] - p[:, :-1]).mean())
+        gy = float(np.abs(p[1:, :] - p[:-1, :]).mean())
+        lap = float(
+            np.abs(
+                p[1:-1, 1:-1] * 4.0
+                - p[:-2, 1:-1]
+                - p[2:, 1:-1]
+                - p[1:-1, :-2]
+                - p[1:-1, 2:]
+            ).mean()
+        )
+        p_mean = float(p.mean())
+        p_std = float(p.std())
+        p_min = float(p.min())
+        p_max = float(p.max())
+        # High-freq vs mid-freq ratio on 16x16 patch
+        ps = p - p_mean
+        sp = np.abs(np.fft.fft2(ps)) ** 2
+        fy = np.fft.fftfreq(16)[:, None]
+        fx = np.fft.fftfreq(16)[None, :]
+        rad = np.sqrt(fx * fx + fy * fy)
+        mf = float(sp[(rad >= 0.12) & (rad < 0.30)].sum())
+        hf = float(sp[(rad >= 0.30) & (rad <= 0.50)].sum())
+        hf_mf = hf / (mf + 1e-8)
+
+        desc = [float(x) for x in pooled] + [p_mean, p_std, p_min, p_max, gx, gy, lap, hf_mf]
+        out.append(desc)
+    return out
+
+
+def _roc_auc_binary(y_true: Sequence[int], y_score: Sequence[float]) -> float:
+    """Exact rank-based binary ROC-AUC handling ties via average ranks."""
+    n = len(y_true)
+    if n == 0:
+        return 0.5
+    n_pos = sum(1 for v in y_true if v == 1)
+    n_neg = n - n_pos
+    if n_pos == 0 or n_neg == 0:
+        return 0.5
+
+    order = sorted(range(n), key=lambda i: float(y_score[i]))
+    ranks = [0.0] * n
+    i = 0
+    while i < n:
+        j = i
+        s_i = float(y_score[order[i]])
+        while j + 1 < n and float(y_score[order[j + 1]]) == s_i:
+            j += 1
+        avg_rank = 0.5 * (i + j) + 1.0
+        for k in range(i, j + 1):
+            ranks[order[k]] = avg_rank
+        i = j + 1
+
+    sum_pos_ranks = sum(ranks[idx] for idx in range(n) if y_true[idx] == 1)
+    auc = (sum_pos_ranks - n_pos * (n_pos + 1) * 0.5) / float(n_pos * n_neg)
+    return float(max(0.0, min(1.0, auc)))
+
+
+def _stratified_kfold_indices(
+    labels: Sequence[str],
+    n_folds: int = 5,
+    seed: int = 42,
+    groups: Optional[Sequence[int]] = None,
+) -> List[List[int]]:
+    """Deterministic stratified (and optionally group-aware) K-fold index split."""
+    import random as _rnd
+
+    rng = _rnd.Random(int(seed))
+    folds: List[List[int]] = [[] for _ in range(n_folds)]
+
+    if groups is None:
+        by_cls: Dict[str, List[int]] = defaultdict(list)
+        for idx, lbl in enumerate(labels):
+            by_cls[str(lbl)].append(idx)
+        for cls in sorted(by_cls.keys()):
+            idxs = by_cls[cls]
+            rng.shuffle(idxs)
+            for pos, idx in enumerate(idxs):
+                folds[pos % n_folds].append(idx)
+        return folds
+
+    # Group-aware stratified split (keeps all patches from same image in one fold)
+    grp_members: Dict[int, List[int]] = defaultdict(list)
+    grp_label: Dict[int, str] = {}
+    for idx, (g, lbl) in enumerate(zip(groups, labels)):
+        grp_members[int(g)].append(idx)
+        grp_label[int(g)] = str(lbl)
+
+    by_cls_grp: Dict[str, List[int]] = defaultdict(list)
+    for g in sorted(grp_members.keys()):
+        by_cls_grp[grp_label[g]].append(g)
+
+    for cls in sorted(by_cls_grp.keys()):
+        gs = by_cls_grp[cls]
+        rng.shuffle(gs)
+        for pos, g in enumerate(gs):
+            folds[pos % n_folds].extend(grp_members[g])
+    return folds
+
+
+def linear_probe_cv_auc(
+    X: Any,
+    y: Sequence[str],
+    *,
+    n_folds: int = 5,
+    l2_reg: float = 1.0,
+    seed: int = 42,
+    groups: Optional[Sequence[int]] = None,
+) -> Optional[float]:
+    """5-fold stratified L2-regularized linear probe ROC-AUC (binary or OvR macro)."""
+    if np is None:
+        return None
+    X_arr = np.asarray(X, dtype=np.float64)
+    if X_arr.ndim != 2 or X_arr.shape[0] != len(y):
+        return None
+    y_list = [str(v) for v in y]
+    counts = Counter(y_list)
+    classes = sorted(counts.keys())
+    if len(classes) < 2:
+        return None
+
+    min_cls_count = min(counts.values())
+    if groups is not None:
+        grp_cls = {int(g): str(lbl) for g, lbl in zip(groups, y_list)}
+        min_cls_count = min(Counter(grp_cls.values()).values())
+    k_folds = min(int(n_folds), min_cls_count)
+    if k_folds < 2:
+        return None
+
+    folds = _stratified_kfold_indices(y_list, n_folds=k_folds, seed=seed, groups=groups)
+    n, d = X_arr.shape
+    eye_d = np.eye(d + 1, dtype=np.float64) * float(l2_reg)
+    eye_d[-1, -1] = 1e-6  # unpenalized intercept
+
+    def _fit_predict_binary(pos_cls: str) -> float:
+        oof_scores = np.zeros(n, dtype=np.float64)
+        y_bin = np.array([1.0 if lbl == pos_cls else 0.0 for lbl in y_list], dtype=np.float64)
+        for f_idx in range(k_folds):
+            val_idx = folds[f_idx]
+            if not val_idx:
+                continue
+            val_set = set(val_idx)
+            tr_idx = [i for i in range(n) if i not in val_set]
+            if not tr_idx:
+                continue
+            X_tr = X_arr[tr_idx]
+            X_va = X_arr[val_idx]
+            mu = X_tr.mean(axis=0)
+            sd = X_tr.std(axis=0)
+            sd = np.where(sd < 1e-8, 1.0, sd)
+            X_tr_n = np.hstack([(X_tr - mu) / sd, np.ones((len(tr_idx), 1), dtype=np.float64)])
+            X_va_n = np.hstack([(X_va - mu) / sd, np.ones((len(val_idx), 1), dtype=np.float64)])
+            # Ridge regression closed-form linear probe
+            A = X_tr_n.T @ X_tr_n + eye_d
+            b = X_tr_n.T @ y_bin[tr_idx]
+            w = np.linalg.solve(A, b)
+            oof_scores[val_idx] = X_va_n @ w
+        return _roc_auc_binary([int(v) for v in y_bin], oof_scores.tolist())
+
+    if len(classes) == 2:
+        return round(_fit_predict_binary(classes[1]), 4)
+
+    aucs = [_fit_predict_binary(c) for c in classes]
+    return round(sum(aucs) / float(len(aucs)), 4)
+
+
+def discrete_nmi(u: Sequence[Any], v: Sequence[Any]) -> float:
+    """Normalized Mutual Information NMI(U; V) = I(U; V) / sqrt(H(U) * H(V)) in [0, 1]."""
+    n = min(len(u), len(v))
+    if n <= 1:
+        return 0.0
+    cu: Counter = Counter()
+    cv: Counter = Counter()
+    cuv: Counter = Counter()
+    for a, b in zip(u, v):
+        sa, sb = str(a), str(b)
+        cu[sa] += 1
+        cv[sb] += 1
+        cuv[(sa, sb)] += 1
+    if len(cu) <= 1 or len(cv) <= 1:
+        return 0.0
+    inv_n = 1.0 / float(n)
+    hu = -sum((c * inv_n) * math.log(c * inv_n) for c in cu.values() if c > 0)
+    hv = -sum((c * inv_n) * math.log(c * inv_n) for c in cv.values() if c > 0)
+    if hu <= 1e-12 or hv <= 1e-12:
+        return 0.0
+    mi = 0.0
+    for (a, b), cab in cuv.items():
+        pab = cab * inv_n
+        pa = cu[a] * inv_n
+        pb = cv[b] * inv_n
+        mi += pab * math.log(pab / (pa * pb))
+    nmi = mi / math.sqrt(hu * hv)
+    return float(max(0.0, min(1.0, nmi)))
+
+
+def _cluster_features_kmeans(X: Any, n_clusters: int = 8, n_iter: int = 15) -> List[int]:
+    """Deterministic lightweight NumPy k-means for NMI(visual_18d; target)."""
+    X_arr = np.asarray(X, dtype=np.float64)
+    n = X_arr.shape[0]
+    if n <= 1:
+        return [0] * n
+    k = min(max(2, int(n_clusters)), n)
+    mu = X_arr.mean(axis=0)
+    sd = X_arr.std(axis=0)
+    sd = np.where(sd < 1e-8, 1.0, sd)
+    Xn = (X_arr - mu) / sd
+
+    # Deterministic spread initialization along first principal-like axis (feature sum)
+    order = np.argsort(Xn.sum(axis=1))
+    init_idx = [int(order[int(round(i * (n - 1) / float(k - 1)))]) for i in range(k)]
+    centers = Xn[init_idx].copy()
+    assign = np.zeros(n, dtype=np.int64)
+    for _ in range(n_iter):
+        # Squared Euclidean distance (n, k)
+        dists = ((Xn[:, None, :] - centers[None, :, :]) ** 2).sum(axis=2)
+        new_assign = np.argmin(dists, axis=1)
+        if np.array_equal(new_assign, assign):
+            break
+        assign = new_assign
+        for c in range(k):
+            mask = assign == c
+            if np.any(mask):
+                centers[c] = Xn[mask].mean(axis=0)
+    return assign.tolist()
+
+
+def audit_anti_fingerprint(
+    rows: Sequence[Dict[str, Any]],
+    *,
+    sample_n: int = 400,
+    min_group: int = 10,
+    seed: int = 42,
+) -> Dict[str, Any]:
+    """G9 Cross-Renderer Anti-Fingerprinting & G6 FFT HF/MF IQR audit.
+
+    Computes:
+      - Fast CPU 18-D visual features (from local images or precomputed `row["visual_18d"]`)
+      - 5-fold linear probe AUC:
+          * printed `generator` (<= 0.75 P0 / <= 0.65 P1)
+          * `hw_sim` vs `real_hw` (<= 0.82 P0 / <= 0.72 P1)
+          * `neg_control` (<= 0.60 P0)
+          * `layer_mask` (<= 0.60 P0)
+      - `NMI(visual_18d; domain|generator|layer_mask|neg_control)` (<= 0.15 P0)
+      - `NMI(generator; labels)` (<= 0.10 P0)
+      - Lightweight Patch-16 crop probe AUC (<= 0.80 P0 / <= 0.72 P1)
+      - G6 FFT `HF/MF` IQR (>= 0.15)
+    """
+    if np is None:
+        return {
+            "enabled": False,
+            "error": "numpy_unavailable",
+            "p0_pass": True,
+            "p0_violations": [],
+            "p1_warnings": [],
+        }
+
+    row_list = list(rows)
+    n_total = len(row_list)
+    if n_total == 0:
+        return {
+            "enabled": True,
+            "n_rows": 0,
+            "n_visual_extracted": 0,
+            "p0_pass": True,
+            "p0_violations": [],
+            "p1_warnings": [],
+        }
+
+    # Stratified subsample up to sample_n by (domain, generator) so all groups are represented
+    if n_total > sample_n:
+        import random as _rnd
+
+        rng = _rnd.Random(int(seed))
+        buckets: Dict[Tuple[str, str], List[int]] = defaultdict(list)
+        for i, r in enumerate(row_list):
+            dom = infer_domain(r)
+            gen = str(r.get("generator") or "unknown").strip().lower()
+            buckets[(dom, gen)].append(i)
+        chosen_idx: List[int] = []
+        keys = sorted(buckets.keys())
+        per_b = max(1, sample_n // max(1, len(keys)))
+        leftover: List[int] = []
+        for k in keys:
+            idxs = buckets[k]
+            rng.shuffle(idxs)
+            chosen_idx.extend(idxs[:per_b])
+            leftover.extend(idxs[per_b:])
+        if len(chosen_idx) < sample_n and leftover:
+            rng.shuffle(leftover)
+            chosen_idx.extend(leftover[: sample_n - len(chosen_idx)])
+        chosen_idx = sorted(chosen_idx[:sample_n])
+    else:
+        chosen_idx = list(range(n_total))
+
+    vis_rows: List[Tuple[int, Dict[str, Any], List[float]]] = []
+    patch_X: List[List[float]] = []
+    patch_gen_printed: List[str] = []
+    patch_grp_printed: List[int] = []
+    patch_hw_X: List[List[float]] = []
+    patch_hw_y: List[str] = []
+    patch_hw_grp: List[int] = []
+
+    for idx in chosen_idx:
+        r = row_list[idx]
+        dom = infer_domain(r)
+        gen = str(r.get("generator") or "unknown").strip().lower()
+
+        feat18: Optional[List[float]] = None
+        raw_v18 = r.get("visual_18d")
+        if isinstance(raw_v18, (list, tuple)) and len(raw_v18) == 18:
+            try:
+                feat18 = [float(x) for x in raw_v18]
+            except (TypeError, ValueError):
+                feat18 = None
+
+        img_path = r.get("image") or r.get("image_path")
+        arr_cache = None
+        if feat18 is None and img_path:
+            arr_cache = _load_gray_float_array(img_path, max_dim=512)
+            if arr_cache is not None:
+                feat18 = extract_visual_18d_features(arr_cache)
+
+        if feat18 is not None:
+            vis_rows.append((idx, r, feat18))
+
+        # Patch-16 features (precomputed or extracted from image)
+        p_descs: List[List[float]] = []
+        raw_p16 = r.get("patch16_features")
+        if isinstance(raw_p16, list) and raw_p16:
+            if isinstance(raw_p16[0], (list, tuple)):
+                p_descs = [[float(x) for x in vec] for vec in raw_p16]
+            else:
+                p_descs = [[float(x) for x in raw_p16]]
+        elif arr_cache is not None:
+            p_descs = extract_patch16_descriptors(arr_cache, n_patches=8)
+        elif img_path and feat18 is not None:
+            p_descs = extract_patch16_descriptors(img_path, n_patches=8)
+
+        if p_descs:
+            if dom in PRINTED_DOMAINS and gen and gen != "unknown":
+                for vec in p_descs:
+                    patch_X.append(vec)
+                    patch_gen_printed.append(gen)
+                    patch_grp_printed.append(idx)
+            if dom == "hw_sim" or dom in REAL_HW_DOMAINS:
+                hw_lbl = "hw_sim" if dom == "hw_sim" else "real_hw"
+                for vec in p_descs:
+                    patch_hw_X.append(vec)
+                    patch_hw_y.append(hw_lbl)
+                    patch_hw_grp.append(idx)
+
+    p0_violations: List[Dict[str, Any]] = []
+    p1_warnings: List[Dict[str, Any]] = []
+    probes: Dict[str, Any] = {}
+
+    def _run_probe(
+        name: str,
+        subset: List[Tuple[List[float], str]],
+        p0_thresh: float,
+        p1_thresh: Optional[float] = None,
+    ) -> Optional[float]:
+        cnts = Counter(lbl for _, lbl in subset)
+        valid_classes = {c for c, n_c in cnts.items() if n_c >= int(min_group)}
+        filtered = [(x, lbl) for x, lbl in subset if lbl in valid_classes]
+        if len(valid_classes) < 2:
+            probes[name] = {
+                "evaluated": False,
+                "reason": "insufficient_classes_or_samples",
+                "class_counts": dict(cnts),
+            }
+            return None
+        X_sub = [x for x, _ in filtered]
+        y_sub = [lbl for _, lbl in filtered]
+        auc = linear_probe_cv_auc(X_sub, y_sub, n_folds=5, seed=seed)
+        probes[name] = {
+            "evaluated": auc is not None,
+            "auc": auc,
+            "p0_threshold": p0_thresh,
+            "p1_threshold": p1_thresh,
+            "n_samples": len(filtered),
+            "class_counts": dict(Counter(y_sub)),
+            "p0_pass": (auc is None) or (auc <= p0_thresh),
+        }
+        if auc is not None:
+            if auc > p0_thresh:
+                p0_violations.append({
+                    "code": f"g9_{name}_auc_p0",
+                    "probe": name,
+                    "auc": auc,
+                    "threshold": p0_thresh,
+                    "message": (
+                        f"[P0-Manifest CI] G9 18-D linear probe `{name}` AUC = {auc:.4f} "
+                        f"(> {p0_thresh:.2f} P0 ceiling)."
+                    ),
+                })
+            elif p1_thresh is not None and auc > p1_thresh:
+                p1_warnings.append({
+                    "code": f"g9_{name}_auc_p1",
+                    "probe": name,
+                    "auc": auc,
+                    "threshold": p1_thresh,
+                    "message": (
+                        f"[P1] G9 18-D linear probe `{name}` AUC = {auc:.4f} "
+                        f"(> {p1_thresh:.2f} P1 target)."
+                    ),
+                })
+        return auc
+
+    # 1. Printed generator 18-D linear probe
+    printed_gen_sub = [
+        (f18, str(r.get("generator") or "unknown").strip().lower())
+        for _, r, f18 in vis_rows
+        if infer_domain(r) in PRINTED_DOMAINS and str(r.get("generator") or "").strip()
+    ]
+    _run_probe("printed_generator", printed_gen_sub, G9_PRINTED_GEN_AUC_P0, G9_PRINTED_GEN_AUC_P1)
+
+    # 2. hw_sim vs real_hw 18-D linear probe
+    hw_sub = [
+        (f18, "hw_sim" if infer_domain(r) == "hw_sim" else "real_hw")
+        for _, r, f18 in vis_rows
+        if infer_domain(r) == "hw_sim" or infer_domain(r) in REAL_HW_DOMAINS
+    ]
+    _run_probe("hw_sim_vs_real_hw", hw_sub, G9_HW_SIM_VS_REAL_AUC_P0, G9_HW_SIM_VS_REAL_AUC_P1)
+
+    # 3. neg_control 18-D linear probe
+    nc_sub = [
+        (f18, "neg_control" if infer_domain(r) == "neg_control" else "music")
+        for _, r, f18 in vis_rows
+    ]
+    _run_probe("neg_control", nc_sub, G9_NEG_CONTROL_AUC_P0, None)
+
+    # 4. layer_mask 18-D linear probe
+    lm_sub = [
+        (f18, str(r.get("layer_mask")))
+        for _, r, f18 in vis_rows
+        if r.get("layer_mask") is not None
+    ]
+    _run_probe("layer_mask", lm_sub, G9_LAYER_MASK_AUC_P0, None)
+
+    # 5. Lightweight Patch-16 crop probe (group-aware 5-fold CV)
+    patch16_results: Dict[str, Any] = {"evaluated": False, "max_auc": None, "probes": {}}
+    patch_aucs: List[float] = []
+    for p_name, pX, py, pg in (
+        ("printed_generator", patch_X, patch_gen_printed, patch_grp_printed),
+        ("hw_sim_vs_real_hw", patch_hw_X, patch_hw_y, patch_hw_grp),
+    ):
+        if pX:
+            grp_cls = {int(g): lbl for g, lbl in zip(pg, py)}
+            g_cnts = Counter(grp_cls.values())
+            valid_c = {c for c, n_c in g_cnts.items() if n_c >= int(min_group)}
+            if len(valid_c) >= 2:
+                f_idx = [i for i, lbl in enumerate(py) if lbl in valid_c]
+                auc_p16 = linear_probe_cv_auc(
+                    [pX[i] for i in f_idx],
+                    [py[i] for i in f_idx],
+                    n_folds=5,
+                    seed=seed,
+                    groups=[pg[i] for i in f_idx],
+                )
+                patch16_results["probes"][p_name] = {
+                    "auc": auc_p16,
+                    "n_patches": len(f_idx),
+                    "n_images": len({pg[i] for i in f_idx}),
+                }
+                if auc_p16 is not None:
+                    patch_aucs.append(auc_p16)
+    if patch_aucs:
+        max_p16_auc = round(max(patch_aucs), 4)
+        patch16_results["evaluated"] = True
+        patch16_results["max_auc"] = max_p16_auc
+        patch16_results["p0_threshold"] = G9_PATCH16_AUC_P0
+        patch16_results["p1_threshold"] = G9_PATCH16_AUC_P1
+        patch16_results["p0_pass"] = max_p16_auc <= G9_PATCH16_AUC_P0
+        if max_p16_auc > G9_PATCH16_AUC_P0:
+            p0_violations.append({
+                "code": "g9_patch16_auc_p0",
+                "auc": max_p16_auc,
+                "threshold": G9_PATCH16_AUC_P0,
+                "message": (
+                    f"[P0-Manifest CI] G9 Patch-16 crop probe AUC = {max_p16_auc:.4f} "
+                    f"(> {G9_PATCH16_AUC_P0:.2f} P0 ceiling)."
+                ),
+            })
+        elif max_p16_auc > G9_PATCH16_AUC_P1:
+            p1_warnings.append({
+                "code": "g9_patch16_auc_p1",
+                "auc": max_p16_auc,
+                "threshold": G9_PATCH16_AUC_P1,
+                "message": (
+                    f"[P1] G9 Patch-16 crop probe AUC = {max_p16_auc:.4f} "
+                    f"(> {G9_PATCH16_AUC_P1:.2f} P1 target)."
+                ),
+            })
+
+    # 6. NMI(visual_18d; domain | generator | layer_mask | neg_control) <= 0.15 P0
+    nmi_vis_targets: Dict[str, float] = {}
+    if len(vis_rows) >= max(8, int(min_group)):
+        X_all = np.asarray([f18 for _, _, f18 in vis_rows], dtype=np.float64)
+        k_clust = min(12, max(4, len(vis_rows) // 10))
+        clusters = _cluster_features_kmeans(X_all, n_clusters=k_clust)
+
+        target_extractors = {
+            "domain": [infer_domain(r) for _, r, _ in vis_rows],
+            "generator": [str(r.get("generator") or "unknown").strip().lower() for _, r, _ in vis_rows],
+            "layer_mask": [str(r.get("layer_mask", "none")) for _, r, _ in vis_rows],
+            "neg_control": ["neg_control" if infer_domain(r) == "neg_control" else "music" for _, r, _ in vis_rows],
+        }
+        for tname, tvals in target_extractors.items():
+            tcnt = Counter(tvals)
+            if sum(1 for c in tcnt.values() if c >= int(min_group)) >= 2:
+                nmi_val = round(discrete_nmi(clusters, tvals), 4)
+                nmi_vis_targets[tname] = nmi_val
+                if nmi_val > G9_NMI_VISUAL_18D_P0:
+                    p0_violations.append({
+                        "code": f"g9_nmi_visual_18d_{tname}_p0",
+                        "target": tname,
+                        "nmi": nmi_val,
+                        "threshold": G9_NMI_VISUAL_18D_P0,
+                        "message": (
+                            f"[P0-Manifest CI] G9 NMI(visual_18d; {tname}) = {nmi_val:.4f} "
+                            f"(> {G9_NMI_VISUAL_18D_P0:.2f} P0 ceiling)."
+                        ),
+                    })
+
+    # 7. NMI(generator; labels) <= 0.10 P0 (evaluated on all rows with generator)
+    nmi_gen_labels: Dict[str, float] = {}
+    gen_rows = [r for r in row_list if str(r.get("generator") or "").strip()]
+    if len(gen_rows) >= max(8, int(min_group) * 2):
+        gens = [str(r.get("generator") or "").strip().lower() for r in gen_rows]
+        if sum(1 for c in Counter(gens).values() if c >= int(min_group)) >= 2:
+            for lbl_field in ("era", "tier", "style", "purpose", "orientation"):
+                lvals = [str(r.get(lbl_field) or "unknown").strip().lower() for r in gen_rows]
+                if sum(1 for c in Counter(lvals).values() if c >= int(min_group)) >= 2:
+                    nmi_gl = round(discrete_nmi(gens, lvals), 4)
+                    nmi_gen_labels[lbl_field] = nmi_gl
+                    if nmi_gl > G9_NMI_GEN_LABELS_P0:
+                        p0_violations.append({
+                            "code": f"g9_nmi_generator_{lbl_field}_p0",
+                            "label": lbl_field,
+                            "nmi": nmi_gl,
+                            "threshold": G9_NMI_GEN_LABELS_P0,
+                            "message": (
+                                f"[P0-Manifest CI] G9 NMI(generator; {lbl_field}) = {nmi_gl:.4f} "
+                                f"(> {G9_NMI_GEN_LABELS_P0:.2f} P0 ceiling)."
+                            ),
+                        })
+
+    # 8. G6 FFT HF/MF IQR (>= 0.15)
+    hf_mf_vals = [f18[17] for _, _, f18 in vis_rows]
+    if len(hf_mf_vals) >= 4:
+        q25, q50, q75 = [float(x) for x in np.percentile(hf_mf_vals, (25.0, 50.0, 75.0))]
+        iqr = round(q75 - q25, 4)
+        g6_pass = iqr >= G6_FFT_HF_MF_IQR_MIN
+        g6_fft_iqr: Dict[str, Any] = {
+            "evaluated": True,
+            "n_samples": len(hf_mf_vals),
+            "q25": round(q25, 4),
+            "q50": round(q50, 4),
+            "q75": round(q75, 4),
+            "iqr": iqr,
+            "threshold": G6_FFT_HF_MF_IQR_MIN,
+            "pass": g6_pass,
+        }
+        if not g6_pass:
+            p1_warnings.append({
+                "code": "g6_fft_hf_mf_iqr_low",
+                "iqr": iqr,
+                "threshold": G6_FFT_HF_MF_IQR_MIN,
+                "message": (
+                    f"[P1] G6 FFT HF/MF IQR is {iqr:.4f} "
+                    f"(< {G6_FFT_HF_MF_IQR_MIN:.2f} spectral diversity floor)."
+                ),
+            })
+    else:
+        g6_fft_iqr = {"evaluated": False, "n_samples": len(hf_mf_vals), "pass": True}
+
+    return {
+        "enabled": True,
+        "n_rows": n_total,
+        "n_visual_extracted": len(vis_rows),
+        "p0_pass": len(p0_violations) == 0,
+        "p0_violation_count": len(p0_violations),
+        "p0_violations": p0_violations,
+        "p1_warning_count": len(p1_warnings),
+        "p1_warnings": p1_warnings,
+        "probes_18d": probes,
+        "patch16_probe": patch16_results,
+        "nmi_visual_18d": nmi_vis_targets,
+        "nmi_generator_labels": nmi_gen_labels,
+        "g6_fft_hf_mf_iqr": g6_fft_iqr,
+    }
+
+
 def audit_rows(
     rows: Iterable[Dict[str, Any]],
     name: str = "manifest",
@@ -2477,6 +3394,9 @@ def audit_rows(
     v6_micro_mode: str = "warn",
     knob_entropy: bool = False,
     knob_entropy_min_rows: int = MICRO_V6_MIN_ENTROPY_ROWS,
+    anti_fingerprint: bool = False,
+    anti_fingerprint_sample_n: int = 400,
+    anti_fingerprint_min_group: int = 10,
     check_pixels: bool = True,
     pixel_sample_n: int = 200,
     canon_sample_n: int = 500,
@@ -3988,7 +4908,7 @@ def audit_rows(
             code = str(v6v.get("code", ""))
             msg = str(v6v.get("message", ""))
             samples = v6v.get("samples")
-            if v6v.get("per_row", True):
+            if v6v.get("per_row", True) or v6v.get("corpus_p0", False):
                 add_p0(2, code, msg, samples)
             else:
                 # Corpus-level G10 dead-knob entropy blocker
@@ -3996,6 +4916,27 @@ def audit_rows(
                     add_p0(2, code, msg, samples)
                 else:
                     add_p1(2, code, msg, samples)
+
+    # -----------------------------------------------------------------------
+    # VARIANCE.md v6.3 G9 Anti-Fingerprinting & G6 FFT HF/MF IQR Audit
+    # -----------------------------------------------------------------------
+    if anti_fingerprint:
+        anti_fingerprint_audit = audit_anti_fingerprint(
+            row_list,
+            sample_n=int(anti_fingerprint_sample_n),
+            min_group=int(anti_fingerprint_min_group),
+        )
+        for g9v in anti_fingerprint_audit.get("p0_violations", []):
+            add_p0(5, str(g9v.get("code", "g9_p0")), str(g9v.get("message", "")), g9v)
+        for g9w in anti_fingerprint_audit.get("p1_warnings", []):
+            add_p1(5, str(g9w.get("code", "g9_p1")), str(g9w.get("message", "")), g9w)
+    else:
+        anti_fingerprint_audit = {
+            "enabled": False,
+            "p0_pass": True,
+            "p0_violations": [],
+            "p1_warnings": [],
+        }
 
     summary: Dict[str, Any] = {
         "name": name,
@@ -4093,6 +5034,7 @@ def audit_rows(
         "joint_coverage_v4": joint_coverage_v4,
         "variance_v5_10d": v5_report,
         "micro_v6_audit": micro_v6_audit,
+        "anti_fingerprint_audit": anti_fingerprint_audit,
     }
     summary["gap_report"] = build_gap_report(summary)
     return summary
@@ -4181,6 +5123,16 @@ def render_markdown(report: Dict[str, Any]) -> str:
                 f"dead_knobs={mv6.get('dead_knob_count', 0)} "
                 f"(entropy_gate={'ON' if mv6.get('entropy_gate_active') else 'OFF'})"
             )
+        af = sec.get("anti_fingerprint_audit")
+        if isinstance(af, dict) and af.get("enabled"):
+            af_verdict = "PASS" if af.get("p0_pass", True) else "FAIL"
+            g6 = af.get("g6_fft_hf_mf_iqr", {})
+            iqr_str = f"{g6.get('iqr'):.4f}" if isinstance(g6.get("iqr"), (int, float)) else "n/a"
+            lines.append(
+                f"- **Anti-Fingerprinting G9 / G6 FFT (`n={af.get('n_visual_extracted', 0)}`):** "
+                f"{af_verdict} | p0_violations={af.get('p0_violation_count', 0)} | "
+                f"FFT HF/MF IQR={iqr_str}"
+            )
         if sec.get("p0_blockers"):
             lines.append("- **[P0] Hard Blockers (Exit 2):**")
             for b in sec["p0_blockers"]:
@@ -4189,6 +5141,21 @@ def render_markdown(report: Dict[str, Any]) -> str:
             lines.append(f"- **[P1] Quota Warnings ({len(sec['p1_warnings'])}):**")
             for w in sec["p1_warnings"][:15]:
                 lines.append(f"  - **[Axis {w['axis']}] `{w['code']}`:** {w['message']}")
+        lines.append("")
+    st_aud = report.get("stream_telemetry_audit")
+    if isinstance(st_aud, dict) and st_aud.get("enabled"):
+        st_verdict = "PASS" if st_aud.get("p0_pass", True) else f"FAIL ({st_aud.get('p0_violation_count', 0)} P0-Stream CI violations)"
+        st_sum = st_aud.get("summary", {})
+        lines.append(f"## Stream Telemetry (`{st_aud.get('stream_path', '')}`) — **{st_verdict}**")
+        lines.append(
+            f"- **Window / Total:** {st_sum.get('window_samples', 0):,} / {st_sum.get('total_samples', 0):,} | "
+            f"jit_fallback={st_sum.get('jit_fallback_rate', 0.0)*100:.2f}% | "
+            f"p_eff={st_sum.get('p_eff', 0.0)*100:.2f}% | "
+            f"max_repeat={st_sum.get('max_repeat_count', 0)}x | "
+            f"dead_knobs={len(st_sum.get('dead_knobs', []))}"
+        )
+        for v in st_aud.get("p0_violations", []):
+            lines.append(f"  - **[P0-Stream CI] `{v.get('code')}`:** {v.get('message')}")
         lines.append("")
     return "\n".join(lines)
 
@@ -4287,7 +5254,7 @@ def emit_legal_ledger(
 
 def main(argv: Optional[List[str]] = None) -> int:
     ap = argparse.ArgumentParser(description="VARIANCE.md v3 6-Axis CI Auditor for OMR manifests.")
-    ap.add_argument("manifests", nargs="+", help="One or more .jsonl manifest paths.")
+    ap.add_argument("manifests", nargs="*", help="One or more .jsonl manifest paths (optional when --stream is given).")
     ap.add_argument("--out", type=str, default="", help="Write structured JSON report to this path.")
     ap.add_argument("--md-out", type=str, default="", help="Write markdown summary to this path.")
     ap.add_argument("--read-image-dims", action="store_true", help="Read image headers via PIL when width/height are missing.")
@@ -4351,6 +5318,35 @@ def main(argv: Optional[List[str]] = None) -> int:
         default=MICRO_V6_MIN_ENTROPY_ROWS,
         help="Minimum micro_v6 rows required to activate G10 dead-knob entropy guard (default 5000).",
     )
+    ap.add_argument(
+        "--stream",
+        type=str,
+        default="",
+        help="Replay G10 live stream telemetry JSONL via stream_variance_telemetry.audit_stream_telemetry_jsonl (Exit 2 on [P0-Stream CI] failure).",
+    )
+    ap.add_argument(
+        "--stream-min-samples",
+        type=int,
+        default=MICRO_V6_MIN_ENTROPY_ROWS,
+        help="Minimum rows per knob to activate G10 dead-knob gate in --stream mode (default 5000).",
+    )
+    ap.add_argument(
+        "--anti-fingerprint",
+        action="store_true",
+        help="Run G9 cross-renderer anti-fingerprinting (18-D linear probe AUC, Patch-16 crop probe AUC, NMI ceilings) + G6 FFT HF/MF IQR.",
+    )
+    ap.add_argument(
+        "--anti-fingerprint-sample-n",
+        type=int,
+        default=400,
+        help="Max stratified images/rows to evaluate in --anti-fingerprint mode (default 400).",
+    )
+    ap.add_argument(
+        "--anti-fingerprint-min-group",
+        type=int,
+        default=10,
+        help="Minimum samples per class for G9 probe/NMI evaluation (default 10).",
+    )
     ap.add_argument("--no-check-pixels", action="store_true", help="Disable PIL pixel-hygiene spot check on local files.")
     ap.add_argument("--pixel-sample-n", type=int, default=200, help="Max local images to spot-check for pixel hygiene.")
     ap.add_argument("--canon-sample-n", type=int, default=500, help="Max rows to spot-check for bekern_canon idempotency.")
@@ -4360,6 +5356,24 @@ def main(argv: Optional[List[str]] = None) -> int:
     ap.add_argument("--gate20-manifest", type=str, default="", help="Optional gate20 exclusion JSON path for EvalBlocklist.")
     ap.add_argument("--vault60-blocklist", type=str, default="", help="Optional NorthStar-Vault-60 blocklist JSON path (defaults to tmp-train/mvd/vault60_blocklist.json).")
     args = ap.parse_args(argv)
+
+    if not args.manifests and not args.stream:
+        print("[ERROR] Provide at least one manifest path or --stream <stream_telemetry.jsonl>.", file=sys.stderr)
+        return 1
+
+    stream_audit: Optional[Dict[str, Any]] = None
+    any_stream_p0_fail = False
+    if args.stream:
+        sp = Path(args.stream)
+        if not sp.is_file():
+            print(f"[ERROR] Stream telemetry file not found: {sp}", file=sys.stderr)
+            return 1
+        stream_audit = audit_stream_telemetry(
+            sp,
+            min_samples=int(args.stream_min_samples),
+        )
+        if not stream_audit.get("p0_pass", True):
+            any_stream_p0_fail = True
 
     extra_eval_tokens = load_eval_blocklist_tokens(
         suite31_path=Path(args.suite31_manifest) if args.suite31_manifest else None,
@@ -4380,6 +5394,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     any_p0_fail = False
     any_joint_p0_fail = False
     any_v6_p0_fail = False
+    any_af_p0_fail = False
 
     effective_v6_micro = args.v6_micro if args.v6_micro is not None else ("strict" if args.strict else "warn")
 
@@ -4396,6 +5411,9 @@ def main(argv: Optional[List[str]] = None) -> int:
         v6_micro_mode=effective_v6_micro,
         knob_entropy=bool(args.knob_entropy),
         knob_entropy_min_rows=int(args.knob_entropy_min_rows),
+        anti_fingerprint=bool(args.anti_fingerprint),
+        anti_fingerprint_sample_n=int(args.anti_fingerprint_sample_n),
+        anti_fingerprint_min_group=int(args.anti_fingerprint_min_group),
         check_pixels=not args.no_check_pixels,
         pixel_sample_n=args.pixel_sample_n,
         canon_sample_n=args.canon_sample_n,
@@ -4422,6 +5440,8 @@ def main(argv: Optional[List[str]] = None) -> int:
                 any_joint_p0_fail = True
             if not rep.get("micro_v6_audit", {}).get("p0_pass", True):
                 any_v6_p0_fail = True
+            if not rep.get("anti_fingerprint_audit", {}).get("p0_pass", True):
+                any_af_p0_fail = True
         else:
             # In multi-manifest mode, corpus-ratio & joint-coverage P0 gates are evaluated on COMBINED_ALL_MANIFESTS;
             # only non-ratio per-row P0 blockers on individual shards fail directly.
@@ -4433,6 +5453,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                     and not code.startswith("joint_v4_")
                     and not code.startswith("v5_t2_")
                     and not code.startswith("v5_t3_")
+                    and not code.startswith("g9_")
                     and code != "micro_v6_dead_knob_entropy"
                 ):
                     any_p0_fail = True
@@ -4452,11 +5473,15 @@ def main(argv: Optional[List[str]] = None) -> int:
             any_joint_p0_fail = True
         if not combined.get("micro_v6_audit", {}).get("p0_pass", True):
             any_v6_p0_fail = True
+        if not combined.get("anti_fingerprint_audit", {}).get("p0_pass", True):
+            any_af_p0_fail = True
 
-    full_report = {
+    full_report: Dict[str, Any] = {
         "manifests": manifest_reports,
         "combined": combined,
     }
+    if stream_audit is not None:
+        full_report["stream_telemetry_audit"] = stream_audit
 
     md = render_markdown(full_report)
     print(md)
@@ -4482,6 +5507,10 @@ def main(argv: Optional[List[str]] = None) -> int:
             def_p.parent.mkdir(parents=True, exist_ok=True)
             def_p.write_text(json.dumps(v5_sec, indent=2, ensure_ascii=False), encoding="utf-8")
 
+    if any_stream_p0_fail:
+        return 2
+    if args.anti_fingerprint and any_af_p0_fail:
+        return 2
     if args.strict and any_p0_fail:
         return 2
     if args.joint_coverage_mode == "strict" and any_joint_p0_fail:

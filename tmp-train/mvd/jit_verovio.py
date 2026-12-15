@@ -52,6 +52,7 @@ if str(MVD_DIR) not in sys.path:
     sys.path.insert(0, str(MVD_DIR))
 
 import jit_musicxml_tuplet  # noqa: E402
+import jit_style_manifold  # noqa: E402
 import jit_svg_perturb  # noqa: E402
 
 DEFAULT_ASER_BIN: Path = (
@@ -74,13 +75,83 @@ VEROVIO_BUILTIN_SMUFL_FONTS: Tuple[str, ...] = (
 )
 
 # (name, pageWidth_vrv, pageHeight_vrv, width_mm, scale_min, scale_max, is_landscape)
+# 13 standard engraving & publishing page sizes (VARIANCE.md v6.3 >= 12 sizes)
 VEROVIO_PAGE_PRESETS: Tuple[Tuple[str, int, int, float, int, int, bool], ...] = (
     ("A4", 2100, 2970, 210.0, 34, 48, False),
     ("Letter", 2159, 2794, 215.9, 34, 48, False),
     ("B4", 2500, 3530, 250.0, 38, 52, False),
     ("A5", 1480, 2100, 148.0, 30, 42, False),
+    ("Octavo", 1710, 2670, 171.0, 32, 44, False),
+    ("Folio", 2160, 3300, 216.0, 36, 50, False),
+    ("march_card", 1710, 1330, 171.0, 28, 38, True),
+    ("pew_6x9", 1520, 2290, 152.0, 30, 42, False),
+    ("oblong_9x6", 2290, 1520, 229.0, 30, 42, True),
+    ("concert_9x12", 2290, 3050, 229.0, 36, 50, False),
+    ("concert_10x13", 2540, 3300, 254.0, 38, 52, False),
     ("Landscape_A4", 2970, 2100, 297.0, 34, 46, True),
     ("Landscape_Letter", 2794, 2159, 279.4, 34, 46, True),
+)
+
+# Canonical micro_v6 flat-prefixed schema keys (VARIANCE.md v6.3 §6.2)
+CANONICAL_MICRO_V6_KEYS: Tuple[str, ...] = (
+    "schema",
+    "renderer",
+    "svg_perturbed",
+    "hide_empty_staves",
+    "gt_invariance_ok",
+    "manifold_mode",
+    "archetype_id",
+    "m0_bracket",
+    "m0_slope",
+    "m0_digit",
+    "m0_placement",
+    "m0_erase_bg",
+    "m0_fingering_coloc",
+    "m1_beam_slope",
+    "m1_french_beaming",
+    "m1_flag_style",
+    "m1_tremolo_2n",
+    "m1_tremolo_1n",
+    "m2_slur_curve",
+    "m2_slur_line",
+    "m2_gliss_style",
+    "m2_hairpin_aperture",
+    "m3_clef_allograph",
+    "m3_key_cancel",
+    "m3_meter_style",
+    "m3_barline_style",
+    "m4_qrest_style",
+    "m4_mmrest_style",
+    "m4_volta_style",
+    "m4_nav_style",
+    "m5_caut_acc",
+    "m5_dbl_sharp",
+    "m5_acc_whiteout",
+    "m6_dyn_style",
+    "m6_staccato",
+    "m6_trill_style",
+    "m6_fermata_style",
+    "m6_breath_style",
+    "m7_grace_scale",
+    "m7_cue_scale",
+    "m7_has_ossia",
+    "m7_arp_style",
+    "m7_pedal_style",
+    "m8_lyric_style",
+    "m8_harm_style",
+    "m8_frame_style",
+    "m8_fb_style",
+    "m9_notehead_var",
+    "m9_unison_mode",
+    "m9_tab_stem",
+    "m9_tab_halo",
+    "m10_staff_line_sp",
+    "m10_divider",
+    "m10_mnum",
+    "m10_reh_style",
+    "m10_distractors",
+    "m10_page_size",
+    "m10_screen_repro",
 )
 
 # VARIANCE.md v5 4 DPI buckets
@@ -186,6 +257,7 @@ VERIFIED_VEROVIO_OPTIONS: Tuple[str, ...] = (
     "octaveNoSpanningParentheses",
     "dynamSingleGlyphs",
     "dynamDist",
+    "harmDist",
     "openControlEvents",
     "tupletAngledOnBeams",
     "tupletNumHead",
@@ -365,53 +437,117 @@ def _escape_css_family(family: str) -> str:
 def _build_per_role_svg_css(
     rng: random.Random,
     registry: FontRegistry,
+    text_style: str = "classic_serif",
 ) -> Tuple[str, List[str], Dict[str, str], bool]:
-    """Sample per-role staged text fonts and build Windows-safe ``svgCss`` + ``font_files``.
+    """Sample per-role staged text fonts (2-6 distinct roles/page) and build Windows-safe ``svgCss``.
 
     Never emits hardcoded ``Helvetica`` or ``Palatino``.
     Never clobbers inline SMuFL ``<tspan font-family="...">`` glyphs (e.g., metronome notes).
+    Includes explicit ``.harm text`` and ``.fb text`` selectors.
 
     Returns:
         ``(svg_css, font_files, role_family_map, use_liberation_fallback)``
     """
+    harm_weight = rng.choice(("normal", "bold", "600"))
+    harm_style = "italic" if (text_style == "jazz_copyist" and rng.random() < 0.35) else "normal"
+    fb_style = "italic" if rng.random() < 0.20 else "normal"
+
     if not registry.has_staged_text_fonts:
         # Graceful fallback when D:\tmp\fonts_10x is absent: use Verovio's bundled Liberation text
-        fallback_generic = rng.choice(("serif", "sans-serif"))
+        generics = ("serif", "sans-serif")
+        base_g = "sans-serif" if text_style in ("modern_sans", "jazz_copyist") else rng.choice(generics)
+        alt_g = "serif" if base_g == "sans-serif" else "sans-serif"
+        title_g = alt_g if rng.random() < 0.50 else base_g
+        composer_g = base_g
+        lyrics_g = base_g
+        dynam_g = "serif"
+        tempo_g = alt_g if rng.random() < 0.40 else base_g
+        harm_g = "sans-serif" if rng.random() < 0.65 else "serif"
+        fb_g = "serif" if rng.random() < 0.70 else "sans-serif"
         css = (
-            f"text {{ font-family: {fallback_generic}; }} "
-            f".pgHead text {{ font-family: {fallback_generic}; }} "
-            f".verse text, .syl text {{ font-family: {fallback_generic}; }} "
-            f".tempo text, .dir text {{ font-family: {fallback_generic}; }}"
+            f"text {{ font-family: {base_g}; }} "
+            f".pgHead text, .pgFoot text {{ font-family: {title_g}; }} "
+            f".pgHead .rend:last-child {{ font-family: {composer_g}; }} "
+            f".verse text, .syl text {{ font-family: {lyrics_g}; }} "
+            f".dynam text {{ font-family: {dynam_g}; }} "
+            f".tempo text, .dir text, .label text, .mNum text {{ font-family: {tempo_g}; }} "
+            f".harm text {{ font-family: {harm_g}; font-weight: {harm_weight}; font-style: {harm_style}; }} "
+            f".fb text {{ font-family: {fb_g}; font-style: {fb_style}; }}"
         )
         return (
             css,
             [],
             {
-                "base": fallback_generic,
-                "title": fallback_generic,
-                "composer": fallback_generic,
-                "lyrics": fallback_generic,
-                "dynamics": fallback_generic,
-                "tempo": fallback_generic,
+                "base": base_g,
+                "title": title_g,
+                "composer": composer_g,
+                "lyrics": lyrics_g,
+                "dynamics": dynam_g,
+                "tempo": tempo_g,
+                "harm": harm_g,
+                "fb": fb_g,
             },
             True,
         )
 
-    std_pool = registry.text_standard or registry.all_text_families
+    all_pool = registry.all_text_families
+    std_pool = registry.text_standard or all_pool
     dist_pool = registry.text_distinctive or std_pool
-    lyric_pool = (registry.text_standard + registry.text_multilingual) or registry.all_text_families
+    lyric_pool = (registry.text_standard + registry.text_multilingual) or all_pool
 
-    base_fam = rng.choice(std_pool)
-    title_fam = rng.choice(dist_pool if rng.random() < 0.65 else std_pool)
-    composer_fam = rng.choice(std_pool if rng.random() < 0.70 else dist_pool)
-    lyrics_fam = rng.choice(lyric_pool)
-    dynamics_fam = rng.choice(std_pool)
-    tempo_fam = rng.choice(std_pool if rng.random() < 0.75 else dist_pool)
+    # Multi-role text-font splitting: 2-6 distinct font families per page
+    n_distinct_roles = min(rng.randint(2, 6), len(all_pool))
+    preferred_pool = dist_pool if text_style in ("distinctive", "jazz_copyist") else std_pool
 
-    # Deduplicate font files passed to resvg_py (cap to <= 12 files for fast loading)
+    chosen_fams: List[TextFontFamily] = []
+    chosen_names: set[str] = set()
+
+    def _pick_distinct(pool: Tuple[TextFontFamily, ...]) -> TextFontFamily:
+        cands = [f for f in pool if f.family not in chosen_names]
+        if not cands:
+            cands = [f for f in all_pool if f.family not in chosen_names]
+        if not cands:
+            return rng.choice(pool)
+        picked = rng.choice(cands)
+        chosen_names.add(picked.family)
+        return picked
+
+    # Draw n_distinct_roles unique families across pools
+    role_pools = (
+        preferred_pool,
+        dist_pool if rng.random() < 0.70 else std_pool,
+        lyric_pool,
+        std_pool,
+        dist_pool if text_style == "jazz_copyist" else std_pool,
+        std_pool,
+    )
+    for idx in range(n_distinct_roles):
+        chosen_fams.append(_pick_distinct(role_pools[idx % len(role_pools)]))
+
+    # Assign the 2-6 distinct families across all 7 named roles (guaranteeing all chosen_fams appear)
+    role_keys = ("title", "composer", "lyrics", "dynamics", "tempo", "harm", "fb")
+    role_map_tf: Dict[str, TextFontFamily] = {}
+    role_order = list(role_keys)
+    rng.shuffle(role_order)
+    for i, rk in enumerate(role_order):
+        if i < len(chosen_fams):
+            role_map_tf[rk] = chosen_fams[i]
+        else:
+            role_map_tf[rk] = rng.choice(chosen_fams)
+
+    base_fam = chosen_fams[0]
+    title_fam = role_map_tf["title"]
+    composer_fam = role_map_tf["composer"]
+    lyrics_fam = role_map_tf["lyrics"]
+    dynamics_fam = role_map_tf["dynamics"]
+    tempo_fam = role_map_tf["tempo"]
+    harm_fam = role_map_tf["harm"]
+    fb_fam = role_map_tf["fb"]
+
+    # Deduplicate font files passed to resvg_py (cap to <= 18 files for fast loading)
     seen_paths: set[str] = set()
     font_files: List[str] = []
-    for tf in (base_fam, title_fam, composer_fam, lyrics_fam, dynamics_fam, tempo_fam):
+    for tf in (base_fam, title_fam, composer_fam, lyrics_fam, dynamics_fam, tempo_fam, harm_fam, fb_fam):
         for fp in tf.files:
             s = str(fp)
             if s not in seen_paths:
@@ -426,6 +562,8 @@ def _build_per_role_svg_css(
     l_q = _escape_css_family(lyrics_fam.family)
     d_q = _escape_css_family(dynamics_fam.family)
     tp_q = _escape_css_family(tempo_fam.family)
+    h_q = _escape_css_family(harm_fam.family)
+    fb_q = _escape_css_family(fb_fam.family)
 
     css = (
         f"text {{ font-family: '{b_q}', serif; }} "
@@ -433,7 +571,9 @@ def _build_per_role_svg_css(
         f".pgHead .rend:last-child {{ font-family: '{c_q}', '{b_q}', serif; }} "
         f".verse text, .syl text {{ font-family: '{l_q}', '{b_q}', serif; }} "
         f".dynam text {{ font-family: '{d_q}', '{b_q}', serif; }} "
-        f".tempo text, .dir text, .label text, .mNum text {{ font-family: '{tp_q}', '{b_q}', serif; }}"
+        f".tempo text, .dir text, .label text, .mNum text {{ font-family: '{tp_q}', '{b_q}', serif; }} "
+        f".harm text {{ font-family: '{h_q}', '{b_q}', sans-serif; font-weight: {harm_weight}; font-style: {harm_style}; }} "
+        f".fb text {{ font-family: '{fb_q}', '{b_q}', serif; font-style: {fb_style}; }}"
     )
     roles = {
         "base": base_fam.family,
@@ -442,6 +582,8 @@ def _build_per_role_svg_css(
         "lyrics": lyrics_fam.family,
         "dynamics": dynamics_fam.family,
         "tempo": tempo_fam.family,
+        "harm": harm_fam.family,
+        "fb": fb_fam.family,
     }
     return css, font_files, roles, False
 
@@ -449,24 +591,47 @@ def _build_per_role_svg_css(
 def sample_verovio_options(
     rng: random.Random,
     font_registry: Optional[FontRegistry] = None,
+    manifold: Optional[jit_style_manifold.StyleManifoldSample] = None,
 ) -> Tuple[Dict[str, Any], Dict[str, Any]]:
     """Sample a deterministic, GT-safe Verovio 6.4.1 option dict + auxiliary render metadata.
 
+    Driven by ``jit_style_manifold.sample_style_manifold(rng)`` (G1 70/20/10 correlated
+    house styles, E1 stroke triad, G2 spacing regime, G3 crowded-skyline mode).
     Every option key is verified against Verovio 6.4.1 ``getAvailableOptions()`` and
     strictly excludes ``hideEmptyStaves`` or any option that drops systems/staves/measures.
     """
     reg = font_registry if font_registry is not None else discover_staged_fonts()
+    mf = manifold if manifold is not None else jit_style_manifold.sample_style_manifold(rng)
 
-    font = rng.choice(reg.verovio_smufl_fonts)
+    font = mf.smufl_font if mf.smufl_font in reg.verovio_smufl_fonts else rng.choice(reg.verovio_smufl_fonts)
     font_fallback = rng.choice(("Leipzig", "Bravura"))
     preset_name, page_w, page_h, width_mm, sc_lo, sc_hi, is_land = rng.choice(VEROVIO_PAGE_PRESETS)
     dpi = rng.choice(VARIANCE_V5_DPI_BUCKETS)
     width_px = max(1024, min(2480, int(round((width_mm / 25.4) * dpi))))
     scale = rng.randint(sc_lo, sc_hi)
 
-    svg_css, font_files, text_roles, use_liberation = _build_per_role_svg_css(rng, reg)
+    svg_css, font_files, text_roles, use_liberation = _build_per_role_svg_css(
+        rng, reg, text_style=mf.text_style
+    )
 
-    justify_vert = rng.random() < 0.50
+    # Margin sampling centered on manifold's page_margin_mean
+    m_base = mf.page_margin_mean
+    m_lo = max(35, m_base - 15)
+    m_hi = min(95, m_base + 15)
+
+    # G3 crowded-skyline mode tightens padding/margins around articulations, slurs, & accidentals
+    if mf.crowded_touching:
+        left_margin_accid = round(rng.uniform(0.40, 0.75), 2)
+        right_margin_accid = round(rng.uniform(0.18, 0.45), 2)
+        top_margin_artic = round(rng.uniform(0.15, 0.45), 2)
+        bottom_margin_artic = round(rng.uniform(0.15, 0.45), 2)
+        slur_margin = round(rng.uniform(0.20, 0.60), 2)
+    else:
+        left_margin_accid = round(rng.uniform(0.55, 1.45), 2)
+        right_margin_accid = round(rng.uniform(0.25, 0.90), 2)
+        top_margin_artic = round(rng.uniform(0.30, 1.30), 2)
+        bottom_margin_artic = round(rng.uniform(0.30, 1.30), 2)
+        slur_margin = round(rng.uniform(0.40, 2.00), 2)
 
     vrv_opts: Dict[str, Any] = {
         # Font & CSS
@@ -479,10 +644,10 @@ def sample_verovio_options(
         "pageWidth": int(page_w),
         "pageHeight": int(page_h),
         "scale": int(scale),
-        "pageMarginTop": rng.randint(35, 95),
-        "pageMarginBottom": rng.randint(35, 95),
-        "pageMarginLeft": rng.randint(35, 95),
-        "pageMarginRight": rng.randint(35, 95),
+        "pageMarginTop": rng.randint(m_lo, m_hi),
+        "pageMarginBottom": rng.randint(m_lo, m_hi),
+        "pageMarginLeft": rng.randint(m_lo, m_hi),
+        "pageMarginRight": rng.randint(m_lo, m_hi),
         "adjustPageHeight": False,
         "breaks": "auto",
         "condense": "none",  # NEVER condense/hide empty staves vs bekern GT
@@ -492,52 +657,52 @@ def sample_verovio_options(
         "mnumInterval": rng.choice((0, 1, 5, 10)),
         "systemDivider": rng.choice(("auto", "none", "left", "left-right")),
         "svgAdditionalAttribute": ["measure@n"],
-        # Spacing & justification
-        "spacingStaff": rng.randint(6, 20),
-        "spacingSystem": rng.randint(4, 22),
-        "spacingBraceGroup": rng.randint(8, 20),
-        "spacingBracketGroup": rng.randint(8, 20),
+        # Spacing & justification (G2 regime + G3 crowded skyline)
+        "spacingStaff": int(mf.spacing_staff),
+        "spacingSystem": int(mf.spacing_system),
+        "spacingBraceGroup": int(mf.spacing_brace_group),
+        "spacingBracketGroup": int(mf.spacing_bracket_group),
         "spacingOssia": round(rng.uniform(0.20, 0.65), 2),
-        "spacingLinear": round(rng.uniform(0.18, 0.40), 3),
-        "spacingNonLinear": round(rng.uniform(0.45, 0.72), 3),
-        "leftMarginAccid": round(rng.uniform(0.55, 1.45), 2),
-        "rightMarginAccid": round(rng.uniform(0.25, 0.90), 2),
-        "topMarginArtic": round(rng.uniform(0.30, 1.30), 2),
-        "bottomMarginArtic": round(rng.uniform(0.30, 1.30), 2),
-        "justifyVertically": bool(justify_vert),
+        "spacingLinear": float(mf.spacing_linear),
+        "spacingNonLinear": float(mf.spacing_non_linear),
+        "leftMarginAccid": left_margin_accid,
+        "rightMarginAccid": right_margin_accid,
+        "topMarginArtic": top_margin_artic,
+        "bottomMarginArtic": bottom_margin_artic,
+        "justifyVertically": bool(mf.justify_vertically),
         "justificationMaxVertical": round(rng.uniform(0.15, 0.55), 3),
         "justificationStaff": round(rng.uniform(0.6, 1.8), 2),
         "justificationSystem": round(rng.uniform(0.6, 1.8), 2),
         "justificationBraceGroup": round(rng.uniform(0.6, 1.6), 2),
         "justificationBracketGroup": round(rng.uniform(0.6, 1.6), 2),
-        # Engraving line weights & geometry (all strictly within Verovio 6.4.1 min..max)
-        "staffLineWidth": round(rng.uniform(0.11, 0.24), 2),
-        "stemWidth": round(rng.uniform(0.14, 0.30), 2),
-        "barLineWidth": round(rng.uniform(0.20, 0.42), 2),
+        # Engraving line weights & geometry (E1 decoupled stroke triad, strictly within Verovio min..max)
+        "staffLineWidth": float(mf.staff_line_width),
+        "stemWidth": float(mf.stem_width),
+        "barLineWidth": float(mf.bar_line_width),
         "barLineSeparation": round(rng.uniform(0.65, 1.25), 2),
         "thickBarlineThickness": round(rng.uniform(0.75, 1.45), 2),
         "repeatEndingLineThickness": round(rng.uniform(0.12, 0.45), 2),
         "repeatBarLineDotSeparation": round(rng.uniform(0.22, 0.65), 2),
-        "ledgerLineExtension": round(rng.uniform(0.40, 0.75), 2),
-        "ledgerLineThickness": round(rng.uniform(0.18, 0.36), 2),
-        "slurMidpointThickness": round(rng.uniform(0.40, 0.85), 2),
-        "slurEndpointThickness": round(rng.uniform(0.08, 0.18), 2),
+        "ledgerLineExtension": float(mf.ledger_line_extension),
+        "ledgerLineThickness": float(mf.ledger_line_thickness),
+        "slurMidpointThickness": float(mf.slur_midpoint_thickness),
+        "slurEndpointThickness": float(mf.slur_endpoint_thickness),
         "slurEndpointFlexibility": round(rng.uniform(0.0, 0.85), 2),
-        "slurMargin": round(rng.uniform(0.40, 2.00), 2),
-        "slurCurveFactor": round(rng.uniform(0.70, 1.80), 2),
+        "slurMargin": slur_margin,
+        "slurCurveFactor": float(mf.slur_curve_factor),
         "slurMaxSlope": rng.randint(45, 75),
-        "slurSymmetry": round(rng.uniform(0.0, 0.60), 2),
+        "slurSymmetry": float(mf.slur_symmetry),
         "tieMidpointThickness": round(rng.uniform(0.35, 0.75), 2),
         "tieEndpointThickness": round(rng.uniform(0.08, 0.18), 2),
         "tieMinLength": round(rng.uniform(1.5, 3.2), 2),
-        "hairpinSize": round(rng.uniform(2.2, 4.2), 2),
-        "hairpinThickness": round(rng.uniform(0.15, 0.35), 2),
+        "hairpinSize": float(mf.hairpin_size),
+        "hairpinThickness": float(mf.hairpin_thickness),
         "bracketThickness": round(rng.uniform(0.75, 1.35), 2),
         "subBracketThickness": round(rng.uniform(0.15, 0.35), 2),
-        "tupletBracketThickness": round(rng.uniform(0.12, 0.42), 2),
+        "tupletBracketThickness": float(mf.tuplet_bracket_thickness),
         # GT-preserving notation style variants
-        "beamFrenchStyle": rng.random() < 0.20,
-        "beamMaxSlope": 0 if rng.random() < 0.10 else rng.randint(4, 20),
+        "beamFrenchStyle": bool(mf.beam_french_style),
+        "beamMaxSlope": int(mf.beam_max_slope),
         "beamMixedPreserve": rng.random() < 0.30,
         "beamMixedStemMin": round(rng.uniform(2.0, 5.5), 2),
         "multiRestStyle": rng.choice(("auto", "default", "block", "symbols")),
@@ -548,21 +713,22 @@ def sample_verovio_options(
         "octaveAlternativeSymbols": rng.random() < 0.35,
         "octaveLineThickness": round(rng.uniform(0.15, 0.32), 2),
         "octaveNoSpanningParentheses": rng.random() < 0.30,
-        "dynamSingleGlyphs": rng.random() < 0.35,
-        "dynamDist": round(rng.uniform(0.8, 2.2), 2),
+        "dynamSingleGlyphs": bool(mf.dynam_single_glyphs),
+        "dynamDist": float(mf.dynam_dist),
+        "harmDist": float(mf.harm_dist),
         "openControlEvents": rng.random() < 0.35,
-        "tupletAngledOnBeams": rng.random() < 0.45,
-        "tupletNumHead": rng.random() < 0.30,
-        "graceFactor": round(rng.uniform(0.55, 0.78), 2),
+        "tupletAngledOnBeams": bool(mf.tuplet_angled_on_beams),
+        "tupletNumHead": bool(mf.tuplet_num_head),
+        "graceFactor": float(mf.grace_factor),
         "graceRhythmAlign": rng.random() < 0.35,
         "graceRightAlign": rng.random() < 0.35,
         "fingeringScale": round(rng.uniform(0.65, 0.88), 2),
-        "lyricSize": round(rng.uniform(3.6, 5.4), 2),
+        "lyricSize": float(mf.lyric_size),
         "lyricWordSpace": round(rng.uniform(0.9, 1.8), 2),
         "lyricElision": rng.choice(("unicode", "narrow", "regular", "wide")),
         "lyricLineThickness": round(rng.uniform(0.15, 0.45), 2),
-        "staccatoCenter": rng.random() < 0.40,
-        "useBraceGlyph": rng.random() < 0.45,
+        "staccatoCenter": bool(mf.staccato_center),
+        "useBraceGlyph": bool(mf.use_brace_glyph),
     }
 
     aux = {
@@ -573,6 +739,14 @@ def sample_verovio_options(
         "font_files": font_files,
         "text_roles": text_roles,
         "text_font": text_roles["base"],
+        "distinct_text_role_count": len(set(text_roles.values())),
+        "manifold": mf,
+        "manifold_mode": mf.manifold_mode,
+        "archetype_id": mf.archetype_id,
+        "spacing_regime": mf.spacing_regime,
+        "crowded_touching": mf.crowded_touching,
+        "stem_to_staff_ratio": mf.stem_to_staff_ratio,
+        "bar_to_stem_ratio": mf.bar_to_stem_ratio,
     }
     return vrv_opts, aux
 
@@ -850,13 +1024,15 @@ def render_verovio_page_v2(
             return None
 
         # Optional semantic SVG perturbation hook (before resvg_py rasterization)
+        mf: jit_style_manifold.StyleManifoldSample = aux["manifold"]
+        eff_perturb_mode = perturb_mode if perturb_mode is not None else mf.svg_perturb_mode
         perturb_meta: Dict[str, Any] = {"mode": "disabled"}
         svg_to_raster = chosen_svg
         if enable_svg_perturb:
             svg_to_raster, perturb_meta = jit_svg_perturb.perturb_verovio_svg(
                 svg_text=chosen_svg,
                 rng=rng,
-                mode=perturb_mode,
+                mode=eff_perturb_mode,
                 allow_glyph_mix=True,
                 donor_smufl_fonts=reg.staged_smufl_files,
                 text_font_family=aux["text_font"],
@@ -876,31 +1052,11 @@ def render_verovio_page_v2(
             return None
 
     elapsed_ms = (time.perf_counter() - t0) * 1000.0
-    svg_micro = perturb_meta.get("micro_v6")
-    merged_micro_v6: Dict[str, Any] = {
-        "m0_bracket": "keep_straight",
-        "m0_digit": "smufl",
-        "m0_erase_bg": False,
-        "m2_slur_line": "solid",
-        "m3_clef_allograph": "standard",
-        "m4_qrest_style": "standard",
-        "m6_dyn_style": "smufl",
-        "m6_fermata_style": "round",
-        "m10_reh_style": "default",
-        "svg_perturbed": False,
-        "gt_invariance_ok": True,
-    }
-    if isinstance(svg_micro, dict):
-        merged_micro_v6.update(svg_micro)
-    merged_micro_v6.update(
-        {
-            "beam_flat": vrv_opts["beamMaxSlope"] == 0,
-            "smufl_text_font": vrv_opts["smuflTextFont"],
-            "system_divider": vrv_opts["systemDivider"],
-            "lyric_elision": vrv_opts["lyricElision"],
-            "tuplet_musicxml_bracket": str(tuplet_rewrite_meta.get("bracket_mode", "default")),
-            "tuplet_musicxml_num": str(tuplet_rewrite_meta.get("num_mode", "default")),
-        }
+    merged_micro_v6 = build_canonical_micro_v6(
+        vrv_opts=vrv_opts,
+        aux=aux,
+        tuplet_rewrite_meta=tuplet_rewrite_meta,
+        perturb_meta=perturb_meta,
     )
 
     result = RenderResult(
@@ -923,6 +1079,7 @@ def render_verovio_page_v2(
             "font": vrv_opts["font"],
             "text_font": aux["text_font"],
             "text_roles": aux["text_roles"],
+            "distinct_text_role_count": aux["distinct_text_role_count"],
             "staged_font_files_count": len(aux["font_files"]),
             "page_preset": aux["page_preset"],
             "is_landscape": aux["is_landscape"],
@@ -936,6 +1093,12 @@ def render_verovio_page_v2(
             "header": vrv_opts["header"],
             "footer": vrv_opts["footer"],
             "justify_vertically": vrv_opts["justifyVertically"],
+            "manifold_mode": mf.manifold_mode,
+            "archetype_id": mf.archetype_id,
+            "spacing_regime": mf.spacing_regime,
+            "crowded_touching": mf.crowded_touching,
+            "stem_to_staff_ratio": mf.stem_to_staff_ratio,
+            "bar_to_stem_ratio": mf.bar_to_stem_ratio,
             "tuplet_rewrite": tuplet_rewrite_meta,
             "svg_perturb": perturb_meta,
             "micro_v6": merged_micro_v6,
@@ -943,3 +1106,138 @@ def render_verovio_page_v2(
         },
     )
     return result.to_dict()
+
+
+def build_canonical_micro_v6(
+    vrv_opts: Dict[str, Any],
+    aux: Dict[str, Any],
+    tuplet_rewrite_meta: Optional[Dict[str, Any]] = None,
+    perturb_meta: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Any]:
+    """Assemble the full canonical VARIANCE.md v6.3 §6.2 ``micro_v6`` provenance dict."""
+    mf: jit_style_manifold.StyleManifoldSample = aux["manifold"]
+    tup_meta = tuplet_rewrite_meta if isinstance(tuplet_rewrite_meta, dict) else {}
+    p_meta = perturb_meta if isinstance(perturb_meta, dict) else {}
+    svg_micro = p_meta.get("micro_v6") if isinstance(p_meta.get("micro_v6"), dict) else {}
+
+    hp_size = float(vrv_opts.get("hairpinSize", 3.0))
+    if hp_size <= 1.9:
+        hp_aperture = "narrow_slit"
+    elif hp_size >= 4.2:
+        hp_aperture = "wide_flare"
+    else:
+        hp_aperture = "standard"
+
+    bm_slope = int(vrv_opts.get("beamMaxSlope", 10))
+    if bm_slope == 0:
+        beam_slope_cat = "flat"
+    elif bm_slope <= 8:
+        beam_slope_cat = "shallow"
+    elif bm_slope >= 15:
+        beam_slope_cat = "steep"
+    else:
+        beam_slope_cat = "standard"
+
+    mnum_iv = int(vrv_opts.get("mnumInterval", 0))
+    if mnum_iv == 0:
+        mnum_cat = "sys_start_or_none"
+    elif mnum_iv == 1:
+        mnum_cat = "every_bar"
+    else:
+        mnum_cat = f"every_{mnum_iv}"
+
+    merged: Dict[str, Any] = {
+        # Top-level canonical provenance
+        "schema": "micro_v6",
+        "renderer": "verovio_v2",
+        "svg_perturbed": bool(svg_micro.get("svg_perturbed", False)),
+        "hide_empty_staves": False,
+        "gt_invariance_ok": bool(svg_micro.get("gt_invariance_ok", True)),
+        "manifold_mode": mf.manifold_mode,
+        "archetype_id": mf.archetype_id,
+        # M0: Tuplets & Triplets
+        "m0_bracket": str(svg_micro.get("m0_bracket", "keep_straight")),
+        "m0_slope": "angled" if bool(vrv_opts.get("tupletAngledOnBeams", False)) else "flat",
+        "m0_digit": str(svg_micro.get("m0_digit", "smufl")),
+        "m0_placement": "notehead" if bool(vrv_opts.get("tupletNumHead", False)) else str(
+            tup_meta.get("placement_mode", "auto")
+        ),
+        "m0_erase_bg": bool(svg_micro.get("m0_erase_bg", False)),
+        "m0_fingering_coloc": False,
+        # M1: Beams, Stems, Flags & Tremolos
+        "m1_beam_slope": beam_slope_cat,
+        "m1_french_beaming": bool(vrv_opts.get("beamFrenchStyle", False)),
+        "m1_flag_style": str(svg_micro.get("m1_flag_style", "curved")),
+        "m1_tremolo_2n": str(svg_micro.get("m1_tremolo_2n", "detached")),
+        "m1_tremolo_1n": str(svg_micro.get("m1_tremolo_1n", "slanted")),
+        # M2: Slurs, Ties, Gliss & Hairpins
+        "m2_slur_curve": str(svg_micro.get("m2_slur_curve", mf.slur_profile)),
+        "m2_slur_line": str(svg_micro.get("m2_slur_line", "solid")),
+        "m2_gliss_style": str(svg_micro.get("m2_gliss_style", "wavy")),
+        "m2_hairpin_aperture": hp_aperture,
+        # M3: Clefs, Keys, Meters, Headers & Barlines
+        "m3_clef_allograph": str(svg_micro.get("m3_clef_allograph", "standard")),
+        "m3_key_cancel": "on",
+        "m3_meter_style": str(svg_micro.get("m3_meter_style", "standard")),
+        "m3_barline_style": str(svg_micro.get("m3_barline_style", "standard")),
+        # M4: Rests, MMRest & Repeats/Nav
+        "m4_qrest_style": str(svg_micro.get("m4_qrest_style", "standard")),
+        "m4_mmrest_style": str(vrv_opts.get("multiRestStyle", "auto")),
+        "m4_volta_style": str(svg_micro.get("m4_volta_style", "open")),
+        "m4_nav_style": str(svg_micro.get("m4_nav_style", "standard")),
+        # M5: Accidentals, Microtones & Editorial
+        "m5_caut_acc": str(svg_micro.get("m5_caut_acc", "standard")),
+        "m5_dbl_sharp": str(svg_micro.get("m5_dbl_sharp", "standard")),
+        "m5_acc_whiteout": bool(svg_micro.get("m5_acc_whiteout", False)),
+        # M6: Dynamics, Articulations, Ornaments & Fermatas
+        "m6_dyn_style": str(
+            svg_micro.get(
+                "m6_dyn_style",
+                "single_glyphs" if bool(vrv_opts.get("dynamSingleGlyphs", False)) else "smufl",
+            )
+        ),
+        "m6_staccato": "stem_center" if bool(vrv_opts.get("staccatoCenter", False)) else "notehead_center",
+        "m6_trill_style": str(svg_micro.get("m6_trill_style", "standard")),
+        "m6_fermata_style": str(svg_micro.get("m6_fermata_style", "round")),
+        "m6_breath_style": str(svg_micro.get("m6_breath_style", "comma")),
+        # M7: Graces, Cues, Ossias, Arps & Pedals
+        "m7_grace_scale": float(vrv_opts.get("graceFactor", 0.65)),
+        "m7_cue_scale": float(vrv_opts.get("ossiaStaffSize", 0.68)),
+        "m7_has_ossia": False,
+        "m7_arp_style": str(svg_micro.get("m7_arp_style", "wavy")),
+        "m7_pedal_style": str(vrv_opts.get("pedalStyle", "auto")),
+        # M8: Lyrics, Harm, Frame, FB & Tempo
+        "m8_lyric_style": str(vrv_opts.get("lyricElision", "regular")),
+        "m8_harm_style": f"css_dist_{vrv_opts.get('harmDist', 1.0)}",
+        "m8_frame_style": str(svg_micro.get("m8_frame_style", "standard")),
+        "m8_fb_style": str(svg_micro.get("m8_fb_style", "below")),
+        # M9: Noteheads, Polyphony, Ledgers & TAB/Special
+        "m9_notehead_var": str(svg_micro.get("m9_notehead_var", "standard")),
+        "m9_unison_mode": str(svg_micro.get("m9_unison_mode", "standard")),
+        "m9_tab_stem": str(svg_micro.get("m9_tab_stem", "none")),
+        "m9_tab_halo": str(svg_micro.get("m9_tab_halo", "none")),
+        # M10: Layout, Casting-Off, Reh & Distractors
+        "m10_staff_line_sp": float(vrv_opts.get("staffLineWidth", 0.15)),
+        "m10_divider": str(vrv_opts.get("systemDivider", "auto")),
+        "m10_mnum": mnum_cat,
+        "m10_reh_style": str(svg_micro.get("m10_reh_style", "default")),
+        "m10_distractors": list(svg_micro.get("m10_distractors", [])),
+        "m10_page_size": str(aux.get("page_preset", "A4")),
+        "m10_screen_repro": str(p_meta.get("mode", "clean_vector")),
+        # G1/G2/G3/E1 auxiliary provenance + backwards-compatible keys
+        "spacing_regime": mf.spacing_regime,
+        "crowded_touching": mf.crowded_touching,
+        "stem_to_staff_ratio": mf.stem_to_staff_ratio,
+        "bar_to_stem_ratio": mf.bar_to_stem_ratio,
+        "beam_flat": bm_slope == 0,
+        "smufl_text_font": vrv_opts.get("smuflTextFont", "embedded"),
+        "system_divider": vrv_opts.get("systemDivider", "auto"),
+        "lyric_elision": vrv_opts.get("lyricElision", "regular"),
+        "tuplet_musicxml_bracket": str(tup_meta.get("bracket_mode", "default")),
+        "tuplet_musicxml_num": str(tup_meta.get("num_mode", "default")),
+    }
+    # Preserve any additional svg_micro keys without clobbering canonical top-level guards
+    for k, v in svg_micro.items():
+        if k not in merged:
+            merged[k] = v
+    return merged

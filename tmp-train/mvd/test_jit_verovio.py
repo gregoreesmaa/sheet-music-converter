@@ -834,13 +834,15 @@ def test_verovio_v63_options_ranges_and_zero_warnings(capfd: pytest.CaptureFixtu
         if opts["beamMaxSlope"] == 0:
             flat_beam_hits += 1
         assert 0.0 <= float(opts["slurEndpointFlexibility"]) <= 0.85
-        assert 0.40 <= float(opts["slurMargin"]) <= 2.00
+        assert 0.20 <= float(opts["slurMargin"]) <= 2.00
         assert 0.12 <= float(opts["repeatEndingLineThickness"]) <= 0.45
         assert 0.22 <= float(opts["repeatBarLineDotSeparation"]) <= 0.65
-        assert 0.55 <= float(opts["leftMarginAccid"]) <= 1.45
-        assert 0.25 <= float(opts["rightMarginAccid"]) <= 0.90
-        assert 0.30 <= float(opts["topMarginArtic"]) <= 1.30
-        assert 0.30 <= float(opts["bottomMarginArtic"]) <= 1.30
+        assert 0.40 <= float(opts["leftMarginAccid"]) <= 1.45
+        assert 0.18 <= float(opts["rightMarginAccid"]) <= 0.90
+        assert 0.15 <= float(opts["topMarginArtic"]) <= 1.30
+        assert 0.15 <= float(opts["bottomMarginArtic"]) <= 1.30
+        assert 0.50 <= float(opts["harmDist"]) <= 2.40
+        assert 1.60 <= float(opts["hairpinSize"]) <= 4.80
         assert 0.58 <= float(opts["ossiaStaffSize"]) <= 0.78
         assert 0.20 <= float(opts["spacingOssia"]) <= 0.65
         assert 0.55 <= float(opts["graceFactor"]) <= 0.78
@@ -978,3 +980,220 @@ def test_svg_v63_micro_perturbations_and_resvg_rasterize(tmp_path: Path) -> None
         out_png = tmp_path / f"v63_micro_{reh_style}_{oct_style}.png"
         jit_verovio.render_svg_to_rgb_png(pert_svg, width_px=1024, out_png=out_png)
         _assert_valid_white_bg_rgb_png(out_png)
+
+
+# ---------------------------------------------------------------------------
+# (g) Agent A: Compound-meter simile_drop guard, 12+ page sizes, G1/G3 & micro_v6
+# ---------------------------------------------------------------------------
+
+
+def _make_triplet_xml(beats: int, beat_type: int, break_tag: str = "") -> str:
+    """Build a 2-measure MusicXML with 2 beamed triplets in m1 and 2 beamed triplets in m2."""
+    triplet_block = """
+      <note>
+        <pitch><step>C</step><octave>5</octave></pitch>
+        <duration>2</duration><voice>1</voice><type>eighth</type><staff>1</staff>
+        <time-modification><actual-notes>3</actual-notes><normal-notes>2</normal-notes></time-modification>
+        <beam number="1">begin</beam>
+        <notations><tuplet type="start" bracket="yes"/></notations>
+      </note>
+      <note>
+        <pitch><step>D</step><octave>5</octave></pitch>
+        <duration>2</duration><voice>1</voice><type>eighth</type><staff>1</staff>
+        <time-modification><actual-notes>3</actual-notes><normal-notes>2</normal-notes></time-modification>
+        <beam number="1">continue</beam>
+      </note>
+      <note>
+        <pitch><step>E</step><octave>5</octave></pitch>
+        <duration>2</duration><voice>1</voice><type>eighth</type><staff>1</staff>
+        <time-modification><actual-notes>3</actual-notes><normal-notes>2</normal-notes></time-modification>
+        <beam number="1">end</beam>
+        <notations><tuplet type="stop"/></notations>
+      </note>"""
+    return f"""<?xml version="1.0" encoding="UTF-8"?>
+<score-partwise version="3.1">
+  <part-list><score-part id="P1"><part-name>Piano</part-name></score-part></part-list>
+  <part id="P1">
+    <measure number="1">
+      <attributes>
+        <divisions>6</divisions>
+        <time><beats>{beats}</beats><beat-type>{beat_type}</beat-type></time>
+        <clef><sign>G</sign><line>2</line></clef>
+      </attributes>
+      {triplet_block}
+      {triplet_block}
+    </measure>
+    <measure number="2">
+      {break_tag}
+      {triplet_block}
+      {triplet_block}
+    </measure>
+  </part>
+</score-partwise>"""
+
+
+@pytest.mark.parametrize("beats,beat_type", [(6, 8), (9, 8), (12, 8)])
+def test_tuplet_simile_drop_strictly_excluded_on_compound_meters(beats: int, beat_type: int) -> None:
+    xml_str = _make_triplet_xml(beats, beat_type)
+    mod_xml, meta = jit_musicxml_tuplet.rewrite_musicxml_tuplet_styles(
+        xml_str,
+        rng=random.Random(17),
+        bracket_mode="always",
+        num_mode="actual",
+        placement_mode="auto",
+        simile_drop=True,
+    )
+    assert meta["tuplets_found"] == 4
+    assert meta["simile_dropped"] == 0, f"Compound meter {beats}/{beat_type} must never simile_drop"
+    root = ET.fromstring(mod_xml)
+    starts = [el for el in root.iter() if el.tag.endswith("tuplet") and el.attrib.get("type") == "start"]
+    assert all(s.attrib.get("show-number") == "actual" for s in starts)
+
+
+def test_tuplet_simile_drop_resets_across_system_and_page_breaks() -> None:
+    # Without break: 4 consecutive beamed triplets across m1+m2 in 4/4 -> 3rd & 4th dropped
+    xml_no_break = _make_triplet_xml(4, 4, break_tag="")
+    _, meta_no_break = jit_musicxml_tuplet.rewrite_musicxml_tuplet_styles(
+        xml_no_break,
+        rng=random.Random(31),
+        bracket_mode="always",
+        num_mode="actual",
+        placement_mode="auto",
+        simile_drop=True,
+    )
+    assert meta_no_break["simile_dropped"] == 2
+
+    # With <print new-system="yes"/> or <print new-page="yes"/>: counter resets -> 0 dropped
+    for brk in ('<print new-system="yes"/>', '<print new-page="yes"/>'):
+        xml_brk = _make_triplet_xml(4, 4, break_tag=brk)
+        mod_xml, meta_brk = jit_musicxml_tuplet.rewrite_musicxml_tuplet_styles(
+            xml_brk,
+            rng=random.Random(31),
+            bracket_mode="always",
+            num_mode="actual",
+            placement_mode="auto",
+            simile_drop=True,
+        )
+        assert meta_brk["tuplets_found"] == 4
+        assert meta_brk["simile_dropped"] == 0, f"Failed to reset triplet count across {brk}"
+        root = ET.fromstring(mod_xml)
+        starts = [el for el in root.iter() if el.tag.endswith("tuplet") and el.attrib.get("type") == "start"]
+        assert all(s.attrib.get("show-number") == "actual" for s in starts)
+
+
+def test_verovio_12plus_page_sizes_and_zero_warnings(capfd: pytest.CaptureFixture[str]) -> None:
+    import verovio  # type: ignore
+
+    presets = {p[0]: p for p in jit_verovio.VEROVIO_PAGE_PRESETS}
+    assert len(presets) >= 12, f"Expected >= 12 page sizes, got {len(presets)}"
+
+    required_dims = {
+        "A5": (1480, 2100),
+        "Octavo": (1710, 2670),
+        "Folio": (2160, 3300),
+        "march_card": (1710, 1330),
+        "pew_6x9": (1520, 2290),
+        "oblong_9x6": (2290, 1520),
+        "concert_9x12": (2290, 3050),
+        "concert_10x13": (2540, 3300),
+    }
+    for name, (exp_w, exp_h) in required_dims.items():
+        assert name in presets, f"Missing page preset: {name}"
+        assert (presets[name][1], presets[name][2]) == (exp_w, exp_h)
+
+    verovio.enableLog(verovio.LOG_WARNING)
+    capfd.readouterr()
+    reg = jit_verovio.FontRegistry(fonts_root=None)
+    for idx, (name, pw, ph, _, sc_lo, sc_hi, _) in enumerate(jit_verovio.VEROVIO_PAGE_PRESETS):
+        opts, _ = jit_verovio.sample_verovio_options(random.Random(1000 + idx), font_registry=reg)
+        opts["pageWidth"] = pw
+        opts["pageHeight"] = ph
+        opts["scale"] = (sc_lo + sc_hi) // 2
+        tk = verovio.toolkit()
+        assert tk.setOptions(opts) is True
+        assert tk.loadData(SAMPLE_MUSICXML) is True
+        assert "<svg" in tk.renderToSVG(1)
+
+    captured = capfd.readouterr()
+    combined = (captured.out + "\n" + captured.err).strip()
+    assert "Warning" not in combined and "Error" not in combined and "Unknown" not in combined, (
+        f"Verovio emitted warnings/errors across page presets:\n{combined}"
+    )
+
+
+def test_verovio_manifold_harm_css_dynam_crowded_and_canonical_micro_v6(
+    capfd: pytest.CaptureFixture[str],
+) -> None:
+    import verovio  # type: ignore
+
+    runtime_opts = jit_verovio.get_runtime_available_options()
+    assert "harmDist" in jit_verovio.VERIFIED_VEROVIO_OPTIONS
+    assert "harmDist" in runtime_opts
+    assert "dynamSingleGlyphs" in jit_verovio.VERIFIED_VEROVIO_OPTIONS
+    assert "dynamSingleGlyphs" in runtime_opts
+
+    # Synthetic registry with 8 distinct text families to test 2-6 multi-role splitting
+    synth_fams = tuple(
+        jit_verovio.TextFontFamily(family=f"SynthFont{i}", category="text_standard", files=())
+        for i in range(8)
+    )
+    synth_reg = jit_verovio.FontRegistry(
+        fonts_root=None,
+        text_standard=synth_fams[:5],
+        text_distinctive=synth_fams[5:],
+    )
+
+    verovio.enableLog(verovio.LOG_WARNING)
+    capfd.readouterr()
+
+    dyn_single_hits = 0
+    crowded_hits = 0
+    hp_sizes: list[float] = []
+    role_counts: set[int] = set()
+    modes_seen: set[str] = set()
+
+    for seed in range(1, 151):
+        opts, aux = jit_verovio.sample_verovio_options(random.Random(seed), font_registry=synth_reg)
+        assert ".harm text" in opts["svgCss"]
+        assert ".fb text" in opts["svgCss"]
+        assert "!important" not in opts["svgCss"]
+        assert 2 <= aux["distinct_text_role_count"] <= 6
+        role_counts.add(aux["distinct_text_role_count"])
+        modes_seen.add(aux["manifold_mode"])
+        hp_sizes.append(float(opts["hairpinSize"]))
+        if opts["dynamSingleGlyphs"]:
+            dyn_single_hits += 1
+        if aux["crowded_touching"]:
+            crowded_hits += 1
+            assert int(opts["spacingStaff"]) <= 9
+            assert int(opts["spacingSystem"]) <= 8
+            assert float(opts["slurMargin"]) <= 0.60
+            assert float(opts["harmDist"]) <= 0.95
+
+        # Verify full canonical micro_v6 schema keys (m0_*..m10_* + manifold_mode + archetype_id)
+        micro = jit_verovio.build_canonical_micro_v6(vrv_opts=opts, aux=aux)
+        for ck in jit_verovio.CANONICAL_MICRO_V6_KEYS:
+            assert ck in micro, f"Missing canonical micro_v6 key: {ck}"
+        assert micro["schema"] == "micro_v6"
+        assert micro["hide_empty_staves"] is False
+        assert micro["gt_invariance_ok"] is True
+        assert micro["manifold_mode"] == aux["manifold_mode"]
+        assert micro["archetype_id"] == aux["archetype_id"]
+
+        if seed <= 15:
+            tk = verovio.toolkit()
+            assert tk.setOptions(opts) is True
+            assert tk.loadData(RICH_ENGRAVING_MUSICXML) is True
+            assert "<svg" in tk.renderToSVG(1)
+
+    captured = capfd.readouterr()
+    combined = (captured.out + "\n" + captured.err).strip()
+    assert "Warning" not in combined and "Error" not in combined and "Unknown" not in combined, (
+        f"Verovio emitted warnings/errors:\n{combined}"
+    )
+
+    assert modes_seen == {"archetype", "interp", "uncoupled"}
+    assert len(role_counts) >= 3  # exercises 2..6 multi-role splitting
+    assert 35 <= dyn_single_hits <= 75  # ~35% of 150
+    assert 22 <= crowded_hits <= 55  # ~25% of 150
+    assert min(hp_sizes) <= 1.95 and max(hp_sizes) >= 4.30

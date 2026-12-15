@@ -138,7 +138,7 @@ UTILITY_FONT_KEYS: Tuple[str, ...] = (
     "voltaFontFace",
 )
 
-# Page size specs: name -> (width_mm, height_mm)
+# Page size specs: name -> (width_mm, height_mm) (13 standard sizes)
 PAGE_SIZES_MM: Dict[str, Tuple[float, float]] = {
     "a4": (210.0, 297.0),
     "a4_land": (297.0, 210.0),
@@ -152,6 +152,7 @@ PAGE_SIZES_MM: Dict[str, Tuple[float, float]] = {
     "pew_6x9": (152.0, 229.0),
     "oblong_9x6": (229.0, 152.0),
     "concert_9x12": (229.0, 305.0),
+    "concert_10x13": (254.0, 330.0),
 }
 
 PUBLISHER_ARCHETYPES: Tuple[str, ...] = (
@@ -167,7 +168,7 @@ PUBLISHER_ARCHETYPES: Tuple[str, ...] = (
 # Per-archetype parameter bounds & preferred font pools
 _ARCHETYPE_SPECS: Dict[str, Dict[str, Any]] = {
     "urtext_barenreiter": {
-        "page_presets": ("a4", "b4", "folio", "concert_9x12"),
+        "page_presets": ("a4", "b4", "folio", "concert_9x12", "concert_10x13"),
         "spatium_mm": (1.65, 1.85),
         "margin_mm": (14.0, 19.0),
         "preferred_music": ("Leland", "Bravura", "Leipzig", "Sebastian", "Finale Maestro"),
@@ -197,7 +198,7 @@ _ARCHETYPE_SPECS: Dict[str, Dict[str, Any]] = {
         "tuplet_font_style_weights": (0.10, 0.05, 0.75, 0.10),
     },
     "henle": {
-        "page_presets": ("a4", "folio", "b4", "concert_9x12"),
+        "page_presets": ("a4", "folio", "b4", "concert_9x12", "concert_10x13"),
         "spatium_mm": (1.72, 1.92),
         "margin_mm": (16.0, 22.0),
         "preferred_music": ("Bravura", "Finale Maestro", "Sebastian", "Golden Age", "Leland"),
@@ -227,7 +228,7 @@ _ARCHETYPE_SPECS: Dict[str, Dict[str, Any]] = {
         "tuplet_font_style_weights": (0.10, 0.05, 0.75, 0.10),
     },
     "peters": {
-        "page_presets": ("a4", "b4", "letter", "concert_9x12"),
+        "page_presets": ("a4", "b4", "letter", "concert_9x12", "concert_10x13"),
         "spatium_mm": (1.58, 1.78),
         "margin_mm": (12.5, 17.5),
         "preferred_music": ("Leipzig", "Leland", "Finale Engraver", "Punzon", "Bravura"),
@@ -624,55 +625,186 @@ def _pick_text_font(rng: random.Random, tier: str, catalog: Dict[str, Any]) -> s
     return rng.choice(pool)
 
 
+# Global safe clamps for G1 archetype ±15-25% jitter, Beta(2,2) interp, & uncoupled sampling
+_GLOBAL_CONT_BOUNDS: Dict[str, Tuple[float, float]] = {
+    "spatium_mm": (1.35, 1.98),
+    "margin_mm": (9.5, 22.0),
+    "staff_line_width": (0.08, 0.15),
+    "stem_width": (0.08, 0.15),
+    "bar_width": (0.14, 0.24),
+    "ledger_line_width": (0.12, 0.22),
+    "ledger_line_length": (0.25, 0.42),
+    "beam_width": (0.45, 0.58),
+    "beam_distance": (0.20, 0.46),
+    "beam_min_len": (1.05, 1.50),
+    "slur_mid_width": (0.18, 0.28),
+    "slur_end_width": (0.05, 0.11),
+    "measure_spacing": (1.00, 1.52),
+    "min_measure_width": (5.0, 9.4),
+    "bracket_width": (0.40, 0.60),
+}
+
+
+def _clamp_ms(val: float, lo: float, hi: float) -> float:
+    return max(lo, min(hi, float(val)))
+
+
+def _sample_g1_manifold_ms(
+    rng: random.Random,
+    explicit_archetype: Optional[str] = None,
+    explicit_mode: Optional[str] = None,
+) -> Tuple[str, str, Optional[str], Optional[str], float]:
+    """Sample G1 70/20/10 correlated manifold mode for MuseScore."""
+    try:
+        import jit_style_manifold as _jsm  # type: ignore
+
+        if hasattr(_jsm, "sample_g1_manifold"):
+            return _jsm.sample_g1_manifold(
+                rng,
+                archetypes=PUBLISHER_ARCHETYPES,
+                explicit_mode=explicit_mode,
+                explicit_archetype=explicit_archetype,
+            )
+    except Exception:
+        pass
+
+    if explicit_archetype in _ARCHETYPE_SPECS and explicit_mode is None:
+        return ("archetype", str(explicit_archetype), str(explicit_archetype), None, 0.0)
+
+    mode = explicit_mode
+    if mode not in ("archetype", "interp", "uncoupled"):
+        u = rng.random()
+        if u < 0.70:
+            mode = "archetype"
+        elif u < 0.90:
+            mode = "interp"
+        else:
+            mode = "uncoupled"
+
+    if mode == "archetype":
+        arch = explicit_archetype if explicit_archetype in _ARCHETYPE_SPECS else rng.choice(PUBLISHER_ARCHETYPES)
+        return ("archetype", arch, arch, None, 0.0)
+    if mode == "interp":
+        a, b = rng.sample(list(PUBLISHER_ARCHETYPES), 2)
+        lam = float(rng.betavariate(2.0, 2.0))
+        return ("interp", f"{a}+{b}", a, b, lam)
+    return ("uncoupled", "uncoupled", None, None, 0.0)
+
+
 def sample_publisher_style(
     seed: int,
     archetype: Optional[str] = None,
     fonts_root: Union[str, Path] = DEFAULT_FONTS_10X_DIR,
+    manifold_mode: Optional[str] = None,
 ) -> Dict[str, Any]:
-    """Deterministically sample a valid MuseScore 4.70 publisher archetype style spec."""
+    """Deterministically sample a valid MuseScore 4.70 publisher style spec with G1 70/20/10 manifold."""
     rng = random.Random(int(seed))
-    arch = archetype if archetype in _ARCHETYPE_SPECS else rng.choice(PUBLISHER_ARCHETYPES)
-    spec = _ARCHETYPE_SPECS[arch]
+    m_mode, arch_id, arch_a, arch_b, lam = _sample_g1_manifold_ms(
+        rng,
+        explicit_archetype=archetype,
+        explicit_mode=manifold_mode,
+    )
+    arch = arch_a if arch_a is not None else "uncoupled"
+    spec_a = _ARCHETYPE_SPECS[arch_a] if arch_a is not None else None
+    spec_b = _ARCHETYPE_SPECS[arch_b] if arch_b is not None else None
     catalog = load_staged_font_catalog(str(fonts_root))
 
-    page_name = rng.choice(spec["page_presets"])
-    w_mm, h_mm = PAGE_SIZES_MM[page_name]
-    margin_x_mm = round(rng.uniform(*spec["margin_mm"]), 2)
-    margin_y_mm = round(rng.uniform(*spec["margin_mm"]), 2)
-    printable_mm = max(w_mm * 0.72, w_mm - 2.0 * margin_x_mm)
-    spatium_mm = round(rng.uniform(*spec["spatium_mm"]), 3)
+    def _pick_spec() -> Optional[Dict[str, Any]]:
+        if m_mode == "archetype":
+            return spec_a
+        if m_mode == "interp" and spec_a and spec_b:
+            return spec_b if rng.random() < lam else spec_a
+        return None
 
-    music_font = _pick_music_font(rng, spec, catalog)
-    title_font = _pick_text_font(rng, spec["title_tier"], catalog)
-    body_font = _pick_text_font(rng, spec["body_tier"], catalog)
-    utility_font = _pick_text_font(rng, spec["utility_tier"], catalog)
+    def _cont_key(key: str, digits: int = 3) -> float:
+        g_lo, g_hi = _GLOBAL_CONT_BOUNDS[key]
+        if m_mode == "archetype" and spec_a is not None:
+            lo, hi = spec_a[key]
+            base = rng.uniform(lo, hi)
+            jitter = rng.uniform(-0.20, 0.20) * max(1e-6, hi - lo)
+            return round(_clamp_ms(base + jitter, g_lo, g_hi), digits)
+        if m_mode == "interp" and spec_a is not None and spec_b is not None:
+            va = rng.uniform(*spec_a[key])
+            vb = rng.uniform(*spec_b[key])
+            return round(_clamp_ms((1.0 - lam) * va + lam * vb, g_lo, g_hi), digits)
+        return round(rng.uniform(g_lo, g_hi), digits)
+
+    def _prob_key(key: str, default_p: float) -> float:
+        if m_mode == "archetype" and spec_a is not None:
+            return float(spec_a[key])
+        if m_mode == "interp" and spec_a is not None and spec_b is not None:
+            return (1.0 - lam) * float(spec_a[key]) + lam * float(spec_b[key])
+        return default_p
+
+    def _weights_key(key: str, default_w: Sequence[float]) -> List[float]:
+        if m_mode == "archetype" and spec_a is not None:
+            return list(spec_a[key])
+        if m_mode == "interp" and spec_a is not None and spec_b is not None:
+            return [
+                (1.0 - lam) * float(wa) + lam * float(wb)
+                for wa, wb in zip(spec_a[key], spec_b[key])
+            ]
+        return list(default_w)
+
+    picked = _pick_spec()
+    if picked is not None:
+        page_name = rng.choice(picked["page_presets"])
+    else:
+        page_name = rng.choice(tuple(PAGE_SIZES_MM.keys()))
+    w_mm, h_mm = PAGE_SIZES_MM[page_name]
+    margin_x_mm = _cont_key("margin_mm", digits=2)
+    margin_y_mm = _cont_key("margin_mm", digits=2)
+    printable_mm = max(w_mm * 0.72, w_mm - 2.0 * margin_x_mm)
+    spatium_mm = _cont_key("spatium_mm", digits=3)
+
+    if picked is not None:
+        music_font = _pick_music_font(rng, picked, catalog)
+        title_font = _pick_text_font(rng, picked["title_tier"], catalog)
+        body_font = _pick_text_font(rng, picked["body_tier"], catalog)
+        utility_font = _pick_text_font(rng, picked["utility_tier"], catalog)
+        pedal_styles = picked["pedal_styles"]
+        mnum_intervals = picked["mnum_intervals"]
+    else:
+        music_font = rng.choice(catalog["music_all"])
+        title_font = rng.choice(catalog["text_all"])
+        body_font = rng.choice(catalog["text_all"])
+        utility_font = rng.choice(catalog["text_all"])
+        pedal_styles = ("solid", "dashed", "dotted")
+        mnum_intervals = (1, 4, 5, 10)
 
     def _u3(bounds: Tuple[float, float]) -> float:
         return round(rng.uniform(bounds[0], bounds[1]), 3)
 
-    tuplet_bracket_type = int(rng.choices((0, 1, 2), weights=spec["tuplet_bracket_weights"], k=1)[0])
+    tuplet_bracket_type = int(
+        rng.choices((0, 1, 2), weights=_weights_key("tuplet_bracket_weights", (0.45, 0.35, 0.20)), k=1)[0]
+    )
     tuplet_number_type = 0 if rng.random() < 0.75 else 1
     tuplet_direction = int(rng.choices((0, 1, 2), weights=(0.70, 0.15, 0.15), k=1)[0])
-    tuplet_out_of_staff = 1 if rng.random() < float(spec["tuplet_out_of_staff_prob"]) else 0
+    tuplet_out_of_staff = 1 if rng.random() < _prob_key("tuplet_out_of_staff_prob", 0.50) else 0
     tuplet_max_slope = (
-        0.0 if rng.random() < float(spec["tuplet_flat_slope_prob"]) else _u3((0.25, 0.65))
+        0.0 if rng.random() < _prob_key("tuplet_flat_slope_prob", 0.25) else _u3((0.25, 0.65))
     )
     tuplet_bracket_width = _u3((0.08, 0.22))
     tuplet_bracket_hook_height = 0.0 if rng.random() < 0.20 else _u3((0.45, 1.25))
-    tuplet_use_symbols = 1 if rng.random() < float(spec["tuplet_use_symbols_prob"]) else 0
+    tuplet_use_symbols = 1 if rng.random() < _prob_key("tuplet_use_symbols_prob", 0.50) else 0
     tuplet_musical_symbols_scale = _u3((0.80, 1.25))
     tuplet_font_size = round(rng.uniform(7.5, 12.5), 2)
     tuplet_font_style = int(
-        rng.choices((0, 1, 2, 3), weights=spec["tuplet_font_style_weights"], k=1)[0]
+        rng.choices((0, 1, 2, 3), weights=_weights_key("tuplet_font_style_weights", (0.20, 0.15, 0.50, 0.15)), k=1)[0]
     )
     tuplet_v_head_distance = _u3((0.30, 1.00))
     tuplet_v_stem_distance = _u3((0.25, 0.95))
     tuplet_stem_left_distance = _u3((0.0, 0.80))
     old_style_mm_rests = 1 if rng.random() < 0.25 else 0
+    # Operational anti-shortcut guard: ALWAYS minEmptyMeasures = 2 whenever createMultiMeasureRests = 1
+    create_mm_rests = 1 if rng.random() < 0.50 else 0
+    min_empty_measures = 2
 
     # VARIANCE.md v6.3 M1-M10 / E1-E10 verified MS 4.70 pure engraving-layer keys
     # M1 / E2
-    straight_flag_prob = 0.40 if arch == "modern_jazz_realbook" else 0.20
+    is_jazz = arch == "modern_jazz_realbook"
+    is_choral = arch == "choral_octavo"
+    straight_flag_prob = 0.40 if is_jazz else 0.20
     use_straight_note_flags = 1 if rng.random() < straight_flag_prob else 0
     stem_length = round(rng.uniform(3.0, 4.0), 2)
     shorten_stem = 1 if rng.random() < 0.70 else 0
@@ -685,6 +817,8 @@ def sample_publisher_style(
     glissando_line_width = _u3((0.10, 0.24))
     # M3 / M4 / M5
     key_sig_naturals = int(rng.choice((0, 1, 2)))
+    start_barline_single = 1 if rng.random() < 0.30 else 0
+    time_sig_placement = int(rng.choices((0, 1, 2), weights=(0.75, 0.15, 0.10), k=1)[0])
     repeat_bar_tips = 1 if rng.random() < 0.25 else 0
     mm_rest_show_range = 1 if rng.random() < 0.30 else 0
     volta_line_width = _u3((0.09, 0.22))
@@ -693,10 +827,45 @@ def sample_publisher_style(
     repeat_right_frame_type = 1 if rng.random() < 0.30 else 0
     accidental_note_distance = _u3((0.16, 0.38))
     accidental_distance = _u3((0.16, 0.36))
-    # M6 / M7 / M8 / M10
-    dyn_above_prob = 0.40 if arch == "choral_octavo" else 0.20
+    # M6 / M7 / M8 / M9 / M10 / G3
+    dyn_above_prob = 0.40 if is_choral else 0.20
     dynamics_placement = 0 if rng.random() < dyn_above_prob else 1
     dynamics_size = round(rng.uniform(0.85, 1.25), 2)
+    dynamics_override_font = 1 if rng.random() < 0.25 else 0
+    ottava_numbers_only = 1 if rng.random() < 0.40 else 0
+    ottava_line_style = str(rng.choices(("dashed", "dotted", "solid"), weights=(0.65, 0.15, 0.20), k=1)[0])
+    ottava_line_width = _u3((0.09, 0.22))
+    ottava_hook_above = round(rng.uniform(0.6, 1.8), 2)
+    ottava_hook_below = round(rng.uniform(-1.8, -0.6), 2)
+    ottava_font_style = int(rng.choices((0, 1, 2, 3), weights=(0.25, 0.15, 0.45, 0.15), k=1)[0])
+    ornament_style = 1 if rng.random() < 0.25 else 0
+    chord_style = "jazz" if (is_jazz or rng.random() < 0.30) else "std"
+    fret_mag = round(rng.uniform(0.80, 1.30), 2)
+    fret_num_pos = 1 if rng.random() < 0.35 else 0
+    fret_nut_thickness = _u3((0.20, 0.45))
+    fret_dot_size = _u3((0.35, 0.60))
+    fret_fret_spacing = _u3((0.75, 1.15))
+    fret_string_spacing = _u3((0.65, 1.05))
+    figured_bass_style = 1 if rng.random() < 0.30 else 0
+    figured_bass_alignment = 1 if rng.random() < 0.45 else 0
+    figured_bass_font_size = round(rng.uniform(7.5, 10.5), 2)
+    figured_bass_line_height = round(rng.uniform(0.85, 1.20), 2)
+    tempo_placement = 1 if rng.random() < 0.15 else 0
+    tempo_font_style = int(rng.choices((0, 1, 2, 3), weights=(0.20, 0.55, 0.15, 0.10), k=1)[0])
+    tempo_font_size = round(rng.uniform(9.5, 14.0), 2)
+    tempo_min_distance = round(rng.uniform(0.30, 1.00), 2)
+    tempo_align_right_of_reh = 1 if rng.random() < 0.35 else 0
+    tab_fret_padding = round(rng.uniform(0.0, 0.50), 2)
+    tab_fret_font_size = round(rng.uniform(7.5, 11.0), 2)
+    tab_fret_font_style = int(rng.choices((0, 1, 2, 3), weights=(0.45, 0.35, 0.10, 0.10), k=1)[0])
+    show_rhythmic = 1 if rng.random() < 0.55 else 0
+    dot_note_distance = _u3((0.25, 0.55))
+    dot_rest_distance = _u3((0.20, 0.45))
+    dot_dot_distance = _u3((0.20, 0.45))
+    arpeggio_line_width = _u3((0.12, 0.28))
+    arpeggio_note_distance = _u3((0.35, 0.75))
+    arpeggio_hook_len = _u3((0.50, 1.10))
+    arpeggio_acc_distance = _u3((0.35, 0.75))
     grace_note_mag = round(rng.uniform(0.55, 0.75), 2)
     small_note_mag = round(rng.uniform(0.58, 0.78), 2)
     small_clef_mag = round(rng.uniform(0.68, 0.88), 2)
@@ -708,12 +877,16 @@ def sample_publisher_style(
     measure_number_mode = int(rng.choice((0, 1, 2)))
     measure_number_frame_type = int(rng.choices((0, 1, 2), weights=(0.75, 0.15, 0.10), k=1)[0])
     rehearsal_mark_frame_type = int(rng.choices((0, 1, 2), weights=(0.25, 0.50, 0.25), k=1)[0])
-    staff_distance = round(rng.uniform(5.0, 9.0), 2)
-    min_system_distance = round(rng.uniform(7.0, 14.0), 2)
+    # G3 Crowded staffDistance (~24% crowded in [3.6, 5.0] vs normal [5.0, 9.0])
+    crowded_staff = rng.random() < 0.24
+    staff_distance = round(rng.uniform(3.6, 4.95) if crowded_staff else rng.uniform(5.0, 9.0), 2)
+    min_system_distance = round(rng.uniform(5.2, 7.2) if crowded_staff else rng.uniform(7.0, 14.0), 2)
 
     return {
         "seed": int(seed),
         "archetype": arch,
+        "manifold_mode": m_mode,
+        "archetype_id": arch_id,
         "page_preset": page_name,
         "page_width_mm": w_mm,
         "page_height_mm": h_mm,
@@ -725,25 +898,28 @@ def sample_publisher_style(
         "title_font": title_font,
         "body_font": body_font,
         "utility_font": utility_font,
-        "staffLineWidth": _u3(spec["staff_line_width"]),
-        "stemWidth": _u3(spec["stem_width"]),
-        "barWidth": _u3(spec["bar_width"]),
-        "ledgerLineWidth": _u3(spec["ledger_line_width"]),
-        "ledgerLineLength": _u3(spec["ledger_line_length"]),
-        "beamWidth": _u3(spec["beam_width"]),
-        "beamDistance": _u3(spec["beam_distance"]),
-        "beamMinLen": _u3(spec["beam_min_len"]),
-        "beamNoSlope": 1 if rng.random() < float(spec["beam_no_slope_prob"]) else 0,
-        "slurMidWidth": _u3(spec["slur_mid_width"]),
-        "slurEndWidth": _u3(spec["slur_end_width"]),
-        "measureSpacing": _u3(spec["measure_spacing"]),
-        "minMeasureWidth": round(rng.uniform(*spec["min_measure_width"]), 2),
-        "bracketWidth": _u3(spec["bracket_width"]),
-        "pedalLineStyle": rng.choice(spec["pedal_styles"]),
+        "staffLineWidth": _cont_key("staff_line_width", digits=3),
+        "stemWidth": _cont_key("stem_width", digits=3),
+        "barWidth": _cont_key("bar_width", digits=3),
+        "ledgerLineWidth": _cont_key("ledger_line_width", digits=3),
+        "ledgerLineLength": _cont_key("ledger_line_length", digits=3),
+        "beamWidth": _cont_key("beam_width", digits=3),
+        "beamDistance": _cont_key("beam_distance", digits=3),
+        "beamMinLen": _cont_key("beam_min_len", digits=3),
+        "beamNoSlope": 1 if rng.random() < _prob_key("beam_no_slope_prob", 0.12) else 0,
+        "slurMidWidth": _cont_key("slur_mid_width", digits=3),
+        "slurEndWidth": _cont_key("slur_end_width", digits=3),
+        "measureSpacing": _cont_key("measure_spacing", digits=3),
+        "minMeasureWidth": _cont_key("min_measure_width", digits=2),
+        "bracketWidth": _cont_key("bracket_width", digits=3),
+        "pedalLineStyle": rng.choice(pedal_styles),
         "showMeasureNumber": show_measure_number,
-        "measureNumberInterval": int(rng.choice(spec["mnum_intervals"])),
+        "measureNumberInterval": int(rng.choice(mnum_intervals)),
         "hideEmptyStaves": 0,
         "dontHideStavesInFirstSystem": 1,
+        # Operational anti-shortcut guard: minEmptyMeasures=2 whenever createMultiMeasureRests=1
+        "createMultiMeasureRests": create_mm_rests,
+        "minEmptyMeasures": min_empty_measures,
         # 14 verified MuseScore 4.70 <tuplet*> keys
         "tupletBracketType": tuplet_bracket_type,
         "tupletNumberType": tuplet_number_type,
@@ -772,6 +948,8 @@ def sample_publisher_style(
         "hairpinLineWidth": hairpin_line_width,
         "glissandoLineWidth": glissando_line_width,
         "keySigNaturals": key_sig_naturals,
+        "startBarlineSingle": start_barline_single,
+        "timeSigPlacement": time_sig_placement,
         "repeatBarTips": repeat_bar_tips,
         "mmRestShowMeasureNumberRange": mm_rest_show_range,
         "voltaLineWidth": volta_line_width,
@@ -782,6 +960,41 @@ def sample_publisher_style(
         "accidentalDistance": accidental_distance,
         "dynamicsPlacement": dynamics_placement,
         "dynamicsSize": dynamics_size,
+        "dynamicsOverrideFont": dynamics_override_font,
+        "ottavaNumbersOnly": ottava_numbers_only,
+        "ottavaLineStyle": ottava_line_style,
+        "ottavaLineWidth": ottava_line_width,
+        "ottavaHookAbove": ottava_hook_above,
+        "ottavaHookBelow": ottava_hook_below,
+        "ottavaFontStyle": ottava_font_style,
+        "ornamentStyle": ornament_style,
+        "chordStyle": chord_style,
+        "fretMag": fret_mag,
+        "fretNumPos": fret_num_pos,
+        "fretNutThickness": fret_nut_thickness,
+        "fretDotSize": fret_dot_size,
+        "fretFretSpacing": fret_fret_spacing,
+        "fretStringSpacing": fret_string_spacing,
+        "figuredBassStyle": figured_bass_style,
+        "figuredBassAlignment": figured_bass_alignment,
+        "figuredBassFontSize": figured_bass_font_size,
+        "figuredBassLineHeight": figured_bass_line_height,
+        "tempoPlacement": tempo_placement,
+        "tempoFontStyle": tempo_font_style,
+        "tempoFontSize": tempo_font_size,
+        "tempoMinDistance": tempo_min_distance,
+        "tempoAlignRightOfRehearsalMark": tempo_align_right_of_reh,
+        "tabFretPadding": tab_fret_padding,
+        "tabFretNumberFontSize": tab_fret_font_size,
+        "tabFretNumberFontStyle": tab_fret_font_style,
+        "showRhythmic": show_rhythmic,
+        "dotNoteDistance": dot_note_distance,
+        "dotRestDistance": dot_rest_distance,
+        "dotDotDistance": dot_dot_distance,
+        "arpeggioLineWidth": arpeggio_line_width,
+        "arpeggioNoteDistance": arpeggio_note_distance,
+        "ArpeggioHookLen": arpeggio_hook_len,
+        "ArpeggioAccidentalDistance": arpeggio_acc_distance,
         "graceNoteMag": grace_note_mag,
         "smallNoteMag": small_note_mag,
         "smallClefMag": small_clef_mag,
@@ -792,6 +1005,7 @@ def sample_publisher_style(
         "measureNumberMode": measure_number_mode,
         "measureNumberFrameType": measure_number_frame_type,
         "rehearsalMarkFrameType": rehearsal_mark_frame_type,
+        "crowded_staff": crowded_staff,
         "staffDistance": staff_distance,
         "minSystemDistance": min_system_distance,
     }
@@ -847,8 +1061,8 @@ def build_musescore_micro_v6(style_spec: Dict[str, Any]) -> Dict[str, Any]:
         "svg_perturbed": False,
         "hide_empty_staves": False,
         "gt_invariance_ok": True,
-        "manifold_mode": "archetype",
-        "archetype_id": str(style_spec.get("archetype", "unknown")),
+        "manifold_mode": str(style_spec.get("manifold_mode", "archetype")),
+        "archetype_id": str(style_spec.get("archetype_id", style_spec.get("archetype", "unknown"))),
         # M0: Tuplets
         "m0_bracket": m0_bracket,
         "m0_slope": m0_slope,
@@ -870,8 +1084,11 @@ def build_musescore_micro_v6(style_spec: Dict[str, Any]) -> Dict[str, Any]:
         # M3: Clefs, Keys, Meters & Barlines
         "m3_clef_allograph": "default",
         "m3_key_cancel": m3_key_cancel,
-        "m3_meter_style": "default",
-        "m3_barline_style": "winged" if int(style_spec.get("repeatBarTips", 0)) == 1 else "standard",
+        "m3_meter_style": f"place_{int(style_spec.get('timeSigPlacement', 0))}",
+        "m3_barline_style": (
+            ("winged" if int(style_spec.get("repeatBarTips", 0)) == 1 else "standard")
+            + ("_start1" if int(style_spec.get("startBarlineSingle", 0)) == 1 else "")
+        ),
         # M4: Rests, MMRest & Repeats/Nav
         "m4_qrest_style": "modern",
         "m4_mmrest_style": (
@@ -886,27 +1103,31 @@ def build_musescore_micro_v6(style_spec: Dict[str, Any]) -> Dict[str, Any]:
         "m5_dbl_sharp": "default",
         "m5_acc_whiteout": False,
         # M6: Dynamics, Articulations, Ornaments & Fermatas
-        "m6_dyn_style": "above" if int(style_spec.get("dynamicsPlacement", 1)) == 0 else "below",
+        "m6_dyn_style": (
+            ("above" if int(style_spec.get("dynamicsPlacement", 1)) == 0 else "below")
+            + ("_textfont" if int(style_spec.get("dynamicsOverrideFont", 0)) == 1 else "")
+        ),
         "m6_staccato": "default",
-        "m6_trill_style": "default",
+        "m6_trill_style": "baroque" if int(style_spec.get("ornamentStyle", 0)) == 1 else "default",
+        "m6_ottava_style": str(style_spec.get("ottavaLineStyle", "dashed")),
         "m6_fermata_style": "default",
         "m6_breath_style": "default",
         # M7: Graces, Cues, Ossias, Arps & Pedals
         "m7_grace_scale": round(float(style_spec.get("graceNoteMag", 0.7)), 2),
         "m7_cue_scale": round(float(style_spec.get("smallNoteMag", 0.7)), 2),
         "m7_has_ossia": False,
-        "m7_arp_style": "default",
+        "m7_arp_style": f"w{float(style_spec.get('arpeggioLineWidth', 0.18)):.2f}",
         "m7_pedal_style": str(style_spec.get("pedalLineStyle", "solid")),
         # M8: Lyrics, Harm, Frame & FB
         "m8_lyric_style": "default",
-        "m8_harm_style": "default",
-        "m8_frame_style": "default",
-        "m8_fb_style": "default",
+        "m8_harm_style": str(style_spec.get("chordStyle", "std")),
+        "m8_frame_style": f"mag_{float(style_spec.get('fretMag', 1.0)):.2f}",
+        "m8_fb_style": "historic" if int(style_spec.get("figuredBassStyle", 0)) == 1 else "modern",
         # M9: Noteheads, Polyphony, Ledgers & TAB
         "m9_notehead_var": str(style_spec.get("music_font", "Leland")),
         "m9_unison_mode": "default",
-        "m9_tab_stem": "default",
-        "m9_tab_halo": "default",
+        "m9_tab_stem": "rhythmic" if int(style_spec.get("showRhythmic", 1)) == 1 else "stemless",
+        "m9_tab_halo": f"pad_{float(style_spec.get('tabFretPadding', 0.1)):.2f}",
         # M10: Layout, Casting-Off, Rehearsal Marks & Dividers
         "m10_staff_line_sp": round(float(style_spec.get("staffLineWidth", 0.11)), 3),
         "m10_divider": m10_divider,
@@ -915,6 +1136,8 @@ def build_musescore_micro_v6(style_spec: Dict[str, Any]) -> Dict[str, Any]:
         "m10_distractors": [],
         "m10_page_size": str(style_spec.get("page_preset", "a4")),
         "m10_screen_repro": "clean",
+        # G3 Crowding telemetry
+        "g3_crowded_staff": bool(float(style_spec.get("staffDistance", 6.5)) < 5.0),
         # Continuous numeric telemetry for stream knob-entropy audit (G10)
         "spatium_mm": round(float(style_spec.get("spatium_mm", 1.75)), 3),
         "stem_length": round(float(style_spec.get("stemLength", 3.5)), 2),
@@ -936,6 +1159,8 @@ def build_musescore_micro_v6(style_spec: Dict[str, Any]) -> Dict[str, Any]:
         "measure_number_frame_type": int(style_spec.get("measureNumberFrameType", 0)),
         "staff_distance": round(float(style_spec.get("staffDistance", 6.5)), 2),
         "min_system_distance": round(float(style_spec.get("minSystemDistance", 8.5)), 2),
+        "dot_note_distance": round(float(style_spec.get("dotNoteDistance", 0.35)), 3),
+        "arpeggio_line_width": round(float(style_spec.get("arpeggioLineWidth", 0.18)), 3),
     }
 
 
@@ -952,6 +1177,13 @@ def build_style_mss_xml(style_spec: Dict[str, Any]) -> str:
     b_esc = xml_escape(str(style_spec["body_font"]))
     u_esc = xml_escape(str(style_spec["utility_font"]))
     pedal_esc = xml_escape(str(style_spec.get("pedalLineStyle", "solid")))
+    ottava_ls_esc = xml_escape(str(style_spec.get("ottavaLineStyle", "dashed")))
+    chord_style_esc = xml_escape(str(style_spec.get("chordStyle", "std")))
+
+    # Operational anti-shortcut guard: ALWAYS force minEmptyMeasures = 2 whenever createMultiMeasureRests = 1
+    create_mm_rests = 1 if int(style_spec.get("createMultiMeasureRests", 0)) == 1 else 0
+    raw_min_empty = int(style_spec.get("minEmptyMeasures", 2))
+    effective_min_empty = 2 if create_mm_rests == 1 else max(2, raw_min_empty)
 
     lines: List[str] = [
         '<?xml version="1.0" encoding="UTF-8"?>',
@@ -1005,7 +1237,9 @@ def build_style_mss_xml(style_spec: Dict[str, Any]) -> str:
         f"    <tupletVHeadDistance>{float(style_spec.get('tupletVHeadDistance', 0.5)):.3f}</tupletVHeadDistance>",
         f"    <tupletVStemDistance>{float(style_spec.get('tupletVStemDistance', 0.5)):.3f}</tupletVStemDistance>",
         f"    <tupletStemLeftDistance>{float(style_spec.get('tupletStemLeftDistance', 0.5)):.3f}</tupletStemLeftDistance>",
-        # Old-style church multi-measure rests
+        # Old-style church multi-measure rests & operational minEmptyMeasures=2 guard
+        f"    <createMultiMeasureRests>{create_mm_rests}</createMultiMeasureRests>",
+        f"    <minEmptyMeasures>{effective_min_empty}</minEmptyMeasures>",
         f"    <oldStyleMultiMeasureRests>{int(style_spec.get('oldStyleMultiMeasureRests', 0))}</oldStyleMultiMeasureRests>",
         # VARIANCE.md v6.3 M1-M10 / E1-E10 verified MS 4.70 pure engraving-layer keys
         f"    <useStraightNoteFlags>{int(style_spec.get('useStraightNoteFlags', 0))}</useStraightNoteFlags>",
@@ -1018,6 +1252,8 @@ def build_style_mss_xml(style_spec: Dict[str, Any]) -> str:
         f"    <hairpinLineWidth>{float(style_spec.get('hairpinLineWidth', 0.12)):.3f}</hairpinLineWidth>",
         f"    <glissandoLineWidth>{float(style_spec.get('glissandoLineWidth', 0.15)):.3f}</glissandoLineWidth>",
         f"    <keySigNaturals>{int(style_spec.get('keySigNaturals', 0))}</keySigNaturals>",
+        f"    <startBarlineSingle>{int(style_spec.get('startBarlineSingle', 0))}</startBarlineSingle>",
+        f"    <timeSigPlacement>{int(style_spec.get('timeSigPlacement', 0))}</timeSigPlacement>",
         f"    <repeatBarTips>{int(style_spec.get('repeatBarTips', 0))}</repeatBarTips>",
         f"    <mmRestShowMeasureNumberRange>{int(style_spec.get('mmRestShowMeasureNumberRange', 0))}</mmRestShowMeasureNumberRange>",
         f"    <voltaLineWidth>{float(style_spec.get('voltaLineWidth', 0.11)):.3f}</voltaLineWidth>",
@@ -1028,6 +1264,41 @@ def build_style_mss_xml(style_spec: Dict[str, Any]) -> str:
         f"    <accidentalDistance>{float(style_spec.get('accidentalDistance', 0.22)):.3f}</accidentalDistance>",
         f"    <dynamicsPlacement>{int(style_spec.get('dynamicsPlacement', 1))}</dynamicsPlacement>",
         f"    <dynamicsSize>{float(style_spec.get('dynamicsSize', 1.0)):.2f}</dynamicsSize>",
+        f"    <dynamicsOverrideFont>{int(style_spec.get('dynamicsOverrideFont', 0))}</dynamicsOverrideFont>",
+        f"    <ottavaNumbersOnly>{int(style_spec.get('ottavaNumbersOnly', 0))}</ottavaNumbersOnly>",
+        f"    <ottavaLineStyle>{ottava_ls_esc}</ottavaLineStyle>",
+        f"    <ottavaLineWidth>{float(style_spec.get('ottavaLineWidth', 0.11)):.3f}</ottavaLineWidth>",
+        f"    <ottavaHookAbove>{float(style_spec.get('ottavaHookAbove', 1.0)):.2f}</ottavaHookAbove>",
+        f"    <ottavaHookBelow>{float(style_spec.get('ottavaHookBelow', -1.0)):.2f}</ottavaHookBelow>",
+        f"    <ottavaFontStyle>{int(style_spec.get('ottavaFontStyle', 2))}</ottavaFontStyle>",
+        f"    <ornamentStyle>{int(style_spec.get('ornamentStyle', 0))}</ornamentStyle>",
+        f"    <chordStyle>{chord_style_esc}</chordStyle>",
+        f"    <fretMag>{float(style_spec.get('fretMag', 1.0)):.2f}</fretMag>",
+        f"    <fretNumPos>{int(style_spec.get('fretNumPos', 0))}</fretNumPos>",
+        f"    <fretNutThickness>{float(style_spec.get('fretNutThickness', 0.3)):.3f}</fretNutThickness>",
+        f"    <fretDotSize>{float(style_spec.get('fretDotSize', 0.45)):.3f}</fretDotSize>",
+        f"    <fretFretSpacing>{float(style_spec.get('fretFretSpacing', 0.9)):.3f}</fretFretSpacing>",
+        f"    <fretStringSpacing>{float(style_spec.get('fretStringSpacing', 0.8)):.3f}</fretStringSpacing>",
+        f"    <figuredBassStyle>{int(style_spec.get('figuredBassStyle', 0))}</figuredBassStyle>",
+        f"    <figuredBassAlignment>{int(style_spec.get('figuredBassAlignment', 0))}</figuredBassAlignment>",
+        f"    <figuredBassFontSize>{float(style_spec.get('figuredBassFontSize', 8.0)):.2f}</figuredBassFontSize>",
+        f"    <figuredBassLineHeight>{float(style_spec.get('figuredBassLineHeight', 1.0)):.2f}</figuredBassLineHeight>",
+        f"    <tempoPlacement>{int(style_spec.get('tempoPlacement', 0))}</tempoPlacement>",
+        f"    <tempoFontStyle>{int(style_spec.get('tempoFontStyle', 1))}</tempoFontStyle>",
+        f"    <tempoFontSize>{float(style_spec.get('tempoFontSize', 12.0)):.2f}</tempoFontSize>",
+        f"    <tempoMinDistance>{float(style_spec.get('tempoMinDistance', 0.5)):.2f}</tempoMinDistance>",
+        f"    <tempoAlignRightOfRehearsalMark>{int(style_spec.get('tempoAlignRightOfRehearsalMark', 0))}</tempoAlignRightOfRehearsalMark>",
+        f"    <tabFretPadding>{float(style_spec.get('tabFretPadding', 0.1)):.2f}</tabFretPadding>",
+        f"    <tabFretNumberFontSize>{float(style_spec.get('tabFretNumberFontSize', 9.0)):.2f}</tabFretNumberFontSize>",
+        f"    <tabFretNumberFontStyle>{int(style_spec.get('tabFretNumberFontStyle', 0))}</tabFretNumberFontStyle>",
+        f"    <showRhythmic>{int(style_spec.get('showRhythmic', 1))}</showRhythmic>",
+        f"    <dotNoteDistance>{float(style_spec.get('dotNoteDistance', 0.35)):.3f}</dotNoteDistance>",
+        f"    <dotRestDistance>{float(style_spec.get('dotRestDistance', 0.25)):.3f}</dotRestDistance>",
+        f"    <dotDotDistance>{float(style_spec.get('dotDotDistance', 0.25)):.3f}</dotDotDistance>",
+        f"    <arpeggioLineWidth>{float(style_spec.get('arpeggioLineWidth', 0.18)):.3f}</arpeggioLineWidth>",
+        f"    <arpeggioNoteDistance>{float(style_spec.get('arpeggioNoteDistance', 0.5)):.3f}</arpeggioNoteDistance>",
+        f"    <ArpeggioHookLen>{float(style_spec.get('ArpeggioHookLen', 0.8)):.3f}</ArpeggioHookLen>",
+        f"    <ArpeggioAccidentalDistance>{float(style_spec.get('ArpeggioAccidentalDistance', 0.5)):.3f}</ArpeggioAccidentalDistance>",
         f"    <graceNoteMag>{float(style_spec.get('graceNoteMag', 0.7)):.2f}</graceNoteMag>",
         f"    <smallNoteMag>{float(style_spec.get('smallNoteMag', 0.7)):.2f}</smallNoteMag>",
         f"    <smallClefMag>{float(style_spec.get('smallClefMag', 0.8)):.2f}</smallClefMag>",

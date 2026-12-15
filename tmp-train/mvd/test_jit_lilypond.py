@@ -898,3 +898,172 @@ def test_v63_lilypond_all_overrides_zero_warnings_e2e(tmp_path: Path):
     assert mv6["m10_divider"] == "slash"
     assert mv6["m10_mnum"] == "every_1"
     assert mv6["m10_reh_style"] == "box"
+
+
+def test_operational_guards_no_page_layout_tagline_and_key_zero_cancel():
+    # 1. Operational guard: build_musicxml2ly_cmd ALWAYS includes --no-page-layout
+    fake_tools = jl.LilyPondTools(
+        lilypond_bin="lilypond",
+        musicxml2ly_cmd=("python.exe", "musicxml2ly.py"),
+    )
+    cmd = jl.build_musicxml2ly_cmd(fake_tools, "out.ly", "in.musicxml")
+    assert "--no-page-layout" in cmd
+
+    # 2. Operational guard: key+0 modulation NEVER emits printKeyCancellation = ##f
+    ly_mod_c_major = (
+        '\\version "2.24.4"\n'
+        '\\score { \\new Staff { \\key d \\major d\'4 e\' f\' g\' | \\key c \\major c\'1 } \\layout {} }\n'
+    )
+    ly_mod_a_minor = (
+        '\\version "2.24.4"\n'
+        '\\score { \\new Staff { \\key g \\major g\'1 | \\key a \\minor a\'1 } \\layout {} }\n'
+    )
+    ly_no_mod_zero = (
+        '\\version "2.24.4"\n'
+        '\\score { \\new Staff { \\key g \\major g\'1 | \\key d \\major d\'1 } \\layout {} }\n'
+    )
+    assert jl.ly_modulates_to_key_zero(ly_mod_c_major) is True
+    assert jl.ly_modulates_to_key_zero(ly_mod_a_minor) is True
+    assert jl.ly_modulates_to_key_zero(ly_no_mod_zero) is False
+
+    fonts = [
+        jl.LilyPondFont(
+            slug="emmentaler",
+            name="Emmentaler",
+            brace_slug="emmentaler",
+            font_dir=None,
+            license="GPL-3.0-with-font-exception",
+            style_world="standard_lilypond",
+        )
+    ]
+    st_off = replace(jl.sample_lilypond_style(seed=123, fonts=fonts, dpi=200), print_key_cancellation=False)
+
+    inj_c = jl.inject_lilypond_style(ly_mod_c_major, st_off)
+    assert "printKeyCancellation = ##t" in inj_c
+    assert "printKeyCancellation = ##f" not in inj_c
+    assert "tagline = ##f" in inj_c
+
+    inj_a = jl.inject_lilypond_style(ly_mod_a_minor, st_off)
+    assert "printKeyCancellation = ##t" in inj_a
+    assert "printKeyCancellation = ##f" not in inj_a
+
+    inj_non_zero = jl.inject_lilypond_style(ly_no_mod_zero, st_off)
+    assert "printKeyCancellation = ##f" in inj_non_zero
+
+
+def test_lilypond_13_page_sizes_g1_manifold_and_extended_overrides():
+    # 1. Verify >= 12 standard page sizes including all required presets
+    assert len(jl.LILYPOND_PAPER_PRESETS) >= 12
+    preset_names = {p[0] for p in jl.LILYPOND_PAPER_PRESETS}
+    for req_p in (
+        "A4", "Letter", "B4", "A5", "Octavo", "Folio",
+        "march_card", "pew_6x9", "oblong_9x6", "concert_9x12", "concert_10x13",
+    ):
+        assert req_p in preset_names, f"Missing LilyPond paper preset: {req_p}"
+
+    fonts = [
+        jl.LilyPondFont(
+            slug="emmentaler",
+            name="Emmentaler",
+            brace_slug="emmentaler",
+            font_dir=None,
+            license="GPL-3.0-with-font-exception",
+            style_world="standard_lilypond",
+        )
+    ]
+
+    # 2. Verify G1 70/20/10 manifold distribution & reachability of all 13 page sizes
+    n = 2000
+    mode_counts = {"archetype": 0, "interp": 0, "uncoupled": 0}
+    seen_presets = set()
+    spacing_counts = {"cramped": 0, "normal": 0, "stretched": 0}
+    crowded_count = 0
+    subdiv_count = 0
+    stemlet_count = 0
+    autobeam_off_count = 0
+    arp_curved_count = 0
+
+    for seed in range(n):
+        st = jl.sample_lilypond_style(seed=50000 + seed, fonts=fonts, dpi=200)
+        mode_counts[st.manifold_mode] += 1
+        seen_presets.add(st.paper_preset)
+        spacing_counts[st.spacing_regime] += 1
+        crowded_count += int(st.crowded_skyline)
+        subdiv_count += int(st.subdivide_beams)
+        stemlet_count += int(st.stemlet_length > 0.0)
+        autobeam_off_count += int(st.auto_beam_off)
+        arp_curved_count += int(st.arpeggio_curved)
+
+        if seed < 25:
+            mv6 = jl.build_lilypond_micro_v6(st)
+            assert mv6["manifold_mode"] == st.manifold_mode
+            assert mv6["archetype_id"] == st.archetype_id
+            for k in (
+                "m1_subdivide_beams", "m1_stemlet", "m1_vocal_auto_beam_off",
+                "m2_gliss_style", "m3_clef_allograph", "m3_barline_style",
+                "m6_dyn_style", "m6_ottava_style", "m6_breath_style",
+                "m7_arp_style", "g2_spacing_regime", "g3_crowded_skyline",
+            ):
+                assert k in mv6
+
+    assert abs(mode_counts["archetype"] / n - 0.70) < 0.04
+    assert abs(mode_counts["interp"] / n - 0.20) < 0.04
+    assert abs(mode_counts["uncoupled"] / n - 0.10) < 0.03
+    assert seen_presets == preset_names
+    assert spacing_counts["cramped"] / n >= 0.18
+    assert spacing_counts["stretched"] / n >= 0.14
+    assert 0.15 <= crowded_count / n <= 0.35
+    assert subdiv_count / n >= 0.18
+    assert stemlet_count / n >= 0.14
+    assert autobeam_off_count / n >= 0.10
+    assert 0.10 <= arp_curved_count / n <= 0.22
+
+    # 3. Verify all new \paper and \layout overrides are emitted in injected .ly
+    raw_ly = '\\version "2.24.4"\n\\score { \\new Staff { c\'4 d\' e\' f\' } \\layout {} }\n'
+    st_custom = replace(
+        jl.sample_lilypond_style(seed=42, fonts=fonts, dpi=200),
+        paper_preset="concert_10x13",
+        paper_size="concert_10x13",
+        width_mm=254.0,
+        height_mm=330.0,
+        is_landscape=False,
+        subdivide_beams=True,
+        stemlet_length=0.75,
+        auto_beam_off=True,
+        crowded_skyline=True,
+        glissando_style="#'zigzag",
+        dynamic_spanner_style="#'dashed-line",
+        ottava_style="#'dotted-line",
+        breathing_sign_style="tickmark",
+        arpeggio_curved=True,
+        clef_transposition_style="#'parenthesized",
+        repeat_bar_style="winged",
+        span_bar_style="broken_vocal",
+    )
+    inj = jl.inject_lilypond_style(raw_ly, st_custom)
+    for needle in (
+        '#(set! paper-alist (cons \'("concert_10x13"',
+        '#(set-paper-size "concert_10x13")',
+        "indent = ",
+        "short-indent = ",
+        "subdivideBeams = ##t",
+        "\\override Stem.stemlet-length = #0.75",
+        "autoBeaming = ##f",
+        "SpacingSpanner.common-shortest-duration",
+        "VerticalAxisGroup.staff-staff-spacing.padding",
+        "TieColumn.padding",
+        "Glissando.style = #'zigzag",
+        "DynamicTextSpanner.style = #'dashed-line",
+        "OttavaBracket.style = #'dotted-line",
+        "BreathingSign.text",
+        "PianoPedalBracket.edge-height",
+        "PianoPedalBracket.bracket-flare",
+        "Arpeggio.stencil = #ly:arpeggio::brew-chord-slur",
+        "DotColumn.padding",
+        "RestCollision.minimum-distance",
+        "clefTranspositionStyle = #'parenthesized",
+        'startRepeatBarType = "[|:"',
+        "SpanBar.break-visibility = #all-invisible",
+        "tagline = ##f",
+    ):
+        assert needle in inj, f"Expected override missing from injected .ly: {needle}"

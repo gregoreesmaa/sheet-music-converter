@@ -670,6 +670,20 @@ class UniOMRv2Config:
     learnable_coordkey_scale: bool = False
     learnable_router_temp: bool = False
 
+    # G11 GPU Model Visual Invariance (ALL default 0.0 / False for 100% checkpoint & eval parity)
+    g11_batch_fda_prob: float = 0.0
+    g11_batch_fda_beta_min: float = 0.01
+    g11_batch_fda_beta_max: float = 0.12
+    g11_local_band_mixstyle_prob: float = 0.0
+    g11_local_band_mixstyle_bands: Tuple[int, int] = (2, 6)
+    g11_style_norm_drop_prob: float = 0.0
+    g11_polarity_aug_prob: float = 0.0
+    g11_enc_patch_drop_prob: float = 0.0
+    g11_enable_style_adv_head: bool = False
+    g11_style_adv_num_classes: int = 16
+    g11_style_adv_hidden_dim: int = 256
+    g11_style_adv_lambda: float = 1.0
+
     # Model iteration number: bump on EVERY model change. Stamped into every
     # checkpoint; --resume refuses cross-iteration continuation (warm-start
     # across iterations via --init-from instead). Legacy presets leave 0.
@@ -776,6 +790,21 @@ class UniOMRv2Config:
         self.learnable_task_weights = bool(self.learnable_task_weights)
         self.learnable_coordkey_scale = bool(self.learnable_coordkey_scale)
         self.learnable_router_temp = bool(self.learnable_router_temp)
+        self.g11_batch_fda_prob = float(max(0.0, min(1.0, self.g11_batch_fda_prob)))
+        self.g11_batch_fda_beta_min = float(max(0.005, min(0.12, self.g11_batch_fda_beta_min)))
+        self.g11_batch_fda_beta_max = float(max(self.g11_batch_fda_beta_min, min(0.12, self.g11_batch_fda_beta_max)))
+        self.g11_local_band_mixstyle_prob = float(max(0.0, min(1.0, self.g11_local_band_mixstyle_prob)))
+        self.g11_local_band_mixstyle_bands = (
+            max(2, int(self.g11_local_band_mixstyle_bands[0])),
+            max(2, int(self.g11_local_band_mixstyle_bands[1])),
+        )
+        self.g11_style_norm_drop_prob = float(max(0.0, min(1.0, self.g11_style_norm_drop_prob)))
+        self.g11_polarity_aug_prob = float(max(0.0, min(0.02, self.g11_polarity_aug_prob)))
+        self.g11_enc_patch_drop_prob = float(max(0.0, min(0.5, self.g11_enc_patch_drop_prob)))
+        self.g11_enable_style_adv_head = bool(self.g11_enable_style_adv_head)
+        self.g11_style_adv_num_classes = max(2, int(self.g11_style_adv_num_classes))
+        self.g11_style_adv_hidden_dim = max(32, int(self.g11_style_adv_hidden_dim))
+        self.g11_style_adv_lambda = float(max(0.0, self.g11_style_adv_lambda))
 
     def resolved_pad_id(self) -> int:
         """Return explicit ``pad_id`` if set, else bekern-full/legacy fallback."""
@@ -1449,6 +1478,9 @@ class AnisotropicMusicBackbone(nn.Module):
         grad_checkpoint: bool = False,
         drop_path_rate: float = 0.0,
         p2_lateral_drop_prob: float = 0.0,
+        local_band_mixstyle_prob: float = 0.0,
+        local_band_mixstyle_bands: Tuple[int, int] = (2, 6),
+        style_norm_drop_prob: float = 0.0,
     ) -> None:
         super().__init__()
         c1, c2, c3, c4 = channels
@@ -1494,6 +1526,22 @@ class AnisotropicMusicBackbone(nn.Module):
         self._last_rect_dy: Optional[torch.Tensor] = None
 
         self.mixstyle = MixStyle2d(p=mixstyle_prob, alpha=0.1)
+        if float(local_band_mixstyle_prob) > 0.0 or float(style_norm_drop_prob) > 0.0:
+            from visual_invariance_g11 import LocalBandMixStyle, StochasticStyleNormDrop2d
+
+            self.local_band_mixstyle: Optional[nn.Module] = (
+                LocalBandMixStyle(p=float(local_band_mixstyle_prob), band_range=local_band_mixstyle_bands)
+                if float(local_band_mixstyle_prob) > 0.0
+                else None
+            )
+            self.style_norm_drop: Optional[nn.Module] = (
+                StochasticStyleNormDrop2d(p=float(style_norm_drop_prob))
+                if float(style_norm_drop_prob) > 0.0
+                else None
+            )
+        else:
+            self.local_band_mixstyle = None
+            self.style_norm_drop = None
         self.proj = nn.Conv2d(c4, d_model, kernel_size=1, bias=False)
         self.out_norm = GroupNorm(_group_count(d_model, 16), d_model)
 
@@ -1504,7 +1552,14 @@ class AnisotropicMusicBackbone(nn.Module):
     ) -> Any:
         use_ckpt = self.grad_checkpoint and torch.is_grad_enabled() and (not torch.onnx.is_in_onnx_export())
         h1 = self.mixstyle(self.stage1(x))
+        if self.training:
+            if self.style_norm_drop is not None:
+                h1 = self.style_norm_drop(h1)
+            if self.local_band_mixstyle is not None:
+                h1 = self.local_band_mixstyle(h1)
         p2 = self.mixstyle(_ckpt_call(self.stage2, self.stage2, h1) if use_ckpt else self.stage2(h1))  # /4
+        if self.training and self.local_band_mixstyle is not None:
+            p2 = self.local_band_mixstyle(p2)
         _, _, h2, w2 = p2.shape
         pad_h = h2 % 2
         pad_w = w2 % 2
@@ -2907,6 +2962,14 @@ class HybridAxialMergerEncoder(nn.Module):
             GlobalEncoderLayer(d_model, cfg.n_heads, d_ff, dropout=cfg.dropout)
             for _ in range(cfg.n_global_layers)
         ])
+        if float(getattr(cfg, "g11_enc_patch_drop_prob", 0.0)) > 0.0:
+            from visual_invariance_g11 import EncPatchDrop
+
+            self.enc_patch_drop: Optional[nn.Module] = EncPatchDrop(
+                drop_prob=float(getattr(cfg, "g11_enc_patch_drop_prob", 0.0))
+            )
+        else:
+            self.enc_patch_drop = None
         self.enc_norm = RMSNorm(d_model)
         self._pos2d_grid_cache: "OrderedDict[Tuple[int, int, torch.device, torch.dtype], torch.Tensor]" = OrderedDict()
         self._pos2d_cache_max: int = 32
@@ -3066,6 +3129,23 @@ class HybridAxialMergerEncoder(nn.Module):
         )
         router_info["routed_coords"] = routed_coords
         router_info["axial_grid_hw"] = (H_p, W_p)
+
+        # G11 opt-in EncPatchDrop (5-15% routed foreground token drop before global_layers; 0 eval cost)
+        if self.training and self.enc_patch_drop is not None and (not torch.onnx.is_in_onnx_export()):
+            n_bg_d = int(router_info["n_bg_summary"])
+            routed_tokens, drop_keep_idx = self.enc_patch_drop(routed_tokens, n_bg_summary=n_bg_d)
+            if drop_keep_idx is not None:
+                from visual_invariance_g11 import EncPatchDrop as _EPD
+
+                routed_coords = _EPD.gather_seq(routed_coords, drop_keep_idx)
+                router_info["routed_coords"] = routed_coords
+                n_fg_kept = int(drop_keep_idx.shape[1]) - n_bg_d
+                router_info["kept_idx"] = router_info["kept_idx"].gather(1, drop_keep_idx[:, :n_fg_kept])
+                router_info["kept_idx_ext"] = None
+                router_info["is_full_grid"] = False
+                if router_info.get("enc_valid_mask") is not None:
+                    router_info["enc_valid_mask"] = _EPD.gather_seq(router_info["enc_valid_mask"], drop_keep_idx)
+                router_info["enc_patch_drop_keep_idx"] = drop_keep_idx
 
         # Phase 4 Two-Gear zero-init scale_id_emb (added to routed_tokens BEFORE mem_post_merger)
         if hasattr(self, "scale_id_emb") and self.scale_id_emb is not None:
@@ -5577,6 +5657,9 @@ class UniOMRv2Net(nn.Module):
                 grad_checkpoint=bool(c.grad_checkpoint),
                 drop_path_rate=float(c.backbone_drop_path),
                 p2_lateral_drop_prob=float(c.p2_lateral_drop_prob),
+                local_band_mixstyle_prob=float(c.g11_local_band_mixstyle_prob),
+                local_band_mixstyle_bands=tuple(c.g11_local_band_mixstyle_bands),
+                style_norm_drop_prob=float(c.g11_style_norm_drop_prob),
             )
 
             # 2. DeepSeek-OCR / Qwen2.5-VL Hybrid Encoder (Axial -> 2x2 Merger + Router -> Global 2D-RoPE)
@@ -5776,6 +5859,42 @@ class UniOMRv2Net(nn.Module):
             LearnableTaskWeights() if c.learnable_task_weights else None
         )
 
+        # 7. G11 GPU Model Visual Invariance (training-only, 0% infer/ONNX cost, all default None)
+        if (
+            float(c.g11_batch_fda_prob) > 0.0
+            or float(c.g11_polarity_aug_prob) > 0.0
+            or bool(c.g11_enable_style_adv_head)
+        ):
+            from visual_invariance_g11 import BatchFDA2d, OnlinePolarityAug, StyleAdversarialHead
+
+            self.batch_fda: Optional[nn.Module] = (
+                BatchFDA2d(
+                    p=float(c.g11_batch_fda_prob),
+                    beta_range=(float(c.g11_batch_fda_beta_min), float(c.g11_batch_fda_beta_max)),
+                )
+                if float(c.g11_batch_fda_prob) > 0.0
+                else None
+            )
+            self.polarity_aug: Optional[nn.Module] = (
+                OnlinePolarityAug(p_inv_on=float(c.g11_polarity_aug_prob))
+                if float(c.g11_polarity_aug_prob) > 0.0
+                else None
+            )
+            self.style_adv_head: Optional[nn.Module] = (
+                StyleAdversarialHead(
+                    d_model=c.d_model,
+                    num_styles=int(c.g11_style_adv_num_classes),
+                    hidden_dim=int(c.g11_style_adv_hidden_dim),
+                    lambd=float(c.g11_style_adv_lambda),
+                )
+                if bool(c.g11_enable_style_adv_head)
+                else None
+            )
+        else:
+            self.batch_fda = None
+            self.polarity_aug = None
+            self.style_adv_head = None
+
     def strip_aux_heads(
         self,
         strip_mtp: bool = False,
@@ -5799,6 +5918,12 @@ class UniOMRv2Net(nn.Module):
         self.stroke_hog_head = None
         if hasattr(self, "task_weights"):
             self.task_weights = None
+        if hasattr(self, "style_adv_head"):
+            self.style_adv_head = None
+        if hasattr(self, "batch_fda"):
+            self.batch_fda = None
+        if hasattr(self, "polarity_aug"):
+            self.polarity_aug = None
         if strip_bd3 and hasattr(self, "bd3_repair_head"):
             delattr(self, "bd3_repair_head")
         do_strip_text = (not bool(self.cfg.bekern_full)) if strip_text_head is None else bool(strip_text_head)
@@ -5823,9 +5948,16 @@ class UniOMRv2Net(nn.Module):
         y_range_norm: Optional[torch.Tensor] = None,
         content_hw_px: Optional[torch.Tensor] = None,
         return_prose: Optional[bool] = None,
+        is_neg_control: Optional[torch.Tensor] = None,
+        offline_polarity: Optional[torch.Tensor] = None,
     ) -> Tuple[Tuple[torch.Tensor, torch.Tensor, torch.Tensor], Dict[str, Optional[torch.Tensor]], Dict[str, Any]]:
         """Encode arbitrary-resolution ``(B, 3, H, W)`` images into DeepStack ``mem_levels``."""
         want_aux = self.training if return_aux is None else bool(return_aux)
+        if self.training and (not torch.onnx.is_in_onnx_export()):
+            if getattr(self, "batch_fda", None) is not None:
+                images = self.batch_fda(images, is_neg_control=is_neg_control)
+            if getattr(self, "polarity_aug", None) is not None:
+                images = self.polarity_aug(images, offline_polarity=offline_polarity)
         if self.backbone is None:
             # SigLIP2-NaFlex path: direct full-grid dynamic-aspect ViT encoding (zero InkTokenRouter)
             mem_levels, router_info = self.encoder(
@@ -5953,6 +6085,14 @@ class UniOMRv2Net(nn.Module):
         if want_aux:
             if self.stroke_hog_head is not None and p2 is not None:
                 aux_enc["stroke_hog_pred"] = self.stroke_hog_head(p2)
+            if (
+                self.training
+                and getattr(self, "style_adv_head", None) is not None
+                and (not torch.onnx.is_in_onnx_export())
+            ):
+                aux_enc["style_adv_logits"] = self.style_adv_head(
+                    mem_final, valid_mask=router_info.get("enc_valid_mask")
+                )
         if need_prose and p3 is not None and prose_head is not None:
             eff_content_hw_px = content_hw_px
             if eff_content_hw_px is None:
@@ -7254,6 +7394,8 @@ class UniOMRv2Net(nn.Module):
         scale_id: Optional[torch.Tensor] = None,
         y_range_norm: Optional[torch.Tensor] = None,
         content_hw_px: Optional[torch.Tensor] = None,
+        is_neg_control: Optional[torch.Tensor] = None,
+        offline_polarity: Optional[torch.Tensor] = None,
     ) -> Dict[str, Any]:
         mem, aux_enc, router_info = self.encode_image(
             images,
@@ -7262,6 +7404,8 @@ class UniOMRv2Net(nn.Module):
             scale_id=scale_id,
             y_range_norm=y_range_norm,
             content_hw_px=content_hw_px,
+            is_neg_control=is_neg_control,
+            offline_polarity=offline_polarity,
         )
         eff_coord_feat = coord_feat if coord_feat is not None else router_info.get("coord_feat")
         extra: Dict[str, Any] = {}
@@ -7296,6 +7440,8 @@ class UniOMRv2Net(nn.Module):
         }
         if aux_enc.get("rect_dy") is not None:
             out["rect_dy"] = aux_enc["rect_dy"]
+        if aux_enc.get("style_adv_logits") is not None:
+            out["style_adv_logits"] = aux_enc["style_adv_logits"]
         if aux_enc.get("vprofile_sys_pred") is not None:
             out["vprofile_sys_pred"] = aux_enc["vprofile_sys_pred"]
             out["vprofile_staves_pred"] = aux_enc["vprofile_staves_pred"]

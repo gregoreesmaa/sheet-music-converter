@@ -65,6 +65,35 @@ def _note_time_mod_signature(note_el: ET.Element) -> Optional[Tuple[str, str]]:
     return (actual, normal)
 
 
+def _parse_time_element(time_el: ET.Element) -> Optional[Tuple[int, int]]:
+    """Parse ``<time><beats>N</beats><beat-type>M</beat-type></time>`` into ``(beats, beat_type)``."""
+    beats_txt = _child_text(time_el, "beats")
+    bt_txt = _child_text(time_el, "beat-type")
+    if not beats_txt or not bt_txt:
+        return None
+    try:
+        beats = int(beats_txt)
+        beat_type = int(bt_txt)
+    except ValueError:
+        return None
+    return (beats, beat_type)
+
+
+def _is_compound_meter(time_sig: Optional[Tuple[int, int]]) -> bool:
+    """Return True for compound meters (6/8, 9/8, 12/8) where simile_drop is forbidden."""
+    if time_sig is None:
+        return False
+    beats, beat_type = time_sig
+    return beats in (6, 9, 12) and beat_type == 8
+
+
+def _is_system_or_page_break(print_el: ET.Element) -> bool:
+    """Return True if a ``<print>`` element starts a new system or new page."""
+    new_sys = print_el.attrib.get("new-system", "").strip().lower() == "yes"
+    new_page = print_el.attrib.get("new-page", "").strip().lower() == "yes"
+    return new_sys or new_page
+
+
 def rewrite_musicxml_tuplet_styles(
     xml_bytes_or_str: Union[bytes, str],
     rng: random.Random,
@@ -154,16 +183,49 @@ def rewrite_musicxml_tuplet_styles(
     for part_el in root.iter():
         if _local_tag(part_el.tag) != "part":
             continue
+
+        # Track active time signature (part-wide + optional per-staff) across measures
+        part_time_sig: Optional[Tuple[int, int]] = None
+        staff_time_sig: Dict[str, Tuple[int, int]] = {}
+
+        # Track consecutive identical beamed triplets per (staff, voice) within a system
+        run_sig: Dict[Tuple[str, str], Optional[Tuple[str, str, str]]] = {}
+        run_count: Dict[Tuple[str, str], int] = {}
+
         for meas_el in part_el:
             if _local_tag(meas_el.tag) != "measure":
                 continue
 
-            # Track consecutive identical beamed triplets per (staff, voice) within each measure
-            run_sig: Dict[Tuple[str, str], Optional[Tuple[str, str, str]]] = {}
-            run_count: Dict[Tuple[str, str], int] = {}
-
             for item in meas_el:
-                if _local_tag(item.tag) != "note":
+                tag = _local_tag(item.tag)
+
+                # Reset consecutive triplet counts across system or page breaks
+                if tag == "print":
+                    if _is_system_or_page_break(item):
+                        run_sig.clear()
+                        run_count.clear()
+                    continue
+
+                # Track active meter changes (simple vs compound 6/8, 9/8, 12/8)
+                if tag == "attributes":
+                    saw_time = False
+                    for ch in item:
+                        if _local_tag(ch.tag) == "time":
+                            parsed_ts = _parse_time_element(ch)
+                            if parsed_ts is not None:
+                                saw_time = True
+                                staff_num = ch.attrib.get("number")
+                                if staff_num:
+                                    staff_time_sig[str(staff_num)] = parsed_ts
+                                else:
+                                    part_time_sig = parsed_ts
+                                    staff_time_sig.clear()
+                    if saw_time:
+                        run_sig.clear()
+                        run_count.clear()
+                    continue
+
+                if tag != "note":
                     continue
                 # Chord tones share the same rhythmic slot as the anchor note
                 if _find_child(item, "chord") is not None:
@@ -191,11 +253,13 @@ def rewrite_musicxml_tuplet_styles(
                 if not start_tuplets:
                     continue
 
+                active_time_sig = staff_time_sig.get(staff, part_time_sig)
+                is_compound = _is_compound_meter(active_time_sig)
                 is_beamed = _note_is_beamed(item)
                 note_type = _child_text(item, "type", "")
                 is_beamed_triplet = is_beamed and tm_sig == ("3", "2")
 
-                if is_beamed_triplet:
+                if is_beamed_triplet and not is_compound:
                     cur_sig = (tm_sig[0], tm_sig[1], note_type)
                     if run_sig.get(sv_key) == cur_sig:
                         run_count[sv_key] = run_count.get(sv_key, 0) + 1
@@ -206,7 +270,12 @@ def rewrite_musicxml_tuplet_styles(
                     run_sig[sv_key] = None
                     run_count[sv_key] = 0
 
-                apply_simile = chosen_simile and is_beamed_triplet and (run_count.get(sv_key, 0) >= 3)
+                apply_simile = (
+                    chosen_simile
+                    and (not is_compound)
+                    and is_beamed_triplet
+                    and (run_count.get(sv_key, 0) >= 3)
+                )
 
                 for tup_el in start_tuplets:
                     tuplets_found += 1

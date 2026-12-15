@@ -1434,6 +1434,235 @@ def sample_print_tech_mode(
     return rng.choices(modes, weights=w_vals, k=1)[0]
 
 
+def _extract_manifold_fields(
+    manifold: Optional[Any],
+    manifold_mode: Optional[str],
+    archetype_id: Optional[str],
+    crowded_touching: Optional[bool],
+) -> Tuple[Optional[str], Optional[str], Optional[bool]]:
+    """Extract (manifold_mode, archetype_id, crowded_touching) from explicit args or StyleManifoldSample/dict."""
+    m_mode = manifold_mode
+    arch_id = archetype_id
+    crowded = crowded_touching
+    if manifold is not None:
+        if isinstance(manifold, dict):
+            if m_mode is None and manifold.get("manifold_mode") is not None:
+                m_mode = str(manifold["manifold_mode"])
+            if arch_id is None and manifold.get("archetype_id") is not None:
+                arch_id = str(manifold["archetype_id"])
+            if crowded is None and manifold.get("crowded_touching") is not None:
+                crowded = bool(manifold["crowded_touching"])
+        else:
+            if m_mode is None and getattr(manifold, "manifold_mode", None) is not None:
+                m_mode = str(getattr(manifold, "manifold_mode"))
+            if arch_id is None and getattr(manifold, "archetype_id", None) is not None:
+                arch_id = str(getattr(manifold, "archetype_id"))
+            if crowded is None and getattr(manifold, "crowded_touching", None) is not None:
+                crowded = bool(getattr(manifold, "crowded_touching"))
+    return m_mode, arch_id, crowded
+
+
+def _apply_v64_svg_modules(
+    svg_text: str,
+    rng: random.Random,
+    *,
+    prose_gt_boxes: Optional[Sequence[Dict[str, Any]]] = None,
+    crowded_touching: Optional[bool] = None,
+    enable_v64_perturb: bool = False,
+    spatial_rhythm_prob: Optional[float] = None,
+    collision_prob: Optional[float] = None,
+    l3_notation_prob: Optional[float] = None,
+    context_furniture_prob: Optional[float] = None,
+    smufl_morph_prob: Optional[float] = None,
+    staff_decoupling_prob: Optional[float] = None,
+) -> Tuple[str, Dict[str, Any], Dict[str, Any], Dict[str, Any], Optional[Dict[str, Any]], bool]:
+    """Run opt-in VARIANCE.md v6.4 SVG modules with deterministic child RNG seeding.
+
+    Returns ``(svg_out, spatial_v6, context_g5, phys_v7, l3_meta_or_none, any_applied)``.
+    When ``enable_v64_perturb=False`` and all individual ``*_prob`` are ``None``/``<=0``,
+    this is a strict zero-overhead, zero-RNG-consumption no-op that still emits canonical
+    default ``spatial_v6``, ``context_g5``, and ``phys_v7`` sub-dicts.
+    """
+    any_explicit = any(
+        p is not None and float(p) > 0.0
+        for p in (
+            spatial_rhythm_prob,
+            collision_prob,
+            l3_notation_prob,
+            context_furniture_prob,
+            smufl_morph_prob,
+            staff_decoupling_prob,
+        )
+    )
+
+    cur_svg = svg_text
+    cur_prose_boxes: Optional[List[Dict[str, Any]]] = (
+        list(prose_gt_boxes) if prose_gt_boxes is not None else None
+    )
+    spatial_meta: Optional[Dict[str, Any]] = None
+    collision_meta: Optional[Dict[str, Any]] = None
+    l3_meta: Optional[Dict[str, Any]] = None
+    ctx_meta: Optional[Dict[str, Any]] = None
+    morph_meta: Optional[Dict[str, Any]] = None
+    staff_meta: Optional[Dict[str, Any]] = None
+    any_applied = False
+
+    if enable_v64_perturb or any_explicit:
+        p_morph = float(smufl_morph_prob) if smufl_morph_prob is not None else (0.45 if enable_v64_perturb else 0.0)
+        p_l3 = float(l3_notation_prob) if l3_notation_prob is not None else (0.40 if enable_v64_perturb else 0.0)
+        p_spatial = float(spatial_rhythm_prob) if spatial_rhythm_prob is not None else (0.35 if enable_v64_perturb else 0.0)
+        if collision_prob is not None:
+            p_collision = float(collision_prob)
+        elif enable_v64_perturb:
+            p_collision = 1.0 if crowded_touching is True else (0.0 if crowded_touching is False else 0.25)
+        else:
+            p_collision = 0.0
+        p_staff = float(staff_decoupling_prob) if staff_decoupling_prob is not None else (0.40 if enable_v64_perturb else 0.0)
+        p_context = float(context_furniture_prob) if context_furniture_prob is not None else (0.20 if enable_v64_perturb else 0.0)
+
+        # Deterministic child RNGs per stage
+        rng_morph = random.Random(rng.randint(0, 2**31 - 1))
+        rng_l3 = random.Random(rng.randint(0, 2**31 - 1))
+        rng_spatial = random.Random(rng.randint(0, 2**31 - 1))
+        rng_collision = random.Random(rng.randint(0, 2**31 - 1))
+        rng_staff = random.Random(rng.randint(0, 2**31 - 1))
+        rng_context = random.Random(rng.randint(0, 2**31 - 1))
+
+        # 1. E9/G7: 6D SMuFL outline morphing
+        if p_morph > 0.0 and rng_morph.random() < p_morph:
+            import jit_svg_morph  # type: ignore
+
+            cur_svg, morph_meta = jit_svg_morph.morph_smufl_defs_svg(cur_svg, rng_morph)
+            any_applied = True
+
+        # 2. M2-M10: L3 & notation micro-perturbations
+        if p_l3 > 0.0 and rng_l3.random() < p_l3:
+            import jit_svg_layout_perturb  # type: ignore
+
+            cur_svg, l3_meta = jit_svg_layout_perturb.perturb_l3_and_notation_svg(cur_svg, rng_l3)
+            any_applied = True
+
+        # 3. G2: Spatial rhythm warp (+ prose_gt_boxes co-transform)
+        if p_spatial > 0.0 and rng_spatial.random() < p_spatial:
+            import jit_svg_layout_perturb  # type: ignore
+
+            cur_svg, spatial_meta = jit_svg_layout_perturb.perturb_spatial_rhythm_svg(
+                cur_svg,
+                rng_spatial,
+                prose_gt_boxes=cur_prose_boxes,
+            )
+            if spatial_meta.get("prose_gt_boxes") is not None:
+                cur_prose_boxes = list(spatial_meta["prose_gt_boxes"])
+            any_applied = True
+
+        # 4. G3: Multi-object collision & crowding topology
+        if p_collision > 0.0 and rng_collision.random() < p_collision:
+            import jit_svg_layout_perturb  # type: ignore
+
+            cur_svg, collision_meta = jit_svg_layout_perturb.perturb_collision_topology_svg(
+                cur_svg,
+                rng_collision,
+            )
+            any_applied = True
+
+        # 5. V2/G7: Staff-vs-symbol visual decoupling
+        if p_staff > 0.0 and rng_staff.random() < p_staff:
+            import jit_svg_morph  # type: ignore
+
+            cur_svg, staff_meta = jit_svg_morph.perturb_staff_symbol_decoupling_svg(cur_svg, rng_staff)
+            any_applied = True
+
+        # 6. G5: Context furniture, rehearsal markup & multi-column prose
+        if p_context > 0.0 and rng_context.random() < p_context:
+            import jit_svg_layout_perturb  # type: ignore
+
+            cur_svg, ctx_meta = jit_svg_layout_perturb.perturb_context_furniture_svg(
+                cur_svg,
+                rng_context,
+                prose_gt_boxes=cur_prose_boxes,
+            )
+            if ctx_meta.get("prose_gt_boxes") is not None:
+                cur_prose_boxes = list(ctx_meta["prose_gt_boxes"])
+            any_applied = True
+
+    # Assemble canonical spatial_v6 (G2+G3)
+    spatial_v6: Dict[str, Any] = {
+        "min_onset_gap_sp": float(spatial_meta.get("min_onset_gap_sp", 9.99)) if spatial_meta else 9.99,
+        "onset_inversions": int(spatial_meta.get("onset_inversions", 0)) if spatial_meta else 0,
+        "bar_w_cv": float(spatial_meta.get("bar_w_cv", 0.0)) if spatial_meta else 0.0,
+        "max_core_occlusion_frac": float(collision_meta.get("max_core_occlusion_frac", 0.0)) if collision_meta else 0.0,
+        "crowded_touching": bool(crowded_touching) if crowded_touching is not None else bool(collision_meta is not None),
+        "spatial_rhythm_applied": bool(spatial_meta is not None),
+        "collision_applied": bool(collision_meta is not None),
+    }
+    if spatial_meta:
+        for k, v in spatial_meta.items():
+            if k not in spatial_v6 and k != "prose_gt_boxes":
+                spatial_v6[k] = v
+    if collision_meta:
+        for k, v in collision_meta.items():
+            if k not in spatial_v6:
+                spatial_v6[k] = v
+
+    # Assemble canonical context_g5 (G5)
+    furniture_tags: List[str] = []
+    crossing_tags: List[str] = []
+    if ctx_meta:
+        if ctx_meta.get("has_border"):
+            furniture_tags.append("border")
+        if ctx_meta.get("has_footnote_rule"):
+            furniture_tags.append("footnote_rule")
+        if ctx_meta.get("has_logo"):
+            furniture_tags.append("logo")
+        if ctx_meta.get("has_non_guitar_diagram"):
+            furniture_tags.append("non_guitar_diagram")
+        if int(ctx_meta.get("n_rehearsal_marks", 0)) > 0:
+            crossing_tags.append("rehearsal_mark")
+
+    context_g5: Dict[str, Any] = {
+        "non_gt_text_leak": bool(ctx_meta.get("non_gt_text_leak", False)) if ctx_meta else False,
+        "erased_noteheads": bool(ctx_meta.get("erased_noteheads", False)) if ctx_meta else False,
+        "furniture_tags": furniture_tags,
+        "prose_gt_boxes": list(cur_prose_boxes) if cur_prose_boxes is not None else [],
+        "crossing_markup_tags": crossing_tags,
+        "residual_ink_contrast_min": float(ctx_meta.get("min_residual_contrast", 1.0)) if ctx_meta else 1.0,
+        "context_furniture_applied": bool(ctx_meta is not None),
+    }
+    if ctx_meta:
+        for k, v in ctx_meta.items():
+            if k not in context_g5:
+                context_g5[k] = v
+
+    # Assemble canonical phys_v7 (G7: E9 outline morph + V2 staff decoupling)
+    outline_morphed = bool(morph_meta is not None and int(morph_meta.get("morphed_glyphs", 0)) > 0)
+    staff_mode = str(staff_meta.get("staff_mode", "clean")) if staff_meta else "clean"
+    min_hollow_lum = (
+        morph_meta.get("hollow_counter_luminance_min")
+        if isinstance(morph_meta, dict)
+        else None
+    )
+    phys_v7: Dict[str, Any] = {
+        "outline_morphed": outline_morphed,
+        "min_hollow_counter_frac": min_hollow_lum,
+        "visible_staff_lines_ge10pct": int(staff_meta.get("visible_staff_lines_min", 5)) if staff_meta else 5,
+        "staff_mode": staff_mode,
+        "layer_dy_rel_sp": 0.0,
+        "polarity": int(staff_meta.get("polarity", 1)) if staff_meta else 1,
+        "phi_clean_anchor": (not outline_morphed) and (staff_mode == "clean"),
+        "double_transfer": False,
+        "smufl_morph_applied": bool(morph_meta is not None),
+        "staff_decoupling_applied": bool(staff_meta is not None),
+    }
+    if staff_meta:
+        for k, v in staff_meta.items():
+            if k not in phys_v7:
+                phys_v7[k] = v
+    if morph_meta:
+        phys_v7["smufl_morph"] = morph_meta
+
+    return cur_svg, spatial_v6, context_g5, phys_v7, l3_meta, any_applied
+
+
 def perturb_verovio_svg(
     svg_text: str,
     rng: random.Random,
@@ -1443,6 +1672,19 @@ def perturb_verovio_svg(
     glyph_mix_prob: float = 0.45,
     enable_tuplet_perturb: bool = True,
     text_font_family: Optional[str] = None,
+    *,
+    manifold: Optional[Any] = None,
+    manifold_mode: Optional[str] = None,
+    archetype_id: Optional[str] = None,
+    crowded_touching: Optional[bool] = None,
+    prose_gt_boxes: Optional[Sequence[Dict[str, Any]]] = None,
+    enable_v64_perturb: bool = False,
+    spatial_rhythm_prob: Optional[float] = None,
+    collision_prob: Optional[float] = None,
+    l3_notation_prob: Optional[float] = None,
+    context_furniture_prob: Optional[float] = None,
+    smufl_morph_prob: Optional[float] = None,
+    staff_decoupling_prob: Optional[float] = None,
 ) -> Tuple[str, Dict[str, Any]]:
     """Apply fast GT-preserving semantic SVG perturbation to a Verovio SVG string.
 
@@ -1455,17 +1697,74 @@ def perturb_verovio_svg(
         glyph_mix_prob: Probability of applying cross-font glyph mixing on non-clean modes.
         enable_tuplet_perturb: Whether to run ``<g class="tuplet">`` visual perturbation.
         text_font_family: Optional staged text font family name for plain-text tuplet digits.
+        manifold: Optional ``StyleManifoldSample`` or dict from ``jit_style_manifold``.
+        manifold_mode: Optional G1 manifold mode override (``archetype``/``interp``/``uncoupled``).
+        archetype_id: Optional G1 house-style archetype id override.
+        crowded_touching: Optional G3 crowded/touching flag override.
+        prose_gt_boxes: Optional prose bounding boxes co-transformed through G2/G5.
+        enable_v64_perturb: Enable VARIANCE.md v6.4 SVG modules (G2/G3/M2-M10/G5/E9/V2) with
+            default target probabilities (opt-in for full backwards compatibility).
+        spatial_rhythm_prob: Explicit probability for ``perturb_spatial_rhythm_svg`` (G2).
+        collision_prob: Explicit probability for ``perturb_collision_topology_svg`` (G3).
+        l3_notation_prob: Explicit probability for ``perturb_l3_and_notation_svg`` (M2-M10).
+        context_furniture_prob: Explicit probability for ``perturb_context_furniture_svg`` (G5).
+        smufl_morph_prob: Explicit probability for ``morph_smufl_defs_svg`` (E9/G7).
+        staff_decoupling_prob: Explicit probability for ``perturb_staff_symbol_decoupling_svg`` (V2/G7).
 
     Returns:
         ``(perturbed_svg_text, metadata_dict)``.
     """
     t0 = time.perf_counter()
+    eff_manifold_mode, eff_archetype_id, eff_crowded = _extract_manifold_fields(
+        manifold, manifold_mode, archetype_id, crowded_touching
+    )
     chosen_mode = mode if mode is not None else sample_print_tech_mode(rng)
     if chosen_mode not in PRINT_TECH_MODES:
         raise ValueError(f"Unknown print_tech mode: {chosen_mode!r}; expected one of {PRINT_TECH_MODES}")
 
     if chosen_mode == "clean_vector":
-        return svg_text, {
+        out_svg, spatial_v6, context_g5, phys_v7, l3_meta, v64_applied = _apply_v64_svg_modules(
+            svg_text,
+            rng,
+            prose_gt_boxes=prose_gt_boxes,
+            crowded_touching=eff_crowded,
+            enable_v64_perturb=enable_v64_perturb,
+            spatial_rhythm_prob=spatial_rhythm_prob,
+            collision_prob=collision_prob,
+            l3_notation_prob=l3_notation_prob,
+            context_furniture_prob=context_furniture_prob,
+            smufl_morph_prob=smufl_morph_prob,
+            staff_decoupling_prob=staff_decoupling_prob,
+        )
+        clean_micro_v6: Dict[str, Any] = {
+            "m0_bracket": "keep_straight",
+            "m0_digit": "smufl",
+            "m0_erase_bg": False,
+            "m2_slur_line": str(l3_meta["m2_slur_line"]) if l3_meta and "m2_slur_line" in l3_meta else "solid",
+            "m3_clef_allograph": "standard",
+            "m4_qrest_style": "standard",
+            "m6_dyn_style": "smufl",
+            "m6_fermata_style": "round",
+            "m10_reh_style": "default",
+            "svg_perturbed": bool(v64_applied),
+            "gt_invariance_ok": True,
+        }
+        if eff_manifold_mode is not None:
+            clean_micro_v6["manifold_mode"] = eff_manifold_mode
+        if eff_archetype_id is not None:
+            clean_micro_v6["archetype_id"] = eff_archetype_id
+        if eff_crowded is not None:
+            clean_micro_v6["crowded_touching"] = bool(eff_crowded)
+        if l3_meta:
+            if "m4_volta_style" in l3_meta:
+                clean_micro_v6["m4_volta_style"] = str(l3_meta["m4_volta_style"])
+            if "m6_trill_style" in l3_meta:
+                clean_micro_v6["m6_trill_style"] = str(l3_meta["m6_trill_style"])
+            if "m7_ossia_inset" in l3_meta:
+                clean_micro_v6["m7_has_ossia"] = bool(l3_meta["m7_ossia_inset"])
+            if "m10_distractors" in l3_meta:
+                clean_micro_v6["m10_distractors"] = list(l3_meta["m10_distractors"])
+        return out_svg, {
             "mode": "clean_vector",
             "glyphs_swapped": 0,
             "allographs_swapped": 0,
@@ -1475,19 +1774,11 @@ def perturb_verovio_svg(
             "staff_lines_segmented": 0,
             "tuplet_perturb": {"skipped": True},
             "class_multipliers": {},
-            "micro_v6": {
-                "m0_bracket": "keep_straight",
-                "m0_digit": "smufl",
-                "m0_erase_bg": False,
-                "m2_slur_line": "solid",
-                "m3_clef_allograph": "standard",
-                "m4_qrest_style": "standard",
-                "m6_dyn_style": "smufl",
-                "m6_fermata_style": "round",
-                "m10_reh_style": "default",
-                "svg_perturbed": False,
-                "gt_invariance_ok": True,
-            },
+            "micro_v6": clean_micro_v6,
+            "spatial_v6": spatial_v6,
+            "context_g5": context_g5,
+            "phys_v7": phys_v7,
+            "l3_notation_perturb": l3_meta,
             "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 2),
         }
 
@@ -1757,12 +2048,25 @@ def perturb_verovio_svg(
                 break
 
     out_svg = ET.tostring(root, encoding="unicode")
+    out_svg, spatial_v6, context_g5, phys_v7, l3_meta, _v64_applied = _apply_v64_svg_modules(
+        out_svg,
+        rng,
+        prose_gt_boxes=prose_gt_boxes,
+        crowded_touching=eff_crowded,
+        enable_v64_perturb=enable_v64_perturb,
+        spatial_rhythm_prob=spatial_rhythm_prob,
+        collision_prob=collision_prob,
+        l3_notation_prob=l3_notation_prob,
+        context_furniture_prob=context_furniture_prob,
+        smufl_morph_prob=smufl_morph_prob,
+        staff_decoupling_prob=staff_decoupling_prob,
+    )
     elapsed_ms = (time.perf_counter() - t0) * 1000.0
     micro_v6: Dict[str, Any] = {
         "m0_bracket": str(tuplet_meta.get("bracket_shape", "keep_straight")),
         "m0_digit": str(tuplet_meta.get("numeral_typo_style", "smufl")),
         "m0_erase_bg": bool(tuplet_meta.get("erase_bg", False)),
-        "m2_slur_line": str(slur_meta["slur_line"]),
+        "m2_slur_line": str(l3_meta["m2_slur_line"]) if l3_meta and "m2_slur_line" in l3_meta else str(slur_meta["slur_line"]),
         "m3_clef_allograph": _derive_clef_allograph_label(allograph_map),
         "m4_qrest_style": "reversed_hook" if allograph_map.get("E4E5") == "E4E6" else "standard",
         "m6_dyn_style": str(dynam_meta["dyn_style"]),
@@ -1771,6 +2075,21 @@ def perturb_verovio_svg(
         "svg_perturbed": True,
         "gt_invariance_ok": True,
     }
+    if eff_manifold_mode is not None:
+        micro_v6["manifold_mode"] = eff_manifold_mode
+    if eff_archetype_id is not None:
+        micro_v6["archetype_id"] = eff_archetype_id
+    if eff_crowded is not None:
+        micro_v6["crowded_touching"] = bool(eff_crowded)
+    if l3_meta:
+        if "m4_volta_style" in l3_meta:
+            micro_v6["m4_volta_style"] = str(l3_meta["m4_volta_style"])
+        if "m6_trill_style" in l3_meta:
+            micro_v6["m6_trill_style"] = str(l3_meta["m6_trill_style"])
+        if "m7_ossia_inset" in l3_meta:
+            micro_v6["m7_has_ossia"] = bool(l3_meta["m7_ossia_inset"])
+        if "m10_distractors" in l3_meta:
+            micro_v6["m10_distractors"] = list(l3_meta["m10_distractors"])
     return out_svg, {
         "mode": chosen_mode,
         "glyphs_swapped": glyphs_swapped,
@@ -1785,7 +2104,11 @@ def perturb_verovio_svg(
         "dynam_perturb": dynam_meta,
         "reh_perturb": reh_meta,
         "octave_perturb": octave_meta,
+        "l3_notation_perturb": l3_meta,
         "micro_v6": micro_v6,
+        "spatial_v6": spatial_v6,
+        "context_g5": context_g5,
+        "phys_v7": phys_v7,
         "staff_space_units": round(staff_sp, 2),
         "class_multipliers": class_mults,
         "elapsed_ms": round(elapsed_ms, 2),

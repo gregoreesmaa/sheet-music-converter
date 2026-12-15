@@ -6600,6 +6600,11 @@ class UniFullPageDataset(Dataset):
         dedup_offline_photos: bool = False,
         online_jit_render_pool: Optional[Any] = None,
         online_jit_render_prob: float = 0.50,
+        enable_g6_visual_aug: bool = False,
+        enable_g9_loader_parity: bool = False,
+        g6_aug_prob: float = 0.50,
+        g9_parity_prob: float = 0.50,
+        load_paired_images: bool = False,
     ) -> None:
         self.require_bekern_full_gt = bool(require_bekern_full_gt)
         self.dropped_non_bekern_full_counts: Dict[str, int] = {}
@@ -6673,6 +6678,11 @@ class UniFullPageDataset(Dataset):
         self._owns_rust_degrade_pool: bool = online_rust_degrade_pool is None
         self.online_jit_render_pool: Optional[Any] = online_jit_render_pool
         self.online_jit_render_prob: float = float(max(0.0, min(1.0, online_jit_render_prob)))
+        self.enable_g6_visual_aug: bool = bool(enable_g6_visual_aug)
+        self.enable_g9_loader_parity: bool = bool(enable_g9_loader_parity)
+        self.g6_aug_prob: float = float(max(0.0, min(1.0, g6_aug_prob)))
+        self.g9_parity_prob: float = float(max(0.0, min(1.0, g9_parity_prob)))
+        self.load_paired_images: bool = bool(load_paired_images)
         # Measure offline pre-degraded (*_photo.jpg) share globally and per domain so online
         # augmentation preserves VARIANCE.md v5 65/35 parity instead of starving clean rows (91/9 bug).
         _dom_tot: Dict[str, int] = {}
@@ -6830,6 +6840,7 @@ class UniFullPageDataset(Dataset):
 
         jit_item: Optional[Dict[str, Any]] = None
         jit_bekern_text: Optional[str] = None
+        jit_fallback_flag = False
         if (
             self.online_jit_render_pool is not None
             and self.online_jit_render_prob > 0.0
@@ -6840,6 +6851,8 @@ class UniFullPageDataset(Dataset):
             _cand_jit = self.online_jit_render_pool.try_pop(domain)
             if _cand_jit is not None:
                 jit_item = _cand_jit
+                if bool(jit_item.get("jit_fallback", False)):
+                    jit_fallback_flag = True
                 img_path = Path(jit_item["image_path"])
                 clean_img_path = img_path
                 jit_bekern_text = str(jit_item["bekern"])
@@ -6867,8 +6880,12 @@ class UniFullPageDataset(Dataset):
                     **_jit_meta,
                 }
                 is_hw = domain == "hw_sim"
+            else:
+                jit_fallback_flag = True
 
         rust_degrade_handled = False
+        degrade_applied = False
+        capture_profile = "clean"
         entry_meta = _entry_meta_dict(entry)
         explicit_jit_eligible = entry_meta.get("jit_eligible")
         try:
@@ -6935,11 +6952,19 @@ class UniFullPageDataset(Dataset):
                             **degrade_kwargs,
                         )
                         arr = _resize_fullpage_rgb_array(degraded_arr, target_dim)
+                        degrade_applied = True
+                        capture_profile = str(
+                            degrade_kwargs.get("profile")
+                            or degrade_kwargs.get("profile_mix")
+                            or "rust_degrade"
+                        )
                     else:
                         arr = _load_and_resize_fullpage_array(clean_source, target_dim)
                         clean_rng = random.Random(draw_seed)
                         if clean_rng.random() < 0.25:
                             arr = apply_clean_scale_jitter(arr, rng=clean_rng)  # type: ignore[assignment]
+                        degrade_applied = False
+                        capture_profile = "clean"
                     rust_degrade_handled = True
 
             if not rust_degrade_handled:
@@ -7012,6 +7037,8 @@ class UniFullPageDataset(Dataset):
                                     if eff_aug_sev is not None
                                     else apply_real_hw_phone_photo_augment(arr)
                                 )  # type: ignore[assignment]
+                                degrade_applied = True
+                                capture_profile = "real_hw_phone_photo"
                             elif random.random() < 0.25:
                                 arr = apply_clean_scale_jitter(arr)  # type: ignore[assignment]
                         elif _is_neg_control_fullpage_entry(img_path, domain):
@@ -7021,6 +7048,8 @@ class UniFullPageDataset(Dataset):
                                     if eff_aug_sev is not None
                                     else apply_neg_control_photo_augment(arr)
                                 )  # type: ignore[assignment]
+                                degrade_applied = True
+                                capture_profile = "neg_control_photo"
                             elif random.random() < 0.25:
                                 arr = apply_clean_scale_jitter(arr)  # type: ignore[assignment]
                         elif eff_aug_prob > 0.0 and random.random() < eff_aug_prob:
@@ -7035,26 +7064,136 @@ class UniFullPageDataset(Dataset):
                                 rism_fda_beta=self.rism_fda_beta,
                                 aug_severity=eff_aug_sev,
                             )  # type: ignore[assignment]
+                            degrade_applied = True
+                            capture_profile = "online_aug"
                         elif random.random() < 0.25:
                             arr = apply_clean_scale_jitter(arr)  # type: ignore[assignment]
                     else:
+                        degrade_applied = True
+                        capture_profile = str(entry_meta.get("capture_profile") or "offline_photo")
                         if self.offline_photo_rejit_prob > 0.0 and random.random() < self.offline_photo_rejit_prob:
                             arr = apply_offline_photo_rejit(arr)  # type: ignore[assignment]
                         elif random.random() < 0.25:
                             arr = apply_clean_scale_jitter(arr)  # type: ignore[assignment]
+                elif _is_pre_degraded_path(img_path):
+                    degrade_applied = True
+                    capture_profile = str(entry_meta.get("capture_profile") or "offline_photo")
+
+            # Opt-in G6 Online Visual Aug & G9 Loader Anti-Fingerprint Parity (default False)
+            if self.augment and (self.enable_g6_visual_aug or self.enable_g9_loader_parity):
+                import online_visual_aug as _ova
+
+                _is_nc_row = _is_neg_control_fullpage_entry(img_path, domain)
+                _sp_px_val = entry_meta.get("staff_space_px")
+                _sp_at_1024: Optional[float] = None
+                if _sp_px_val is not None:
+                    try:
+                        _sp_f = float(_sp_px_val)
+                        _max_d = float(max(1, arr.shape[0], arr.shape[1]))
+                        _sp_at_1024 = _sp_f * (1024.0 / _max_d)
+                    except Exception:
+                        _sp_at_1024 = None
+                if self.enable_g6_visual_aug and self.g6_aug_prob > 0.0 and random.random() < self.g6_aug_prob:
+                    _style_ref: Optional[np.ndarray] = None
+                    if self.rism_style_pool is not None and len(self.rism_style_pool) > 0:
+                        try:
+                            _ref_cand = self.rism_style_pool.sample()
+                            if isinstance(_ref_cand, np.ndarray) and _ref_cand.ndim == 3 and _ref_cand.shape[2] == 3:
+                                _style_ref = _ref_cand
+                        except Exception:
+                            _style_ref = None
+                    arr, row_prose_gt_boxes, _ = _ova.apply_g6_online_visual_aug(
+                        arr,
+                        prose_gt_boxes=row_prose_gt_boxes,
+                        sp_at_1024=_sp_at_1024,
+                        staff_space_px=float(_sp_px_val) if _sp_px_val is not None else 8.0,
+                        is_neg_control=_is_nc_row,
+                        style_ref_rgb=_style_ref,
+                    )
+                if self.enable_g9_loader_parity and self.g9_parity_prob > 0.0 and random.random() < self.g9_parity_prob:
+                    arr, row_prose_gt_boxes, _ = _ova.apply_g9_loader_parity(
+                        arr,
+                        prose_gt_boxes=row_prose_gt_boxes,
+                        sp_at_1024=_sp_at_1024,
+                    )
         finally:
             if jit_item is not None and self.online_jit_render_pool is not None:
                 _rel = getattr(self.online_jit_render_pool, "release_item", None)
                 if callable(_rel):
                     _rel(jit_item)
         img_t = _hwc_u8_to_chw_tensor(arr, self.return_uint8)
+        paired_img_t: Optional[torch.Tensor] = None
+        if self.load_paired_images:
+            _paired_cand: Optional[Path] = None
+            _p_single = entry_meta.get("paired_image")
+            _p_list = entry_meta.get("paired_images")
+            if isinstance(_p_single, (str, Path)) and str(_p_single).strip():
+                _cand = Path(str(_p_single))
+                if _cand.is_file():
+                    _paired_cand = _cand
+            elif isinstance(_p_list, (list, tuple)) and len(_p_list) > 0:
+                _valid_p = [Path(str(x)) for x in _p_list if isinstance(x, (str, Path)) and Path(str(x)).is_file()]
+                if _valid_p:
+                    _paired_cand = _valid_p[random.randrange(len(_valid_p))]
+            elif clean_img_path is not None and str(clean_img_path) != str(img_path):
+                _cand = Path(str(clean_img_path))
+                if _cand.is_file():
+                    _paired_cand = _cand
+            if _paired_cand is not None:
+                _p_arr = _load_and_resize_fullpage_array(_paired_cand, target_dim)
+                if _p_arr.shape[:2] != arr.shape[:2]:
+                    _p_arr = np.asarray(
+                        Image.fromarray(_p_arr, mode="RGB").resize(
+                            (int(arr.shape[1]), int(arr.shape[0])), Image.BILINEAR
+                        ),
+                        dtype=np.uint8,
+                    )
+                paired_img_t = _hwc_u8_to_chw_tensor(_p_arr, self.return_uint8)
         if jit_item is not None:
             sample_id = f"jit_{jit_item.get('renderer', domain)}_{jit_item.get('work_id', sample_idx)}"
+            _jit_item_meta = jit_item.get("meta") if isinstance(jit_item.get("meta"), dict) else {}
+            _telem_jit_engine = str(jit_item.get("renderer") or _jit_item_meta.get("renderer") or domain or "jit")
+            _telem_micro_v6 = (
+                jit_item.get("micro_v6")
+                if isinstance(jit_item.get("micro_v6"), dict)
+                else (_jit_item_meta.get("micro_v6") if isinstance(_jit_item_meta.get("micro_v6"), dict) else None)
+            )
+            _telem_work_id = str(jit_item.get("work_id") or _jit_item_meta.get("work_id") or "")
+            _telem_source_stem = str(
+                jit_item.get("source_stem")
+                or _jit_item_meta.get("source_stem")
+                or _telem_work_id
+                or Path(str(jit_item.get("image_path", ""))).stem
+            )
+            _telem_source = str(jit_item.get("source") or _jit_item_meta.get("source") or domain or "jit")
         else:
             sample_id = self._sample_id_cache.get(sample_idx)
             if sample_id is None:
                 sample_id = make_sample_id(img_path)
                 self._sample_id_cache[sample_idx] = sample_id
+            _telem_jit_engine = str(entry_meta.get("jit_engine") or entry_meta.get("renderer") or "disk")
+            _telem_micro_v6 = (
+                entry_meta.get("micro_v6") if isinstance(entry_meta.get("micro_v6"), dict) else None
+            )
+            _telem_work_id = str(entry_meta.get("work_id") or "")
+            _telem_source_stem = str(
+                entry_meta.get("source_stem") or _telem_work_id or Path(img_path).stem
+            )
+            _telem_source = str(entry_meta.get("source") or domain or "fullpage")
+        _telem_var10 = entry_meta.get("var10") if isinstance(entry_meta.get("var10"), dict) else None
+        _sample_stream_telemetry: Dict[str, Any] = {
+            "source": _telem_source,
+            "jit_engine": _telem_jit_engine,
+            "jit_fallback": bool(jit_fallback_flag),
+            "source_stem": _telem_source_stem,
+            "work_id": _telem_work_id,
+            "degrade_applied": bool(degrade_applied),
+            "capture_profile": capture_profile,
+            "micro_v6": _telem_micro_v6,
+            "var10": _telem_var10,
+            "jpeg_q": entry_meta.get("jpeg_q"),
+            "staff_space_px": entry_meta.get("staff_space_px"),
+        }
 
         if self.bekern_full:
             import bekern_full as _bf
@@ -7180,6 +7319,7 @@ class UniFullPageDataset(Dataset):
                 "layer_mask": int(cached_lm),
                 "text_byte_in": torch.from_numpy(cached_tbi).to(torch.long),
                 "text_byte_tgt": torch.from_numpy(cached_tbt).to(torch.long),
+                "stream_telemetry": _sample_stream_telemetry,
             }
             if row_trust_meta is not None:
                 tm = build_mplm_trust_mask(
@@ -7205,6 +7345,8 @@ class UniFullPageDataset(Dataset):
                 out_sample["mask_expressive_ce"] = True
             if row_prose_gt_boxes is not None:
                 out_sample["prose_gt_boxes"] = row_prose_gt_boxes
+            if paired_img_t is not None:
+                out_sample["paired_image"] = paired_img_t
             return out_sample
 
         if jit_bekern_text is not None:
@@ -7231,6 +7373,7 @@ class UniFullPageDataset(Dataset):
             "kind": "fullpage",
             "domain": domain,
             "bekern_version": bekern_version,
+            "stream_telemetry": _sample_stream_telemetry,
         }
         if row_trust_meta is not None:
             tm = build_mplm_trust_mask(
@@ -7256,6 +7399,8 @@ class UniFullPageDataset(Dataset):
             out_sample["mask_expressive_ce"] = True
         if row_prose_gt_boxes is not None:
             out_sample["prose_gt_boxes"] = row_prose_gt_boxes
+        if paired_img_t is not None:
+            out_sample["paired_image"] = paired_img_t
         return out_sample
 
 
@@ -8391,6 +8536,27 @@ def collate_uni_batch(
     }
     if any(s.get("prose_gt_boxes") is not None for s in samples):
         out_batch["prose_gt_boxes"] = [list(s.get("prose_gt_boxes") or []) for s in samples]
+    if any(s.get("paired_image") is not None for s in samples):
+        paired_imgs = torch.empty((B, 3, max_h, max_w), dtype=images.dtype)
+        has_paired = torch.zeros((B,), dtype=torch.bool)
+        for i, s in enumerate(samples):
+            pim = s.get("paired_image")
+            if pim is None:
+                pim = s["image"]
+            else:
+                has_paired[i] = True
+            _, ph, pw = pim.shape
+            ch = min(max_h, int(ph))
+            cw = min(max_w, int(pw))
+            paired_imgs[i, :, :ch, :cw] = pim[:, :ch, :cw]
+            if cw < max_w:
+                paired_imgs[i, :, :ch, cw:] = pad_val
+            if ch < max_h:
+                paired_imgs[i, :, ch:, :] = pad_val
+        out_batch["paired_images"] = paired_imgs
+        out_batch["has_paired_image"] = has_paired
+    if any(s.get("stream_telemetry") is not None for s in samples):
+        out_batch["stream_telemetry"] = [s.get("stream_telemetry") for s in samples]
     if any(s.get("trust_mask") is not None for s in samples):
         trust_masks = torch.ones((B, max_t), dtype=torch.bool)
         for i, s in enumerate(samples):
@@ -8491,6 +8657,9 @@ def unpack_collated_batch(batch: Dict[str, Any], fallback_kind: str) -> List[Dic
     soft_token_weights = batch.get("soft_token_weights")
     mask_expr_ce = batch.get("mask_expressive_ce")
     prose_gt_boxes = batch.get("prose_gt_boxes")
+    paired_images = batch.get("paired_images")
+    has_paired_image = batch.get("has_paired_image")
+    stream_telemetry = batch.get("stream_telemetry")
     out: List[Dict[str, Any]] = []
     for i in range(B_loc):
         im = batch["images"][i]
@@ -8521,6 +8690,19 @@ def unpack_collated_batch(batch: Dict[str, Any], fallback_kind: str) -> List[Dic
                 item["mask_expressive_ce"] = True
         if prose_gt_boxes is not None and i < len(prose_gt_boxes):
             item["prose_gt_boxes"] = prose_gt_boxes[i]
+        if (
+            isinstance(paired_images, torch.Tensor)
+            and isinstance(has_paired_image, torch.Tensor)
+            and i < int(paired_images.shape[0])
+            and bool(has_paired_image[i].item())
+        ):
+            pim = paired_images[i]
+            if orig_hw is not None and i < len(orig_hw):
+                oh, ow = orig_hw[i]
+                pim = pim[:, : int(oh), : int(ow)]
+            item["paired_image"] = pim
+        if stream_telemetry is not None and i < len(stream_telemetry) and stream_telemetry[i] is not None:
+            item["stream_telemetry"] = stream_telemetry[i]
         if layer_masks is not None and i < int(layer_masks.shape[0]):
             import bekern_full as _bf
 

@@ -64,6 +64,8 @@ VALID_MS470_TAGS = (
     "showMeasureNumber",
     "measureNumberInterval",
     *TUPLET_MS470_TAGS,
+    "createMultiMeasureRests",
+    "minEmptyMeasures",
     "oldStyleMultiMeasureRests",
     # VARIANCE.md v6.3 M1-M10 / E1-E10 verified MS 4.70 tags
     "useStraightNoteFlags",
@@ -76,6 +78,8 @@ VALID_MS470_TAGS = (
     "hairpinLineWidth",
     "glissandoLineWidth",
     "keySigNaturals",
+    "startBarlineSingle",
+    "timeSigPlacement",
     "repeatBarTips",
     "mmRestShowMeasureNumberRange",
     "voltaLineWidth",
@@ -86,6 +90,41 @@ VALID_MS470_TAGS = (
     "accidentalDistance",
     "dynamicsPlacement",
     "dynamicsSize",
+    "dynamicsOverrideFont",
+    "ottavaNumbersOnly",
+    "ottavaLineStyle",
+    "ottavaLineWidth",
+    "ottavaHookAbove",
+    "ottavaHookBelow",
+    "ottavaFontStyle",
+    "ornamentStyle",
+    "chordStyle",
+    "fretMag",
+    "fretNumPos",
+    "fretNutThickness",
+    "fretDotSize",
+    "fretFretSpacing",
+    "fretStringSpacing",
+    "figuredBassStyle",
+    "figuredBassAlignment",
+    "figuredBassFontSize",
+    "figuredBassLineHeight",
+    "tempoPlacement",
+    "tempoFontStyle",
+    "tempoFontSize",
+    "tempoMinDistance",
+    "tempoAlignRightOfRehearsalMark",
+    "tabFretPadding",
+    "tabFretNumberFontSize",
+    "tabFretNumberFontStyle",
+    "showRhythmic",
+    "dotNoteDistance",
+    "dotRestDistance",
+    "dotDotDistance",
+    "arpeggioLineWidth",
+    "arpeggioNoteDistance",
+    "ArpeggioHookLen",
+    "ArpeggioAccidentalDistance",
     "graceNoteMag",
     "smallNoteMag",
     "smallClefMag",
@@ -199,8 +238,14 @@ def test_all_seven_publisher_archetypes_emit_valid_ms470_mss():
         assert int(style.findtext("measureNumberMode")) in (0, 1, 2)
         assert int(style.findtext("measureNumberFrameType")) in (0, 1, 2)
         assert int(style.findtext("rehearsalMarkFrameType")) in (0, 1, 2)
-        assert 5.0 <= float(style.findtext("staffDistance")) <= 9.0
-        assert 7.0 <= float(style.findtext("minSystemDistance")) <= 14.0
+        assert 3.6 <= float(style.findtext("staffDistance")) <= 9.0
+        assert 5.2 <= float(style.findtext("minSystemDistance")) <= 14.0
+        # Operational anti-shortcut guard: minEmptyMeasures >= 2 whenever createMultiMeasureRests == 1
+        assert int(style.findtext("createMultiMeasureRests")) in (0, 1)
+        if int(style.findtext("createMultiMeasureRests")) == 1:
+            assert int(style.findtext("minEmptyMeasures")) == 2
+        else:
+            assert int(style.findtext("minEmptyMeasures")) >= 2
 
 
 def test_v63_musescore_engraving_distributions_and_micro_v6():
@@ -488,3 +533,48 @@ def test_real_musescore_batch_smoke_two_items(tmp_path: Path):
 
     # Confirm zero lingering MuseScore4.exe processes
     assert _count_running_musescore_processes() == 0, "Lingering MuseScore4.exe process detected!"
+
+
+def test_min_empty_measures_guard_g1_manifold_and_concert_10x13():
+    # 1. Verify 13 page sizes including concert_10x13
+    assert len(jms.PAGE_SIZES_MM) >= 13
+    assert jms.PAGE_SIZES_MM["concert_10x13"] == (254.0, 330.0)
+
+    # 2. Operational guard: build_style_mss_xml ALWAYS forces minEmptyMeasures=2 when createMultiMeasureRests=1
+    spec = jms.sample_publisher_style(seed=42, archetype="henle")
+    bad_spec = dict(spec)
+    bad_spec["createMultiMeasureRests"] = 1
+    bad_spec["minEmptyMeasures"] = 1  # attempt degenerate <multirest> 1
+    root = ET.fromstring(jms.build_style_mss_xml(bad_spec))
+    style = root.find("Style")
+    assert style is not None
+    assert style.findtext("createMultiMeasureRests") == "1"
+    assert style.findtext("minEmptyMeasures") == "2"
+
+    # 3. Verify G1 70/20/10 manifold distribution & crowded staffDistance (G3)
+    n = 2000
+    mode_counts = {"archetype": 0, "interp": 0, "uncoupled": 0}
+    crowded_count = 0
+    seen_concert_10x13 = False
+
+    for seed in range(n):
+        st = jms.sample_publisher_style(seed=300000 + seed)
+        mode_counts[st["manifold_mode"]] += 1
+        if st["staffDistance"] < 5.0:
+            crowded_count += 1
+        if st["page_preset"] == "concert_10x13":
+            seen_concert_10x13 = True
+        if st["createMultiMeasureRests"] == 1:
+            assert st["minEmptyMeasures"] == 2
+        if seed < 25:
+            mv6 = jms.build_musescore_micro_v6(st)
+            assert mv6["manifold_mode"] == st["manifold_mode"]
+            assert mv6["archetype_id"] == st["archetype_id"]
+            assert "g3_crowded_staff" in mv6
+            assert "m6_ottava_style" in mv6
+
+    assert abs(mode_counts["archetype"] / n - 0.70) < 0.04
+    assert abs(mode_counts["interp"] / n - 0.20) < 0.04
+    assert abs(mode_counts["uncoupled"] / n - 0.10) < 0.03
+    assert 0.18 <= crowded_count / n <= 0.30
+    assert seen_concert_10x13 is True

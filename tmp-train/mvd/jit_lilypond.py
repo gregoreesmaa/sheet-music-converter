@@ -18,7 +18,7 @@ Strictly CPU-only, zero GPU usage, and safe for multi-process background workers
 """
 from __future__ import annotations
 
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 import io
 import json
 import logging
@@ -95,21 +95,272 @@ LILYPOND_MONO_FONTS: Tuple[str, ...] = (
     "Lucida Console",
 )
 
+# Built-in LilyPond 2.24.4 paper names recognized directly by #(set-paper-size "...")
+_LILYPOND_BUILTIN_PAPER_SIZES = frozenset(("a4", "letter", "b4", "a5"))
+
 # (preset_name, lilypond_paper_name, width_mm, height_mm, is_landscape, staff_lo, staff_hi)
-# Spans full 11.0..26.0 pt across presets to exercise all 8 Emmentaler optical masters (E1).
+# 13 standard page sizes spanning full 11.0..26.0 pt optical masters (E1).
 LILYPOND_PAPER_PRESETS: Tuple[Tuple[str, str, float, float, bool, float, float], ...] = (
     ("A4", "a4", 210.0, 297.0, False, 11.0, 25.0),
+    ("Landscape_A4", "a4", 297.0, 210.0, True, 11.0, 24.0),
     ("Letter", "letter", 215.9, 279.4, False, 11.0, 25.0),
+    ("Landscape_Letter", "letter", 279.4, 215.9, True, 11.0, 24.0),
     ("B4", "b4", 250.0, 353.0, False, 14.0, 26.0),
     ("A5", "a5", 148.0, 210.0, False, 11.0, 19.0),
-    ("Landscape_A4", "a4", 297.0, 210.0, True, 11.0, 24.0),
-    ("Landscape_Letter", "letter", 279.4, 215.9, True, 11.0, 24.0),
+    ("Folio", "folio", 240.0, 355.0, False, 14.0, 26.0),
+    ("Octavo", "octavo", 171.0, 267.0, False, 12.0, 20.0),
+    ("march_card", "march_card", 171.0, 133.0, False, 11.0, 16.0),
+    ("pew_6x9", "pew_6x9", 152.0, 229.0, False, 11.5, 19.0),
+    ("oblong_9x6", "oblong_9x6", 229.0, 152.0, False, 11.5, 19.0),
+    ("concert_9x12", "concert_9x12", 229.0, 305.0, False, 13.0, 25.0),
+    ("concert_10x13", "concert_10x13", 254.0, 330.0, False, 14.0, 26.0),
 )
+
+_PAPER_PRESETS_BY_NAME: Dict[str, Tuple[str, str, float, float, bool, float, float]] = {
+    p[0]: p for p in LILYPOND_PAPER_PRESETS
+}
+
+# G1 Correlated House-Style Archetypes (70% archetype / 20% Beta(2,2) interp / 10% uncoupled)
+LILYPOND_ARCHETYPES: Tuple[str, ...] = (
+    "urtext_barenreiter",
+    "henle",
+    "peters",
+    "dover_19c",
+    "modern_jazz_realbook",
+    "pocket_miniature",
+    "choral_octavo",
+)
+
+_LILYPOND_ARCHETYPE_SPECS: Dict[str, Dict[str, Any]] = {
+    "urtext_barenreiter": {
+        "page_presets": ("A4", "B4", "Folio", "concert_9x12", "concert_10x13"),
+        "staff_size": (17.5, 22.0),
+        "staff_thickness": (0.90, 1.15),
+        "stem_thickness": (1.10, 1.35),
+        "beam_thickness": (0.44, 0.50),
+        "barline_thickness": (1.60, 1.95),
+        "margin_mm": (14.0, 20.0),
+        "indent_mm": (10.0, 18.0),
+        "flat_beam_prob": 0.06,
+        "french_beam_prob": 0.20,
+        "subdivide_prob": 0.30,
+        "stemlet_prob": 0.25,
+        "auto_beam_off_prob": 0.12,
+        "flag_weights": (0.82, 0.10, 0.05, 0.03),
+        "rect_trem_prob": 0.25,
+        "slur_dashed_prob": 0.05,
+        "key_cancel_false_prob": 0.35,
+        "numeric_ts_prob": 0.50,
+        "classical_rest_prob": 0.10,
+        "church_rest_prob": 0.22,
+        "crowded_prob": 0.15,
+        "spacing_weights": (0.20, 0.60, 0.20),
+        "repeat_bar_weights": (0.60, 0.25, 0.15),
+        "span_bar_weights": (0.65, 0.25, 0.10),
+    },
+    "henle": {
+        "page_presets": ("A4", "Folio", "B4", "concert_9x12", "concert_10x13"),
+        "staff_size": (19.0, 26.0),
+        "staff_thickness": (0.95, 1.25),
+        "stem_thickness": (1.15, 1.45),
+        "beam_thickness": (0.46, 0.54),
+        "barline_thickness": (1.65, 2.05),
+        "margin_mm": (15.0, 22.0),
+        "indent_mm": (12.0, 20.0),
+        "flat_beam_prob": 0.05,
+        "french_beam_prob": 0.25,
+        "subdivide_prob": 0.35,
+        "stemlet_prob": 0.25,
+        "auto_beam_off_prob": 0.10,
+        "flag_weights": (0.85, 0.08, 0.05, 0.02),
+        "rect_trem_prob": 0.22,
+        "slur_dashed_prob": 0.06,
+        "key_cancel_false_prob": 0.30,
+        "numeric_ts_prob": 0.45,
+        "classical_rest_prob": 0.12,
+        "church_rest_prob": 0.20,
+        "crowded_prob": 0.12,
+        "spacing_weights": (0.15, 0.60, 0.25),
+        "repeat_bar_weights": (0.65, 0.25, 0.10),
+        "span_bar_weights": (0.70, 0.20, 0.10),
+    },
+    "peters": {
+        "page_presets": ("A4", "Letter", "B4", "concert_9x12", "concert_10x13"),
+        "staff_size": (16.0, 21.0),
+        "staff_thickness": (0.90, 1.20),
+        "stem_thickness": (1.10, 1.40),
+        "beam_thickness": (0.45, 0.53),
+        "barline_thickness": (1.60, 2.00),
+        "margin_mm": (12.0, 18.0),
+        "indent_mm": (8.0, 16.0),
+        "flat_beam_prob": 0.08,
+        "french_beam_prob": 0.30,
+        "subdivide_prob": 0.25,
+        "stemlet_prob": 0.20,
+        "auto_beam_off_prob": 0.15,
+        "flag_weights": (0.76, 0.12, 0.08, 0.04),
+        "rect_trem_prob": 0.30,
+        "slur_dashed_prob": 0.05,
+        "key_cancel_false_prob": 0.35,
+        "numeric_ts_prob": 0.50,
+        "classical_rest_prob": 0.22,
+        "church_rest_prob": 0.30,
+        "crowded_prob": 0.28,
+        "spacing_weights": (0.30, 0.55, 0.15),
+        "repeat_bar_weights": (0.50, 0.35, 0.15),
+        "span_bar_weights": (0.60, 0.25, 0.15),
+    },
+    "dover_19c": {
+        "page_presets": ("A4", "Letter", "B4", "oblong_9x6", "Folio"),
+        "staff_size": (15.0, 20.5),
+        "staff_thickness": (1.05, 1.35),
+        "stem_thickness": (1.20, 1.55),
+        "beam_thickness": (0.48, 0.56),
+        "barline_thickness": (1.75, 2.20),
+        "margin_mm": (10.0, 16.0),
+        "indent_mm": (8.0, 15.0),
+        "flat_beam_prob": 0.08,
+        "french_beam_prob": 0.30,
+        "subdivide_prob": 0.20,
+        "stemlet_prob": 0.15,
+        "auto_beam_off_prob": 0.15,
+        "flag_weights": (0.74, 0.10, 0.12, 0.04),
+        "rect_trem_prob": 0.35,
+        "slur_dashed_prob": 0.04,
+        "key_cancel_false_prob": 0.40,
+        "numeric_ts_prob": 0.45,
+        "classical_rest_prob": 0.30,
+        "church_rest_prob": 0.35,
+        "crowded_prob": 0.32,
+        "spacing_weights": (0.35, 0.50, 0.15),
+        "repeat_bar_weights": (0.40, 0.40, 0.20),
+        "span_bar_weights": (0.55, 0.30, 0.15),
+    },
+    "modern_jazz_realbook": {
+        "page_presets": ("Letter", "A4", "Landscape_Letter", "Landscape_A4", "concert_9x12"),
+        "staff_size": (18.0, 24.5),
+        "staff_thickness": (1.05, 1.35),
+        "stem_thickness": (1.20, 1.55),
+        "beam_thickness": (0.48, 0.56),
+        "barline_thickness": (1.75, 2.20),
+        "margin_mm": (11.0, 18.0),
+        "indent_mm": (0.0, 10.0),
+        "flat_beam_prob": 0.38,
+        "french_beam_prob": 0.08,
+        "subdivide_prob": 0.30,
+        "stemlet_prob": 0.25,
+        "auto_beam_off_prob": 0.10,
+        "flag_weights": (0.40, 0.35, 0.12, 0.13),
+        "rect_trem_prob": 0.38,
+        "slur_dashed_prob": 0.06,
+        "key_cancel_false_prob": 0.45,
+        "numeric_ts_prob": 0.65,
+        "classical_rest_prob": 0.05,
+        "church_rest_prob": 0.15,
+        "crowded_prob": 0.22,
+        "spacing_weights": (0.20, 0.55, 0.25),
+        "repeat_bar_weights": (0.35, 0.50, 0.15),
+        "span_bar_weights": (0.65, 0.25, 0.10),
+    },
+    "pocket_miniature": {
+        "page_presets": ("A5", "Octavo", "march_card", "pew_6x9", "oblong_9x6"),
+        "staff_size": (11.0, 15.5),
+        "staff_thickness": (0.85, 1.12),
+        "stem_thickness": (1.05, 1.32),
+        "beam_thickness": (0.42, 0.50),
+        "barline_thickness": (1.50, 1.85),
+        "margin_mm": (10.0, 14.0),
+        "indent_mm": (4.0, 12.0),
+        "flat_beam_prob": 0.10,
+        "french_beam_prob": 0.15,
+        "subdivide_prob": 0.20,
+        "stemlet_prob": 0.18,
+        "auto_beam_off_prob": 0.15,
+        "flag_weights": (0.74, 0.14, 0.07, 0.05),
+        "rect_trem_prob": 0.30,
+        "slur_dashed_prob": 0.05,
+        "key_cancel_false_prob": 0.30,
+        "numeric_ts_prob": 0.50,
+        "classical_rest_prob": 0.15,
+        "church_rest_prob": 0.30,
+        "crowded_prob": 0.35,
+        "spacing_weights": (0.38, 0.47, 0.15),
+        "repeat_bar_weights": (0.55, 0.30, 0.15),
+        "span_bar_weights": (0.60, 0.25, 0.15),
+    },
+    "choral_octavo": {
+        "page_presets": ("Octavo", "Letter", "A4", "pew_6x9", "oblong_9x6"),
+        "staff_size": (14.5, 19.5),
+        "staff_thickness": (0.90, 1.22),
+        "stem_thickness": (1.10, 1.42),
+        "beam_thickness": (0.44, 0.52),
+        "barline_thickness": (1.55, 1.95),
+        "margin_mm": (11.0, 17.0),
+        "indent_mm": (6.0, 16.0),
+        "flat_beam_prob": 0.09,
+        "french_beam_prob": 0.12,
+        "subdivide_prob": 0.20,
+        "stemlet_prob": 0.15,
+        "auto_beam_off_prob": 0.42,
+        "flag_weights": (0.73, 0.16, 0.07, 0.04),
+        "rect_trem_prob": 0.30,
+        "slur_dashed_prob": 0.04,
+        "key_cancel_false_prob": 0.30,
+        "numeric_ts_prob": 0.45,
+        "classical_rest_prob": 0.11,
+        "church_rest_prob": 0.23,
+        "crowded_prob": 0.25,
+        "spacing_weights": (0.22, 0.53, 0.25),
+        "repeat_bar_weights": (0.55, 0.30, 0.15),
+        "span_bar_weights": (0.35, 0.15, 0.50),
+    },
+}
 
 _REMOVE_EMPTY_STAVES_RE = re.compile(
     r"\\Remove(?:All)?EmptyStaves\b", flags=re.IGNORECASE
 )
 _VERSION_LINE_RE = re.compile(r'(\\version\s+"[^"]+"\s*)')
+_KEY_DECL_RE = re.compile(
+    r"\\key\s+([a-g](?:is|es|s|f)?)\s+\\(major|minor|ionian|dorian|phrygian|lydian|mixolydian|aeolian|locrian)\b",
+    flags=re.IGNORECASE,
+)
+
+# Pairs of (lilypond_pitch, mode) that have 0 accidentals (key+0)
+_ZERO_ACCIDENTAL_KEYS = frozenset(
+    (
+        ("c", "major"),
+        ("c", "ionian"),
+        ("a", "minor"),
+        ("a", "aeolian"),
+        ("d", "dorian"),
+        ("e", "phrygian"),
+        ("f", "lydian"),
+        ("g", "mixolydian"),
+        ("b", "locrian"),
+    )
+)
+
+
+def ly_modulates_to_key_zero(ly_text: str) -> bool:
+    """Return True if ``ly_text`` modulates to a 0-accidental key (``key+0`` / C major / A minor).
+
+    Per VARIANCE.md M3, ``printKeyCancellation = ##f`` is strictly FORBIDDEN when
+    modulating to 0 accidentals (because omitting cancellation naturals makes
+    the modulation visually indistinguishable).
+    """
+    matches = _KEY_DECL_RE.findall(ly_text or "")
+    if len(matches) < 2:
+        return False
+    seen_nonzero = False
+    for idx, (pitch, mode) in enumerate(matches):
+        is_zero = (pitch.lower(), mode.lower()) in _ZERO_ACCIDENTAL_KEYS
+        if not is_zero:
+            seen_nonzero = True
+        elif idx > 0 and seen_nonzero:
+            return True
+    # Also guard if any non-zero key and any zero key coexist across voices/staves
+    has_zero = any((p.lower(), m.lower()) in _ZERO_ACCIDENTAL_KEYS for p, m in matches)
+    return bool(seen_nonzero and has_zero)
 
 
 @dataclass(frozen=True)
@@ -223,6 +474,43 @@ class LilyPondStyle:
     pedal_sustain_style: str = "#'text"  # "#'text" | "#'bracket" | "#'mixed"
     ledger_length_fraction: float = 0.25
     merge_differently_headed: bool = False
+    # G1 Correlated Style Manifold provenance
+    manifold_mode: str = "uncoupled"  # "archetype" | "interp" | "uncoupled"
+    archetype_id: str = "uncoupled"
+    # M1/E2 extended: secondary beam subdivision, rest stemlets, vocal autoBeamOff
+    subdivide_beams: bool = False
+    stemlet_length: float = 0.0
+    auto_beam_off: bool = False
+    # G2 Spatial rhythm & SpacingSpanner
+    spacing_regime: str = "normal"  # "cramped" | "normal" | "stretched"
+    spacing_shortest_space: float = 2.0
+    spacing_increment: float = 1.2
+    spacing_uniform_stretching: bool = False
+    # G3 Crowded skyline padding relaxation
+    crowded_skyline: bool = False
+    # M2/E3/E7 extended: TieColumn, Glissando.style, DynamicTextSpanner
+    tie_column_padding: float = 0.25
+    glissando_style: str = "#'line"  # "#'line" | "#'zigzag" | "#'trill" | "#'dashed-line"
+    dynamic_spanner_style: str = "#'dashed-line"  # "#'dashed-line" | "#'dotted-line" | "#'line" | "#'none"
+    dynamic_spanner_dash_period: float = 3.0
+    # M6/E7 extended: OttavaBracket, BreathingSign
+    ottava_style: str = "#'dashed-line"  # "#'dashed-line" | "#'dotted-line" | "#'line"
+    ottava_edge_height: float = 1.0
+    breathing_sign_style: str = "default"  # "default" | "tickmark" | "upbow" | "caesura"
+    # M7 extended: PianoPedalBracket, Arpeggio
+    pedal_bracket_edge_height: float = 1.0
+    pedal_bracket_flare: float = 0.0
+    arpeggio_curved: bool = False
+    arpeggio_padding: float = 0.50
+    # M9 extended: DotColumn, RestCollision
+    dot_column_padding: float = 0.20
+    rest_collision_min_dist: float = 1.0
+    # M3/E5/E6 extended: indent, clefTranspositionStyle, repeatBarType, SpanBar
+    indent_mm: float = 12.0
+    short_indent_mm: float = 4.0
+    clef_transposition_style: str = "#'default"  # "#'default" | "#'parenthesized" | "#'bracketed"
+    repeat_bar_style: str = "standard"  # "standard" | "winged" | "double_bar"
+    span_bar_style: str = "standard"  # "standard" | "thick" | "broken_vocal"
 
 
 def _kill_process_tree(proc: subprocess.Popen[Any]) -> None:
@@ -637,21 +925,143 @@ def sample_tuplet_style(rng_or_seed: Union[random.Random, int]) -> TupletStyle:
     )
 
 
+def _clamp(val: float, lo: float, hi: float) -> float:
+    return max(lo, min(hi, float(val)))
+
+
+def _jitter_bounds(
+    rng: random.Random,
+    lo: float,
+    hi: float,
+    g_lo: float,
+    g_hi: float,
+    jitter_frac: float = 0.20,
+    digits: int = 2,
+) -> float:
+    base = rng.uniform(lo, hi)
+    span = max(1e-6, hi - lo)
+    jitter = rng.uniform(-jitter_frac, jitter_frac) * span
+    return round(_clamp(base + jitter, g_lo, g_hi), digits)
+
+
+def _sample_g1_manifold_mode(
+    rng: random.Random,
+    archetypes: Sequence[str],
+    explicit_mode: Optional[str] = None,
+    explicit_archetype: Optional[str] = None,
+) -> Tuple[str, str, Optional[str], Optional[str], float]:
+    """Sample G1 70/20/10 correlated manifold mode (delegates to jit_style_manifold if present)."""
+    try:
+        import jit_style_manifold as _jsm  # type: ignore
+
+        if hasattr(_jsm, "sample_g1_manifold"):
+            return _jsm.sample_g1_manifold(
+                rng,
+                archetypes=archetypes,
+                explicit_mode=explicit_mode,
+                explicit_archetype=explicit_archetype,
+            )
+    except Exception:
+        pass
+
+    if explicit_archetype is not None and explicit_archetype in archetypes and explicit_mode is None:
+        return ("archetype", explicit_archetype, explicit_archetype, None, 0.0)
+
+    mode = explicit_mode
+    if mode not in ("archetype", "interp", "uncoupled"):
+        u = rng.random()
+        if u < 0.70:
+            mode = "archetype"
+        elif u < 0.90:
+            mode = "interp"
+        else:
+            mode = "uncoupled"
+
+    if mode == "archetype":
+        a = explicit_archetype if explicit_archetype in archetypes else rng.choice(archetypes)
+        return ("archetype", a, a, None, 0.0)
+    if mode == "interp" and len(archetypes) >= 2:
+        a, b = rng.sample(list(archetypes), 2)
+        lam = float(rng.betavariate(2.0, 2.0))
+        return ("interp", f"{a}+{b}", a, b, lam)
+    return ("uncoupled", "uncoupled", None, None, 0.0)
+
+
 def sample_lilypond_style(
     seed: int,
     fonts: Optional[Sequence[LilyPondFont]] = None,
     dpi: Optional[int] = None,
+    manifold_mode: Optional[str] = None,
+    archetype: Optional[str] = None,
 ) -> LilyPondStyle:
-    """Deterministically sample a GT-safe LilyPond engraving style from ``seed``."""
+    """Deterministically sample a GT-safe LilyPond engraving style from ``seed`` with G1 70/20/10 manifold."""
     rng = random.Random(int(seed))
     font_pool = list(fonts) if fonts else discover_lilypond_fonts()
     chosen_font = rng.choice(font_pool)
 
-    preset_name, paper_name, width_mm, height_mm, is_land, st_lo, st_hi = rng.choice(
-        LILYPOND_PAPER_PRESETS
+    m_mode, arch_id, arch_a, arch_b, lam = _sample_g1_manifold_mode(
+        rng,
+        LILYPOND_ARCHETYPES,
+        explicit_mode=manifold_mode,
+        explicit_archetype=archetype,
     )
+
+    spec_a = _LILYPOND_ARCHETYPE_SPECS[arch_a] if arch_a else None
+    spec_b = _LILYPOND_ARCHETYPE_SPECS[arch_b] if arch_b else None
+
+    def _pick_spec() -> Optional[Dict[str, Any]]:
+        if m_mode == "archetype":
+            return spec_a
+        if m_mode == "interp" and spec_a and spec_b:
+            return spec_b if rng.random() < lam else spec_a
+        return None
+
+    def _cont(key: str, g_lo: float, g_hi: float, digits: int = 2) -> float:
+        if m_mode == "archetype" and spec_a is not None:
+            lo, hi = spec_a[key]
+            return _jitter_bounds(rng, lo, hi, g_lo, g_hi, jitter_frac=0.20, digits=digits)
+        if m_mode == "interp" and spec_a is not None and spec_b is not None:
+            va = rng.uniform(*spec_a[key])
+            vb = rng.uniform(*spec_b[key])
+            return round(_clamp((1.0 - lam) * va + lam * vb, g_lo, g_hi), digits)
+        return round(rng.uniform(g_lo, g_hi), digits)
+
+    def _prob(key: str, default_p: float) -> float:
+        if m_mode == "archetype" and spec_a is not None:
+            return float(spec_a[key])
+        if m_mode == "interp" and spec_a is not None and spec_b is not None:
+            return (1.0 - lam) * float(spec_a[key]) + lam * float(spec_b[key])
+        return default_p
+
+    def _weights(key: str, default_w: Sequence[float]) -> List[float]:
+        if m_mode == "archetype" and spec_a is not None:
+            return list(spec_a[key])
+        if m_mode == "interp" and spec_a is not None and spec_b is not None:
+            return [
+                (1.0 - lam) * float(wa) + lam * float(wb)
+                for wa, wb in zip(spec_a[key], spec_b[key])
+            ]
+        return list(default_w)
+
+    picked_spec = _pick_spec()
+    if picked_spec is not None:
+        preset_name = rng.choice(picked_spec["page_presets"])
+        _, paper_name, width_mm, height_mm, is_land, st_lo, st_hi = _PAPER_PRESETS_BY_NAME[preset_name]
+    else:
+        preset_name, paper_name, width_mm, height_mm, is_land, st_lo, st_hi = rng.choice(
+            LILYPOND_PAPER_PRESETS
+        )
+
     dpi_bucket = int(dpi) if dpi is not None else int(rng.choice(VARIANCE_V5_DPI_BUCKETS))
-    staff_size = round(rng.uniform(st_lo, st_hi), 2)
+    staff_size = _cont("staff_size", st_lo, st_hi, digits=2)
+    staff_size = round(_clamp(staff_size, 11.0, 26.0), 2)
+
+    margin_top_mm = _cont("margin_mm", 10.0, 22.0, digits=1)
+    margin_bottom_mm = _cont("margin_mm", 10.0, 22.0, digits=1)
+    margin_left_mm = _cont("margin_mm", 10.0, 22.0, digits=1)
+    margin_right_mm = _cont("margin_mm", 10.0, 22.0, digits=1)
+
+    crowded_skyline = rng.random() < _prob("crowded_prob", 0.25)
 
     # Sample core layout/engraving fields first, then Wave-1 tuplet & church-rest styles
     base_kwargs: Dict[str, Any] = dict(
@@ -669,57 +1079,53 @@ def sample_lilypond_style(
         is_landscape=is_land,
         staff_size=staff_size,
         dpi_bucket=dpi_bucket,
-        margin_top_mm=round(rng.uniform(10.0, 22.0), 1),
-        margin_bottom_mm=round(rng.uniform(10.0, 22.0), 1),
-        margin_left_mm=round(rng.uniform(10.0, 22.0), 1),
-        margin_right_mm=round(rng.uniform(10.0, 22.0), 1),
+        margin_top_mm=margin_top_mm,
+        margin_bottom_mm=margin_bottom_mm,
+        margin_left_mm=margin_left_mm,
+        margin_right_mm=margin_right_mm,
         ragged_right=(rng.random() < 0.25),
         ragged_last=(rng.random() < 0.60),
         ragged_bottom=(rng.random() < 0.45),
         ragged_last_bottom=(rng.random() < 0.70),
         print_page_number=(rng.random() < 0.75),
-        staff_thickness=round(rng.uniform(0.85, 1.35), 2),
-        stem_thickness=round(rng.uniform(1.05, 1.55), 2),
-        beam_thickness=round(rng.uniform(0.42, 0.56), 2),
-        barline_thickness=round(rng.uniform(1.5, 2.2), 2),
-        system_spacing=round(rng.uniform(10.0, 18.0), 1),
-        system_min_distance=round(rng.uniform(6.0, 11.0), 1),
-        system_padding=round(rng.uniform(1.0, 4.0), 1),
+        staff_thickness=_cont("staff_thickness", 0.85, 1.35, digits=2),
+        stem_thickness=_cont("stem_thickness", 1.05, 1.55, digits=2),
+        beam_thickness=_cont("beam_thickness", 0.42, 0.56, digits=2),
+        barline_thickness=_cont("barline_thickness", 1.5, 2.2, digits=2),
+        system_spacing=round(rng.uniform(7.5, 11.5) if crowded_skyline else rng.uniform(10.0, 18.0), 1),
+        system_min_distance=round(rng.uniform(4.5, 7.0) if crowded_skyline else rng.uniform(6.0, 11.0), 1),
+        system_padding=round(rng.uniform(0.3, 1.2) if crowded_skyline else rng.uniform(1.0, 4.0), 1),
         markup_system_spacing=round(rng.uniform(4.0, 10.0), 1),
         seed=int(seed),
     )
     tuplet_style = sample_tuplet_style(rng)
-    church_rests = rng.random() < 0.25
+    church_rests = rng.random() < _prob("church_rest_prob", 0.25)
 
-    # VARIANCE.md v6.3 M1-M10 / E1-E10 pure engraving-layer sampling
-    beam_damping = 100000.0 if rng.random() < 0.12 else round(rng.uniform(0.6, 2.5), 2)
-    beam_french_beaming = rng.random() < 0.20
+    # VARIANCE.md v6.3 M1-M10 / E1-E10 / G2 / G3 pure engraving-layer sampling
+    beam_damping = (
+        100000.0 if rng.random() < _prob("flat_beam_prob", 0.12) else round(rng.uniform(0.6, 2.5), 2)
+    )
+    beam_french_beaming = rng.random() < _prob("french_beam_prob", 0.20)
     stem_length_fraction = round(rng.uniform(0.85, 1.18), 2)
 
-    u_flag = rng.random()
-    if u_flag < 0.15:
-        flag_stencil = "#modern-straight-flag"
-    elif u_flag < 0.23:
-        flag_stencil = "#old-straight-flag"
-    elif u_flag < 0.28:
-        flag_stencil = "#flat-flag"
-    else:
-        flag_stencil = "default"
+    flag_choices = ("default", "#modern-straight-flag", "#old-straight-flag", "#flat-flag")
+    flag_w = _weights("flag_weights", (0.72, 0.15, 0.08, 0.05))
+    flag_stencil = str(rng.choices(flag_choices, weights=flag_w, k=1)[0])
 
     stem_tremolo_slope = round(rng.uniform(0.15, 0.50), 2)
-    stem_tremolo_style = "#'rectangle" if rng.random() < 0.30 else "default"
+    stem_tremolo_style = "#'rectangle" if rng.random() < _prob("rect_trem_prob", 0.30) else "default"
 
     slur_thickness = round(rng.uniform(1.0, 2.2), 2)
     slur_height_limit = round(rng.uniform(1.2, 3.0), 2)
     slur_eccentricity = round(rng.uniform(-0.8, 0.8), 2)
-    slur_dashed = rng.random() < 0.05
+    slur_dashed = rng.random() < _prob("slur_dashed_prob", 0.05)
     tie_thickness = round(rng.uniform(1.0, 2.2), 2)
     tie_height_limit = round(rng.uniform(0.8, 1.8), 2)
     hairpin_height = round(rng.uniform(0.4, 1.0), 2)
 
-    print_key_cancellation = rng.random() >= 0.35
-    numeric_time_signature = rng.random() < 0.50
-    rest_style = "#'classical" if rng.random() < 0.15 else "default"
+    print_key_cancellation = rng.random() >= _prob("key_cancel_false_prob", 0.35)
+    numeric_time_signature = rng.random() < _prob("numeric_ts_prob", 0.50)
+    rest_style = "#'classical" if rng.random() < _prob("classical_rest_prob", 0.15) else "default"
     volta_bracket_thickness = round(rng.uniform(1.0, 2.2), 2)
     volta_bracket_edge_height = round(rng.uniform(1.2, 2.6), 2)
 
@@ -750,6 +1156,67 @@ def sample_lilypond_style(
     pedal_sustain_style = rng.choice(("#'text", "#'bracket", "#'mixed"))
     ledger_length_fraction = round(rng.uniform(0.18, 0.45), 2)
     merge_differently_headed = rng.random() < 0.50
+
+    # Extended M1-M10 / E1-E10 / G2 / G3 overrides
+    subdivide_beams = rng.random() < _prob("subdivide_prob", 0.25)
+    stemlet_length = round(rng.uniform(0.50, 1.05), 2) if rng.random() < _prob("stemlet_prob", 0.20) else 0.0
+    auto_beam_off = rng.random() < _prob("auto_beam_off_prob", 0.18)
+
+    spacing_w = _weights("spacing_weights", (0.25, 0.55, 0.20))
+    spacing_regime = str(rng.choices(("cramped", "normal", "stretched"), weights=spacing_w, k=1)[0])
+    if spacing_regime == "cramped":
+        spacing_shortest_space = round(rng.uniform(1.25, 1.75), 2)
+        spacing_increment = round(rng.uniform(0.75, 1.05), 2)
+        spacing_uniform_stretching = False
+    elif spacing_regime == "stretched":
+        spacing_shortest_space = round(rng.uniform(2.35, 3.20), 2)
+        spacing_increment = round(rng.uniform(1.40, 2.00), 2)
+        spacing_uniform_stretching = rng.random() < 0.60
+    else:
+        spacing_shortest_space = round(rng.uniform(1.80, 2.30), 2)
+        spacing_increment = round(rng.uniform(1.05, 1.40), 2)
+        spacing_uniform_stretching = False
+
+    tie_column_padding = round(rng.uniform(0.10, 0.45), 2)
+    glissando_style = str(
+        rng.choices(("#'line", "#'zigzag", "#'trill", "#'dashed-line"), weights=(0.45, 0.35, 0.12, 0.08), k=1)[0]
+    )
+    dynamic_spanner_style = str(
+        rng.choices(("#'dashed-line", "#'dotted-line", "#'line", "#'none"), weights=(0.55, 0.15, 0.15, 0.15), k=1)[0]
+    )
+    dynamic_spanner_dash_period = round(rng.uniform(1.6, 4.2), 2)
+    ottava_style = str(
+        rng.choices(("#'dashed-line", "#'dotted-line", "#'line"), weights=(0.65, 0.15, 0.20), k=1)[0]
+    )
+    ottava_edge_height = round(rng.uniform(0.0, 1.6), 2)
+    breathing_sign_style = str(
+        rng.choices(("default", "tickmark", "upbow", "caesura"), weights=(0.65, 0.15, 0.10, 0.10), k=1)[0]
+    )
+    pedal_bracket_edge_height = round(rng.uniform(0.5, 1.5), 2)
+    pedal_bracket_flare = round(rng.uniform(0.0, 0.55), 2)
+    arpeggio_curved = rng.random() < 0.15
+    arpeggio_padding = round(rng.uniform(0.30, 0.80), 2)
+    dot_column_padding = round(rng.uniform(0.10, 0.45), 2)
+    rest_collision_min_dist = round(rng.uniform(0.60, 1.40), 2)
+    indent_mm = _cont("indent_mm", 0.0, 24.0, digits=1)
+    short_indent_mm = round(rng.uniform(0.0, min(12.0, indent_mm + 2.0)), 1)
+    clef_transposition_style = str(
+        rng.choices(("#'default", "#'parenthesized", "#'bracketed"), weights=(0.60, 0.25, 0.15), k=1)[0]
+    )
+    repeat_bar_style = str(
+        rng.choices(
+            ("standard", "winged", "double_bar"),
+            weights=_weights("repeat_bar_weights", (0.55, 0.30, 0.15)),
+            k=1,
+        )[0]
+    )
+    span_bar_style = str(
+        rng.choices(
+            ("standard", "thick", "broken_vocal"),
+            weights=_weights("span_bar_weights", (0.60, 0.20, 0.20)),
+            k=1,
+        )[0]
+    )
 
     return LilyPondStyle(
         **base_kwargs,
@@ -783,6 +1250,34 @@ def sample_lilypond_style(
         pedal_sustain_style=pedal_sustain_style,
         ledger_length_fraction=ledger_length_fraction,
         merge_differently_headed=merge_differently_headed,
+        manifold_mode=m_mode,
+        archetype_id=arch_id,
+        subdivide_beams=subdivide_beams,
+        stemlet_length=stemlet_length,
+        auto_beam_off=auto_beam_off,
+        spacing_regime=spacing_regime,
+        spacing_shortest_space=spacing_shortest_space,
+        spacing_increment=spacing_increment,
+        spacing_uniform_stretching=spacing_uniform_stretching,
+        crowded_skyline=crowded_skyline,
+        tie_column_padding=tie_column_padding,
+        glissando_style=glissando_style,
+        dynamic_spanner_style=dynamic_spanner_style,
+        dynamic_spanner_dash_period=dynamic_spanner_dash_period,
+        ottava_style=ottava_style,
+        ottava_edge_height=ottava_edge_height,
+        breathing_sign_style=breathing_sign_style,
+        pedal_bracket_edge_height=pedal_bracket_edge_height,
+        pedal_bracket_flare=pedal_bracket_flare,
+        arpeggio_curved=arpeggio_curved,
+        arpeggio_padding=arpeggio_padding,
+        dot_column_padding=dot_column_padding,
+        rest_collision_min_dist=rest_collision_min_dist,
+        indent_mm=indent_mm,
+        short_indent_mm=short_indent_mm,
+        clef_transposition_style=clef_transposition_style,
+        repeat_bar_style=repeat_bar_style,
+        span_bar_style=span_bar_style,
     )
 
 
@@ -836,6 +1331,10 @@ def build_lilypond_micro_v6(style: LilyPondStyle) -> Dict[str, Any]:
     avoid_clean = style.script_avoid_slur.lstrip("#'")
     pedal_clean = style.pedal_sustain_style.lstrip("#'")
     flag_clean = "curved" if style.flag_stencil == "default" else style.flag_stencil.lstrip("#")
+    gliss_clean = style.glissando_style.lstrip("#'")
+    dyn_span_clean = style.dynamic_spanner_style.lstrip("#'")
+    ottava_clean = style.ottava_style.lstrip("#'")
+    clef_trans_clean = style.clef_transposition_style.lstrip("#'")
 
     return {
         "schema": "micro_v6",
@@ -843,8 +1342,8 @@ def build_lilypond_micro_v6(style: LilyPondStyle) -> Dict[str, Any]:
         "svg_perturbed": False,
         "hide_empty_staves": False,
         "gt_invariance_ok": True,
-        "manifold_mode": "uncoupled",
-        "archetype_id": style.font_style_world,
+        "manifold_mode": str(style.manifold_mode),
+        "archetype_id": str(style.archetype_id),
         # M0: Tuplets
         "m0_bracket": m0_bracket,
         "m0_slope": "sloped",
@@ -855,19 +1354,22 @@ def build_lilypond_micro_v6(style: LilyPondStyle) -> Dict[str, Any]:
         # M1: Beams, Stems, Flags & Tremolos
         "m1_beam_slope": m1_beam_slope,
         "m1_french_beaming": bool(style.beam_french_beaming),
+        "m1_subdivide_beams": bool(style.subdivide_beams),
+        "m1_stemlet": bool(style.stemlet_length > 0.0),
+        "m1_vocal_auto_beam_off": bool(style.auto_beam_off),
         "m1_flag_style": flag_clean,
         "m1_tremolo_2n": "default",
         "m1_tremolo_1n": "rectangle" if style.stem_tremolo_style == "#'rectangle" else "slanted",
         # M2: Slurs, Ties, Gliss & Hairpins
         "m2_slur_curve": m2_slur_curve,
         "m2_slur_line": "dashed" if style.slur_dashed else "solid",
-        "m2_gliss_style": "default",
+        "m2_gliss_style": gliss_clean,
         "m2_hairpin_aperture": m2_hairpin_aperture,
         # M3: Clefs, Keys, Meters & Barlines
-        "m3_clef_allograph": "default",
+        "m3_clef_allograph": clef_trans_clean,
         "m3_key_cancel": bool(style.print_key_cancellation),
         "m3_meter_style": "numeric" if style.numeric_time_signature else "symbol",
-        "m3_barline_style": "standard",
+        "m3_barline_style": f"{style.repeat_bar_style}_{style.span_bar_style}",
         # M4: Rests, MMRest & Repeats/Nav
         "m4_qrest_style": "classical" if style.rest_style == "#'classical" else "modern",
         "m4_mmrest_style": "church" if style.church_rests else "hbar",
@@ -878,16 +1380,17 @@ def build_lilypond_micro_v6(style: LilyPondStyle) -> Dict[str, Any]:
         "m5_dbl_sharp": "default",
         "m5_acc_whiteout": bool(style.accidental_whiteout),
         # M6: Dynamics, Articulations, Ornaments & Fermatas
-        "m6_dyn_style": "default",
+        "m6_dyn_style": dyn_span_clean,
         "m6_staccato": f"shift_{style.script_toward_stem_shift:.1f}_{avoid_clean}",
         "m6_trill_style": "default",
+        "m6_ottava_style": ottava_clean,
         "m6_fermata_style": "default",
-        "m6_breath_style": "default",
+        "m6_breath_style": str(style.breathing_sign_style),
         # M7: Graces, Cues, Ossias, Arps & Pedals
         "m7_grace_scale": "default",
         "m7_cue_scale": "default",
         "m7_has_ossia": False,
-        "m7_arp_style": "default",
+        "m7_arp_style": "curved_slur" if style.arpeggio_curved else "wavy",
         "m7_pedal_style": pedal_clean,
         # M8: Lyrics, Harm, Frame & FB
         "m8_lyric_style": "default",
@@ -907,15 +1410,20 @@ def build_lilypond_micro_v6(style: LilyPondStyle) -> Dict[str, Any]:
         "m10_distractors": [],
         "m10_page_size": style.paper_preset,
         "m10_screen_repro": "clean",
+        # G2 / G3 Meta-generalization flags
+        "g2_spacing_regime": str(style.spacing_regime),
+        "g3_crowded_skyline": bool(style.crowded_skyline),
         # Continuous numeric telemetry for stream knob-entropy audit (G10)
         "staff_size_pt": round(float(style.staff_size), 2),
         "beam_damping": float(style.beam_damping),
         "stem_length_fraction": round(float(style.stem_length_fraction), 2),
+        "stemlet_length": round(float(style.stemlet_length), 2),
         "slur_thickness": round(float(style.slur_thickness), 2),
         "slur_height_limit": round(float(style.slur_height_limit), 2),
         "slur_eccentricity": round(float(style.slur_eccentricity), 2),
         "tie_thickness": round(float(style.tie_thickness), 2),
         "tie_height_limit": round(float(style.tie_height_limit), 2),
+        "tie_column_padding": round(float(style.tie_column_padding), 2),
         "hairpin_height": round(float(style.hairpin_height), 2),
         "ledger_length_fraction": round(float(style.ledger_length_fraction), 2),
         "volta_bracket_thickness": round(float(style.volta_bracket_thickness), 2),
@@ -923,6 +1431,12 @@ def build_lilypond_micro_v6(style: LilyPondStyle) -> Dict[str, Any]:
         "stem_tremolo_slope": round(float(style.stem_tremolo_slope), 2),
         "script_avoid_slur": avoid_clean,
         "script_toward_stem_shift": round(float(style.script_toward_stem_shift), 1),
+        "spacing_shortest_space": round(float(style.spacing_shortest_space), 2),
+        "spacing_increment": round(float(style.spacing_increment), 2),
+        "indent_mm": round(float(style.indent_mm), 1),
+        "short_indent_mm": round(float(style.short_indent_mm), 1),
+        "dot_column_padding": round(float(style.dot_column_padding), 2),
+        "rest_collision_min_dist": round(float(style.rest_collision_min_dist), 2),
     }
 
 
@@ -941,10 +1455,24 @@ def inject_lilypond_style(ly_text: str, style: LilyPondStyle) -> str:
       - ``tagline = ##f`` is always set (overrides any musicxml2ly ``\\header``).
       - ``RemoveEmptyStaves`` / ``RemoveAllEmptyStaves`` are NEVER emitted and any
         pre-existing occurrences are stripped so staves cannot be dropped.
+      - ``printKeyCancellation = ##f`` is NEVER emitted when modulating to ``key+0``.
       - ``\\pointAndClickOff`` is ensured.
     """
     # Strictly strip any RemoveEmptyStaves / RemoveAllEmptyStaves from source .ly
     sanitized = _REMOVE_EMPTY_STAVES_RE.sub("", ly_text)
+
+    # Operational key+0 guard: NEVER suppress key cancellation when modulating to 0 accidentals
+    effective_key_cancel = (
+        True if ly_modulates_to_key_zero(sanitized) else bool(style.print_key_cancellation)
+    )
+
+    paper_alist_decl = ""
+    if style.paper_size not in _LILYPOND_BUILTIN_PAPER_SIZES:
+        p_esc = _escape_ly_string(style.paper_size)
+        paper_alist_decl = (
+            f"#(set! paper-alist (cons '(\"{p_esc}\" . "
+            f"(cons (* {style.width_mm:.1f} mm) (* {style.height_mm:.1f} mm))) paper-alist))\n"
+        )
 
     paper_size_expr = (
         f'#(set-paper-size "{_escape_ly_string(style.paper_size)}" \'landscape)'
@@ -958,7 +1486,7 @@ def inject_lilypond_style(ly_text: str, style: LilyPondStyle) -> str:
     sans_esc = _escape_ly_string(style.sans_font)
     mono_esc = _escape_ly_string(style.mono_font)
 
-    # Score context (M3/M4/M10: rehearsal marks, bar numbers, volta brackets)
+    # Score context (M3/M4/M10/G2: rehearsal marks, bar numbers, volta brackets, repeatBarType, SpacingSpanner)
     bnum_map = {
         "system_start": "#first-bar-number-invisible-save-broken-bars",
         "every_1": "#(every-nth-bar-number-visible 1)",
@@ -974,14 +1502,54 @@ def inject_lilypond_style(ly_text: str, style: LilyPondStyle) -> str:
         f"    barNumberVisibility = {bnum_expr}",
         f"    \\override VoltaBracket.thickness = #{style.volta_bracket_thickness:.2f}",
         f"    \\override VoltaBracket.edge-height = #'({style.volta_bracket_edge_height:.2f} . {style.volta_bracket_edge_height:.2f})",
+        # G2 Spatial rhythm & SpacingSpanner
+        "    \\override SpacingSpanner.common-shortest-duration = #(ly:make-moment 1/16)",
+        f"    \\override SpacingSpanner.shortest-duration-space = #{style.spacing_shortest_space:.2f}",
+        f"    \\override SpacingSpanner.spacing-increment = #{style.spacing_increment:.2f}",
+        f"    \\override SpacingSpanner.uniform-stretching = {_ly_bool(style.spacing_uniform_stretching)}",
     ]
     if style.bar_number_visibility in ("every_1", "every_5", "every_10"):
         score_lines.append("    \\override BarNumber.break-visibility = #end-of-line-invisible")
+    # M3/E6 repeatBarType
+    if style.repeat_bar_style == "winged":
+        score_lines.extend(
+            [
+                '    startRepeatBarType = "[|:"',
+                '    endRepeatBarType = ":|]"',
+                '    doubleRepeatBarType = ":|][|:"',
+            ]
+        )
+    elif style.repeat_bar_style == "double_bar":
+        score_lines.extend(
+            [
+                '    startRepeatBarType = ".|:"',
+                '    endRepeatBarType = ":|."',
+                '    doubleRepeatBarType = ":|.|:"',
+            ]
+        )
+    else:
+        score_lines.extend(
+            [
+                '    startRepeatBarType = ".|:"',
+                '    endRepeatBarType = ":|."',
+                '    doubleRepeatBarType = ":..:"',
+            ]
+        )
     score_context_body = "\n".join(score_lines)
 
-    # Staff context (M3/M5/M7/M9: key cancellation, numeric time sig, extraNatural, pedal, ledgers, unison merge)
+    # StaffGroup context (M3/E6: SpanBar)
+    if style.span_bar_style == "broken_vocal":
+        staffgroup_lines = ["    \\override SpanBar.break-visibility = #all-invisible"]
+    elif style.span_bar_style == "thick":
+        staffgroup_lines = [f"    \\override SpanBar.hair-thickness = #{style.barline_thickness * 1.15:.2f}"]
+    else:
+        staffgroup_lines = [f"    \\override SpanBar.hair-thickness = #{style.barline_thickness:.2f}"]
+    staffgroup_context_body = "\n".join(staffgroup_lines)
+
+    # Staff context (M3/M5/M7/M9/G3: key cancellation, numeric time sig, clefTranspositionStyle, extraNatural, pedal, ledgers, unison merge, skyline)
     staff_lines: List[str] = [
-        f"    printKeyCancellation = {_ly_bool(style.print_key_cancellation)}",
+        f"    printKeyCancellation = {_ly_bool(effective_key_cancel)}",
+        f"    clefTranspositionStyle = {style.clef_transposition_style}",
         f"    extraNatural = {_ly_bool(style.extra_natural)}",
         f"    pedalSustainStyle = {style.pedal_sustain_style}",
         f"    \\override StaffSymbol.thickness = #{style.staff_thickness:.2f}",
@@ -993,9 +1561,11 @@ def inject_lilypond_style(ly_text: str, style: LilyPondStyle) -> str:
     ]
     if style.numeric_time_signature:
         staff_lines.append("    \\numericTimeSignature")
+    if style.crowded_skyline:
+        staff_lines.append("    \\override VerticalAxisGroup.staff-staff-spacing.padding = #0.45")
     staff_context_body = "\n".join(staff_lines)
 
-    # Voice context (M0/M1/M2/M4/M5/M6: tuplets, beams, stems, flags, tremolos, slurs, ties, hairpins, rests, scripts)
+    # Voice context (M0/M1/M2/M4/M5/M6/M7/M9/G3: tuplets, beams, stems, flags, tremolos, slurs, ties, gliss, hairpins, ottava, breath, pedal, arp, dots, rests, scripts)
     ts = style.tuplet_style
     beam_damp_str = f"#{int(round(style.beam_damping))}" if style.beam_damping >= 1000.0 else f"#{style.beam_damping:.2f}"
     voice_lines: List[str] = [
@@ -1022,17 +1592,22 @@ def inject_lilypond_style(ly_text: str, style: LilyPondStyle) -> str:
             f"    \\override TupletNumber.font-size = #{ts.font_size:.2f}",
             f"    \\override MultiMeasureRest.expand-limit = #{8 if style.church_rests else 1}",
             # M1 / E2
+            f"    subdivideBeams = {_ly_bool(style.subdivide_beams)}",
             f"    \\override Beam.damping = {beam_damp_str}",
             f"    \\override Beam.french-beaming = {_ly_bool(style.beam_french_beaming)}",
             f"    \\override Stem.length-fraction = #{style.stem_length_fraction:.2f}",
             f"    \\override StemTremolo.slope = #{style.stem_tremolo_slope:.2f}",
         ]
     )
+    if style.stemlet_length > 0.0:
+        voice_lines.append(f"    \\override Stem.stemlet-length = #{style.stemlet_length:.2f}")
+    if style.auto_beam_off:
+        voice_lines.append("    autoBeaming = ##f")
     if style.flag_stencil in ("#modern-straight-flag", "#old-straight-flag", "#flat-flag"):
         voice_lines.append(f"    \\override Flag.stencil = {style.flag_stencil}")
     if style.stem_tremolo_style == "#'rectangle":
         voice_lines.append("    \\override StemTremolo.style = #'rectangle")
-    # M2 / E3
+    # M2 / E3 / E7
     voice_lines.extend(
         [
             f"    \\override Slur.thickness = #{style.slur_thickness:.2f}",
@@ -1040,9 +1615,34 @@ def inject_lilypond_style(ly_text: str, style: LilyPondStyle) -> str:
             f"    \\override Slur.eccentricity = #{style.slur_eccentricity:.2f}",
             f"    \\override Tie.thickness = #{style.tie_thickness:.2f}",
             f"    \\override Tie.height-limit = #{style.tie_height_limit:.2f}",
+            f"    \\override TieColumn.padding = #{style.tie_column_padding:.2f}",
+            f"    \\override Glissando.style = {style.glissando_style}",
             f"    \\override Hairpin.height = #{style.hairpin_height:.2f}",
+            f"    \\override DynamicTextSpanner.style = {style.dynamic_spanner_style}",
+            f"    \\override DynamicTextSpanner.dash-period = #{style.dynamic_spanner_dash_period:.2f}",
+            # M6 / E7: OttavaBracket
+            f"    \\override OttavaBracket.style = {style.ottava_style}",
+            f"    \\override OttavaBracket.edge-height = #'(0 . {style.ottava_edge_height:.2f})",
+            # M7: PianoPedalBracket & Arpeggio
+            f"    \\override PianoPedalBracket.edge-height = #'(0.0 . {style.pedal_bracket_edge_height:.2f})",
+            f"    \\override PianoPedalBracket.bracket-flare = #'({style.pedal_bracket_flare:.2f} . {style.pedal_bracket_flare:.2f})",
+            f"    \\override Arpeggio.padding = #{style.arpeggio_padding:.2f}",
+            # M9: DotColumn & RestCollision
+            f"    \\override DotColumn.padding = #{style.dot_column_padding:.2f}",
+            f"    \\override RestCollision.minimum-distance = #{style.rest_collision_min_dist:.2f}",
         ]
     )
+    if style.arpeggio_curved:
+        voice_lines.append("    \\override Arpeggio.stencil = #ly:arpeggio::brew-chord-slur")
+    if style.breathing_sign_style in ("tickmark", "upbow", "caesura"):
+        glyph_map = {
+            "tickmark": "scripts.tickmark",
+            "upbow": "scripts.upbow",
+            "caesura": "scripts.caesura.straight",
+        }
+        voice_lines.append(
+            f'    \\override BreathingSign.text = \\markup {{ \\musicglyph "{glyph_map[style.breathing_sign_style]}" }}'
+        )
     if style.slur_dashed:
         voice_lines.append("    \\slurDashed")
     # M4 / M5 / M6
@@ -1056,6 +1656,13 @@ def inject_lilypond_style(ly_text: str, style: LilyPondStyle) -> str:
             f"    \\override Script.toward-stem-shift = #{style.script_toward_stem_shift:.2f}",
         ]
     )
+    if style.crowded_skyline:
+        voice_lines.extend(
+            [
+                "    \\override Script.padding = #0.15",
+                "    \\override DynamicLineSpanner.padding = #0.25",
+            ]
+        )
     voice_context_body = "\n".join(voice_lines)
 
     separator_line = (
@@ -1068,8 +1675,11 @@ def inject_lilypond_style(ly_text: str, style: LilyPondStyle) -> str:
         f"\n% --- UniOMR JIT LilyPond GT-safe style (seed={style.seed}) ---\n"
         f"\\pointAndClickOff\n"
         f"#(set-global-staff-size {style.staff_size:.2f})\n"
+        f"{paper_alist_decl}"
         f"\\paper {{\n"
         f"  {paper_size_expr}\n"
+        f"  indent = {style.indent_mm:.1f}\\mm\n"
+        f"  short-indent = {style.short_indent_mm:.1f}\\mm\n"
         f"  top-margin = {style.margin_top_mm:.1f}\\mm\n"
         f"  bottom-margin = {style.margin_bottom_mm:.1f}\\mm\n"
         f"  left-margin = {style.margin_left_mm:.1f}\\mm\n"
@@ -1097,6 +1707,10 @@ def inject_lilypond_style(ly_text: str, style: LilyPondStyle) -> str:
         f"  \\context {{\n"
         f"    \\Score\n"
         f"{score_context_body}\n"
+        f"  }}\n"
+        f"  \\context {{\n"
+        f"    \\StaffGroup\n"
+        f"{staffgroup_context_body}\n"
         f"  }}\n"
         f"  \\context {{\n"
         f"    \\Staff\n"
@@ -1233,6 +1847,24 @@ def _is_raw_musicxml_string(value: Union[str, Path]) -> bool:
     return s.startswith("<?xml") or "<score-partwise" in s[:512] or "<score-timewise" in s[:512]
 
 
+def build_musicxml2ly_cmd(
+    tools: LilyPondTools,
+    out_ly: Union[str, Path],
+    xml_path: Union[str, Path],
+) -> List[str]:
+    """Build the ``musicxml2ly`` command with mandatory ``--no-page-layout`` guard."""
+    return [
+        *tools.musicxml2ly_cmd,
+        "--no-page-layout",
+        "--nd",
+        "--nrp",
+        "--loglevel=ERROR",
+        "-o",
+        str(out_ly),
+        str(xml_path),
+    ]
+
+
 def render_musicxml_lilypond(
     musicxml_path_or_str: Union[str, Path],
     seed: int,
@@ -1291,18 +1923,9 @@ def render_musicxml_lilypond(
             else:
                 xml_path = src_path
 
-        # 2. Convert MusicXML -> .ly via musicxml2ly
+        # 2. Convert MusicXML -> .ly via musicxml2ly (always passes --no-page-layout)
         raw_ly = tmp_dir / "converted.ly"
-        m2l_cmd = [
-            *resolved_tools.musicxml2ly_cmd,
-            "--no-page-layout",
-            "--nd",
-            "--nrp",
-            "--loglevel=ERROR",
-            "-o",
-            str(raw_ly),
-            str(xml_path),
-        ]
+        m2l_cmd = build_musicxml2ly_cmd(resolved_tools, raw_ly, xml_path)
         t_m2l0 = time.perf_counter()
         try:
             m2l_res = _run_with_hard_timeout(
@@ -1322,7 +1945,12 @@ def render_musicxml_lilypond(
             return None
 
         raw_ly_text = raw_ly.read_text(encoding="utf-8", errors="replace")
-        styled_ly_text = inject_lilypond_style(raw_ly_text, style)
+        effective_style = (
+            replace(style, print_key_cancellation=True)
+            if (not style.print_key_cancellation and ly_modulates_to_key_zero(raw_ly_text))
+            else style
+        )
+        styled_ly_text = inject_lilypond_style(raw_ly_text, effective_style)
         styled_ly = tmp_dir / "styled.ly"
         styled_ly.write_text(styled_ly_text, encoding="utf-8")
 
@@ -1388,7 +2016,7 @@ def render_musicxml_lilypond(
         shutil.rmtree(tmp_dir, ignore_errors=True)
 
     total_ms = (time.perf_counter() - t0) * 1000.0
-    style_meta = asdict(style)
+    style_meta = asdict(effective_style)
     return {
         "page_paths": page_paths,
         "page_sizes": page_sizes,
@@ -1402,25 +2030,25 @@ def render_musicxml_lilypond(
         "meta": {
             "engraver": "lilypond",
             "lilypond_version": resolved_tools.version,
-            "font": style.music_font,
-            "brace_font": style.brace_font,
-            "font_style_world": style.font_style_world,
-            "text_font": style.roman_font,
-            "sans_font": style.sans_font,
-            "mono_font": style.mono_font,
-            "page_preset": style.paper_preset,
-            "paper_size": style.paper_size,
-            "is_landscape": style.is_landscape,
-            "staff_size": style.staff_size,
-            "dpi_bucket": style.dpi_bucket,
+            "font": effective_style.music_font,
+            "brace_font": effective_style.brace_font,
+            "font_style_world": effective_style.font_style_world,
+            "text_font": effective_style.roman_font,
+            "sans_font": effective_style.sans_font,
+            "mono_font": effective_style.mono_font,
+            "page_preset": effective_style.paper_preset,
+            "paper_size": effective_style.paper_size,
+            "is_landscape": effective_style.is_landscape,
+            "staff_size": effective_style.staff_size,
+            "dpi_bucket": effective_style.dpi_bucket,
             "width_px_target": width_px,
             "width_px": page_sizes[0][0],
             "height_px": page_sizes[0][1],
             "n_pages": len(page_paths),
             "seed": int(seed),
-            "tuplet_style": asdict(style.tuplet_style),
-            "church_rests": bool(style.church_rests),
-            "micro_v6": build_lilypond_micro_v6(style),
+            "tuplet_style": asdict(effective_style.tuplet_style),
+            "church_rests": bool(effective_style.church_rests),
+            "micro_v6": build_lilypond_micro_v6(effective_style),
             "style": style_meta,
         },
     }

@@ -282,3 +282,230 @@ def test_thread_safety_replay_and_latency(tmp_path: Path) -> None:
             )
         per_sample_ms = ((time.perf_counter() - tb0) * 1000.0) / n_bench
     assert per_sample_ms < 0.1, f"Telemetry too slow: {per_sample_ms:.4f} ms/sample"
+
+
+def test_train_uni_v2_cli_and_path_resolution(tmp_path: Path) -> None:
+    import train_uni_v2 as tv2
+
+    parser = tv2.build_arg_parser()
+    args_default = parser.parse_args([])
+    assert args_default.stream_telemetry_path is None
+    assert args_default.stream_telemetry_interval == 500
+
+    # Default when --out-dir is set (non-dry-run) -> <out_dir>/stream_variance_telemetry.jsonl
+    resolved = tv2.resolve_stream_telemetry_path(None, tmp_path, dry_run=False)
+    assert resolved == tmp_path / "stream_variance_telemetry.jsonl"
+
+    # Dry-run without explicit path -> disabled
+    assert tv2.resolve_stream_telemetry_path(None, tmp_path, dry_run=True) is None
+
+    # Explicit "none" or "" disables telemetry even when --out-dir is set
+    assert tv2.resolve_stream_telemetry_path("none", tmp_path, dry_run=False) is None
+    assert tv2.resolve_stream_telemetry_path("NONE", tmp_path, dry_run=False) is None
+    assert tv2.resolve_stream_telemetry_path("", tmp_path, dry_run=False) is None
+
+    # Explicit custom path overrides out_dir and dry_run
+    custom = tmp_path / "custom" / "g10.jsonl"
+    args_custom = parser.parse_args(
+        ["--stream-telemetry-path", str(custom), "--stream-telemetry-interval", "250"]
+    )
+    assert args_custom.stream_telemetry_interval == 250
+    assert tv2.resolve_stream_telemetry_path(args_custom.stream_telemetry_path, None, dry_run=True) == custom
+
+
+def test_dataset_collate_and_record_batch_stream_telemetry(tmp_path: Path) -> None:
+    from PIL import Image
+    import train_uni_v2 as tv2
+    from uni_omr import UniFullPageDataset, collate_uni_batch
+
+    # Create a tiny disk PNG + bekern pair and a separate JIT clean PNG.
+    disk_png = tmp_path / "disk_piece_p01.png"
+    jit_png = tmp_path / "jit_verovio_piece.png"
+    Image.new("RGB", (64, 64), (255, 255, 255)).save(disk_png)
+    Image.new("RGB", (64, 64), (255, 255, 255)).save(jit_png)
+    bekern_path = tmp_path / "disk_piece_p01.bekern"
+    bekern_path.write_text("<schema:full> clef-G-2 quarter C 4 bar\n", encoding="utf-8")
+
+    class _SpyJitPool:
+        def __init__(self) -> None:
+            self.calls = 0
+
+        def try_pop(self, bucket: str):
+            self.calls += 1
+            if self.calls == 1:
+                return {
+                    "image_path": str(jit_png),
+                    "bekern": "<schema:full> clef-G-2 quarter C 4 bar",
+                    "bekern_version": "full",
+                    "renderer": "verovio",
+                    "work_id": "work_jit_001",
+                    "source": "pdmx_jit",
+                    "micro_v6": {
+                        "schema": "micro_v6",
+                        "gt_invariance_ok": True,
+                        "hide_empty_staves": False,
+                        "m0_bracket": "square",
+                    },
+                    "meta": {"renderer": "verovio", "work_id": "work_jit_001"},
+                }
+            return None  # Simulate queue-empty JIT fallback on 2nd call
+
+        def release_item(self, item) -> None:
+            pass
+
+    ds = UniFullPageDataset(
+        [
+            {
+                "image": disk_png,
+                "bekerns": [bekern_path],
+                "domain": "printed",
+                "bekern_version": "full",
+                "work_id": "work_disk_002",
+                "source": "openscore_disk",
+                "micro_v6": {
+                    "schema": "micro_v6",
+                    "gt_invariance_ok": True,
+                    "hide_empty_staves": False,
+                    "m0_bracket": "bare",
+                },
+            }
+        ],
+        fullpage_max_dim=64,
+        max_seq_len=64,
+        augment=False,
+        return_uint8=True,
+        bekern_full=True,
+        online_jit_render_pool=_SpyJitPool(),
+        online_jit_render_prob=1.0,
+    )
+
+    s_jit = ds[0]
+    s_fb = ds[0]
+    assert s_jit["stream_telemetry"]["jit_engine"] == "verovio"
+    assert s_jit["stream_telemetry"]["jit_fallback"] is False
+    assert s_jit["stream_telemetry"]["work_id"] == "work_jit_001"
+    assert s_jit["stream_telemetry"]["micro_v6"]["m0_bracket"] == "square"
+    assert s_jit["stream_telemetry"]["degrade_applied"] is False
+
+    assert s_fb["stream_telemetry"]["jit_engine"] == "disk"
+    assert s_fb["stream_telemetry"]["jit_fallback"] is True
+    assert s_fb["stream_telemetry"]["work_id"] == "work_disk_002"
+    assert s_fb["stream_telemetry"]["micro_v6"]["m0_bracket"] == "bare"
+
+    batch = collate_uni_batch([s_jit, s_fb])
+    assert "stream_telemetry" in batch
+    assert len(batch["stream_telemetry"]) == 2
+
+    out_jsonl = tmp_path / "batch_telem.jsonl"
+    with StreamVarianceTelemetry(out_jsonl, sample_rate=1.0, min_samples=2) as telem:
+        n_rec = tv2.record_batch_stream_telemetry(
+            telem,
+            step=7,
+            sample_ids=batch["sample_ids"],
+            domains=batch["domains"],
+            batch_meta=batch["stream_telemetry"],
+        )
+        assert n_rec == 2
+        snap = telem.summary()
+
+    assert snap["total_samples"] == 2
+    assert snap["jit_fallback_rate"] == pytest.approx(0.5)
+    assert snap["p_eff"] == pytest.approx(0.0)
+    assert snap["knob_entropy"]["m0_bracket"] == pytest.approx(1.0)
+
+    replayed = audit_stream_telemetry_jsonl(out_jsonl, min_samples=2)
+    assert replayed["total_samples"] == 2
+    assert replayed["jit_fallback_rate"] == pytest.approx(0.5)
+    assert replayed["knob_entropy"]["m0_bracket"] == pytest.approx(1.0)
+
+
+def test_periodic_summary_emission_and_dead_knob_logging(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    import train_uni_v2 as tv2
+
+    out_jsonl = tmp_path / "periodic_telem.jsonl"
+    with StreamVarianceTelemetry(
+        out_jsonl,
+        sample_rate=1.0,
+        min_samples=20,
+        repeat_cap=2,
+        flush_every=4096,
+    ) as telem:
+        for i in range(24):
+            tv2.record_batch_stream_telemetry(
+                telem,
+                step=i + 1,
+                sample_ids=[f"sid_{i}"],
+                domains=["printed"],
+                batch_meta=[
+                    {
+                        "source": "pdmx",
+                        "jit_engine": "verovio" if i % 4 != 0 else "disk",
+                        "jit_fallback": (i % 4 == 0),
+                        "work_id": "dup_work" if i < 4 else f"work_{i}",
+                        "degrade_applied": (i % 2 == 0),
+                        "micro_v6": {
+                            "schema": "micro_v6",
+                            "m0_bracket": "bare" if i % 2 == 0 else "square",
+                            "m1_stuck_knob": "only_val",
+                        },
+                    }
+                ],
+            )
+
+        # Non-interval step must not emit log
+        assert tv2.maybe_log_stream_telemetry(telem, step=499, interval=500) is None
+        assert capsys.readouterr().out == ""
+
+        # Interval step flushes JSONL and prints summary with all required G10 diagnostics
+        snap = tv2.maybe_log_stream_telemetry(telem, step=500, interval=500)
+        assert snap is not None
+        out_txt = capsys.readouterr().out
+        assert "[UniOMRv2 stream-telemetry @ step 500]" in out_txt
+        assert "jit_fallback_rate=0.2500" in out_txt
+        assert "p_eff=0.5000" in out_txt
+        assert "repeat_cap_violations=1" in out_txt
+        assert "m1_stuck_knob(H=0.000)" in out_txt
+        assert out_jsonl.exists() and len(out_jsonl.read_text(encoding="utf-8").splitlines()) == 24
+
+
+def test_run_train_v2_dry_run_emits_stream_telemetry(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    import train_uni_v2 as tv2
+
+    telem_file = tmp_path / "dry_run_telemetry.jsonl"
+    parser = tv2.build_arg_parser()
+    args = parser.parse_args(
+        [
+            "--preset",
+            "tiny",
+            "--dry-run",
+            "--device",
+            "cpu",
+            "--steps",
+            "2",
+            "--batch-size",
+            "2",
+            "--grad-accum",
+            "1",
+            "--seq-len",
+            "16",
+            "--log-every",
+            "1",
+            "--stream-telemetry-path",
+            str(telem_file),
+            "--stream-telemetry-interval",
+            "1",
+            "--no-auto-post-sft-rlvr",
+        ]
+    )
+    res = tv2.run_train_v2(args)
+    out_txt = capsys.readouterr().out
+
+    assert res["stream_telemetry"] is not None
+    assert res["stream_telemetry"]["total_samples"] == 4
+    assert "[UniOMRv2 stream-telemetry @ step 1]" in out_txt
+    assert "[UniOMRv2 stream-telemetry @ step 2]" in out_txt
+    assert telem_file.exists()

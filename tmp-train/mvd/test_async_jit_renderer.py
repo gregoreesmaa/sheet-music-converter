@@ -884,3 +884,229 @@ def test_real_e2e_lilypond_and_musescore_wrappers(tmp_path: Path) -> None:
         assert ms_item["micro_v6"]["renderer"] == "musescore"
         assert ms_item["micro_v6"]["hide_empty_staves"] is False
         assert ms_item["micro_v6"]["gt_invariance_ok"] is True
+
+
+def test_verovio_tuplet_provenance_canonical_and_legacy_keys() -> None:
+    """build_micro_v6_provenance supports canonical bracket_mode/num_mode/placement_mode and legacy aliases."""
+    canon = ajr._attach_micro_v6(
+        {
+            "renderer": "verovio",
+            "meta": {
+                "tuplet_rewrite": {
+                    "enabled": True,
+                    "bracket_mode": "force_no_bracket",
+                    "num_mode": "ratio_both",
+                    "placement_mode": "below",
+                }
+            },
+        }
+    )
+    assert canon["micro_v6"]["m0_bracket"] == "force_no_bracket"
+    assert canon["micro_v6"]["m0_digit"] == "ratio_both"
+    assert canon["micro_v6"]["m0_placement"] == "below"
+
+    legacy = ajr._attach_micro_v6(
+        {
+            "renderer": "verovio",
+            "meta": {
+                "tuplet_rewrite": {
+                    "enabled": True,
+                    "bracket_style": "curved",
+                    "number_style": "ratio",
+                    "placement": "above",
+                }
+            },
+        }
+    )
+    assert legacy["micro_v6"]["m0_bracket"] == "curved"
+    assert legacy["micro_v6"]["m0_digit"] == "ratio"
+    assert legacy["micro_v6"]["m0_placement"] == "above"
+
+
+def test_jit_svg_perturb_v64_wiring_manifold_and_meta_propagation() -> None:
+    """perturb_verovio_svg wires G2/G3/M2-M10/G5/E9/V2 deterministically and propagates spatial_v6/context_g5/phys_v7."""
+    import jit_style_manifold as jsm
+    import jit_svg_perturb as jsp
+
+    minimal_svg = (
+        '<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" '
+        'width="2100px" height="2970px" viewBox="0 0 21000 29700">'
+        "<defs>"
+        '<g id="E0A4-test"><path d="M0 0 C50 -100 200 -100 250 0 C200 100 50 100 0 0 Z" transform="scale(1,-1)"/></g>'
+        "</defs>"
+        '<g class="page-margin" transform="translate(500, 500)">'
+        '<g class="system">'
+        '<g class="measure">'
+        '<g class="staff">'
+        '<path d="M0 1000 L4000 1000" stroke-width="13"/>'
+        '<path d="M0 1180 L4000 1180" stroke-width="13"/>'
+        '<path d="M0 1360 L4000 1360" stroke-width="13"/>'
+        '<path d="M0 1540 L4000 1540" stroke-width="13"/>'
+        '<path d="M0 1720 L4000 1720" stroke-width="13"/>'
+        '<g class="layer">'
+        '<g class="note"><g class="notehead"><use xlink:href="#E0A4-test" transform="translate(500, 1360)"/></g></g>'
+        '<g class="note"><g class="notehead"><use xlink:href="#E0A4-test" transform="translate(1500, 1180)"/></g></g>'
+        "</g></g></g>"
+        '<g class="measure">'
+        '<g class="staff">'
+        '<path d="M4000 1000 L8000 1000" stroke-width="13"/>'
+        '<path d="M4000 1180 L8000 1180" stroke-width="13"/>'
+        '<path d="M4000 1360 L8000 1360" stroke-width="13"/>'
+        '<path d="M4000 1540 L8000 1540" stroke-width="13"/>'
+        '<path d="M4000 1720 L8000 1720" stroke-width="13"/>'
+        '<g class="layer">'
+        '<g class="note"><g class="notehead"><use xlink:href="#E0A4-test" transform="translate(4600, 1540)"/></g></g>'
+        '<g class="note"><g class="notehead"><use xlink:href="#E0A4-test" transform="translate(6200, 1360)"/></g></g>'
+        "</g></g></g>"
+        "</g></g></svg>"
+    )
+
+    mf = jsm.sample_style_manifold(random.Random(123), forced_mode="archetype", forced_archetype="henle")
+    svg1, meta1 = jsp.perturb_verovio_svg(
+        minimal_svg,
+        rng=random.Random(4242),
+        mode="intaglio_plate",
+        allow_glyph_mix=False,
+        manifold=mf,
+        crowded_touching=True,
+        enable_v64_perturb=True,
+        spatial_rhythm_prob=1.0,
+        collision_prob=1.0,
+        l3_notation_prob=1.0,
+        context_furniture_prob=1.0,
+        smufl_morph_prob=1.0,
+        staff_decoupling_prob=1.0,
+    )
+    svg2, meta2 = jsp.perturb_verovio_svg(
+        minimal_svg,
+        rng=random.Random(4242),
+        mode="intaglio_plate",
+        allow_glyph_mix=False,
+        manifold=mf,
+        crowded_touching=True,
+        enable_v64_perturb=True,
+        spatial_rhythm_prob=1.0,
+        collision_prob=1.0,
+        l3_notation_prob=1.0,
+        context_furniture_prob=1.0,
+        smufl_morph_prob=1.0,
+        staff_decoupling_prob=1.0,
+    )
+    assert svg1 == svg2, "v6.4 SVG perturbation must be deterministic"
+    assert meta1["micro_v6"]["manifold_mode"] == mf.manifold_mode
+    assert meta1["micro_v6"]["archetype_id"] == "henle"
+    assert meta1["micro_v6"]["crowded_touching"] is True
+
+    assert meta1["spatial_v6"]["spatial_rhythm_applied"] is True
+    assert meta1["spatial_v6"]["collision_applied"] is True
+    assert meta1["spatial_v6"]["onset_inversions"] == 0
+    assert meta1["spatial_v6"]["max_core_occlusion_frac"] <= 0.35
+
+    assert meta1["context_g5"]["context_furniture_applied"] is True
+    assert meta1["context_g5"]["non_gt_text_leak"] is False
+    assert meta1["context_g5"]["erased_noteheads"] is False
+
+    assert meta1["phys_v7"]["smufl_morph_applied"] is True
+    assert meta1["phys_v7"]["staff_decoupling_applied"] is True
+    assert meta1["phys_v7"]["double_transfer"] is False
+
+    # Verify _attach_micro_v6 hoists spatial_v6 / context_g5 / phys_v7 from meta["svg_perturb"]
+    wrapped = ajr._attach_micro_v6(
+        {
+            "renderer": "verovio",
+            "meta": {"svg_perturb": meta1},
+        }
+    )
+    for k in ("spatial_v6", "context_g5", "phys_v7"):
+        assert k in wrapped and k in wrapped["meta"]
+        assert wrapped[k] == wrapped["meta"][k] == meta1[k]
+
+
+def test_cutmix_and_sym_perturb_helpers_and_deficit_controller_kwargs(tmp_path: Path) -> None:
+    """Verify CutMix helper (0 schema dupes, intra_page_v6), sym_v7 helper, and DeficitJitController kwargs."""
+    import deficit_jit_controller as djc
+
+    # 1. CutMix helper
+    img_a = tmp_path / "cm_a.png"
+    img_b = tmp_path / "cm_b.png"
+    _make_clean_sheet(width=400, height=500).save(img_a)
+    _make_clean_sheet(width=400, height=500).save(img_b)
+    page_a = {
+        "image_path": str(img_a),
+        "bekern": "<schema:full> clef-G-2 quarter C 4 bar <sys> clef-G-2 quarter D 4 bar",
+        "domain": "printed",
+        "renderer": "verovio",
+        "work_id": "wa",
+        "meta": {"sp_raw": 10.0},
+    }
+    page_b = {
+        "image_path": str(img_b),
+        "bekern": "<schema:full> clef-F-4 quarter F 3 bar <sys> clef-F-4 quarter G 3 bar",
+        "domain": "printed",
+        "renderer": "verovio",
+        "work_id": "wb",
+        "meta": {"sp_raw": 10.0},
+    }
+    out_cm = tmp_path / "cm_out.png"
+    stitched = ajr.maybe_apply_cutmix_to_pair(page_a, page_b, out_cm, rng=random.Random(7))
+    assert stitched is not None
+    assert out_cm.is_file()
+    assert stitched["bekern"].count("<schema:full>") == 1
+    assert stitched["intra_page_v6"]["is_system_cutmix"] is True
+    assert stitched["meta"]["intra_page_v6"] == stitched["intra_page_v6"]
+
+    # 2. Symbolic perturbation helper (GT-coupled temp XML)
+    mini_xml = tmp_path / "mini.musicxml"
+    mini_xml.write_text(
+        '<?xml version="1.0" encoding="UTF-8"?>'
+        '<score-partwise version="3.1">'
+        '<part-list><score-part id="P1"><part-name>P1</part-name></score-part></part-list>'
+        '<part id="P1"><measure number="1">'
+        "<attributes><divisions>1</divisions><key><fifths>0</fifths></key>"
+        "<time><beats>4</beats><beat-type>4</beat-type></time>"
+        "<clef><sign>G</sign><line>2</line></clef></attributes>"
+        "<note><pitch><step>C</step><octave>4</octave></pitch><duration>4</duration><type>whole</type></note>"
+        "</measure></part></score-partwise>",
+        encoding="utf-8",
+    )
+    eff_entry, sym_v7 = ajr._maybe_apply_sym_perturb(
+        {"path": str(mini_xml), "format": "musicxml", "work_id": "m1"},
+        tmp_dir=tmp_path,
+        rng=random.Random(11),
+        sym_perturb_prob=1.0,
+    )
+    assert isinstance(sym_v7, dict) and sym_v7["active"] is True
+    assert Path(eff_entry["path"]).is_file()
+    assert eff_entry["path"] != str(mini_xml)
+
+    # 3. DeficitJitController kwargs accepted cleanly by AsyncJitRenderPool
+    ctrl = djc.DeficitJitController()
+    upd = ctrl.update_from_deficits(
+        {
+            "renderer_signals": {"verovio": 0.4, "lilypond": 0.9, "musescore": 0.5, "hw_sim": 0.6},
+            "micro_v6_signals": {"m0_bracket": 0.8},
+            "var10_signals": {"dpi_150": 0.7},
+        }
+    )
+    cat_path = tmp_path / "empty_cat_ctrl.jsonl"
+    cat_path.write_text("", encoding="utf-8")
+    pool = ajr.AsyncJitRenderPool(
+        catalog_path=cat_path,
+        n_workers=0,
+        max_queue_size=8,
+        seed=99,
+        **upd["pool_kwargs"],
+        micro_v6_weights=upd["micro_v6_weights"],
+        var10_weights=upd["var10_weights"],
+        sym_perturb_prob=0.20,
+        cutmix_prob=0.10,
+    ).start()
+    try:
+        assert pool.printed_weights == upd["pool_kwargs"]["printed_weights"]
+        assert pytest.approx(pool.hw_sim_prob, abs=1e-6) == upd["pool_kwargs"]["hw_sim_prob"]
+        assert pool.micro_v6_weights == upd["micro_v6_weights"]
+        assert pool.var10_weights == upd["var10_weights"]
+        assert pytest.approx(pool.sym_perturb_prob, abs=1e-6) == 0.20
+        assert pytest.approx(pool.cutmix_prob, abs=1e-6) == 0.10
+    finally:
+        pool.close()
