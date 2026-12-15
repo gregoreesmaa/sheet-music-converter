@@ -629,6 +629,7 @@ def render_verovio_page(
     enable_svg_perturb: bool = True,
     enable_tuplet_rewrite: bool = True,
     sym_perturb_prob: float = 0.0,
+    enable_v64_perturb: bool = False,
 ) -> Optional[Dict[str, Any]]:
     """Render one randomized Verovio v2 page via ``jit_verovio.render_verovio_page_v2`` + ``micro_v6``."""
     import jit_verovio  # type: ignore
@@ -649,6 +650,7 @@ def render_verovio_page(
                 timeout_sec=timeout_sec,
                 enable_svg_perturb=enable_svg_perturb,
                 enable_tuplet_rewrite=enable_tuplet_rewrite,
+                enable_v64_perturb=bool(enable_v64_perturb),
             )
             if item is None:
                 return None
@@ -664,6 +666,7 @@ def render_verovio_page(
         timeout_sec=timeout_sec,
         enable_svg_perturb=enable_svg_perturb,
         enable_tuplet_rewrite=enable_tuplet_rewrite,
+        enable_v64_perturb=bool(enable_v64_perturb),
     )
     if item is None:
         return None
@@ -1278,6 +1281,7 @@ def _dispatch_printed_item(
     musescore_batch_size: int = DEFAULT_MUSESCORE_BATCH_SIZE,
     forced_verovio_fallback: bool = False,
     sym_perturb_prob: float = 0.0,
+    enable_v64_perturb: bool = False,
 ) -> Tuple[Optional[Dict[str, Any]], bool]:
     """Dispatch one printed JIT render across verovio/lilypond/musescore with graceful fallback to verovio.
 
@@ -1286,6 +1290,11 @@ def _dispatch_printed_item(
     chosen = select_printed_renderer(rng, printed_weights)
     used_fallback = bool(forced_verovio_fallback)
     item: Optional[Dict[str, Any]] = None
+    vrv_kwargs: Dict[str, Any] = {}
+    if float(sym_perturb_prob) > 0.0:
+        vrv_kwargs["sym_perturb_prob"] = float(sym_perturb_prob)
+    if bool(enable_v64_perturb):
+        vrv_kwargs["enable_v64_perturb"] = True
 
     if chosen == "lilypond":
         entry = vrv_pool[rng.randrange(len(vrv_pool))]
@@ -1309,6 +1318,7 @@ def _dispatch_printed_item(
                     seed=draw_seed,
                     aser_bin=aser_bin,
                     timeout_sec=timeout_sec,
+                    **vrv_kwargs,
                 )
             except Exception:
                 item = None
@@ -1349,6 +1359,7 @@ def _dispatch_printed_item(
                     seed=draw_seed,
                     aser_bin=aser_bin,
                     timeout_sec=timeout_sec,
+                    **vrv_kwargs,
                 )
             except Exception:
                 item = None
@@ -1358,9 +1369,6 @@ def _dispatch_printed_item(
     if vrv_pool:
         entry = vrv_pool[rng.randrange(len(vrv_pool))]
         try:
-            vrv_kwargs: Dict[str, Any] = {}
-            if float(sym_perturb_prob) > 0.0:
-                vrv_kwargs["sym_perturb_prob"] = float(sym_perturb_prob)
             item = render_verovio_page(
                 score_entry=entry,
                 out_png=out_png,
@@ -1398,6 +1406,7 @@ def _worker_loop(
     musescore_batch_size: int = DEFAULT_MUSESCORE_BATCH_SIZE,
     sym_perturb_prob: float = 0.0,
     cutmix_prob: float = 0.0,
+    enable_v64_perturb: bool = False,
 ) -> None:
     os.environ["CUDA_VISIBLE_DEVICES"] = ""
     _lower_process_priority()
@@ -1507,6 +1516,7 @@ def _worker_loop(
                         musescore_batch_size=musescore_batch_size,
                         forced_verovio_fallback=forced_vrv_fb,
                         sym_perturb_prob=float(sym_perturb_prob),
+                        enable_v64_perturb=bool(enable_v64_perturb),
                     )
             except Exception:
                 item = None
@@ -1639,6 +1649,7 @@ class AsyncJitRenderPool:
         musescore_batch_size: int = DEFAULT_MUSESCORE_BATCH_SIZE,
         sym_perturb_prob: float = 0.0,
         cutmix_prob: float = 0.0,
+        enable_v64_perturb: bool = False,
         micro_v6_weights: Optional[Dict[str, float]] = None,
         var10_weights: Optional[Dict[str, float]] = None,
         renderer_weights: Optional[Dict[str, float]] = None,
@@ -1655,6 +1666,7 @@ class AsyncJitRenderPool:
         self.musescore_batch_size = max(1, int(musescore_batch_size))
         self.sym_perturb_prob = float(max(0.0, min(1.0, sym_perturb_prob)))
         self.cutmix_prob = float(max(0.0, min(1.0, cutmix_prob)))
+        self.enable_v64_perturb = bool(enable_v64_perturb)
         self.micro_v6_weights = dict(micro_v6_weights) if micro_v6_weights is not None else None
         self.var10_weights = dict(var10_weights) if var10_weights is not None else None
         self.renderer_weights = dict(renderer_weights) if renderer_weights is not None else None
@@ -1744,6 +1756,7 @@ class AsyncJitRenderPool:
                     self.musescore_batch_size,
                     self.sym_perturb_prob,
                     self.cutmix_prob,
+                    self.enable_v64_perturb,
                 ),
                 daemon=True,
                 name=f"AsyncJitRenderWorker-{wid}",

@@ -751,6 +751,59 @@ def recipe_iter33() -> Recipe:
     )
 
 
+def recipe_iter34() -> Recipe:
+    """Iter 34: Two-Gear UniOMR-144M (v3_rebalanced_140m) with full VARIANCE.md v6.4 stack + auto post-SFT RLVR."""
+    base = recipe_iter33()
+    s2 = copy.deepcopy(base.stage("s2_full"))
+    s2.notes = (
+        "Iter 34 flagship SFT + built-in automatic in-process post-SFT RLVR + full VARIANCE.md v6.4 stack: "
+        "online Rust photo-degrade (variance_v5), offline photo dedup, async JIT rendering (v64 SVG perturb, "
+        "sym perturb 0.18, G4 CutMix 0.12, DeficitJitController), G6 visual aug, G9 loader parity, "
+        "G11 trainer invariance (FDA/MixStyle/StyleNormDrop/Polarity/EncPatchDrop/StyleAdv/DualView/GroupDRO), "
+        "online HPO (every=1000, eta=0.35), and G10 stream telemetry (interval=500)."
+    )
+    s2.flags.update(
+        {
+            "--online-rust-degrade": True,
+            "--online-rust-degrade-profile-mix": "variance_v5",
+            "--dedup-offline-photos": True,
+            "--online-jit-render": True,
+            "--online-jit-render-catalog": r"D:\tmp\symbolic_score_catalog_iter33.jsonl",
+            "--online-jit-v64-perturb": True,
+            "--online-jit-sym-perturb-prob": 0.18,
+            "--online-jit-cutmix-prob": 0.12,
+            "--online-jit-deficit-json": r"D:\tmp\v63_deficits_v6_r1_jit.json",
+            "--enable-g6-visual-aug": True,
+            "--enable-g9-loader-parity": True,
+            "--g11-batch-fda-prob": 0.18,
+            "--g11-local-band-mixstyle-prob": 0.50,
+            "--g11-style-norm-drop-prob": 0.15,
+            "--g11-online-polarity-prob": 0.015,
+            "--g11-enc-patch-drop-prob": 0.10,
+            "--g11-style-adv-weight": 0.05,
+            "--g11-dual-view-prob": 0.15,
+            "--g11-visual-group-dro": True,
+            "--online-hpo-every": 1000,
+            "--online-hpo-eta": 0.35,
+            "--stream-telemetry-interval": 500,
+        }
+    )
+    return Recipe(
+        tag="iter34",
+        preset="v3_rebalanced_140m",
+        description=(
+            "Iter 34 Two-Gear UniOMR-144M (v3_rebalanced_140m): inherits iter33 auto post-SFT RLVR and enables "
+            "100% of the VARIANCE.md v6.4 online JIT, Rust degrade, G6/G9/G11 invariance, HPO, and G10 telemetry stack."
+        ),
+        stages=[
+            s2,
+            _make_rlvr_stage(preset="v3_rebalanced_140m", steps=400),
+            _make_prose_refresh_stage(preset="v3_rebalanced_140m", steps=2000),
+        ],
+        gates="iter16b",
+    )
+
+
 RECIPES = {
     "iter16a": recipe_iter16a,
     "iter16b": recipe_iter16b,
@@ -761,6 +814,7 @@ RECIPES = {
     "iter31_rlvr": recipe_iter31_rlvr,
     "iter31_prose_refresh": recipe_iter31_prose_refresh,
     "iter33": recipe_iter33,
+    "iter34": recipe_iter34,
 }
 
 

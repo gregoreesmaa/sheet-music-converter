@@ -92,3 +92,64 @@ def test_clean_manifest_end_to_end(tmp_path: Path) -> None:
     # Idempotent re-run succeeds
     stats2 = cleaner.clean_manifest(in_m, out_m, alias_dir)
     assert stats2 == stats
+
+
+def test_degenerate_multirest_eq1_filtered(tmp_path: Path) -> None:
+    img_dir = tmp_path / "imgs"
+    img_dir.mkdir()
+    f_ok = img_dir / "clean_ok.png"
+    f_ok.write_bytes(b"pngdata")
+
+    rows = [
+        # 0: degenerate <multirest> 1 -> dropped
+        {
+            "image": str(f_ok),
+            "capture": "clean",
+            "width": 1600,
+            "height": 2200,
+            "min_staff_space_px": 14.0,
+            "bekerns": ["<staff-def> clef-G-2 <multirest> 1 bar"],
+        },
+        # 1: degenerate <multirest> 1 at end of string -> dropped
+        {
+            "image": str(f_ok),
+            "capture": "clean",
+            "width": 1600,
+            "height": 2200,
+            "min_staff_space_px": 14.0,
+            "bekerns": ["<staff-def> clef-G-2 <multirest> 1"],
+        },
+        # 2: valid <multirest> 10 -> kept
+        {
+            "image": str(f_ok),
+            "capture": "clean",
+            "width": 1600,
+            "height": 2200,
+            "min_staff_space_px": 14.0,
+            "bekerns": ["<staff-def> clef-G-2 <multirest> 10 bar"],
+        },
+        # 3: valid <multirest> 2 -> kept
+        {
+            "image": str(f_ok),
+            "capture": "clean",
+            "width": 1600,
+            "height": 2200,
+            "min_staff_space_px": 14.0,
+            "bekerns": ["<staff-def> clef-G-2 <multirest> 2 bar"],
+        },
+    ]
+
+    in_m = tmp_path / "in_mr.jsonl"
+    out_m = tmp_path / "out_mr.jsonl"
+    alias_dir = tmp_path / "alias_mr"
+    in_m.write_text("\n".join(json.dumps(r) for r in rows) + "\n", encoding="utf-8")
+
+    stats = cleaner.clean_manifest(in_m, out_m, alias_dir)
+    assert stats["total_in"] == 4
+    assert stats["total_out"] == 2
+    assert stats["dropped_degenerate_multirest_eq1"] == 2
+
+    out_rows = [json.loads(l) for l in out_m.read_text(encoding="utf-8").splitlines() if l.strip()]
+    assert len(out_rows) == 2
+    assert "<multirest> 10" in out_rows[0]["bekerns"][0]
+    assert "<multirest> 2" in out_rows[1]["bekerns"][0]

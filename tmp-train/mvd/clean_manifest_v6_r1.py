@@ -8,7 +8,8 @@ Cleans the exact static-manifest P0 hygiene blockers flagged by `audit_hw_varian
    `--alias-dir` with `_d<digit>` -> `_h<digit>` sanitized basenames while keeping all
    original files and the input manifest 100% untouched.
 2. `v5_nh_slash_pitched_leak` rows (pitched `nh-slash` without `unpitched`): dropped.
-3. `staff_space_1024_floor` rows (`sp@1024 < 4.5` px): dropped.
+3. `degenerate_multirest_eq1` rows (degenerate `<multirest> 1` / `multirest-1` token): dropped.
+4. `staff_space_1024_floor` rows (`sp@1024 < 4.5` px): dropped.
 
 Never overwrites the input manifest.
 """
@@ -35,6 +36,7 @@ import variance_v5_10d as v5
 _HEX_D_DIGIT_RE = re.compile(r"_d(?=\d[0-9a-f]{5,})", re.IGNORECASE)
 _ANY_D_DIGIT_RE = re.compile(r"_d(?=\d)", re.IGNORECASE)
 _LITERAL_PHOTO_OR_DEG_RE = re.compile(r"(?:degraded|photo)", re.IGNORECASE)
+_DEGENERATE_MULTIREST_EQ1_RE = re.compile(r"<multirest>\s+1(?:\s|$)")
 
 
 def detect_explicit_capture(row: Dict[str, Any]) -> Optional[str]:
@@ -112,6 +114,39 @@ def has_row_nh_slash_pitched_leak(
     return v5.has_pitched_nh_slash_leak(" ".join(parts))
 
 
+def has_row_degenerate_multirest_eq1(
+    row: Dict[str, Any], bekern_cache: Optional[Dict[str, str]] = None
+) -> bool:
+    """Return True iff any bekern system in `row` contains degenerate `<multirest> 1`
+    (exact `<multirest> 1` or `multirest-1`, never `<multirest> 10..19` or `>= 2`).
+    """
+    bks = row.get("bekerns")
+    if not isinstance(bks, list) or not bks:
+        return False
+    for entry in bks:
+        if not isinstance(entry, str):
+            continue
+        text: Optional[str] = None
+        if "multirest" in entry:
+            text = entry
+        elif (
+            len(entry) < 260
+            and (entry.endswith(".txt") or entry.endswith(".bekern") or "/" in entry or "\\" in entry)
+        ):
+            resolved = ahv.resolve_bekern_entry(entry, cache=bekern_cache)
+            if isinstance(resolved, str) and "multirest" in resolved:
+                text = resolved
+        if not text:
+            continue
+        if _DEGENERATE_MULTIREST_EQ1_RE.search(text):
+            return True
+        for m_mr in ahv._V4_MULTIREST_RE.finditer(text):
+            raw_n = m_mr.group(1) or m_mr.group(2)
+            if raw_n and int(raw_n) == 1:
+                return True
+    return False
+
+
 def make_clean_alias(src_path: Path, alias_dir: Path, dry_run: bool = False) -> Path:
     """Create a zero-copy NTFS hardlink (fallback: copy2) with a sanitized filename."""
     parent_tag = hashlib.sha1(str(src_path.parent).lower().encode("utf-8")).hexdigest()[:8]
@@ -152,6 +187,7 @@ def clean_manifest(
         "total_in": 0,
         "total_out": 0,
         "dropped_nh_slash_pitched_leak": 0,
+        "dropped_degenerate_multirest_eq1": 0,
         "dropped_sp1024_below_floor": 0,
         "dropped_clean_literal_pre_degraded": 0,
         "dropped_double_degraded_true": 0,
@@ -178,6 +214,11 @@ def clean_manifest(
                 # 1. Drop v5_nh_slash_pitched_leak
                 if has_row_nh_slash_pitched_leak(row, bekern_cache=bekern_cache):
                     stats["dropped_nh_slash_pitched_leak"] += 1
+                    continue
+
+                # 1b. Drop degenerate_multirest_eq1 (<multirest> 1 / multirest-1)
+                if has_row_degenerate_multirest_eq1(row, bekern_cache=bekern_cache):
+                    stats["dropped_degenerate_multirest_eq1"] += 1
                     continue
 
                 # 2. Drop sp@1024 < 4.5

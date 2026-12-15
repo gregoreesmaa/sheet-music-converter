@@ -905,6 +905,7 @@ def render_verovio_page_v2(
     perturb_mode: Optional[str] = None,
     fonts_root: Optional[Path] = DEFAULT_FONTS_10X_DIR,
     enable_tuplet_rewrite: bool = True,
+    enable_v64_perturb: bool = False,
 ) -> Optional[Dict[str, Any]]:
     """Render one randomized Verovio v2 page -> clean RGB PNG + exact canonical bekern + metadata.
 
@@ -1036,6 +1037,7 @@ def render_verovio_page_v2(
                 allow_glyph_mix=True,
                 donor_smufl_fonts=reg.staged_smufl_files,
                 text_font_family=aux["text_font"],
+                enable_v64_perturb=bool(enable_v64_perturb),
             )
 
         w_out, h_out = render_svg_to_rgb_png(
