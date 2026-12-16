@@ -31,6 +31,8 @@ if str(_MVD_DIR) not in sys.path:
 from rlvr_verifier import (  # noqa: E402
     compute_multirest_double_emit_penalty,
     compute_span_balance_penalty,
+    compute_spine_collapse_penalty,
+    compute_staff_count_consistency_penalty,
     compute_sys_count_alignment_penalty,
     compute_tail_bar_loop_penalty,
     score_bekern_rollout,
@@ -549,3 +551,204 @@ def test_score_bekern_rollout_span_balance_integration() -> None:
     )
     assert math.isclose(r_bad, expected_reward, abs_tol=1e-6)
     assert r_bad < r_ok - 0.12
+
+
+# ---------------------------------------------------------------------------
+# 6. Spine collapse & intra-page staff-count consistency tests
+# ---------------------------------------------------------------------------
+
+
+def _multi_staff_bar(staff_contents: Sequence[Sequence[str]], barline: str = "bar") -> List[str]:
+    """Join per-staff token lists with <staff> separators and a closing barline."""
+    out: List[str] = []
+    for idx, content in enumerate(staff_contents):
+        if idx > 0:
+            out.append("<staff>")
+        out.extend(content)
+    out.append(barline)
+    return out
+
+
+def _pitched_staff(p1: str, p2: str, octv: str = "4") -> List[str]:
+    return ["voice-1", "half", p1, octv, "half", p2, octv]
+
+
+def _rest_staff() -> List[str]:
+    return ["voice-1", "bar-rest"]
+
+
+def _perc_staff() -> List[str]:
+    return ["voice-1", "half", "unpitched", "C", "4", "half", "unpitched", "F", "4"]
+
+
+def test_spine_collapse_empty_spine_berceuse_style() -> None:
+    """3-staff score where P1 emits 0 pitched notes (all bar-rest) while P2+P3 are dense."""
+    hdr = ["<part>", "<staff-def>", "clef-G-2", "<part>", "<staff-def>", "clef-G-2", "<part>", "<staff-def>", "clef-F-4"]
+    ref_bar = _multi_staff_bar([_pitched_staff("C", "D", "5"), _pitched_staff("E", "F", "4"), _pitched_staff("C", "G", "3")])
+    ref_seq = hdr + ref_bar * 2 + ["<sys>"] + ref_bar * 2
+
+    # Clean 3-staff score -> 0.0 penalty (with or without ref_toks)
+    pen_clean, m_clean = compute_spine_collapse_penalty(ref_seq, ref_toks=ref_seq)
+    assert pen_clean == 0.0
+    assert m_clean["collapsed_spines"] == 0.0
+    assert compute_spine_collapse_penalty(ref_seq)[0] == 0.0
+
+    # P1 collapses to 100% bar-rest across all systems while P2+P3 stay dense
+    bad_bar = _multi_staff_bar([_rest_staff(), _pitched_staff("E", "F", "4"), _pitched_staff("C", "G", "3")])
+    bad_seq = hdr + bad_bar * 2 + ["<sys>"] + bad_bar * 2
+
+    pen_with_ref, m_with_ref = compute_spine_collapse_penalty(bad_seq, ref_toks=ref_seq)
+    assert math.isclose(pen_with_ref, 0.20, abs_tol=1e-6)
+    assert m_with_ref["collapsed_spines"] == 1.0
+    assert m_with_ref["empty_spines_hyp"] == 1.0
+    assert m_with_ref["dropped_staves"] == 0.0
+
+    # Unlabeled (ref_toks=None) also detects the empty spine
+    pen_unlab, m_unlab = compute_spine_collapse_penalty(bad_seq)
+    assert math.isclose(pen_unlab, 0.20, abs_tol=1e-6)
+    assert m_unlab["empty_spines_hyp"] == 1.0
+
+
+def test_spine_collapse_legitimate_tacet_and_unpitched_zero_penalty() -> None:
+    """Legitimate tacet parts in ref_toks and unpitched percussion staves incur 0.0 penalty."""
+    tacet_p1_bar = _multi_staff_bar([_rest_staff(), _pitched_staff("E", "F", "4"), _pitched_staff("C", "G", "3")])
+    ref_tacet = tacet_p1_bar * 3
+
+    # Exact match on legitimate tacet part -> 0.0 penalty
+    pen_ok, m_ok = compute_spine_collapse_penalty(ref_tacet, ref_toks=ref_tacet)
+    assert pen_ok == 0.0
+    assert m_ok["collapsed_spines"] == 0.0
+
+    # Collapsing the WRONG staff (P2 empty instead of P1) is still penalized
+    wrong_empty_bar = _multi_staff_bar([_pitched_staff("C", "D", "5"), _rest_staff(), _pitched_staff("C", "G", "3")])
+    pen_wrong, m_wrong = compute_spine_collapse_penalty(wrong_empty_bar * 3, ref_toks=ref_tacet)
+    assert math.isclose(pen_wrong, 0.20, abs_tol=1e-6)
+    assert m_wrong["collapsed_spines"] == 1.0
+
+    # Unpitched percussion staff counts as non-empty -> 0.0 penalty
+    perc_multi_bar = _multi_staff_bar([_pitched_staff("C", "D", "4"), _perc_staff()])
+    assert compute_spine_collapse_penalty(perc_multi_bar * 3)[0] == 0.0
+
+    # Single-staff score (even all-rest) -> 0.0 penalty
+    single_rest = ["clef-G-2", "key+0", "time-4-4"] + ["voice-1", "bar-rest", "bar"] * 4
+    assert compute_spine_collapse_penalty(single_rest)[0] == 0.0
+
+
+def test_spine_collapse_whole_staff_drop_and_cap() -> None:
+    """Whole-staff collapse (3->2 or 7->3, all voice-1) is caught and capped at 0.45."""
+    bar_3 = _multi_staff_bar([_pitched_staff("C", "D", "5"), _pitched_staff("E", "F", "4"), _pitched_staff("C", "G", "3")])
+    bar_2 = _multi_staff_bar([_pitched_staff("E", "F", "4"), _pitched_staff("C", "G", "3")])
+    pen_3to2, m_3to2 = compute_spine_collapse_penalty(bar_2 * 3, ref_toks=bar_3 * 3)
+    assert math.isclose(pen_3to2, 0.20, abs_tol=1e-6)
+    assert m_3to2["dropped_staves"] == 1.0
+    assert m_3to2["max_staves_hyp"] == 2.0
+    assert m_3to2["max_staves_ref"] == 3.0
+
+    # 7-staff -> 3-staff (aloha-oe style) -> 4 dropped staves -> capped at 0.45
+    bar_7 = _multi_staff_bar([_pitched_staff("C", "D", "4")] * 7)
+    pen_7to3, m_7to3 = compute_spine_collapse_penalty(bar_3 * 3, ref_toks=bar_7 * 3)
+    assert math.isclose(pen_7to3, 0.45, abs_tol=1e-6)
+    assert m_7to3["dropped_staves"] == 4.0
+
+    # 4-staff with 3 empty spines -> capped at 0.45
+    bar_3empty = _multi_staff_bar([_rest_staff(), _rest_staff(), _rest_staff(), _pitched_staff("C", "D", "4")])
+    pen_cap, m_cap = compute_spine_collapse_penalty(bar_3empty * 3)
+    assert math.isclose(pen_cap, 0.45, abs_tol=1e-6)
+    assert m_cap["collapsed_spines"] == 3.0
+
+
+def test_staff_count_consistency_drift_and_cutaway() -> None:
+    """Mid-page staff-count drift (4->2) is penalized; valid cutaway scores get 0.0."""
+    bar_4 = _multi_staff_bar([_pitched_staff("C", "D", "4")] * 4)
+    bar_2 = _multi_staff_bar([_pitched_staff("C", "D", "4")] * 2)
+    bar_1 = _multi_staff_bar([_pitched_staff("C", "D", "4")])
+
+    # Consistent 4-staff across 3 systems -> 0.0
+    clean_4 = bar_4 * 2 + ["<sys>"] + bar_4 * 2 + ["<sys>"] + bar_4 * 2
+    assert compute_staff_count_consistency_penalty(clean_4, ref_toks=clean_4) == (0.0, 0)
+
+    # Single-staff multi-system -> 0.0
+    clean_1 = bar_1 * 2 + ["<sys>"] + bar_1 * 2
+    assert compute_staff_count_consistency_penalty(clean_1) == (0.0, 0)
+
+    # Mid-page drop 4 -> 2 -> 2 (photo-debussy-lindaraja style) against non-cutaway ref -> drift=2 -> 0.24
+    drift_4_2_2 = bar_4 * 2 + ["<sys>"] + bar_2 * 2 + ["<sys>"] + bar_2 * 2
+    pen_d, drift_d = compute_staff_count_consistency_penalty(drift_4_2_2, ref_toks=clean_4)
+    assert drift_d == 2
+    assert math.isclose(pen_d, 0.24, abs_tol=1e-6)
+
+    # Unlabeled (ref_toks=None) also catches the 4->2 drop
+    pen_du, drift_du = compute_staff_count_consistency_penalty(drift_4_2_2)
+    assert drift_du == 2
+    assert math.isclose(pen_du, 0.24, abs_tol=1e-6)
+
+    # Valid cutaway score (ref itself is 4 -> 2 -> 2) -> 0.0 penalty
+    pen_cut, drift_cut = compute_staff_count_consistency_penalty(drift_4_2_2, ref_toks=drift_4_2_2)
+    assert drift_cut == 0
+    assert pen_cut == 0.0
+
+    # Severe oscillation 4 -> 2 -> 4 -> 2 -> drift=6 -> capped at 0.36
+    osc = bar_4 + ["<sys>"] + bar_2 + ["<sys>"] + bar_4 + ["<sys>"] + bar_2
+    pen_osc, drift_osc = compute_staff_count_consistency_penalty(osc)
+    assert drift_osc == 6
+    assert math.isclose(pen_osc, 0.36, abs_tol=1e-6)
+
+
+def test_score_bekern_rollout_spine_collapse_and_consistency_integration() -> None:
+    bar_4 = _multi_staff_bar([
+        _pitched_staff("C", "D", "5"),
+        _pitched_staff("E", "F", "4"),
+        _pitched_staff("G", "A", "3"),
+        _pitched_staff("C", "G", "2"),
+    ])
+    bar_4_p1_empty = _multi_staff_bar([
+        _rest_staff(),
+        _pitched_staff("E", "F", "4"),
+        _pitched_staff("G", "A", "3"),
+        _pitched_staff("C", "G", "2"),
+    ])
+    bar_2 = _multi_staff_bar([
+        _pitched_staff("G", "A", "3"),
+        _pitched_staff("C", "G", "2"),
+    ])
+
+    ref_toks = bar_4 * 2 + ["<sys>"] + bar_4 * 2
+    hyp_empty_p1 = bar_4_p1_empty * 2 + ["<sys>"] + bar_4_p1_empty * 2
+    hyp_mid_drop = bar_4 * 2 + ["<sys>"] + bar_2 * 2
+
+    encoded, id2tok = _build_vocab_and_encode(ref_toks, ref_toks, hyp_empty_p1, hyp_mid_drop)
+    ref_ids, exact_ids, empty_ids, drop_ids = encoded
+
+    r_ok, m_ok = score_bekern_rollout(exact_ids, ref_ids, id2tok)
+    assert math.isclose(r_ok, 0.90, abs_tol=1e-6)
+    assert m_ok["spine_collapse_penalty"] == 0.0
+    assert m_ok["staff_count_consistency_penalty"] == 0.0
+    assert m_ok["staff_count_drift"] == 0.0
+    assert m_ok["max_staves_hyp"] == 4.0
+    assert m_ok["max_staves_ref"] == 4.0
+
+    r_empty, m_empty = score_bekern_rollout(empty_ids, ref_ids, id2tok)
+    assert math.isclose(m_empty["spine_collapse_penalty"], 0.20, abs_tol=1e-6)
+    assert m_empty["collapsed_spines"] == 1.0
+    assert m_empty["staff_count_consistency_penalty"] == 0.0
+    assert r_empty < r_ok - 0.20
+
+    r_drop, m_drop = score_bekern_rollout(drop_ids, ref_ids, id2tok)
+    assert m_drop["spine_collapse_penalty"] == 0.0
+    assert math.isclose(m_drop["staff_count_consistency_penalty"], 0.24, abs_tol=1e-6)
+    assert m_drop["staff_count_drift"] == 2.0
+    expected_drop = (
+        0.45 * m_drop["tok_lcs"]
+        + 0.30 * m_drop["bar_note_f1"]
+        + 0.15 * m_drop["sys_completeness"]
+        - 0.10 * m_drop["rbe_penalty"]
+        - 0.15 * m_drop["staff_drop_penalty"]
+        - m_drop["tail_bar_loop_penalty"]
+        - m_drop["multirest_double_emit_penalty"]
+        - m_drop["sys_count_alignment_penalty"]
+        - m_drop["span_balance_penalty"]
+        - m_drop["spine_collapse_penalty"]
+        - m_drop["staff_count_consistency_penalty"]
+    )
+    assert math.isclose(r_drop, expected_drop, abs_tol=1e-6)
+    assert r_drop < r_ok - 0.24

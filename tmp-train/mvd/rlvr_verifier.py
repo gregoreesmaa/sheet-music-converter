@@ -12,6 +12,8 @@ from token IDs (zero subprocesses, zero torch dependency):
                 - multirest_double_emit_penalty
                 - sys_count_alignment_penalty
                 - span_balance_penalty
+                - spine_collapse_penalty
+                - staff_count_consistency_penalty
 
 where:
   - ``tok_lcs``: exact bit-parallel F1-normalized Longest Common Subsequence
@@ -39,6 +41,15 @@ where:
     for mismatched or unclosed beKern open/close span pairs (tuplets, slurs,
     hairpins, ``<txt>`` / Layer-3 ``</text_span>`` text blocks, ottavas/15ma,
     pedals, trill-lines, glissandi, and generic ``*-open`` / ``*-close`` pairs).
+  - ``spine_collapse_penalty``: ``min(0.45, 0.20 * collapsed_spines)`` penalizing
+    multi-staff (``>= 2`` staves) empty-spine collapse (a staff emitting ``0``
+    pitched/unpitched notes across all systems while sibling staves are dense,
+    excluding legitimate tacet staves present in ``ref_toks``) and whole-staff
+    drops relative to ``ref_toks``.
+  - ``staff_count_consistency_penalty``: ``min(0.36, 0.12 * net_drift)``
+    penalizing intra-page staff-count drift across consecutive systems (e.g.
+    ``4 -> 2`` mid-page staff drop on non-cutaway scores; ``0.0`` when
+    ``ref_toks`` is a matching cutaway score).
 """
 
 from __future__ import annotations
@@ -54,6 +65,8 @@ __all__ = [
     "compute_multirest_double_emit_penalty",
     "compute_sys_count_alignment_penalty",
     "compute_span_balance_penalty",
+    "compute_spine_collapse_penalty",
+    "compute_staff_count_consistency_penalty",
 ]
 
 Id2Tok = Union[Mapping[int, str], Sequence[str]]
@@ -92,6 +105,14 @@ _SYS_COUNT_CAP = 0.40
 
 _SPAN_BALANCE_PER_ISSUE = 0.04
 _SPAN_BALANCE_CAP = 0.20
+
+_SPINE_COLLAPSE_MIN_SIBLING_NOTES = 4
+_SPINE_COLLAPSE_MIN_BARS = 2
+_SPINE_COLLAPSE_PER_SPINE = 0.20
+_SPINE_COLLAPSE_CAP = 0.45
+
+_STAFF_CONSISTENCY_PER_DRIFT = 0.12
+_STAFF_CONSISTENCY_CAP = 0.36
 
 _LAYER3_TEXT_OPENS = frozenset(
     ("<part_name>", "<sys_lyr>", "<sys_lyr", "<harm>", "<tempo>", "<dir>", "<reh>", "<fb>")
@@ -1023,6 +1044,246 @@ def compute_span_balance_penalty(
     return float(penalty), int(unclosed_spans), int(orphan_closers)
 
 
+def _parse_staff_spine_stats(
+    toks: Sequence[str],
+) -> Tuple[List[int], int, Dict[int, int], Dict[int, int], int]:
+    """Single-pass O(T) parser for per-system staff counts and per-staff note/rest totals.
+
+    Returns ``(sys_staves, max_staves, staff_notes, staff_rests, n_bars_total)`` where:
+      - ``sys_staves`` is the effective staff count for each non-empty system on the page.
+      - ``max_staves`` is ``max(sys_staves, default=0)``.
+      - ``staff_notes[k]`` counts pitched (``STEP OCTAVE``) and ``unpitched`` noteheads on
+        1-indexed staff ``k`` across the entire page.
+      - ``staff_rests[k]`` counts ``bar-rest``, ``rest``, and ``<multirest>``/``multirest-*``
+        events on 1-indexed staff ``k`` across the entire page.
+      - ``n_bars_total`` is the total number of non-empty musical measures across the page.
+    """
+    n_toks = len(toks)
+    if n_toks == 0:
+        return [], 0, {}, {}, 0
+
+    sys_staves: List[int] = []
+    staff_notes: Dict[int, int] = {}
+    staff_rests: Dict[int, int] = {}
+    n_bars_total = 0
+
+    cur_staff = 1
+    cur_bar_max_staff = 1
+    cur_bar_has_music = False
+    sys_bar_staves: List[int] = []
+    sys_header_staves = 0
+
+    i = 0
+    while i < n_toks:
+        tok = toks[i]
+        if tok in _SYS_TOKENS:
+            if cur_bar_has_music:
+                sys_bar_staves.append(cur_bar_max_staff)
+                n_bars_total += 1
+            if sys_bar_staves:
+                sys_staves.append(max(sys_bar_staves))
+            elif sys_header_staves > 0:
+                sys_staves.append(sys_header_staves)
+            cur_staff = 1
+            cur_bar_max_staff = 1
+            cur_bar_has_music = False
+            sys_bar_staves = []
+            sys_header_staves = 0
+            i += 1
+            continue
+
+        if _is_barline(tok):
+            if cur_bar_has_music:
+                sys_bar_staves.append(cur_bar_max_staff)
+                n_bars_total += 1
+            cur_staff = 1
+            cur_bar_max_staff = 1
+            cur_bar_has_music = False
+            i += 1
+            continue
+
+        if tok == "<staff-def>":
+            sys_header_staves += 1
+            i += 1
+            continue
+
+        if tok == _STAFF_SEP:
+            cur_staff += 1
+            if cur_staff > cur_bar_max_staff:
+                cur_bar_max_staff = cur_staff
+            cur_bar_has_music = True
+            i += 1
+            continue
+
+        if tok == "unpitched":
+            staff_notes[cur_staff] = staff_notes.get(cur_staff, 0) + 1
+            cur_bar_has_music = True
+            if (
+                (i + 2) < n_toks
+                and toks[i + 1] in _STEPS
+                and toks[i + 2] in _OCTAVES
+            ):
+                i += 3
+            else:
+                i += 1
+            continue
+
+        if tok in _STEPS and (i + 1) < n_toks and toks[i + 1] in _OCTAVES:
+            staff_notes[cur_staff] = staff_notes.get(cur_staff, 0) + 1
+            cur_bar_has_music = True
+            i += 2
+            continue
+
+        if tok in _REST_TOKENS:
+            staff_rests[cur_staff] = staff_rests.get(cur_staff, 0) + 1
+            cur_bar_has_music = True
+            i += 1
+            if tok == "rest":
+                if i < n_toks and toks[i] in _DURATIONS:
+                    i += 1
+                while i < n_toks and toks[i] == _DOT_TOKEN:
+                    i += 1
+            continue
+
+        if tok == _MULTIREST_TAG or tok.startswith("multirest-"):
+            staff_rests[cur_staff] = staff_rests.get(cur_staff, 0) + 1
+            cur_bar_has_music = True
+            if (
+                tok == _MULTIREST_TAG
+                and (i + 1) < n_toks
+                and _parse_multirest_count(toks[i + 1]) is not None
+            ):
+                i += 2
+            else:
+                i += 1
+            continue
+
+        if _parse_voice_idx(tok) > 0 or tok in _DURATIONS:
+            cur_bar_has_music = True
+        i += 1
+
+    if cur_bar_has_music:
+        sys_bar_staves.append(cur_bar_max_staff)
+        n_bars_total += 1
+    if sys_bar_staves:
+        sys_staves.append(max(sys_bar_staves))
+    elif sys_header_staves > 0:
+        sys_staves.append(sys_header_staves)
+
+    max_staves = max(sys_staves) if sys_staves else 0
+    return sys_staves, max_staves, staff_notes, staff_rests, n_bars_total
+
+
+def _empty_spine_indices(
+    max_staves: int,
+    staff_notes: Mapping[int, int],
+    n_bars: int,
+) -> set[int]:
+    """Return 1-indexed staff numbers that have 0 noteheads while sibling staves are dense."""
+    if max_staves < 2 or n_bars < _SPINE_COLLAPSE_MIN_BARS:
+        return set()
+    max_sibling_notes = max(staff_notes.values(), default=0)
+    if max_sibling_notes < _SPINE_COLLAPSE_MIN_SIBLING_NOTES:
+        return set()
+    return {
+        s_idx
+        for s_idx in range(1, max_staves + 1)
+        if staff_notes.get(s_idx, 0) == 0
+    }
+
+
+def compute_spine_collapse_penalty(
+    toks: Sequence[str],
+    *,
+    ref_toks: Optional[Sequence[str]] = None,
+) -> Tuple[float, Dict[str, float]]:
+    """Penalize multi-staff empty-spine collapse and whole-staff drops.
+
+    Catches two structural collapse modes on multi-staff (``>= 2`` staves) scores:
+      1. **Empty-spine collapse** (e.g. ``berceuse-heroique`` / ``lindaraja`` where
+         ``P1`` emits 0 pitched notes / 100% rests across all systems while sibling
+         staves are dense with noteheads). Legitimate tacet parts present in
+         ``ref_toks`` are excluded so clean tacet scores incur ``0.0`` penalty.
+      2. **Whole-staff drop** when ``ref_toks`` is provided with ``max_staves_ref >= 2``
+         and ``max_staves_hyp < max_staves_ref`` (e.g. 3->2 or 7->3 staff collapse
+         where every remaining staff uses ``voice-1``).
+
+    Single-staff scores always receive ``0.0`` penalty.
+    Returns ``(penalty, metrics)`` with ``penalty = min(0.45, 0.20 * collapsed_spines)``.
+    """
+    _, max_staves_hyp, staff_notes_hyp, _, n_bars_hyp = _parse_staff_spine_stats(toks)
+    hyp_empty = _empty_spine_indices(max_staves_hyp, staff_notes_hyp, n_bars_hyp)
+
+    dropped_staves = 0
+    max_staves_ref = 0
+    if ref_toks is not None and len(ref_toks) > 0:
+        _, max_staves_ref, staff_notes_ref, _, n_bars_ref = _parse_staff_spine_stats(ref_toks)
+        ref_empty = _empty_spine_indices(max_staves_ref, staff_notes_ref, n_bars_ref)
+        if max_staves_hyp == max_staves_ref:
+            excess_empty = len(hyp_empty - ref_empty)
+        else:
+            excess_empty = max(0, len(hyp_empty) - len(ref_empty))
+        if max_staves_ref >= 2 and max_staves_hyp < max_staves_ref:
+            dropped_staves = max_staves_ref - max_staves_hyp
+    else:
+        excess_empty = len(hyp_empty)
+
+    collapsed_spines = excess_empty + dropped_staves
+    penalty = min(
+        _SPINE_COLLAPSE_CAP,
+        _SPINE_COLLAPSE_PER_SPINE * float(collapsed_spines),
+    )
+    return float(penalty), {
+        "spine_collapse_penalty": float(penalty),
+        "collapsed_spines": float(collapsed_spines),
+        "empty_spines_hyp": float(len(hyp_empty)),
+        "dropped_staves": float(dropped_staves),
+        "max_staves_hyp": float(max_staves_hyp),
+        "max_staves_ref": float(max_staves_ref),
+    }
+
+
+def _staff_count_drift_steps(sys_staves: Sequence[int]) -> int:
+    if len(sys_staves) < 2 or max(sys_staves, default=0) <= 1:
+        return 0
+    drift = 0
+    for idx in range(1, len(sys_staves)):
+        drift += abs(sys_staves[idx] - sys_staves[idx - 1])
+    return drift
+
+
+def compute_staff_count_consistency_penalty(
+    toks: Sequence[str],
+    *,
+    ref_toks: Optional[Sequence[str]] = None,
+) -> Tuple[float, int]:
+    """Penalize intra-page staff-count drift across consecutive systems.
+
+    Catches mid-page staff-count drops or expansions (e.g. ``4 -> 2`` parts on
+    ``photo-debussy-lindaraja``). Returns ``0.0`` on single-staff scores,
+    single-system pages, consistent multi-staff pages, and valid cutaway scores
+    whose cross-system staff-count transitions match ``ref_toks``.
+
+    Returns ``(penalty, net_drift)`` with ``penalty = min(0.36, 0.12 * net_drift)``.
+    """
+    hyp_sys_staves, _, _, _, _ = _parse_staff_spine_stats(toks)
+    hyp_drift = _staff_count_drift_steps(hyp_sys_staves)
+    if hyp_drift == 0:
+        return 0.0, 0
+
+    ref_drift = 0
+    if ref_toks is not None and len(ref_toks) > 0:
+        ref_sys_staves, _, _, _, _ = _parse_staff_spine_stats(ref_toks)
+        ref_drift = _staff_count_drift_steps(ref_sys_staves)
+
+    net_drift = max(0, hyp_drift - ref_drift)
+    penalty = min(
+        _STAFF_CONSISTENCY_CAP,
+        _STAFF_CONSISTENCY_PER_DRIFT * float(net_drift),
+    )
+    return float(penalty), int(net_drift)
+
+
 def score_bekern_rollout(
     hyp_ids: Sequence[int],
     ref_ids: Sequence[int],
@@ -1036,7 +1297,8 @@ def score_bekern_rollout(
       ``reward = 0.45*tok_lcs + 0.30*bar_note_f1 + 0.15*sys_completeness
                  - 0.10*rbe_penalty - 0.15*staff_drop_penalty
                  - tail_bar_loop_penalty - multirest_double_emit_penalty
-                 - sys_count_alignment_penalty - span_balance_penalty``
+                 - sys_count_alignment_penalty - span_balance_penalty
+                 - spine_collapse_penalty - staff_count_consistency_penalty``
     """
     hyp_clean_ids, hyp_toks, inferred_eos = _clean_sequence_with_eos(hyp_ids, id2tok)
     ref_clean_ids, ref_toks, _ = _clean_sequence_with_eos(ref_ids, id2tok)
@@ -1100,6 +1362,20 @@ def score_bekern_rollout(
         compute_span_balance_penalty(hyp_toks)
     )
 
+    # 11. Multi-staff empty-spine collapse & whole-staff drop penalty
+    spine_collapse_penalty, spine_metrics = compute_spine_collapse_penalty(
+        hyp_toks,
+        ref_toks=ref_toks,
+    )
+
+    # 12. Intra-page cross-system staff-count consistency penalty
+    staff_count_consistency_penalty, staff_count_drift = (
+        compute_staff_count_consistency_penalty(
+            hyp_toks,
+            ref_toks=ref_toks,
+        )
+    )
+
     reward = (
         0.45 * tok_lcs
         + 0.30 * bar_note_f1
@@ -1110,6 +1386,8 @@ def score_bekern_rollout(
         - multirest_double_emit_penalty
         - sys_count_alignment_penalty
         - span_balance_penalty
+        - spine_collapse_penalty
+        - staff_count_consistency_penalty
     )
 
     metrics: Dict[str, float] = {
@@ -1130,6 +1408,14 @@ def score_bekern_rollout(
         "span_balance_penalty": float(span_balance_penalty),
         "unclosed_spans": float(unclosed_spans),
         "orphan_closers": float(orphan_closers),
+        "spine_collapse_penalty": float(spine_collapse_penalty),
+        "collapsed_spines": float(spine_metrics["collapsed_spines"]),
+        "empty_spines_hyp": float(spine_metrics["empty_spines_hyp"]),
+        "dropped_staves": float(spine_metrics["dropped_staves"]),
+        "max_staves_hyp": float(spine_metrics["max_staves_hyp"]),
+        "max_staves_ref": float(spine_metrics["max_staves_ref"]),
+        "staff_count_consistency_penalty": float(staff_count_consistency_penalty),
+        "staff_count_drift": float(staff_count_drift),
         "n_sys_hyp": float(n_sys_hyp),
         "n_sys_ref": float(n_sys_ref),
         "m_hyp": float(m_hyp),
