@@ -44,10 +44,14 @@ if str(NORTHSTAR_REPO) not in sys.path:
 
 from build_northstar_v03_capture_nc import (  # noqa: E402
     MULTI_RENDERER_BACKENDS,
+    MUSESCORE_EXE,
     VALID_DEGRADATION_SCHEMES,
     _dhash64,
     _render_lilypond_single_page,
     _render_verovio_single_page,
+    apply_musicxml_tuplet_style,
+    build_engraving_variance_metadata,
+    build_musescore_style_mss,
     build_photo_degrade_cmd,
     classify_dpi_bucket,
     discover_active_train_manifests,
@@ -792,8 +796,11 @@ def render_single_page_musescore(
     engraving_font: Optional[str] = None,
     text_font: Optional[str] = None,
     page_size: Optional[str] = None,
+    v64_preset: Optional[Dict[str, Any]] = None,
+    seed: Optional[int] = None,
 ) -> Optional[Path]:
-    """Render xml_str via score-render.exe (MuseScore4). Return PNG path iff EXACTLY 1 page."""
+    """Render xml_str via MuseScore 4 (using .mss M0-M10 overrides when v64_preset is set, else score-render.exe).
+    Return PNG path iff EXACTLY 1 page."""
     in_dir = render_work_dir / f"in_{stem}"
     out_dir = render_work_dir / f"out_{stem}"
     if in_dir.exists():
@@ -803,31 +810,63 @@ def render_single_page_musescore(
     in_dir.mkdir(parents=True, exist_ok=True)
     out_dir.mkdir(parents=True, exist_ok=True)
 
+    xml_to_render = xml_str
+    if v64_preset is not None:
+        xml_to_render, _tup_meta = apply_musicxml_tuplet_style(
+            xml_str,
+            v64_preset,
+            seed=int(seed or 20261215),
+            key=f"hwm_ms:{stem}",
+        )
+
     xml_file = in_dir / f"{stem}.musicxml"
-    xml_file.write_text(xml_str, encoding="utf-8")
+    xml_file.write_text(xml_to_render, encoding="utf-8")
 
     env = os.environ.copy()
     env["TEMP"] = str(TMP_ROOT)
     env["TMP"] = str(TMP_ROOT)
     env.pop("QT_QPA_PLATFORM", None)
-    cmd = [
-        str(SCORE_RENDER_EXE),
-        "--input", str(in_dir),
-        "--out", str(out_dir),
-        "--renderer", "musescore",
-        "--musescore-dpi", str(int(dpi)),
-        "--require-backend",
-    ]
-    if engraving_font:
-        cmd.extend(["--musescore-fonts", engraving_font])
-    if text_font:
-        cmd.extend(["--musescore-text-fonts", text_font])
-    if page_size:
-        cmd.extend(["--musescore-page-sizes", page_size])
-    proc = subprocess.run(cmd, capture_output=True, text=True, env=env, timeout=180)
-    if proc.returncode != 0:
-        return None
-    pngs = sorted(out_dir.glob("*.png"))
+    if v64_preset is not None:
+        mss_file = in_dir / f"{stem}_style.mss"
+        mss_xml = build_musescore_style_mss(
+            v64_preset,
+            engraving_font=engraving_font,
+            text_font=text_font,
+            page_size=page_size,
+        )
+        mss_file.write_text(mss_xml, encoding="utf-8")
+        out_base = out_dir / f"{stem}.png"
+        cmd = [
+            str(MUSESCORE_EXE),
+            "-F",
+            "-S", str(mss_file),
+            "-r", str(int(dpi)),
+            "-o", str(out_base),
+            str(xml_file),
+        ]
+        proc = subprocess.run(cmd, capture_output=True, text=True, env=env, timeout=180)
+        if proc.returncode != 0:
+            return None
+        pngs = sorted(out_dir.glob(f"{stem}*.png"))
+    else:
+        cmd = [
+            str(SCORE_RENDER_EXE),
+            "--input", str(in_dir),
+            "--out", str(out_dir),
+            "--renderer", "musescore",
+            "--musescore-dpi", str(int(dpi)),
+            "--require-backend",
+        ]
+        if engraving_font:
+            cmd.extend(["--musescore-fonts", engraving_font])
+        if text_font:
+            cmd.extend(["--musescore-text-fonts", text_font])
+        if page_size:
+            cmd.extend(["--musescore-page-sizes", page_size])
+        proc = subprocess.run(cmd, capture_output=True, text=True, env=env, timeout=180)
+        if proc.returncode != 0:
+            return None
+        pngs = sorted(out_dir.glob("*.png"))
     if len(pngs) != 1:
         return None
     return pngs[0]
@@ -882,6 +921,7 @@ def render_single_page_multi_renderer(
             dpi=dpi,
             v64_preset=v64_preset,
             no_page_layout=True,
+            seed=seed,
         )
         if ok and dst_png.is_file():
             return dst_png, "lilypond", font, dpi, dpi_bucket, v64_tags
@@ -898,6 +938,8 @@ def render_single_page_multi_renderer(
         engraving_font=ms_font,
         text_font=ms_text,
         page_size=ms_page,
+        v64_preset=v64_preset,
+        seed=seed,
     )
     if png is not None:
         return png, "musescore4", ms_font, dpi, dpi_bucket, v64_tags
@@ -1700,6 +1742,14 @@ def build_repertoire_entries(
                     if prm.get("binding_mode"):
                         prov_entry["binding_mode"] = str(prm["binding_mode"])
 
+                eng_var = build_engraving_variance_metadata(
+                    engraver_backend=actual_backend,
+                    font=actual_font,
+                    text_font=(render_plan or {}).get("text_font") if enable_v64_style else None,
+                    v64_preset=(render_plan or {}).get("v64_preset") if enable_v64_style else None,
+                    v64_style_tags=actual_v64_tags,
+                )
+
                 page_id = f"{dom.lower()}-v03-{work_slug}"
                 entries.append(
                     {
@@ -1729,6 +1779,8 @@ def build_repertoire_entries(
                         "font": actual_font,
                         "dpi_bucket": actual_dpi_bucket,
                         "v64_style_tags": list(actual_v64_tags),
+                        "tuplet_style": eng_var["tuplet_style"],
+                        "engraving_variance": eng_var,
                         "degradation_scheme": degradation_scheme if dom == "RWP" else "clean",
                         "provenance": prov_entry,
                         "license": {"music_license": lic, "image_license": "CC0-1.0"},

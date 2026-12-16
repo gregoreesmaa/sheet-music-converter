@@ -526,8 +526,371 @@ def test_build_varied_rwp_als_variance_v5_and_clean_ratio(tmp_path: pathlib.Path
         assert r["engraver_backend"] in {"verovio", "lilypond", "musescore4"}
         assert r["dpi_bucket"] in {"dpi_115_145", "dpi_150_185", "dpi_190_240", "dpi_250_300"}
         assert len(r["v64_style_tags"]) >= 3
+        assert r["engraving_variance"]["tuplet_style"] == r["tuplet_style"]
         if r["domain"] in ("RWP", "ALS"):
             assert r["degradation_scheme"] == "variance_v5"
             assert r["provenance"].get("capture_profile") == "sheet-music"
             assert r["provenance"].get("binding_mode") == "gutter"
             assert "gutter" in r["capture_artifacts"]
+
+
+# ---------------------------------------------------------------------------
+# 6. Full M0 Tuplet Matrix & M1-M10 Engraving Variance Coverage + Schema Check
+# ---------------------------------------------------------------------------
+
+
+def _make_triplet_musicxml() -> str:
+    """Create a 4/4 MusicXML with 3 consecutive beamed eighth-note triplets for M0 testing."""
+    notes = []
+    for grp in range(3):
+        for i in range(3):
+            step = ("C", "D", "E")[i]
+            beam = "begin" if i == 0 else ("continue" if i == 1 else "end")
+            notat = ""
+            if i == 0:
+                notat = '<notations><tuplet type="start"/></notations>'
+            elif i == 2:
+                notat = '<notations><tuplet type="stop"/></notations>'
+            notes.append(
+                f"      <note><pitch><step>{step}</step><octave>4</octave></pitch>"
+                f"<duration>2</duration><voice>1</voice><type>eighth</type>"
+                f"<time-modification><actual-notes>3</actual-notes><normal-notes>2</normal-notes></time-modification>"
+                f'<beam number="1">{beam}</beam>{notat}</note>'
+            )
+    return (
+        '<?xml version="1.0" encoding="UTF-8"?>\n'
+        '<score-partwise version="3.1">\n'
+        '  <part-list><score-part id="P1"><part-name>Violin</part-name></score-part></part-list>\n'
+        '  <part id="P1"><measure number="1">\n'
+        '    <attributes><divisions>6</divisions><key><fifths>0</fifths></key>\n'
+        '    <time><beats>4</beats><beat-type>4</beat-type></time>\n'
+        '    <clef><sign>G</sign><line>2</line></clef></attributes>\n'
+        + "\n".join(notes)
+        + "\n  </measure></part>\n</score-partwise>\n"
+    )
+
+
+def test_m0_tuplet_matrix_all_renderers_and_musicxml() -> None:
+    xml_in = _make_triplet_musicxml()
+    seen_xml_brackets = set()
+    seen_xml_show_nums = set()
+    seen_xml_show_types = set()
+    seen_xml_placements = set()
+    seen_xml_line_shapes = set()
+    seen_simile_drops = 0
+
+    seen_vrv_num_head = set()
+    seen_vrv_angled = set()
+    seen_vrv_thick = []
+    seen_svg_shapes = set()
+    seen_svg_digits = set()
+    seen_svg_erase_bg = set()
+
+    lp_all = []
+    ms_bracket_types = set()
+    ms_num_types = set()
+    ms_out_of_staff = set()
+    ms_font_styles = set()
+    ms_slopes = set()
+
+    for tup in cap_mod.M0_TUPLET_STYLE_MATRIX:
+        preset = cap_mod._merge_m0_and_m1_m10_preset(cap_mod.M1_M10_ENGRAVING_STYLE_PRESETS[0], tup)
+
+        # 1. MusicXML <tuplet> rewrite preserves <time-modification> 100%
+        styled_xml, meta = cap_mod.apply_musicxml_tuplet_style(xml_in, preset, seed=42, key=tup["tuplet_variant_id"])
+        assert styled_xml.count("<time-modification>") == xml_in.count("<time-modification>")
+        assert meta["tuplets_rewritten"] == 3
+        if meta["simile_dropped"] > 0:
+            seen_simile_drops += meta["simile_dropped"]
+        for m in ("bracket", "show-number", "show-type", "placement", "line-shape"):
+            import re
+
+            for hit in re.findall(rf'{m}="([^"]+)"', styled_xml):
+                if m == "bracket":
+                    seen_xml_brackets.add(hit)
+                elif m == "show-number":
+                    seen_xml_show_nums.add(hit)
+                elif m == "show-type":
+                    seen_xml_show_types.add(hit)
+                elif m == "placement":
+                    seen_xml_placements.add(hit)
+                elif m == "line-shape":
+                    seen_xml_line_shapes.add(hit)
+
+        # 2. Verovio + SVG perturb hints
+        v_opts = cap_mod.build_verovio_options_for_preset(v64_preset=preset)
+        seen_vrv_num_head.add(v_opts["tupletNumHead"])
+        seen_vrv_angled.add(v_opts["tupletAngledOnBeams"])
+        seen_vrv_thick.append(float(v_opts["tupletBracketThickness"]))
+        hint = preset["svg_tuplet_hint"]
+        seen_svg_shapes.add(hint["bracket_shape"])
+        seen_svg_digits.add(hint["digit_style"])
+        seen_svg_erase_bg.add(bool(hint["erase_bg"]))
+
+        # 3. LilyPond \layout overrides
+        _paper, layout = cap_mod.build_lilypond_style_blocks(preset)
+        assert "RemoveEmptyStaves" not in layout
+        lp_all.append(layout)
+
+        # 4. MuseScore .mss XML
+        mss = cap_mod.build_musescore_style_mss(preset, engraving_font="Leland", text_font="Georgia")
+        assert "<hideEmptyStaves>0</hideEmptyStaves>" in mss
+        assert "<dontHideStavesInFirstSystem>1</dontHideStavesInFirstSystem>" in mss
+        assert "<minEmptyMeasures>2</minEmptyMeasures>" in mss
+        ms = preset["musescore_style"]
+        ms_bracket_types.add(ms["tupletBracketType"])
+        ms_num_types.add(ms["tupletNumberType"])
+        ms_out_of_staff.add(ms["tupletOutOfStaff"])
+        ms_font_styles.add(ms["tupletFontStyle"])
+        ms_slopes.add(ms["tupletSlope"])
+        assert "<tupletStemLeftDistance>" in mss
+        assert "<tupletStemRightDistance>" in mss
+        assert "<tupletBracketHookHeight>" in mss
+        assert "<tupletMaxSlope>" in mss
+
+    # Verify full concrete M0 coverage across the matrix
+    assert {"yes", "no"}.issubset(seen_xml_brackets)
+    assert {"actual", "both", "none"}.issubset(seen_xml_show_nums)
+    assert "both" in seen_xml_show_types
+    assert {"above", "below"}.issubset(seen_xml_placements)
+    assert "curved" in seen_xml_line_shapes
+    assert seen_simile_drops >= 1
+
+    assert seen_vrv_num_head == {True, False}
+    assert seen_vrv_angled == {True, False}
+    assert min(seen_vrv_thick) <= 0.12 and max(seen_vrv_thick) >= 0.30
+    assert {"curved_slur_arc", "unbroken_straight", "headless_or_bare", "keep_straight"}.issubset(seen_svg_shapes)
+    assert {"italic", "roman", "bold_sans", "bold_italic"}.issubset(seen_svg_digits)
+    assert seen_svg_erase_bg == {True, False}
+
+    lp_joined = "\n".join(lp_all)
+    assert "TupletBracket.bracket-visibility = ##t" in lp_joined
+    assert "TupletBracket.bracket-visibility = ##f" in lp_joined
+    assert "TupletBracket.bracket-visibility = #'if-no-beam" in lp_joined
+    assert "TupletBracket.tuplet-slur = ##t" in lp_joined
+    assert "tuplet-number::calc-fraction-text" in lp_joined
+    assert "TupletNumber.font-shape = #'upright" in lp_joined
+    assert "TupletNumber.font-shape = #'italic" in lp_joined
+    assert "TupletBracket.direction = #UP" in lp_joined
+    assert "TupletBracket.direction = #DOWN" in lp_joined
+    assert "TupletBracket.thickness" in lp_joined
+
+    assert ms_bracket_types == {0, 1, 2}
+    assert ms_num_types == {0, 1, 2}
+    assert ms_out_of_staff == {0, 1}
+    assert ms_font_styles == {0, 1, 2, 3}
+    assert ms_slopes == {0, 1}
+
+
+def test_m1_m10_all_families_covered_across_three_renderers_and_gt_safe() -> None:
+    vrv_all: Dict[str, List[Any]] = {}
+    lp_paper_all: List[str] = []
+    lp_layout_all: List[str] = []
+    mss_all: List[str] = []
+
+    for preset in cap_mod.V64_OOD_STYLE_PRESETS:
+        v_opts = cap_mod.build_verovio_options_for_preset(v64_preset=preset)
+        for k, v in v_opts.items():
+            assert k not in cap_mod._FORBIDDEN_VEROVIO_OPTS
+            vrv_all.setdefault(k, []).append(v)
+
+        paper, layout = cap_mod.build_lilypond_style_blocks(preset)
+        assert "RemoveEmptyStaves" not in layout
+        assert "RemoveEmptyStaves" not in paper
+        lp_paper_all.append(paper)
+        lp_layout_all.append(layout)
+
+        mss = cap_mod.build_musescore_style_mss(preset, engraving_font="Bravura")
+        assert "<hideEmptyStaves>0</hideEmptyStaves>" in mss
+        assert "<dontHideStavesInFirstSystem>1</dontHideStavesInFirstSystem>" in mss
+        assert "<minEmptyMeasures>2</minEmptyMeasures>" in mss
+        mss_all.append(mss)
+
+    lp_text = "\n".join(lp_paper_all + lp_layout_all)
+    mss_text = "\n".join(mss_all)
+
+    # M1: beams, stems, flags, tremolos
+    assert min(vrv_all["beamMaxSlope"]) == 0 and max(vrv_all["beamMaxSlope"]) >= 18
+    assert True in vrv_all["beamFrenchStyle"]
+    assert "Beam.french-beaming = ##t" in lp_text
+    assert "Beam.damping" in lp_text
+    assert "subdivideBeams = ##t" in lp_text
+    assert "Stem.stemlet-length" in lp_text
+    assert "<useStraightNoteFlags>1</useStraightNoteFlags>" in mss_text
+    assert "<tremoloStrokeStyle>" in mss_text
+
+    # M2: slurs, ties, hairpins
+    assert "slurCurveFactor" in vrv_all and "slurSymmetry" in vrv_all
+    assert "Slur.thickness" in lp_text and "Tie.thickness" in lp_text and "Hairpin.height" in lp_text
+    assert "\\slurDashed" in lp_text and "\\slurDotted" in lp_text
+    assert "<slurMidWidth>" in mss_text and "<tieMidWidth>" in mss_text and "<hairpinHeight>" in mss_text
+
+    # M3: meters, keys, repeat bars, clefs
+    assert "\\numericTimeSignature" in lp_text
+    assert "printKeyCancellation" in lp_text
+    assert "startRepeatBarType" in lp_text and "clefTranspositionStyle" in lp_text
+    assert "<repeatBarTips>1</repeatBarTips>" in mss_text
+    assert "<keySigNaturals>" in mss_text
+
+    # M4: rests, multirests, voltas
+    assert "Rest.style = #'classical" in lp_text
+    assert "MultiMeasureRest.expand-limit = #8" in lp_text
+    assert "VoltaBracket.thickness" in lp_text
+    assert "<oldStyleMultiMeasureRests>1</oldStyleMultiMeasureRests>" in mss_text
+    assert "repeatEndingLineThickness" in vrv_all
+
+    # M5: accidentals
+    assert "extraNatural" in lp_text and "Accidental.whiteout = ##t" in lp_text
+    assert "leftMarginAccid" in vrv_all and "rightMarginAccid" in vrv_all
+    assert "<accidentalNoteDistance>" in mss_text
+
+    # M6: articulations, dynamics, ornaments, ottava
+    assert {True, False}.issubset(set(vrv_all["staccatoCenter"]))
+    assert {True, False}.issubset(set(vrv_all["dynamSingleGlyphs"]))
+    assert {True, False}.issubset(set(vrv_all["octaveAlternativeSymbols"]))
+    assert "Script.toward-stem-shift" in lp_text
+    assert "<dynamicsPlacement>0</dynamicsPlacement>" in mss_text
+    assert "<ornamentStyle>1</ornamentStyle>" in mss_text
+
+    # M7: graces, pedals
+    assert all(0.55 <= g <= 0.75 for g in vrv_all["graceFactor"])
+    assert "pedalSustainStyle = #'text" in lp_text
+    assert "pedalSustainStyle = #'bracket" in lp_text
+    assert "pedalSustainStyle = #'mixed" in lp_text
+    assert "<graceNoteMag>" in mss_text and "<pedalLineStyle>" in mss_text
+
+    # M8-M10: mnum, dividers, rehearsal marks, ragged-bottom, spacing, ledgers
+    assert "mnumInterval" in vrv_all and "systemDivider" in vrv_all and "ledgerLineExtension" in vrv_all
+    assert "barNumberVisibility" in lp_text and "rehearsalMarkFormatter" in lp_text
+    assert "ragged-bottom = ##t" in lp_text
+    assert "<staffDistance>" in mss_text and "<ledgerLineLength>" in mss_text
+    assert "<dividerLeft>1</dividerLeft>" in mss_text and "<rehearsalMarkFrameType>" in mss_text
+
+
+def test_gt_invariance_guards_cannot_be_bypassed() -> None:
+    malicious_preset = {
+        "verovio_opts": {"hideEmptyStaves": True, "condense": "auto", "beamMaxSlope": 12},
+        "lilypond_staff_overrides": ("\\RemoveEmptyStaves", "\\RemoveAllEmptyStaves", "extraNatural = ##t"),
+        "musescore_style": {"hideEmptyStaves": 1, "dontHideStavesInFirstSystem": 0, "minEmptyMeasures": 1},
+    }
+    v_opts = cap_mod.build_verovio_options_for_preset(v64_preset=malicious_preset)
+    assert "hideEmptyStaves" not in v_opts and "condense" not in v_opts
+    assert v_opts["beamMaxSlope"] == 12
+
+    _paper, layout = cap_mod.build_lilypond_style_blocks(malicious_preset)
+    assert "RemoveEmptyStaves" not in layout
+    assert "RemoveAllEmptyStaves" not in layout
+    assert "extraNatural = ##t" in layout
+
+    mss = cap_mod.build_musescore_style_mss(malicious_preset)
+    assert "<hideEmptyStaves>0</hideEmptyStaves>" in mss
+    assert "<dontHideStavesInFirstSystem>1</dontHideStavesInFirstSystem>" in mss
+    assert "<minEmptyMeasures>2</minEmptyMeasures>" in mss
+
+
+def test_musescore_renderer_emits_mss_with_m0_m10_overrides(tmp_path: pathlib.Path) -> None:
+    xml_path = _make_dummy_musicxml(tmp_path / "score.musicxml")
+    dst_png = tmp_path / "out.png"
+    preset = cap_mod.V64_OOD_STYLE_PRESETS[1]
+    seen_cmds: List[List[str]] = []
+    seen_mss: List[str] = []
+
+    def _fake_ms_run(cmd: List[str], **_kw: Any) -> Any:
+        seen_cmds.append(list(cmd))
+        if "-S" in cmd:
+            mss_p = pathlib.Path(cmd[cmd.index("-S") + 1])
+            seen_mss.append(mss_p.read_text(encoding="utf-8"))
+        out_p = pathlib.Path(cmd[cmd.index("-o") + 1])
+        _make_dummy_score_png(out_p)
+        return mock.Mock(returncode=0, stdout="", stderr="")
+
+    with mock.patch.object(cap_mod.subprocess, "run", side_effect=_fake_ms_run):
+        ok = cap_mod._render_musescore_single_page(
+            xml_path,
+            dst_png,
+            engraving_font="Bravura",
+            text_font="Arial",
+            dpi=180,
+            v64_preset=preset,
+            seed=123,
+        )
+    assert ok and dst_png.is_file()
+    assert len(seen_cmds) == 1
+    assert "-F" in seen_cmds[0] and "-S" in seen_cmds[0]
+    assert len(seen_mss) == 1
+    assert "<tupletBracketType>" in seen_mss[0]
+    assert "<useStraightNoteFlags>1</useStraightNoteFlags>" in seen_mss[0]
+    assert "<hideEmptyStaves>0</hideEmptyStaves>" in seen_mss[0]
+
+    # Also verify build_northstar_v03_hwm_repertoire.render_single_page_musescore
+    seen_cmds.clear()
+    seen_mss.clear()
+    work_dir = tmp_path / "hwm_ms"
+    work_dir.mkdir()
+    with mock.patch.object(hwm_mod.subprocess, "run", side_effect=_fake_ms_run):
+        png = hwm_mod.render_single_page_musescore(
+            xml_path.read_text(encoding="utf-8"),
+            "rep01",
+            work_dir,
+            dpi=180,
+            engraving_font="Leland",
+            text_font="Georgia",
+            v64_preset=preset,
+            seed=456,
+        )
+    assert png is not None and png.is_file()
+    assert "-F" in seen_cmds[0] and "-S" in seen_cmds[0]
+    assert "<tupletBracketType>" in seen_mss[0]
+    assert "<hideEmptyStaves>0</hideEmptyStaves>" in seen_mss[0]
+
+
+def test_engraving_variance_validates_against_northstar_page_metadata_schema() -> None:
+    schema_path = NORTHSTAR_REPO / "schemas" / "page_metadata.schema.json"
+    assert schema_path.is_file(), f"Missing schema at {schema_path}"
+    schema = json.loads(schema_path.read_text(encoding="utf-8"))
+    ev_schema = schema["properties"]["engraving_variance"]
+    allowed_keys = set(ev_schema["properties"].keys())
+
+    samples: List[Dict[str, Any]] = []
+    for preset in cap_mod.V64_OOD_STYLE_PRESETS:
+        for backend, font in (("verovio", "Bravura"), ("lilypond", "Emmentaler"), ("musescore4", "Leland")):
+            samples.append(
+                cap_mod.build_engraving_variance_metadata(
+                    engraver_backend=backend,
+                    font=font,
+                    text_font=preset["musescore_text_font"],
+                    v64_preset=preset,
+                )
+            )
+    # Also test legacy (v64_preset=None)
+    samples.append(
+        cap_mod.build_engraving_variance_metadata(
+            engraver_backend="musescore4",
+            font="Leland",
+            v64_preset=None,
+            v64_style_tags=[],
+        )
+    )
+
+    # Strict schema check (additionalProperties=false + enum membership + types)
+    for ev in samples:
+        assert set(ev.keys()).issubset(allowed_keys), f"Unexpected keys: {set(ev.keys()) - allowed_keys}"
+        for prop_name, prop_def in ev_schema["properties"].items():
+            val = ev.get(prop_name)
+            if "enum" in prop_def:
+                assert val in prop_def["enum"], f"{prop_name}={val!r} not in {prop_def['enum']}"
+            if prop_name == "style_tags":
+                assert isinstance(val, list) and len(val) == len(set(val))
+                assert all(isinstance(t, str) and len(t) >= 1 for t in val)
+            if prop_name == "rastral_size_pt" and val is not None:
+                assert isinstance(val, (int, float)) and val >= 0
+
+    # Also validate with jsonschema if installed in .venv
+    try:
+        import jsonschema  # type: ignore
+
+        for ev in samples:
+            jsonschema.validate(instance=ev, schema=ev_schema)
+    except ImportError:
+        pass
+

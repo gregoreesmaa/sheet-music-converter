@@ -181,165 +181,1109 @@ LILYPOND_EVAL_FONTS: Tuple[str, ...] = ("Emmentaler",)
 
 # Challenging, model-agnostic v6.4 engraving-layer style presets (M0-M10 / E1-E10 / G1-G7)
 # Designed to stress-test ANY OMR system with OOD engraving/layout/print-tech geometry.
-V64_OOD_STYLE_PRESETS: Tuple[Dict[str, Any], ...] = (
+# Strictly GT-invariant: zero empty-staff hiding, zero content mutation.
+
+# Page size specs in mm for MuseScore 4 .mss generation
+MUSESCORE_PAGE_SIZES_MM: Dict[str, Tuple[float, float]] = {
+    "a4": (210.0, 297.0),
+    "a4_land": (297.0, 210.0),
+    "a5": (148.0, 210.0),
+    "a5_land": (210.0, 148.0),
+    "b4": (250.0, 353.0),
+    "folio": (240.0, 355.0),
+    "letter": (215.9, 279.4),
+    "letter_land": (279.4, 215.9),
+    "octavo": (171.0, 267.0),
+}
+
+# Print-tech SVG emulator -> omr-northstar page_metadata.schema.json print_technology enum
+_SVG_PRINT_TECH_TO_SCHEMA: Dict[str, str] = {
+    "clean_vector": "digital_vector",
+    "intaglio_plate": "pewter_copper_plate",
+    "offset_litho": "offset_litho",
+    "letterpress_punch": "letterpress",
+    "breitkopf_mosaic_type": "movable_type",
+    "vintage_photocopy_stroke": "photocopy_xerox",
+    "photolitho_pocket_reduce": "offset_litho",
+    "studio_copyist_heavy": "digital_vector",
+}
+
+# Dedicated M0 Tuplet Style Matrix covering ALL concrete M0 variants across
+# MusicXML <tuplet>, Verovio + jit_svg_perturb, LilyPond \layout, and MuseScore .mss.
+M0_TUPLET_STYLE_MATRIX: Tuple[Dict[str, Any], ...] = (
+    {
+        "tuplet_variant_id": "bare_beamed_italic",
+        "schema_tuplet_style": "bare_beamed",
+        "style_tags": (
+            "M0_tuplet_bare_beamed",
+            "M0_tuplet_italic_digit",
+            "M0_tuplet_angled_beam",
+        ),
+        "musicxml_tuplet": {
+            "bracket_mode": "never_on_beamed",
+            "num_mode": "actual",
+            "placement_mode": "auto",
+            "simile_drop": False,
+        },
+        "verovio_opts": {
+            "tupletNumHead": False,
+            "tupletAngledOnBeams": True,
+            "tupletBracketThickness": 0.16,
+        },
+        "svg_tuplet_hint": {
+            "bracket_shape": "headless_or_bare",
+            "digit_style": "italic",
+            "erase_bg": False,
+            "thickness_mult": 0.80,
+        },
+        "lilypond_voice_overrides": (
+            "\\override TupletBracket.bracket-visibility = ##f",
+            "\\override TupletBracket.tuplet-slur = ##f",
+            "\\override TupletNumber.font-shape = #'italic",
+            "\\override TupletBracket.thickness = #1.2",
+        ),
+        "musescore_style": {
+            "tupletBracketType": 2,
+            "tupletNumberType": 0,
+            "tupletDirection": 0,
+            "tupletOutOfStaff": 0,
+            "tupletStemLeftDistance": 0.40,
+            "tupletStemRightDistance": 0.40,
+            "tupletBracketHookHeight": 0.50,
+            "tupletFontStyle": 2,
+            "tupletSlope": 1,
+            "tupletMaxSlope": 0.50,
+        },
+    },
+    {
+        "tuplet_variant_id": "square_bracket_forced_roman",
+        "schema_tuplet_style": "square_bracket",
+        "style_tags": (
+            "M0_tuplet_square_bracket",
+            "M0_tuplet_bracket_forced",
+            "M0_tuplet_roman_digit",
+            "M0_tuplet_flat_slope",
+        ),
+        "musicxml_tuplet": {
+            "bracket_mode": "always",
+            "num_mode": "actual",
+            "placement_mode": "above",
+            "simile_drop": False,
+        },
+        "verovio_opts": {
+            "tupletNumHead": True,
+            "tupletAngledOnBeams": False,
+            "tupletBracketThickness": 0.24,
+        },
+        "svg_tuplet_hint": {
+            "bracket_shape": "keep_straight",
+            "digit_style": "roman",
+            "erase_bg": False,
+            "thickness_mult": 1.20,
+        },
+        "lilypond_voice_overrides": (
+            "\\override TupletBracket.bracket-visibility = ##t",
+            "\\override TupletBracket.tuplet-slur = ##f",
+            "\\override TupletBracket.direction = #UP",
+            "\\override TupletNumber.font-shape = #'upright",
+            "\\override TupletBracket.thickness = #1.6",
+        ),
+        "musescore_style": {
+            "tupletBracketType": 1,
+            "tupletNumberType": 0,
+            "tupletDirection": 1,
+            "tupletOutOfStaff": 1,
+            "tupletStemLeftDistance": 0.55,
+            "tupletStemRightDistance": 0.55,
+            "tupletBracketHookHeight": 0.85,
+            "tupletFontStyle": 0,
+            "tupletSlope": 0,
+            "tupletMaxSlope": 0.0,
+        },
+    },
+    {
+        "tuplet_variant_id": "curved_slur_arc_below",
+        "schema_tuplet_style": "curved_arc",
+        "style_tags": (
+            "M0_tuplet_curved_arc",
+            "M0_tuplet_below_staff",
+            "M0_tuplet_italic_digit",
+        ),
+        "musicxml_tuplet": {
+            "bracket_mode": "curved",
+            "num_mode": "actual",
+            "placement_mode": "below",
+            "simile_drop": False,
+        },
+        "verovio_opts": {
+            "tupletNumHead": True,
+            "tupletAngledOnBeams": True,
+            "tupletBracketThickness": 0.20,
+        },
+        "svg_tuplet_hint": {
+            "bracket_shape": "curved_slur_arc",
+            "digit_style": "italic",
+            "erase_bg": False,
+            "thickness_mult": 1.00,
+        },
+        "lilypond_voice_overrides": (
+            "\\override TupletBracket.bracket-visibility = ##t",
+            "\\override TupletBracket.tuplet-slur = ##t",
+            "\\override TupletBracket.direction = #DOWN",
+            "\\override TupletNumber.font-shape = #'italic",
+            "\\override TupletBracket.thickness = #1.4",
+        ),
+        "musescore_style": {
+            "tupletBracketType": 1,
+            "tupletNumberType": 0,
+            "tupletDirection": 2,
+            "tupletOutOfStaff": 1,
+            "tupletStemLeftDistance": 0.45,
+            "tupletStemRightDistance": 0.45,
+            "tupletBracketHookHeight": 0.65,
+            "tupletFontStyle": 2,
+            "tupletSlope": 1,
+            "tupletMaxSlope": 0.60,
+        },
+    },
+    {
+        "tuplet_variant_id": "unbroken_outer_bold_sans_erase_bg",
+        "schema_tuplet_style": "unbroken_outer_digit",
+        "style_tags": (
+            "M0_tuplet_unbroken_outer_digit",
+            "M0_tuplet_bold_sans_digit",
+            "M0_tuplet_erase_bg",
+            "M0_tuplet_thick_bracket",
+            "erase_bg_whiteout",
+        ),
+        "musicxml_tuplet": {
+            "bracket_mode": "always",
+            "num_mode": "actual",
+            "placement_mode": "above",
+            "simile_drop": False,
+        },
+        "verovio_opts": {
+            "tupletNumHead": False,
+            "tupletAngledOnBeams": True,
+            "tupletBracketThickness": 0.36,
+        },
+        "svg_tuplet_hint": {
+            "bracket_shape": "unbroken_straight",
+            "digit_style": "bold_sans",
+            "erase_bg": True,
+            "thickness_mult": 1.80,
+        },
+        "lilypond_voice_overrides": (
+            "\\override TupletBracket.bracket-visibility = ##t",
+            "\\override TupletBracket.tuplet-slur = ##f",
+            "\\override TupletNumber.font-shape = #'upright",
+            "\\override TupletNumber.font-series = #'bold",
+            "\\override TupletBracket.thickness = #2.2",
+        ),
+        "musescore_style": {
+            "tupletBracketType": 1,
+            "tupletNumberType": 0,
+            "tupletDirection": 1,
+            "tupletOutOfStaff": 1,
+            "tupletStemLeftDistance": 0.60,
+            "tupletStemRightDistance": 0.60,
+            "tupletBracketHookHeight": 1.00,
+            "tupletFontStyle": 1,
+            "tupletSlope": 1,
+            "tupletMaxSlope": 0.35,
+        },
+    },
+    {
+        "tuplet_variant_id": "ratio_fraction_if_no_beam_thin",
+        "schema_tuplet_style": "ratio_or_unit",
+        "style_tags": (
+            "M0_tuplet_ratio_fraction",
+            "M0_tuplet_if_no_beam",
+            "M0_tuplet_thin_bracket",
+            "M0_tuplet_bold_italic_digit",
+        ),
+        "musicxml_tuplet": {
+            "bracket_mode": "auto",
+            "num_mode": "both",
+            "placement_mode": "auto",
+            "simile_drop": False,
+        },
+        "verovio_opts": {
+            "tupletNumHead": True,
+            "tupletAngledOnBeams": False,
+            "tupletBracketThickness": 0.10,
+        },
+        "svg_tuplet_hint": {
+            "bracket_shape": "keep_straight",
+            "digit_style": "bold_italic",
+            "erase_bg": False,
+            "thickness_mult": 0.45,
+        },
+        "lilypond_voice_overrides": (
+            "\\override TupletBracket.bracket-visibility = #'if-no-beam",
+            "\\override TupletNumber.text = #tuplet-number::calc-fraction-text",
+            "\\override TupletNumber.font-shape = #'italic",
+            "\\override TupletBracket.thickness = #0.9",
+        ),
+        "musescore_style": {
+            "tupletBracketType": 0,
+            "tupletNumberType": 1,
+            "tupletDirection": 0,
+            "tupletOutOfStaff": 1,
+            "tupletStemLeftDistance": 0.50,
+            "tupletStemRightDistance": 0.50,
+            "tupletBracketHookHeight": 0.70,
+            "tupletFontStyle": 3,
+            "tupletSlope": 1,
+            "tupletMaxSlope": 0.40,
+        },
+    },
+    {
+        "tuplet_variant_id": "ratio_with_note_unit_forced",
+        "schema_tuplet_style": "ratio_or_unit",
+        "style_tags": (
+            "M0_tuplet_ratio_unit",
+            "M0_tuplet_bracket_forced",
+            "M0_tuplet_roman_digit",
+            "M0_tuplet_erase_bg",
+        ),
+        "musicxml_tuplet": {
+            "bracket_mode": "always",
+            "num_mode": "both_type",
+            "placement_mode": "above",
+            "simile_drop": False,
+        },
+        "verovio_opts": {
+            "tupletNumHead": False,
+            "tupletAngledOnBeams": True,
+            "tupletBracketThickness": 0.22,
+        },
+        "svg_tuplet_hint": {
+            "bracket_shape": "keep_straight",
+            "digit_style": "roman",
+            "erase_bg": True,
+            "thickness_mult": 1.10,
+        },
+        "lilypond_voice_overrides": (
+            "\\override TupletBracket.bracket-visibility = ##t",
+            "\\override TupletNumber.text = #(tuplet-number::append-note-wrapper tuplet-number::calc-fraction-text (ly:make-duration 3 0))",
+            "\\override TupletNumber.font-shape = #'upright",
+            "\\override TupletBracket.thickness = #1.5",
+        ),
+        "musescore_style": {
+            "tupletBracketType": 1,
+            "tupletNumberType": 1,
+            "tupletDirection": 1,
+            "tupletOutOfStaff": 1,
+            "tupletStemLeftDistance": 0.50,
+            "tupletStemRightDistance": 0.50,
+            "tupletBracketHookHeight": 0.80,
+            "tupletFontStyle": 0,
+            "tupletSlope": 1,
+            "tupletMaxSlope": 0.50,
+        },
+    },
+    {
+        "tuplet_variant_id": "simile_dropped_beamed_triplets",
+        "schema_tuplet_style": "mixed",
+        "style_tags": (
+            "M0_tuplet_simile_drop",
+            "M0_tuplet_bare_beamed",
+            "M0_tuplet_if_no_beam",
+        ),
+        "musicxml_tuplet": {
+            "bracket_mode": "never_on_beamed",
+            "num_mode": "actual",
+            "placement_mode": "auto",
+            "simile_drop": True,
+        },
+        "verovio_opts": {
+            "tupletNumHead": False,
+            "tupletAngledOnBeams": True,
+            "tupletBracketThickness": 0.14,
+        },
+        "svg_tuplet_hint": {
+            "bracket_shape": "headless_or_bare",
+            "digit_style": "italic",
+            "erase_bg": False,
+            "thickness_mult": 0.70,
+        },
+        "lilypond_voice_overrides": (
+            "\\override TupletBracket.bracket-visibility = #'if-no-beam",
+            "\\override TupletBracket.direction = #DOWN",
+            "\\override TupletNumber.font-shape = #'italic",
+            "\\override TupletBracket.thickness = #1.1",
+        ),
+        "musescore_style": {
+            "tupletBracketType": 2,
+            "tupletNumberType": 2,
+            "tupletDirection": 2,
+            "tupletOutOfStaff": 0,
+            "tupletStemLeftDistance": 0.35,
+            "tupletStemRightDistance": 0.35,
+            "tupletBracketHookHeight": 0.50,
+            "tupletFontStyle": 2,
+            "tupletSlope": 1,
+            "tupletMaxSlope": 0.50,
+        },
+    },
+)
+
+# Dedicated M1-M10 Engraving Style Presets covering ALL previously-untouched
+# VARIANCE.md v6.4 M1-M10 parameters across Verovio, LilyPond (\Score/\Staff/\Voice/\paper),
+# and MuseScore 4 (.mss).
+M1_M10_ENGRAVING_STYLE_PRESETS: Tuple[Dict[str, Any], ...] = (
     {
         "preset_id": "compact_pocket_urtext",
+        "default_tuplet_idx": 0,
+        "schema_fields": {
+            "beam_stem_style": "standard",
+            "barline_bracket_style": "standard",
+            "multirest_style": "h_bar_modern",
+            "clef_key_variant": "standard",
+            "spacing_regime": "cramped_tutti",
+        },
         "v64_style_tags": (
             "E1_rastral_compact",
             "G2_cramped_spacing",
             "M1_beam_damped",
+            "M1_subdivide_beams",
+            "M2_slur_symmetric",
+            "M3_key_cancel_on",
+            "M5_accid_tight_margin",
+            "M6_dynam_single_glyphs",
+            "M7_grace_compact",
+            "M7_pedal_bracket",
             "M10_mnum_every_bar",
+            "M10_ledger_compact",
             "G7_print_tech_photolitho_pocket",
         ),
         "svg_print_tech": "photolitho_pocket_reduce",
         "verovio_opts": {
             "beamMaxSlope": 10,
+            "beamFrenchStyle": False,
+            "slurCurveFactor": 1.05,
+            "slurSymmetry": 0.75,
+            "hairpinSize": 2.6,
+            "multiRestStyle": "block",
+            "repeatEndingLineThickness": 0.14,
+            "leftMarginAccid": 0.45,
+            "rightMarginAccid": 0.35,
+            "staccatoCenter": False,
+            "dynamSingleGlyphs": True,
+            "octaveAlternativeSymbols": False,
+            "graceFactor": 0.58,
+            "pedalStyle": "line",
+            "mnumInterval": 1,
+            "systemDivider": "none",
             "spacingLinear": 0.22,
             "spacingNonLinear": 0.52,
-            "tupletNumHead": False,
-            "tupletAngledOnBeams": True,
-            "mnumInterval": 1,
+            "spacingStaff": 10,
             "staffLineWidth": 0.14,
             "stemWidth": 0.11,
+            "ledgerLineExtension": 0.36,
         },
         "lilypond_staff_size": 13.5,
-        "lilypond_layout_overrides": (
+        "lilypond_paper_overrides": (
+            "ragged-bottom = ##f",
+        ),
+        "lilypond_score_overrides": (
+            "barNumberVisibility = #(every-nth-bar-number-visible 1)",
+            "\\override BarNumber.break-visibility = ##(#f #t #t)",
+            "rehearsalMarkFormatter = #format-mark-box-letters",
+            "\\override VoltaBracket.thickness = #1.4",
+        ),
+        "lilypond_staff_overrides": (
+            "printKeyCancellation = ##t",
+            "clefTranspositionStyle = #'default",
+            "extraNatural = ##t",
+            "pedalSustainStyle = #'bracket",
+            "\\override LedgerLineSpanner.length-fraction = #0.38",
+        ),
+        "lilypond_voice_overrides": (
             "\\override Beam.damping = #2.2",
-            "\\override Score.BarNumber.break-visibility = ##(#f #t #t)",
+            "subdivideBeams = ##t",
+            "\\override Stem.stemlet-length = #0.75",
+            "\\override Slur.thickness = #1.1",
+            "\\override Tie.thickness = #1.1",
+            "\\override Hairpin.height = #0.55",
+            "\\override MultiMeasureRest.expand-limit = #1",
+            "\\override Script.toward-stem-shift = #0.0",
         ),
         "musescore_page_size": "a5",
         "musescore_text_font": "Georgia",
+        "musescore_style": {
+            "beamNoSlope": 0,
+            "useStraightNoteFlags": 0,
+            "tremoloStrokeStyle": 0,
+            "slurMidWidth": 0.19,
+            "slurEndWidth": 0.06,
+            "tieMidWidth": 0.19,
+            "tieEndWidth": 0.06,
+            "hairpinHeight": 0.95,
+            "hairpinLineWidth": 0.10,
+            "repeatBarTips": 0,
+            "keySigNaturals": 1,
+            "oldStyleMultiMeasureRests": 0,
+            "createMultiMeasureRests": 1,
+            "minEmptyMeasures": 2,
+            "voltaLineWidth": 0.11,
+            "voltaHook": 1.60,
+            "accidentalNoteDistance": 0.18,
+            "accidentalDistance": 0.18,
+            "dynamicsPlacement": 1,
+            "dynamicsSize": 0.90,
+            "ornamentStyle": 0,
+            "graceNoteMag": 0.58,
+            "pedalLineStyle": "solid",
+            "pedalLineWidth": 0.12,
+            "showMeasureNumber": 1,
+            "measureNumberInterval": 1,
+            "dividerLeft": 0,
+            "dividerRight": 0,
+            "rehearsalMarkFrameType": 1,
+            "staffDistance": 5.20,
+            "minSystemDistance": 7.50,
+            "ledgerLineLength": 0.28,
+            "ledgerLineWidth": 0.13,
+        },
     },
     {
         "preset_id": "heavy_copyist_jazz",
+        "default_tuplet_idx": 2,
+        "schema_fields": {
+            "beam_stem_style": "straight_flag",
+            "barline_bracket_style": "winged_repeat",
+            "multirest_style": "h_bar_with_range",
+            "clef_key_variant": "standard",
+            "spacing_regime": "standard",
+        },
         "v64_style_tags": (
             "E1_stroke_heavy",
-            "M0_tuplet_curved_arc",
             "M1_beam_steep",
-            "M3_meter_tall",
+            "M1_straight_flags",
+            "M1_tremolo_rect",
+            "M2_hairpin_wide",
+            "M3_winged_repeat_bar",
+            "M3_numeric_meter",
+            "M4_volta_thick",
+            "M5_accid_whiteout",
+            "M6_staccato_center",
+            "M6_dynamics_above",
+            "M7_grace_large",
+            "M7_pedal_mixed",
+            "M10_rehearsal_circle",
             "G7_print_tech_studio_copyist",
         ),
         "svg_print_tech": "studio_copyist_heavy",
         "verovio_opts": {
             "beamMaxSlope": 20,
-            "spacingLinear": 0.30,
-            "tupletNumHead": True,
-            "tupletAngledOnBeams": True,
+            "beamFrenchStyle": False,
+            "slurCurveFactor": 1.15,
+            "slurSymmetry": 0.35,
+            "hairpinSize": 3.8,
+            "hairpinThickness": 0.26,
+            "multiRestStyle": "block",
+            "repeatEndingLineThickness": 0.26,
+            "leftMarginAccid": 1.15,
+            "rightMarginAccid": 0.70,
             "staccatoCenter": True,
+            "dynamSingleGlyphs": False,
+            "octaveAlternativeSymbols": True,
+            "graceFactor": 0.74,
+            "pedalStyle": "altpedstar",
+            "mnumInterval": 4,
+            "systemDivider": "left",
+            "spacingLinear": 0.30,
+            "spacingStaff": 12,
             "staffLineWidth": 0.18,
             "stemWidth": 0.15,
+            "ledgerLineExtension": 0.68,
         },
         "lilypond_staff_size": 19.0,
-        "lilypond_layout_overrides": (
+        "lilypond_paper_overrides": (
+            "ragged-bottom = ##t",
+        ),
+        "lilypond_score_overrides": (
+            "barNumberVisibility = #(every-nth-bar-number-visible 4)",
+            "rehearsalMarkFormatter = #format-mark-circle-letters",
+            'startRepeatBarType = "[|:"',
+            'endRepeatBarType = ":|]"',
+            'doubleRepeatBarType = ":|][|:"',
+            "\\override VoltaBracket.thickness = #2.1",
+            "\\override VoltaBracket.edge-height = #'(2.4 . 2.4)",
+        ),
+        "lilypond_staff_overrides": (
+            "\\numericTimeSignature",
+            "printKeyCancellation = ##t",
+            "clefTranspositionStyle = #'bracketed",
+            "extraNatural = ##f",
+            "pedalSustainStyle = #'mixed",
             "\\override Beam.beam-thickness = #0.58",
             "\\override Stem.thickness = #1.5",
+            "\\override LedgerLineSpanner.length-fraction = #0.65",
+        ),
+        "lilypond_voice_overrides": (
+            "\\override Beam.damping = #0.8",
+            "\\override Flag.stencil = #modern-straight-flag",
+            "\\override StemTremolo.style = #'rectangle",
+            "\\override Slur.thickness = #1.6",
+            "\\override Hairpin.height = #0.90",
+            "\\override Accidental.whiteout = ##t",
+            "\\override Script.toward-stem-shift = #0.5",
         ),
         "musescore_page_size": "a4_land",
         "musescore_text_font": "Arial",
+        "musescore_style": {
+            "beamNoSlope": 0,
+            "useStraightNoteFlags": 1,
+            "tremoloStrokeStyle": 1,
+            "slurMidWidth": 0.26,
+            "slurEndWidth": 0.09,
+            "tieMidWidth": 0.26,
+            "tieEndWidth": 0.09,
+            "hairpinHeight": 1.55,
+            "hairpinLineWidth": 0.18,
+            "repeatBarTips": 1,
+            "keySigNaturals": 0,
+            "oldStyleMultiMeasureRests": 0,
+            "createMultiMeasureRests": 1,
+            "minEmptyMeasures": 2,
+            "mmRestShowMeasureNumberRange": 1,
+            "voltaLineWidth": 0.20,
+            "voltaHook": 2.40,
+            "accidentalNoteDistance": 0.34,
+            "accidentalDistance": 0.32,
+            "dynamicsPlacement": 0,
+            "dynamicsSize": 1.20,
+            "ornamentStyle": 0,
+            "graceNoteMag": 0.74,
+            "pedalLineStyle": "dashed",
+            "pedalLineWidth": 0.20,
+            "showMeasureNumber": 1,
+            "measureNumberInterval": 4,
+            "dividerLeft": 1,
+            "dividerRight": 0,
+            "rehearsalMarkFrameType": 2,
+            "staffDistance": 7.50,
+            "minSystemDistance": 10.50,
+            "ledgerLineLength": 0.42,
+            "ledgerLineWidth": 0.20,
+        },
     },
     {
-        "preset_id": "vintage_plate_narrow",
+        "preset_id": "vintage_plate_french",
+        "default_tuplet_idx": 4,
+        "schema_fields": {
+            "beam_stem_style": "french_beaming",
+            "barline_bracket_style": "standard",
+            "multirest_style": "church_rest_ladder",
+            "clef_key_variant": "standard",
+            "spacing_regime": "standard",
+        },
         "v64_style_tags": (
             "E3_slur_high_shoulder",
             "M1_french_beaming",
+            "M1_stemlet_rests",
+            "M2_slur_dashed_editorial",
+            "M3_clef_transp_paren",
             "M4_qrest_classical",
+            "M4_church_multirest",
+            "M5_extra_natural",
+            "M6_baroque_ornament",
+            "M7_pedal_text_ped",
             "M10_divider_left_right",
             "G7_print_tech_intaglio_plate",
         ),
         "svg_print_tech": "intaglio_plate",
         "verovio_opts": {
             "beamMaxSlope": 14,
-            "slurCurveFactor": 1.35,
-            "systemDivider": "left-right",
+            "beamFrenchStyle": True,
+            "slurCurveFactor": 1.40,
+            "slurSymmetry": 0.20,
+            "multiRestStyle": "symbols",
+            "repeatEndingLineThickness": 0.16,
+            "leftMarginAccid": 0.90,
+            "rightMarginAccid": 0.55,
+            "staccatoCenter": False,
+            "dynamSingleGlyphs": True,
             "octaveAlternativeSymbols": True,
+            "graceFactor": 0.65,
+            "pedalStyle": "pedstar",
+            "mnumInterval": 5,
+            "systemDivider": "left-right",
             "staffLineWidth": 0.13,
             "stemWidth": 0.13,
+            "ledgerLineExtension": 0.52,
         },
         "lilypond_staff_size": 16.0,
-        "lilypond_layout_overrides": (
+        "lilypond_paper_overrides": (
+            "system-separator-markup = \\slashSeparator",
+            "ragged-bottom = ##f",
+        ),
+        "lilypond_score_overrides": (
+            "barNumberVisibility = #(every-nth-bar-number-visible 5)",
+            "rehearsalMarkFormatter = #format-mark-box-numbers",
+            "\\override VoltaBracket.thickness = #1.6",
+        ),
+        "lilypond_staff_overrides": (
+            "printKeyCancellation = ##t",
+            "clefTranspositionStyle = #'parenthesized",
+            "extraNatural = ##t",
+            "pedalSustainStyle = #'text",
+            "\\override LedgerLineSpanner.length-fraction = #0.50",
+        ),
+        "lilypond_voice_overrides": (
             "\\override Beam.french-beaming = ##t",
+            "\\override Beam.damping = #1.3",
+            "\\override Stem.stemlet-length = #0.85",
+            "\\slurDashed",
+            "\\override Slur.height-limit = #2.6",
             "\\override Rest.style = #'classical",
+            "\\override MultiMeasureRest.expand-limit = #8",
+            "\\override Script.toward-stem-shift = #1.0",
         ),
         "musescore_page_size": "b4",
         "musescore_text_font": "Times New Roman",
+        "musescore_style": {
+            "beamNoSlope": 0,
+            "useStraightNoteFlags": 0,
+            "tremoloStrokeStyle": 2,
+            "slurMidWidth": 0.24,
+            "slurEndWidth": 0.07,
+            "tieMidWidth": 0.23,
+            "tieEndWidth": 0.07,
+            "hairpinHeight": 1.25,
+            "hairpinLineWidth": 0.12,
+            "repeatBarTips": 0,
+            "keySigNaturals": 2,
+            "oldStyleMultiMeasureRests": 1,
+            "createMultiMeasureRests": 1,
+            "minEmptyMeasures": 2,
+            "voltaLineWidth": 0.14,
+            "voltaHook": 2.00,
+            "accidentalNoteDistance": 0.26,
+            "accidentalDistance": 0.24,
+            "dynamicsPlacement": 1,
+            "dynamicsSize": 1.05,
+            "ornamentStyle": 1,
+            "graceNoteMag": 0.65,
+            "pedalLineStyle": "dotted",
+            "pedalLineWidth": 0.14,
+            "showMeasureNumber": 1,
+            "measureNumberInterval": 5,
+            "dividerLeft": 1,
+            "dividerRight": 1,
+            "rehearsalMarkFrameType": 1,
+            "staffDistance": 6.40,
+            "minSystemDistance": 9.00,
+            "ledgerLineLength": 0.34,
+            "ledgerLineWidth": 0.16,
+        },
     },
     {
         "preset_id": "breitkopf_mosaic_classic",
+        "default_tuplet_idx": 1,
+        "schema_fields": {
+            "beam_stem_style": "standard",
+            "barline_bracket_style": "standard",
+            "multirest_style": "h_bar_modern",
+            "clef_key_variant": "standard",
+            "spacing_regime": "standard",
+        },
         "v64_style_tags": (
             "E5_header_tight",
+            "M1_subdivide_beams",
+            "M2_slur_classic",
             "M3_numeric_meter",
+            "M4_mmrest_hbar",
+            "M5_accid_wide_margin",
             "M6_artic_toward_stem",
+            "M7_grace_mid",
+            "M10_mnum_every_5",
             "G7_print_tech_breitkopf_mosaic",
         ),
         "svg_print_tech": "breitkopf_mosaic_type",
         "verovio_opts": {
             "beamMaxSlope": 12,
-            "spacingLinear": 0.25,
+            "beamFrenchStyle": False,
+            "slurCurveFactor": 1.00,
+            "slurSymmetry": 0.50,
+            "multiRestStyle": "default",
+            "repeatEndingLineThickness": 0.18,
+            "leftMarginAccid": 1.35,
+            "rightMarginAccid": 0.90,
             "staccatoCenter": False,
+            "dynamSingleGlyphs": False,
+            "octaveAlternativeSymbols": False,
+            "graceFactor": 0.68,
+            "pedalStyle": "pedstar",
             "mnumInterval": 5,
+            "systemDivider": "none",
+            "spacingLinear": 0.25,
             "staffLineWidth": 0.15,
             "stemWidth": 0.12,
+            "ledgerLineExtension": 0.58,
         },
         "lilypond_staff_size": 17.5,
-        "lilypond_layout_overrides": (
+        "lilypond_paper_overrides": (
+            "ragged-bottom = ##f",
+        ),
+        "lilypond_score_overrides": (
+            "barNumberVisibility = #(every-nth-bar-number-visible 5)",
+            "rehearsalMarkFormatter = #format-mark-letters",
+            "\\override VoltaBracket.thickness = #1.5",
+        ),
+        "lilypond_staff_overrides": (
             "\\numericTimeSignature",
+            "printKeyCancellation = ##t",
+            "clefTranspositionStyle = #'default",
+            "extraNatural = ##t",
+            "pedalSustainStyle = #'text",
+            "\\override LedgerLineSpanner.length-fraction = #0.54",
+        ),
+        "lilypond_voice_overrides": (
             "\\override Beam.damping = #1.5",
+            "subdivideBeams = ##t",
+            "\\override Slur.thickness = #1.2",
+            "\\override Tie.thickness = #1.2",
+            "\\override MultiMeasureRest.expand-limit = #1",
+            "\\override Script.toward-stem-shift = #0.8",
         ),
         "musescore_page_size": "folio",
         "musescore_text_font": "Palatino Linotype",
+        "musescore_style": {
+            "beamNoSlope": 0,
+            "useStraightNoteFlags": 0,
+            "tremoloStrokeStyle": 0,
+            "slurMidWidth": 0.22,
+            "slurEndWidth": 0.07,
+            "tieMidWidth": 0.22,
+            "tieEndWidth": 0.07,
+            "hairpinHeight": 1.20,
+            "hairpinLineWidth": 0.12,
+            "repeatBarTips": 0,
+            "keySigNaturals": 1,
+            "oldStyleMultiMeasureRests": 0,
+            "createMultiMeasureRests": 1,
+            "minEmptyMeasures": 2,
+            "voltaLineWidth": 0.12,
+            "voltaHook": 1.90,
+            "accidentalNoteDistance": 0.36,
+            "accidentalDistance": 0.34,
+            "dynamicsPlacement": 1,
+            "dynamicsSize": 1.00,
+            "ornamentStyle": 1,
+            "graceNoteMag": 0.68,
+            "pedalLineStyle": "solid",
+            "pedalLineWidth": 0.15,
+            "showMeasureNumber": 1,
+            "measureNumberInterval": 5,
+            "dividerLeft": 0,
+            "dividerRight": 0,
+            "rehearsalMarkFrameType": 0,
+            "staffDistance": 6.80,
+            "minSystemDistance": 9.20,
+            "ledgerLineLength": 0.36,
+            "ledgerLineWidth": 0.16,
+        },
     },
     {
         "preset_id": "crowded_romantic_dome",
+        "default_tuplet_idx": 6,
+        "schema_fields": {
+            "beam_stem_style": "flat_beam",
+            "barline_bracket_style": "dashed_editorial",
+            "multirest_style": "church_rest_ladder",
+            "clef_key_variant": "standard",
+            "spacing_regime": "cramped_tutti",
+        },
         "v64_style_tags": (
             "G3_crowded_touching",
             "E3_slur_dome",
             "M1_beam_flat",
+            "M2_slur_dotted_editorial",
+            "M4_church_multirest",
+            "M5_accid_whiteout",
+            "M6_staccato_center",
+            "M7_grace_tiny",
+            "M7_pedal_bracket",
+            "M10_crowded_staff_dist",
             "G7_print_tech_offset_litho",
         ),
         "svg_print_tech": "offset_litho",
         "verovio_opts": {
-            "beamMaxSlope": 4,
+            "beamMaxSlope": 0,
+            "beamFrenchStyle": False,
+            "slurCurveFactor": 0.80,
+            "slurSymmetry": 0.90,
+            "multiRestStyle": "symbols",
+            "repeatEndingLineThickness": 0.22,
+            "leftMarginAccid": 0.50,
+            "rightMarginAccid": 0.30,
+            "staccatoCenter": True,
+            "dynamSingleGlyphs": True,
+            "octaveAlternativeSymbols": False,
+            "graceFactor": 0.55,
+            "pedalStyle": "line",
+            "mnumInterval": 0,
+            "systemDivider": "left",
             "spacingLinear": 0.20,
             "spacingStaff": 8,
             "spacingSystem": 6,
-            "slurCurveFactor": 0.85,
             "staffLineWidth": 0.16,
+            "ledgerLineExtension": 0.42,
         },
         "lilypond_staff_size": 15.0,
-        "lilypond_layout_overrides": (
+        "lilypond_paper_overrides": (
+            "ragged-bottom = ##f",
+            "system-separator-markup = \\slashSeparator",
+        ),
+        "lilypond_score_overrides": (
+            "barNumberVisibility = #first-bar-number-invisible-save-broken-bars",
+            "rehearsalMarkFormatter = #format-mark-box-letters",
+            "\\override VoltaBracket.thickness = #1.8",
+        ),
+        "lilypond_staff_overrides": (
+            "printKeyCancellation = ##t",
+            "extraNatural = ##f",
+            "pedalSustainStyle = #'bracket",
+            "\\override VerticalAxisGroup.staff-staff-spacing.padding = #0.45",
+            "\\override LedgerLineSpanner.length-fraction = #0.42",
+        ),
+        "lilypond_voice_overrides": (
             "\\override Beam.damping = #100000",
+            "\\slurDotted",
+            "\\override Slur.height-limit = #1.8",
+            "\\override MultiMeasureRest.expand-limit = #8",
+            "\\override Accidental.whiteout = ##t",
+            "\\override Script.toward-stem-shift = #0.2",
         ),
         "musescore_page_size": "a4",
         "musescore_text_font": "Cambria",
+        "musescore_style": {
+            "beamNoSlope": 1,
+            "useStraightNoteFlags": 0,
+            "tremoloStrokeStyle": 1,
+            "slurMidWidth": 0.24,
+            "slurEndWidth": 0.08,
+            "tieMidWidth": 0.24,
+            "tieEndWidth": 0.08,
+            "hairpinHeight": 1.05,
+            "hairpinLineWidth": 0.14,
+            "repeatBarTips": 0,
+            "keySigNaturals": 0,
+            "oldStyleMultiMeasureRests": 1,
+            "createMultiMeasureRests": 1,
+            "minEmptyMeasures": 2,
+            "voltaLineWidth": 0.18,
+            "voltaHook": 2.10,
+            "accidentalNoteDistance": 0.20,
+            "accidentalDistance": 0.19,
+            "dynamicsPlacement": 1,
+            "dynamicsSize": 0.92,
+            "ornamentStyle": 0,
+            "graceNoteMag": 0.55,
+            "pedalLineStyle": "solid",
+            "pedalLineWidth": 0.16,
+            "showMeasureNumber": 0,
+            "measureNumberInterval": 5,
+            "dividerLeft": 1,
+            "dividerRight": 0,
+            "rehearsalMarkFrameType": 1,
+            "staffDistance": 4.10,
+            "minSystemDistance": 5.80,
+            "ledgerLineLength": 0.30,
+            "ledgerLineWidth": 0.17,
+        },
     },
     {
         "preset_id": "letterpress_wide_modern",
+        "default_tuplet_idx": 3,
+        "schema_fields": {
+            "beam_stem_style": "steep_romantic",
+            "barline_bracket_style": "winged_repeat",
+            "multirest_style": "h_bar_with_range",
+            "clef_key_variant": "standard",
+            "spacing_regime": "proportional_stretched",
+        },
         "v64_style_tags": (
             "G2_stretched_spacing",
-            "M0_tuplet_bracket_forced",
+            "M1_beam_steep",
+            "M1_straight_flags",
+            "M2_slur_tall",
+            "M3_winged_repeat_bar",
+            "M4_volta_hook_tall",
+            "M5_accid_wide_margin",
             "M6_ottava_alt",
+            "M6_dynamics_above",
+            "M7_grace_large",
+            "M7_pedal_mixed",
+            "M10_ragged_bottom",
+            "M10_ledger_wide",
             "G7_print_tech_letterpress_punch",
         ),
         "svg_print_tech": "letterpress_punch",
         "verovio_opts": {
-            "beamMaxSlope": 16,
-            "spacingLinear": 0.36,
-            "tupletNumHead": True,
+            "beamMaxSlope": 18,
+            "beamFrenchStyle": False,
+            "slurCurveFactor": 1.30,
+            "slurSymmetry": 0.15,
+            "multiRestStyle": "block",
+            "repeatEndingLineThickness": 0.20,
+            "leftMarginAccid": 1.40,
+            "rightMarginAccid": 1.00,
+            "staccatoCenter": True,
+            "dynamSingleGlyphs": False,
             "octaveAlternativeSymbols": True,
+            "graceFactor": 0.75,
+            "pedalStyle": "altpedstar",
+            "mnumInterval": 1,
+            "systemDivider": "left-right",
+            "spacingLinear": 0.36,
+            "spacingStaff": 14,
             "staffLineWidth": 0.15,
             "stemWidth": 0.12,
+            "ledgerLineExtension": 0.80,
         },
         "lilypond_staff_size": 18.0,
-        "lilypond_layout_overrides": (
-            "\\override TupletBracket.bracket-visibility = ##t",
+        "lilypond_paper_overrides": (
+            "ragged-bottom = ##t",
+            "system-separator-markup = \\slashSeparator",
+        ),
+        "lilypond_score_overrides": (
+            "barNumberVisibility = #(every-nth-bar-number-visible 1)",
+            "rehearsalMarkFormatter = #format-mark-circle-letters",
+            'startRepeatBarType = "[|:"',
+            'endRepeatBarType = ":|]"',
+            "\\override VoltaBracket.thickness = #1.9",
+        ),
+        "lilypond_staff_overrides": (
+            "\\numericTimeSignature",
+            "printKeyCancellation = ##t",
+            "clefTranspositionStyle = #'bracketed",
+            "extraNatural = ##t",
+            "pedalSustainStyle = #'mixed",
+            "\\override LedgerLineSpanner.length-fraction = #0.75",
+        ),
+        "lilypond_voice_overrides": (
+            "\\override Beam.damping = #0.9",
+            "subdivideBeams = ##t",
+            "\\override Stem.stemlet-length = #0.65",
+            "\\override Flag.stencil = #modern-straight-flag",
+            "\\override Slur.height-limit = #2.8",
+            "\\override MultiMeasureRest.expand-limit = #1",
+            "\\override Script.toward-stem-shift = #0.5",
         ),
         "musescore_page_size": "a4",
         "musescore_text_font": "Calibri",
+        "musescore_style": {
+            "beamNoSlope": 0,
+            "useStraightNoteFlags": 1,
+            "tremoloStrokeStyle": 2,
+            "slurMidWidth": 0.23,
+            "slurEndWidth": 0.08,
+            "tieMidWidth": 0.23,
+            "tieEndWidth": 0.08,
+            "hairpinHeight": 1.40,
+            "hairpinLineWidth": 0.15,
+            "repeatBarTips": 1,
+            "keySigNaturals": 2,
+            "oldStyleMultiMeasureRests": 0,
+            "createMultiMeasureRests": 1,
+            "minEmptyMeasures": 2,
+            "mmRestShowMeasureNumberRange": 1,
+            "voltaLineWidth": 0.17,
+            "voltaHook": 2.50,
+            "accidentalNoteDistance": 0.35,
+            "accidentalDistance": 0.33,
+            "dynamicsPlacement": 0,
+            "dynamicsSize": 1.15,
+            "ornamentStyle": 1,
+            "graceNoteMag": 0.75,
+            "pedalLineStyle": "dashed",
+            "pedalLineWidth": 0.18,
+            "showMeasureNumber": 1,
+            "measureNumberInterval": 1,
+            "dividerLeft": 1,
+            "dividerRight": 1,
+            "rehearsalMarkFrameType": 2,
+            "staffDistance": 8.20,
+            "minSystemDistance": 12.00,
+            "ledgerLineLength": 0.40,
+            "ledgerLineWidth": 0.18,
+        },
     },
+)
+
+
+def _merge_m0_and_m1_m10_preset(
+    base_preset: Mapping[str, Any],
+    tuplet_variant: Mapping[str, Any],
+) -> Dict[str, Any]:
+    """Compose a concrete M1-M10 engraving preset with an M0 tuplet matrix variant."""
+    verovio_opts = dict(base_preset.get("verovio_opts") or {})
+    verovio_opts.update(tuplet_variant.get("verovio_opts") or {})
+
+    ms_style = dict(base_preset.get("musescore_style") or {})
+    ms_style.update(tuplet_variant.get("musescore_style") or {})
+    # Hard GT-invariance guards
+    ms_style["hideEmptyStaves"] = 0
+    ms_style["dontHideStavesInFirstSystem"] = 1
+    ms_style["minEmptyMeasures"] = max(2, int(ms_style.get("minEmptyMeasures", 2)))
+
+    lp_voice = tuple(tuplet_variant.get("lilypond_voice_overrides") or ()) + tuple(
+        base_preset.get("lilypond_voice_overrides") or ()
+    )
+    lp_staff = tuple(base_preset.get("lilypond_staff_overrides") or ())
+    lp_score = tuple(base_preset.get("lilypond_score_overrides") or ())
+    lp_paper = tuple(base_preset.get("lilypond_paper_overrides") or ())
+    # Backward-compatible flat tuple of all LilyPond layout overrides
+    lp_all_layout = lp_score + lp_staff + lp_voice
+
+    tags: List[str] = []
+    for t in tuple(base_preset.get("v64_style_tags") or ()) + tuple(tuplet_variant.get("style_tags") or ()):
+        if t not in tags:
+            tags.append(t)
+
+    schema_fields = dict(base_preset.get("schema_fields") or {})
+    schema_fields["tuplet_style"] = str(tuplet_variant.get("schema_tuplet_style") or "mixed")
+
+    return {
+        "preset_id": f"{base_preset['preset_id']}__{tuplet_variant['tuplet_variant_id']}",
+        "base_preset_id": str(base_preset["preset_id"]),
+        "tuplet_variant_id": str(tuplet_variant["tuplet_variant_id"]),
+        "tuplet_style": str(tuplet_variant["schema_tuplet_style"]),
+        "v64_style_tags": tuple(tags),
+        "svg_print_tech": str(base_preset.get("svg_print_tech") or "clean_vector"),
+        "svg_tuplet_hint": dict(tuplet_variant.get("svg_tuplet_hint") or {}),
+        "musicxml_tuplet": dict(tuplet_variant.get("musicxml_tuplet") or {}),
+        "verovio_opts": verovio_opts,
+        "lilypond_staff_size": float(base_preset.get("lilypond_staff_size") or 17.0),
+        "lilypond_paper_overrides": lp_paper,
+        "lilypond_score_overrides": lp_score,
+        "lilypond_staff_overrides": lp_staff,
+        "lilypond_voice_overrides": lp_voice,
+        "lilypond_layout_overrides": lp_all_layout,
+        "musescore_page_size": str(base_preset.get("musescore_page_size") or "a4"),
+        "musescore_text_font": str(base_preset.get("musescore_text_font") or "Georgia"),
+        "musescore_style": ms_style,
+        "schema_fields": schema_fields,
+    }
+
+
+# Canonical V64_OOD_STYLE_PRESETS: each M1-M10 preset composed with its paired M0 tuplet variant
+V64_OOD_STYLE_PRESETS: Tuple[Dict[str, Any], ...] = tuple(
+    _merge_m0_and_m1_m10_preset(
+        base,
+        M0_TUPLET_STYLE_MATRIX[int(base.get("default_tuplet_idx", idx)) % len(M0_TUPLET_STYLE_MATRIX)],
+    )
+    for idx, base in enumerate(M1_M10_ENGRAVING_STYLE_PRESETS)
 )
 
 # Strictly forbidden Verovio options that could alter GT staves/systems
 _FORBIDDEN_VEROVIO_OPTS = frozenset({"hideEmptyStaves", "condense"})
+_REMOVE_EMPTY_STAVES_RE = re.compile(r"\\Remove(?:All)?EmptyStaves\b", flags=re.IGNORECASE)
 
 
 def _deterministic_rng(seed: int, namespace: str, key: str) -> random.Random:
@@ -376,10 +1320,255 @@ def select_dpi_for_work(seed: int, key: str, n_staves: int = 2) -> Tuple[int, st
 
 
 def select_v64_style_preset(seed: int, key: str) -> Dict[str, Any]:
-    """Deterministically select an OOD v6.4 engraving-layer style preset."""
-    rng = _deterministic_rng(seed, "v64_style", key)
-    preset = rng.choice(V64_OOD_STYLE_PRESETS)
-    return dict(preset)
+    """Deterministically select a composed M0-tuplet x M1-M10 engraving-layer style preset."""
+    rng_base = _deterministic_rng(seed, "v64_style", key)
+    rng_tup = _deterministic_rng(seed, "m0_tuplet_style", key)
+    base_preset = rng_base.choice(M1_M10_ENGRAVING_STYLE_PRESETS)
+    tuplet_variant = rng_tup.choice(M0_TUPLET_STYLE_MATRIX)
+    return _merge_m0_and_m1_m10_preset(base_preset, tuplet_variant)
+
+
+def apply_musicxml_tuplet_style(
+    xml_str: str,
+    v64_preset: Optional[Mapping[str, Any]],
+    *,
+    seed: int = 20261203,
+    key: str = "tuplet",
+) -> Tuple[str, Dict[str, Any]]:
+    """Apply GT-invariant visual MusicXML `<tuplet>` styling for a preset.
+
+    Uses ``jit_musicxml_tuplet.rewrite_musicxml_tuplet_styles`` (never modifies
+    ``<time-modification>``, ``<duration>``, ``<type>``, or ``<pitch>``).
+    Returns ``(styled_xml_str, meta_dict)``.
+    """
+    if not v64_preset:
+        return xml_str, {"skipped": True}
+    tup_cfg = v64_preset.get("musicxml_tuplet")
+    if not isinstance(tup_cfg, Mapping) or not tup_cfg:
+        return xml_str, {"skipped": True}
+
+    script_dir = str(pathlib.Path(__file__).resolve().parent)
+    if script_dir not in sys.path:
+        sys.path.insert(0, script_dir)
+    import jit_musicxml_tuplet  # type: ignore
+
+    rng = _deterministic_rng(int(seed), "musicxml_tuplet", key)
+    return jit_musicxml_tuplet.rewrite_musicxml_tuplet_styles(
+        xml_str,
+        rng,
+        bracket_mode=tup_cfg.get("bracket_mode"),
+        num_mode=tup_cfg.get("num_mode"),
+        placement_mode=tup_cfg.get("placement_mode"),
+        simile_drop=tup_cfg.get("simile_drop"),
+    )
+
+
+def build_verovio_options_for_preset(
+    *,
+    font: str = "Leipzig",
+    landscape: bool = False,
+    scale: int = 38,
+    v64_preset: Optional[Mapping[str, Any]] = None,
+) -> Dict[str, Any]:
+    """Build GT-safe Verovio options dict with M0-M10 overrides (forbidding hideEmptyStaves/condense)."""
+    page_w, page_h = (2970, 2100) if landscape else (2100, 2970)
+    opts: Dict[str, Any] = {
+        "font": font,
+        "pageWidth": page_w,
+        "pageHeight": page_h,
+        "scale": scale,
+        "adjustPageHeight": False,
+        "breaks": "auto",
+        "header": "auto",
+        "footer": "none",
+    }
+    if v64_preset and isinstance(v64_preset.get("verovio_opts"), Mapping):
+        for k, v in v64_preset["verovio_opts"].items():
+            if k not in _FORBIDDEN_VEROVIO_OPTS:
+                opts[k] = v
+    return opts
+
+
+def build_lilypond_style_blocks(v64_preset: Optional[Mapping[str, Any]]) -> Tuple[str, str]:
+    """Build GT-safe LilyPond (paper_extras, layout_block) across \\Score, \\Staff, and \\Voice.
+
+    Strictly forbids and strips ``\\RemoveEmptyStaves`` / ``\\RemoveAllEmptyStaves``.
+    """
+    if not v64_preset:
+        return "", ""
+
+    def _clean(items: Optional[Sequence[Any]]) -> List[str]:
+        out: List[str] = []
+        for it in items or ():
+            s = _REMOVE_EMPTY_STAVES_RE.sub("", str(it)).strip()
+            if s:
+                out.append(s)
+        return out
+
+    paper_lines = _clean(v64_preset.get("lilypond_paper_overrides"))
+    score_lines = _clean(v64_preset.get("lilypond_score_overrides"))
+    staff_lines = _clean(v64_preset.get("lilypond_staff_overrides"))
+    voice_lines = _clean(v64_preset.get("lilypond_voice_overrides"))
+
+    # Backward-compat: if a custom preset only sets lilypond_layout_overrides, place in \Staff
+    if not (score_lines or staff_lines or voice_lines):
+        staff_lines = _clean(v64_preset.get("lilypond_layout_overrides"))
+
+    paper_extras = (" ".join(paper_lines) + " ") if paper_lines else ""
+    ctx_blocks: List[str] = []
+    if score_lines:
+        ctx_blocks.append("  \\context { \\Score " + " ".join(score_lines) + " }")
+    if staff_lines:
+        ctx_blocks.append("  \\context { \\Staff " + " ".join(staff_lines) + " }")
+    if voice_lines:
+        ctx_blocks.append("  \\context { \\Voice " + " ".join(voice_lines) + " }")
+    layout_block = ("\\layout {\n" + "\n".join(ctx_blocks) + "\n}\n") if ctx_blocks else ""
+    return paper_extras, layout_block
+
+
+def _xml_escape_text(val: str) -> str:
+    return (
+        str(val)
+        .replace("&", "&amp;")
+        .replace("<", "&lt;")
+        .replace(">", "&gt;")
+        .replace('"', "&quot;")
+    )
+
+
+def build_musescore_style_mss(
+    v64_preset: Optional[Mapping[str, Any]] = None,
+    *,
+    engraving_font: Optional[str] = None,
+    text_font: Optional[str] = None,
+    page_size: Optional[str] = None,
+) -> str:
+    """Emit a GT-safe MuseScore 4 `.mss` XML style sheet with M0 tuplet + M1-M10 overrides.
+
+    Always hard-enforces:
+      - ``<hideEmptyStaves>0</hideEmptyStaves>``
+      - ``<dontHideStavesInFirstSystem>1</dontHideStavesInFirstSystem>``
+      - ``<minEmptyMeasures>2</minEmptyMeasures>`` (or higher, never < 2)
+    """
+    eff_page = str(page_size or (v64_preset or {}).get("musescore_page_size") or "a4").lower()
+    w_mm, h_mm = MUSESCORE_PAGE_SIZES_MM.get(eff_page, MUSESCORE_PAGE_SIZES_MM["a4"])
+    margin_mm = 12.0 if eff_page in ("a5", "a5_land", "octavo") else 15.0
+    w_in = w_mm / 25.4
+    h_in = h_mm / 25.4
+    pw_in = max(2.0, (w_mm - 2.0 * margin_mm) / 25.4)
+    m_in = margin_mm / 25.4
+
+    eff_text = str(text_font or (v64_preset or {}).get("musescore_text_font") or "Edwin")
+    lines: List[str] = [
+        '<?xml version="1.0" encoding="UTF-8"?>',
+        '<museScore version="4.00">',
+        "  <Style>",
+        f"    <pageWidth>{w_in:.4f}</pageWidth>",
+        f"    <pageHeight>{h_in:.4f}</pageHeight>",
+        f"    <pagePrintableWidth>{pw_in:.4f}</pagePrintableWidth>",
+        f"    <pageEvenLeftMargin>{m_in:.4f}</pageEvenLeftMargin>",
+        f"    <pageOddLeftMargin>{m_in:.4f}</pageOddLeftMargin>",
+        f"    <pageEvenTopMargin>{m_in:.4f}</pageEvenTopMargin>",
+        f"    <pageOddTopMargin>{m_in:.4f}</pageOddTopMargin>",
+        # Layer-1 GT-invariance defense (NEVER hide empty staves)
+        "    <hideEmptyStaves>0</hideEmptyStaves>",
+        "    <dontHideStavesInFirstSystem>1</dontHideStavesInFirstSystem>",
+    ]
+    if engraving_font:
+        mf_esc = _xml_escape_text(engraving_font)
+        lines.append(f"    <musicalSymbolFont>{mf_esc}</musicalSymbolFont>")
+        lines.append(f"    <musicalTextFont>{mf_esc} Text</musicalTextFont>")
+
+    tf_esc = _xml_escape_text(eff_text)
+    for fk in (
+        "defaultFontFace",
+        "titleFontFace",
+        "subTitleFontFace",
+        "composerFontFace",
+        "lyricsEvenFontFace",
+        "lyricsOddFontFace",
+        "dynamicsFontFace",
+        "tempoFontFace",
+        "measureNumberFontFace",
+        "rehearsalMarkFontFace",
+        "tupletFontFace",
+        "voltaFontFace",
+        "pedalFontFace",
+        "ottavaFontFace",
+    ):
+        lines.append(f"    <{fk}>{tf_esc}</{fk}>")
+
+    ms_style: Dict[str, Any] = dict((v64_preset or {}).get("musescore_style") or {})
+    # Hard-enforce GT-invariance guards regardless of caller input
+    ms_style["hideEmptyStaves"] = 0
+    ms_style["dontHideStavesInFirstSystem"] = 1
+    ms_style["minEmptyMeasures"] = max(2, int(ms_style.get("minEmptyMeasures", 2)))
+
+    skip_keys = {"hideEmptyStaves", "dontHideStavesInFirstSystem"}
+    for k, v in sorted(ms_style.items()):
+        if k in skip_keys:
+            continue
+        if isinstance(v, bool):
+            val_s = "1" if v else "0"
+        elif isinstance(v, float):
+            val_s = f"{v:.3f}"
+        else:
+            val_s = _xml_escape_text(str(v))
+        lines.append(f"    <{k}>{val_s}</{k}>")
+
+    lines.append("  </Style>")
+    lines.append("</museScore>")
+    return "\n".join(lines) + "\n"
+
+
+def _normalize_schema_engraver_backend(backend: Optional[str]) -> Optional[str]:
+    if not backend:
+        return None
+    b = str(backend).strip().lower()
+    if b in ("musescore4", "musescore"):
+        return "musescore"
+    return b
+
+
+def build_engraving_variance_metadata(
+    *,
+    engraver_backend: Optional[str],
+    font: Optional[str],
+    text_font: Optional[str] = None,
+    v64_preset: Optional[Mapping[str, Any]] = None,
+    v64_style_tags: Optional[Sequence[str]] = None,
+) -> Dict[str, Any]:
+    """Build a dict conforming strictly to omr-northstar page_metadata.schema.json#/properties/engraving_variance."""
+    schema_fields = dict((v64_preset or {}).get("schema_fields") or {})
+    svg_pt = str((v64_preset or {}).get("svg_print_tech") or "clean_vector")
+    print_tech = _SVG_PRINT_TECH_TO_SCHEMA.get(svg_pt, "digital_vector")
+    tuplet_style = schema_fields.get("tuplet_style") or (v64_preset or {}).get("tuplet_style")
+    rastral_pt = (
+        float(v64_preset["lilypond_staff_size"])
+        if (v64_preset and v64_preset.get("lilypond_staff_size") is not None)
+        else None
+    )
+
+    seen_tags: List[str] = []
+    for t in (v64_style_tags if v64_style_tags is not None else ((v64_preset or {}).get("v64_style_tags") or ())):
+        ts = str(t).strip()
+        if ts and ts not in seen_tags:
+            seen_tags.append(ts)
+
+    return {
+        "engraver_backend": _normalize_schema_engraver_backend(engraver_backend),
+        "music_font_family": str(font) if font else None,
+        "text_font_family": str(text_font or (v64_preset or {}).get("musescore_text_font") or "") or None,
+        "print_technology": print_tech,
+        "tuplet_style": str(tuplet_style) if tuplet_style else None,
+        "beam_stem_style": schema_fields.get("beam_stem_style") if v64_preset else "standard",
+        "barline_bracket_style": schema_fields.get("barline_bracket_style") if v64_preset else "standard",
+        "multirest_style": schema_fields.get("multirest_style") if v64_preset else None,
+        "clef_key_variant": schema_fields.get("clef_key_variant") if v64_preset else "standard",
+        "rastral_size_pt": rastral_pt,
+        "spacing_regime": schema_fields.get("spacing_regime") if v64_preset else "standard",
+        "style_tags": seen_tags,
+    }
 
 
 def plan_clean_degraded_split(n_items: int, clean_ratio: float, seed: int) -> List[bool]:
@@ -438,6 +1627,15 @@ def select_multi_renderer_plan(
         elif dpi_bucket == "dpi_250_300":
             v64_tags.append("D7_high_dpi_master")
 
+    tuplet_style = str(v64_preset["tuplet_style"]) if v64_preset else None
+    engraving_variance = build_engraving_variance_metadata(
+        engraver_backend=backend,
+        font=font,
+        text_font=text_font,
+        v64_preset=v64_preset,
+        v64_style_tags=v64_tags,
+    )
+
     return {
         "engraver_backend": backend,
         "font": font,
@@ -446,6 +1644,8 @@ def select_multi_renderer_plan(
         "dpi_bucket": dpi_bucket,
         "v64_preset": v64_preset,
         "v64_style_tags": v64_tags,
+        "tuplet_style": tuplet_style,
+        "engraving_variance": engraving_variance,
         "has_tab": bool(has_tab),
         "has_perc": bool(has_perc),
     }
@@ -1250,6 +2450,13 @@ def build_nc_v03(
                 "font": "system_sans_serif",
                 "dpi_bucket": classify_dpi_bucket(200),
                 "v64_style_tags": [],
+                "tuplet_style": None,
+                "engraving_variance": build_engraving_variance_metadata(
+                    engraver_backend="synthetic_nc",
+                    font="system_sans_serif",
+                    v64_preset=None,
+                    v64_style_tags=[],
+                ),
                 "degradation_scheme": degradation_scheme if is_photo else "clean",
                 "provenance": {
                     "source_dataset": f"northstar-v0.3-nc({'photo-degrade:' + (use_mix or prof or 'phone-photo') if is_photo else 'clean'})",
@@ -1312,23 +2519,24 @@ def _render_verovio_single_page(
     seed: Optional[int] = None,
 ) -> bool:
     tk = verovio.toolkit()
-    page_w, page_h = (2970, 2100) if landscape else (2100, 2970)
-    opts: Dict[str, Any] = {
-        "font": font,
-        "pageWidth": page_w,
-        "pageHeight": page_h,
-        "scale": scale,
-        "adjustPageHeight": False,
-        "breaks": "auto",
-        "header": "auto",
-        "footer": "none",
-    }
-    if v64_preset and isinstance(v64_preset.get("verovio_opts"), Mapping):
-        for k, v in v64_preset["verovio_opts"].items():
-            if k not in _FORBIDDEN_VEROVIO_OPTS:
-                opts[k] = v
+    opts = build_verovio_options_for_preset(
+        font=font,
+        landscape=landscape,
+        scale=scale,
+        v64_preset=v64_preset,
+    )
     tk.setOptions(opts)
-    tk.loadFile(str(xml_path))
+    xml_raw = xml_path.read_text(encoding="utf-8", errors="replace")
+    if v64_preset:
+        styled_xml, _tup_meta = apply_musicxml_tuplet_style(
+            xml_raw,
+            v64_preset,
+            seed=int(seed or 20261203),
+            key=f"verovio:{xml_path.stem}",
+        )
+        tk.loadData(styled_xml)
+    else:
+        tk.loadFile(str(xml_path))
     # Auto-shrink scale slightly if >1 page so single-page GT matches 100%
     cur_scale = scale
     while tk.getPageCount() > 1 and cur_scale > 22:
@@ -1350,6 +2558,7 @@ def _render_verovio_single_page(
                 mode=pt_mode,
                 allow_glyph_mix=True,
                 enable_tuplet_perturb=True,
+                text_font_family=str(v64_preset.get("musescore_text_font") or "") or None,
                 enable_v64_perturb=True,
             )
             if isinstance(svg_out, tuple):
@@ -1377,6 +2586,8 @@ def _render_musescore_single_page(
     text_font: Optional[str] = None,
     dpi: int = 200,
     page_size: Optional[str] = None,
+    v64_preset: Optional[Mapping[str, Any]] = None,
+    seed: Optional[int] = None,
 ) -> bool:
     ms_tmp = pathlib.Path(tempfile.mkdtemp(prefix=f"ms4_{os.getpid()}_", dir=TEMP_ROOT))
     out_dir = ms_tmp / "out"
@@ -1385,36 +2596,69 @@ def _render_musescore_single_page(
         env = _subproc_env({"TEMP": str(ms_tmp), "TMP": str(ms_tmp)})
         # NEVER set QT_QPA_PLATFORM=offscreen on Windows
         env.pop("QT_QPA_PLATFORM", None)
-        use_score_render = bool(engraving_font or text_font or page_size) and SCORE_RENDER_EXE.is_file()
-        if use_score_render:
-            in_dir = ms_tmp / "in"
-            in_dir.mkdir(parents=True, exist_ok=True)
-            shutil.copy2(xml_path, in_dir / xml_path.name)
+        if v64_preset is not None:
+            # Emit full M0-M10 .mss style sheet + GT-invariant MusicXML <tuplet> copy
+            render_xml = ms_tmp / xml_path.name
+            xml_raw = xml_path.read_text(encoding="utf-8", errors="replace")
+            styled_xml, _tup_meta = apply_musicxml_tuplet_style(
+                xml_raw,
+                v64_preset,
+                seed=int(seed or 20261203),
+                key=f"musescore:{xml_path.stem}",
+            )
+            render_xml.write_text(styled_xml, encoding="utf-8")
+            mss_path = ms_tmp / "v64_style.mss"
+            mss_xml = build_musescore_style_mss(
+                v64_preset,
+                engraving_font=engraving_font,
+                text_font=text_font,
+                page_size=page_size,
+            )
+            mss_path.write_text(mss_xml, encoding="utf-8")
+            out_base = out_dir / "page.png"
             cmd = [
-                str(SCORE_RENDER_EXE),
-                "--input", str(in_dir),
-                "--out", str(out_dir),
-                "--renderer", "musescore",
-                "--musescore-dpi", str(int(dpi)),
-                "--require-backend",
+                str(MUSESCORE_EXE),
+                "-F",
+                "-S", str(mss_path),
+                "-r", str(int(dpi)),
+                "-o", str(out_base),
+                str(render_xml),
             ]
-            if engraving_font:
-                cmd.extend(["--musescore-fonts", engraving_font])
-            if text_font:
-                cmd.extend(["--musescore-text-fonts", text_font])
-            if page_size:
-                cmd.extend(["--musescore-page-sizes", page_size])
             res = subprocess.run(cmd, env=env, capture_output=True, text=True, timeout=120)
             if res.returncode != 0:
                 return False
-            pngs = sorted(out_dir.glob("*.png"))
-        else:
-            out_base = out_dir / "page.png"
-            cmd = [str(MUSESCORE_EXE), "-r", str(int(dpi)), "-o", str(out_base), str(xml_path)]
-            res = subprocess.run(cmd, env=env, capture_output=True, text=True, timeout=90)
-            if res.returncode != 0:
-                return False
             pngs = sorted(out_dir.glob("page*.png"))
+        else:
+            use_score_render = bool(engraving_font or text_font or page_size) and SCORE_RENDER_EXE.is_file()
+            if use_score_render:
+                in_dir = ms_tmp / "in"
+                in_dir.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(xml_path, in_dir / xml_path.name)
+                cmd = [
+                    str(SCORE_RENDER_EXE),
+                    "--input", str(in_dir),
+                    "--out", str(out_dir),
+                    "--renderer", "musescore",
+                    "--musescore-dpi", str(int(dpi)),
+                    "--require-backend",
+                ]
+                if engraving_font:
+                    cmd.extend(["--musescore-fonts", engraving_font])
+                if text_font:
+                    cmd.extend(["--musescore-text-fonts", text_font])
+                if page_size:
+                    cmd.extend(["--musescore-page-sizes", page_size])
+                res = subprocess.run(cmd, env=env, capture_output=True, text=True, timeout=120)
+                if res.returncode != 0:
+                    return False
+                pngs = sorted(out_dir.glob("*.png"))
+            else:
+                out_base = out_dir / "page.png"
+                cmd = [str(MUSESCORE_EXE), "-r", str(int(dpi)), "-o", str(out_base), str(xml_path)]
+                res = subprocess.run(cmd, env=env, capture_output=True, text=True, timeout=90)
+                if res.returncode != 0:
+                    return False
+                pngs = sorted(out_dir.glob("page*.png"))
         if len(pngs) != 1:
             return False
         with Image.open(pngs[0]) as im:
@@ -1440,6 +2684,7 @@ def _render_lilypond_single_page(
     dpi: int = 200,
     v64_preset: Optional[Mapping[str, Any]] = None,
     no_page_layout: bool = True,
+    seed: Optional[int] = None,
 ) -> bool:
     lp_tmp = pathlib.Path(tempfile.mkdtemp(prefix="lp_", dir=TEMP_ROOT))
     try:
@@ -1447,10 +2692,21 @@ def _render_lilypond_single_page(
         m2ly = LILYPOND_BIN_DIR / "musicxml2ly.py"
         lp_exe = LILYPOND_BIN_DIR / "lilypond.exe"
         ly_path = lp_tmp / "score.ly"
+        input_xml = xml_path
+        if v64_preset:
+            xml_raw = xml_path.read_text(encoding="utf-8", errors="replace")
+            styled_xml, _tup_meta = apply_musicxml_tuplet_style(
+                xml_raw,
+                v64_preset,
+                seed=int(seed or 20261203),
+                key=f"lilypond:{xml_path.stem}",
+            )
+            input_xml = lp_tmp / xml_path.name
+            input_xml.write_text(styled_xml, encoding="utf-8")
         m2ly_cmd = [str(lp_py), str(m2ly), "--nd", "--nrp"]
         if no_page_layout:
             m2ly_cmd.append("--no-page-layout")
-        m2ly_cmd.extend(["-o", str(ly_path), str(xml_path)])
+        m2ly_cmd.extend(["-o", str(ly_path), str(input_xml)])
         res1 = subprocess.run(
             m2ly_cmd,
             env=_subproc_env(),
@@ -1460,26 +2716,19 @@ def _render_lilypond_single_page(
         )
         if res1.returncode != 0 or not ly_path.is_file():
             return False
-        ly_orig = ly_path.read_text(encoding="utf-8", errors="replace")
-        layout_block = ""
+        ly_orig = _REMOVE_EMPTY_STAVES_RE.sub("", ly_path.read_text(encoding="utf-8", errors="replace"))
+        paper_extras, layout_block = build_lilypond_style_blocks(v64_preset)
         staff_sizes: Tuple[float, ...] = (17.0, 14.0)
         if v64_preset:
             pref_sz = float(v64_preset.get("lilypond_staff_size") or 17.0)
             staff_sizes = (pref_sz, min(14.0, pref_sz - 2.5))
-            overrides = [
-                str(ov)
-                for ov in (v64_preset.get("lilypond_layout_overrides") or ())
-                if "RemoveEmptyStaves" not in str(ov)
-            ]
-            if overrides:
-                layout_block = "\\layout { \\context { \\Staff " + " ".join(overrides) + " } }\n"
         pngs: List[pathlib.Path] = []
         for staff_sz in staff_sizes:
             for old_p in lp_tmp.glob("render*.png"):
                 old_p.unlink(missing_ok=True)
             ly_txt = (
                 f"#(set-global-staff-size {staff_sz})\n"
-                "\\paper { page-count = #1 tagline = ##f }\n"
+                f"\\paper {{ page-count = #1 tagline = ##f {paper_extras}}}\n"
                 + layout_block
                 + ly_orig
             )
@@ -1577,8 +2826,10 @@ def _make_cdr_record(
     dst_gt: pathlib.Path,
     engraver_backend: Optional[str] = None,
     font: Optional[str] = None,
+    text_font: Optional[str] = None,
     dpi_bucket: str = "dpi_190_240",
     v64_style_tags: Optional[Sequence[str]] = None,
+    v64_preset: Optional[Mapping[str, Any]] = None,
 ) -> Dict[str, Any]:
     with Image.open(dst_img) as im:
         im.load()
@@ -1608,6 +2859,15 @@ def _make_cdr_record(
         m = re.search(r"\(([^)]+)\)", engraver)
         eff_font = m.group(1) if m else ("Emmentaler" if eff_backend == "lilypond" else "default")
 
+    eff_tags = list(v64_style_tags or [])
+    eng_var = build_engraving_variance_metadata(
+        engraver_backend=eff_backend,
+        font=eff_font,
+        text_font=text_font,
+        v64_preset=v64_preset,
+        v64_style_tags=eff_tags,
+    )
+
     return {
         "page_id": page_id,
         "work_id": work_id,
@@ -1632,7 +2892,9 @@ def _make_cdr_record(
         "engraver_backend": eff_backend,
         "font": eff_font,
         "dpi_bucket": dpi_bucket,
-        "v64_style_tags": list(v64_style_tags or []),
+        "v64_style_tags": eff_tags,
+        "tuplet_style": eng_var["tuplet_style"],
+        "engraving_variance": eng_var,
         "degradation_scheme": "clean",
         "provenance": {
             "source_dataset": source_dataset,
@@ -1718,14 +2980,19 @@ def build_multi_engraver_cdr(
             paths["lilypond"],
             dpi=eng_meta["lilypond"]["dpi"],
             v64_preset=eng_meta["lilypond"]["preset"],
+            seed=seed + idx * 11 + 4,
         ):
             print(f"[INFO] Skipping {stem} for live 7-engraver set (LilyPond != 1 page)")
             continue
         if not _render_musescore_single_page(
             dst_gt,
             paths["musescore4-leland"],
+            engraving_font="Leland" if enable_v64_style else None,
             dpi=eng_meta["musescore4-leland"]["dpi"],
             text_font=(eng_meta["musescore4-leland"]["preset"] or {}).get("musescore_text_font") if enable_v64_style else None,
+            page_size=(eng_meta["musescore4-leland"]["preset"] or {}).get("musescore_page_size") if enable_v64_style else None,
+            v64_preset=eng_meta["musescore4-leland"]["preset"],
+            seed=seed + idx * 11 + 5,
         ):
             paths["lilypond"].unlink(missing_ok=True)
             print(f"[INFO] Skipping {stem} for live 7-engraver set (MuseScore4 Leland != 1 page)")
@@ -1736,6 +3003,9 @@ def build_multi_engraver_cdr(
             engraving_font="Bravura",
             dpi=eng_meta["musescore4-bravura"]["dpi"],
             text_font=(eng_meta["musescore4-bravura"]["preset"] or {}).get("musescore_text_font") if enable_v64_style else None,
+            page_size=(eng_meta["musescore4-bravura"]["preset"] or {}).get("musescore_page_size") if enable_v64_style else None,
+            v64_preset=eng_meta["musescore4-bravura"]["preset"],
+            seed=seed + idx * 11 + 6,
         ):
             paths["lilypond"].unlink(missing_ok=True)
             paths["musescore4-leland"].unlink(missing_ok=True)
@@ -1839,8 +3109,10 @@ def build_multi_engraver_cdr(
                     dst_gt=dst_gt,
                     engraver_backend=backend_id,
                     font=font_name,
+                    text_font=(em["preset"] or {}).get("musescore_text_font"),
                     dpi_bucket=em["dpi_bucket"],
                     v64_style_tags=em["tags"],
+                    v64_preset=em["preset"],
                 )
             )
 
@@ -1987,6 +3259,7 @@ def build_varied_rwp_als(
                         clean_src,
                         dpi=plan["dpi"],
                         v64_preset=plan["v64_preset"],
+                        seed=seed + idx * 23,
                     )
                 elif plan["engraver_backend"] == "musescore4":
                     ok = _render_musescore_single_page(
@@ -1994,7 +3267,10 @@ def build_varied_rwp_als(
                         clean_src,
                         engraving_font=plan["font"],
                         text_font=plan["text_font"] if enable_v64_style else None,
+                        page_size=(plan["v64_preset"] or {}).get("musescore_page_size") if enable_v64_style else None,
                         dpi=plan["dpi"],
+                        v64_preset=plan["v64_preset"],
+                        seed=seed + idx * 23,
                     )
                 if ok:
                     src_backend = plan["engraver_backend"]
@@ -2073,6 +3349,14 @@ def build_varied_rwp_als(
                     if params.get("binding_mode"):
                         prov_dict["binding_mode"] = str(params["binding_mode"])
 
+                eng_var = build_engraving_variance_metadata(
+                    engraver_backend=src_backend,
+                    font=src_font,
+                    text_font=plan.get("text_font") if enable_v64_style else None,
+                    v64_preset=plan["v64_preset"] if enable_v64_style else None,
+                    v64_style_tags=src_v64_tags,
+                )
+
                 records.append({
                     "page_id": pid,
                     "work_id": work_id,
@@ -2098,6 +3382,8 @@ def build_varied_rwp_als(
                     "font": src_font,
                     "dpi_bucket": src_dpi_bucket,
                     "v64_style_tags": list(src_v64_tags),
+                    "tuplet_style": eng_var["tuplet_style"],
+                    "engraving_variance": eng_var,
                     "degradation_scheme": eff_deg_scheme,
                     "provenance": prov_dict,
                     "license": {
