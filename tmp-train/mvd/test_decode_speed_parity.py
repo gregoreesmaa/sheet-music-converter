@@ -480,3 +480,223 @@ def test_generate_mtp_spec_bit_exact_parity(
     assert stats_no_mtp["router_info"].get("text_spans") == stats_mtp["router_info"].get("text_spans")
     assert stats_mtp["mtp_k"] == 4
     assert stats_no_mtp["mtp_k"] == 1
+
+
+# ---------------------------------------------------------------------------
+# 4. StaticSelfKVCache bit-exact parity (music MTP + UTF-8 text spans + truncate)
+# ---------------------------------------------------------------------------
+
+
+def test_static_self_kv_cache_unit_in_place_grow_and_truncate():
+    cache = v2.StaticSelfKVCache(
+        batch_size=2, n_kv_heads=2, capacity=4, head_dim=8, device=torch.device("cpu"), dtype=torch.float32
+    )
+    orig_k_ptr = cache.k_buf.untyped_storage().data_ptr()
+    orig_v_ptr = cache.v_buf.untyped_storage().data_ptr()
+
+    k1 = torch.randn(2, 2, 2, 8)
+    v1 = torch.randn(2, 2, 2, 8)
+    kv_k, kv_v = cache.append(k1, v1)
+    assert cache.seq_len == 2
+    assert kv_k.untyped_storage().data_ptr() == orig_k_ptr
+    assert kv_v.untyped_storage().data_ptr() == orig_v_ptr
+    assert torch.equal(kv_k, k1)
+    assert torch.equal(kv_v, v1)
+
+    k2 = torch.randn(2, 2, 2, 8)
+    v2_t = torch.randn(2, 2, 2, 8)
+    kv_k, kv_v = cache.append(k2, v2_t)
+    assert cache.seq_len == 4
+    assert kv_k.untyped_storage().data_ptr() == orig_k_ptr
+    assert torch.equal(kv_k, torch.cat([k1, k2], dim=2))
+    assert torch.equal(kv_v, torch.cat([v1, v2_t], dim=2))
+
+    # O(1) truncate: zero reallocation, exact prefix view
+    cache.truncate(3)
+    assert cache.seq_len == 3
+    tk, tv = cache.view()
+    assert tk.untyped_storage().data_ptr() == orig_k_ptr
+    assert torch.equal(tk, torch.cat([k1, k2], dim=2)[:, :, :3, :])
+    assert torch.equal(tv, torch.cat([v1, v2_t], dim=2)[:, :, :3, :])
+
+    # Auto-grow beyond initial capacity=4 preserves active prefix bit-exactly
+    k3 = torch.randn(2, 2, 3, 8)
+    v3 = torch.randn(2, 2, 3, 8)
+    kv_k, kv_v = cache.append(k3, v3)
+    assert cache.seq_len == 6
+    assert cache.capacity >= 6
+    assert torch.equal(kv_k, torch.cat([k1, k2[:, :, :1, :], k3], dim=2))
+    assert torch.equal(kv_v, torch.cat([v1, v2_t[:, :, :1, :], v3], dim=2))
+
+    with pytest.raises(ValueError):
+        cache.truncate(-1)
+    with pytest.raises(ValueError):
+        cache.truncate(7)
+
+
+@pytest.mark.parametrize("use_yoco_cla", [True, False])
+@pytest.mark.parametrize("batch_size", [1, 2])
+def test_static_kv_decode_step_truncate_and_text_span_bit_exact(
+    use_yoco_cla: bool,
+    batch_size: int,
+):
+    """Verify bit-exact logits, KV truncation, and _decode_utf8_text_span rewind."""
+    model = _make_tiny_model(use_yoco_cla=use_yoco_cla, bekern_full_mode=True, seed=53)
+    torch.manual_seed(61)
+    imgs = torch.randn(batch_size, 3, 64, 64)
+    bos_id = model.cfg.resolved_bos_id()
+    open_id = sorted(bekern_full.TEXT_SPAN_OPEN_TOKEN_IDS)[0]
+
+    with torch.no_grad():
+        mem, _, router_info = model.encode_image(imgs, return_aux=False)
+        coord_feat = router_info.get("coord_feat")
+
+        dyn_kvs = model.precompute_cross_kv(mem, coord_feat=coord_feat)
+        sta_kvs = model.precompute_cross_kv(mem, coord_feat=coord_feat, static_self_kv_capacity=64)
+
+        # Record initial buffer pointers for static KV
+        if use_yoco_cla:
+            assert all(isinstance(sb, v2.StaticSelfKVCache) for sb in sta_kvs["self_banks"])
+            k_ptrs = [sb.k_buf.untyped_storage().data_ptr() for sb in sta_kvs["self_banks"]]
+        else:
+            assert all(isinstance(e[0], v2.StaticSelfKVCache) for e in sta_kvs)
+            k_ptrs = [e[0].k_buf.untyped_storage().data_ptr() for e in sta_kvs]
+
+        # Step 0: BOS prefill (T=1)
+        bos = torch.full((batch_size, 1), bos_id, dtype=torch.long)
+        l0_d, m0_d, _, _, dyn_kvs = model._decode_tokens_impl(
+            bos, memory=None, return_mtp=True, return_aux=False, past_kvs=dyn_kvs, use_cache=True, apply_tok_dropout=False
+        )
+        l0_s, m0_s, _, _, sta_kvs = model._decode_tokens_impl(
+            bos, memory=None, return_mtp=True, return_aux=False, past_kvs=sta_kvs, use_cache=True, apply_tok_dropout=False
+        )
+        assert torch.equal(l0_d, l0_s)
+        for md, ms in zip(m0_d, m0_s):
+            assert torch.equal(md, ms)
+
+        # Step 1: Multi-token MTP verify pass (T=4)
+        toks1 = torch.randint(4, 50, (batch_size, 4), dtype=torch.long)
+        l1_d, m1_d, _, _, dyn_kvs = model._decode_tokens_impl(
+            toks1, memory=None, return_mtp=True, return_aux=False, past_kvs=dyn_kvs, use_cache=True, apply_tok_dropout=False
+        )
+        l1_s, m1_s, _, _, sta_kvs = model._decode_tokens_impl(
+            toks1, memory=None, return_mtp=True, return_aux=False, past_kvs=sta_kvs, use_cache=True, apply_tok_dropout=False
+        )
+        assert torch.equal(l1_d, l1_s)
+        for md, ms in zip(m1_d, m1_s):
+            assert torch.equal(md, ms)
+        assert E._past_kv_len(dyn_kvs) == 5
+        assert E._past_kv_len(sta_kvs) == 5
+
+        # Partial MTP rejection -> truncate KV from 5 down to 3 (O(1) in-place for static)
+        dyn_kvs = E._truncate_past_kvs(dyn_kvs, 3)
+        sta_kvs = E._truncate_past_kvs(sta_kvs, 3)
+        assert E._past_kv_len(sta_kvs) == 3
+
+        # Run _decode_utf8_text_span on each batch row and verify bit-exact parity + non-mutation
+        for b_idx in range(batch_size):
+            mem_b = model._slice_mem_batch(mem, b_idx)
+            coord_b = coord_feat[b_idx : b_idx + 1] if coord_feat is not None else None
+            span_d = model._decode_utf8_text_span(
+                mem_b, coord_b, max_len=16,
+                past_kvs_b=model._slice_past_kvs_batch(dyn_kvs, b_idx),
+                open_tok_id=open_id,
+            )
+            span_s = model._decode_utf8_text_span(
+                mem_b, coord_b, max_len=16,
+                past_kvs_b=model._slice_past_kvs_batch(sta_kvs, b_idx),
+                open_tok_id=open_id,
+            )
+            assert span_s == span_d
+            # Static music seq_len MUST be restored to 3!
+            assert E._past_kv_len(sta_kvs) == 3
+
+        # Step 2: Resume music decode after truncation + text span -> still 100% bit-exact!
+        toks2 = torch.randint(4, 50, (batch_size, 3), dtype=torch.long)
+        l2_d, m2_d, _, _, dyn_kvs = model._decode_tokens_impl(
+            toks2, memory=None, return_mtp=True, return_aux=False, past_kvs=dyn_kvs, use_cache=True, apply_tok_dropout=False
+        )
+        l2_s, m2_s, _, _, sta_kvs = model._decode_tokens_impl(
+            toks2, memory=None, return_mtp=True, return_aux=False, past_kvs=sta_kvs, use_cache=True, apply_tok_dropout=False
+        )
+        assert torch.equal(l2_d, l2_s)
+        for md, ms in zip(m2_d, m2_s):
+            assert torch.equal(md, ms)
+        assert E._past_kv_len(sta_kvs) == 6
+
+        # Verify zero buffer reallocation across the entire lifecycle!
+        if use_yoco_cla:
+            assert [sb.k_buf.untyped_storage().data_ptr() for sb in sta_kvs["self_banks"]] == k_ptrs
+        else:
+            assert [e[0].k_buf.untyped_storage().data_ptr() for e in sta_kvs] == k_ptrs
+
+
+@pytest.mark.parametrize("use_yoco_cla", [True, False])
+@pytest.mark.parametrize("batch_size", [1, 2])
+@pytest.mark.parametrize("use_mtp", [False, True])
+@pytest.mark.parametrize("force_text_span", [False, True])
+def test_generate_mtp_spec_static_kv_bit_exact_parity(
+    use_yoco_cla: bool,
+    batch_size: int,
+    use_mtp: bool,
+    force_text_span: bool,
+):
+    """Compare generate_mtp_spec(..., use_static_kv=False) vs True: 100% bit-exact tokens & text spans."""
+    model = _make_tiny_model(
+        use_yoco_cla=use_yoco_cla,
+        bekern_full_mode=True,
+        mtp_k=4,
+        seed=83,
+    )
+    if force_text_span:
+        # Bias lm_head and lower text-mode gate threshold so a TEXT_SPAN_OPEN token is
+        # guaranteed to fire during decoding, exercising _decode_utf8_text_span +
+        # StaticSelfKVCache rewind inside generate_mtp_spec.
+        open_id = sorted(bekern_full.TEXT_SPAN_OPEN_TOKEN_IDS)[0]
+        model.cfg.mode_gate_conf_thresh = 0.0
+        with torch.no_grad():
+            if model.lm_head.bias is None:
+                model.lm_head.bias = torch.nn.Parameter(
+                    torch.zeros(model.lm_head.out_features, dtype=model.lm_head.weight.dtype)
+                )
+            model.lm_head.bias[open_id] = 25.0
+
+    torch.manual_seed(101)
+    imgs = torch.randn(batch_size, 3, 64, 64)
+
+    seq_dyn, stats_dyn = E.generate_mtp_spec(
+        model,
+        imgs,
+        max_len=20,
+        use_grammar=False,
+        use_mtp=use_mtp,
+        use_static_kv=False,
+        return_stats=True,
+    )
+    seq_sta, stats_sta = E.generate_mtp_spec(
+        model,
+        imgs,
+        max_len=20,
+        use_grammar=False,
+        use_mtp=use_mtp,
+        use_static_kv=True,
+        return_stats=True,
+    )
+
+    assert seq_dyn.shape == seq_sta.shape
+    assert torch.equal(seq_dyn, seq_sta), (
+        f"Static vs dynamic KV mismatch (yoco={use_yoco_cla}, B={batch_size}, "
+        f"mtp={use_mtp}, text={force_text_span}):\ndyn={seq_dyn.tolist()}\nsta={seq_sta.tolist()}"
+    )
+    assert stats_dyn["tokens_generated"] == stats_sta["tokens_generated"]
+    assert stats_dyn["draft_proposed"] == stats_sta["draft_proposed"]
+    assert stats_dyn["draft_accepted"] == stats_sta["draft_accepted"]
+    assert stats_dyn["verify_passes"] == stats_sta["verify_passes"]
+    spans_dyn = stats_dyn["router_info"].get("text_spans")
+    spans_sta = stats_sta["router_info"].get("text_spans")
+    assert spans_dyn == spans_sta
+    if force_text_span:
+        if batch_size == 1:
+            assert isinstance(spans_sta, list) and len(spans_sta) >= 1
+        else:
+            assert isinstance(spans_sta, list) and all(len(s) >= 1 for s in spans_sta)

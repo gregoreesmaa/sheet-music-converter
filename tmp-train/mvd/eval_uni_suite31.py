@@ -413,6 +413,10 @@ def _advance_grammar_state(
     return state
 
 
+def _is_static_self_kv(x: Any) -> bool:
+    return x is not None and hasattr(x, "truncate") and hasattr(x, "view") and hasattr(x, "seq_len")
+
+
 def _past_kv_len(past_kvs: Any) -> int:
     """Return cached self-attention sequence length for YOCO-CLA dict or legacy list caches."""
     if past_kvs is None:
@@ -420,10 +424,11 @@ def _past_kv_len(past_kvs: Any) -> int:
     if isinstance(past_kvs, dict):
         for sb in past_kvs.get("self_banks") or ():
             if sb is not None:
-                return int(sb[0].shape[2])
+                return int(sb.seq_len) if _is_static_self_kv(sb) else int(sb[0].shape[2])
         return 0
     if len(past_kvs) > 0 and past_kvs[0] is not None and past_kvs[0][0] is not None:
-        return int(past_kvs[0][0][0].shape[2])
+        skv0 = past_kvs[0][0]
+        return int(skv0.seq_len) if _is_static_self_kv(skv0) else int(skv0[0].shape[2])
     return 0
 
 
@@ -456,7 +461,58 @@ def _truncate_past_kvs(
     """Slice decoder self-attention KV cache to ``keep_len`` (cross-attn untouched).
 
     Supports both Iter-15 YOCO-CLA dict caches (``{"self_banks": ..., "cross_banks": ...}``)
-    and legacy per-layer ``List[Tuple[self_kv, cross_kv]]`` caches.
+    and legacy per-layer ``List[Tuple[self_kv, cross_kv]]`` caches. For
+    ``StaticSelfKVCache`` banks, truncation is O(1) in-place (zero copies).
+    """
+    if isinstance(past_kvs, dict):
+        self_banks = past_kvs["self_banks"]
+        if any(_is_static_self_kv(sb) for sb in self_banks):
+            for sb in self_banks:
+                if _is_static_self_kv(sb):
+                    sb.truncate(keep_len)
+            return past_kvs
+        trimmed_self: List[Any] = []
+        for sb in self_banks:
+            if sb is None:
+                trimmed_self.append(None)
+            else:
+                k, v = sb
+                trimmed_self.append((
+                    k[:, :, :keep_len, :].contiguous(),
+                    v[:, :, :keep_len, :].contiguous(),
+                ))
+        return {
+            "self_banks": trimmed_self,
+            "cross_banks": list(past_kvs["cross_banks"]),
+        }
+    if any(entry is not None and _is_static_self_kv(entry[0]) for entry in past_kvs):
+        for entry in past_kvs:
+            if entry is not None and _is_static_self_kv(entry[0]):
+                entry[0].truncate(keep_len)
+        return past_kvs
+    trimmed: List[Any] = []
+    for self_kv, cross_kv in past_kvs:
+        if self_kv is None:
+            trimmed.append((None, cross_kv))
+        else:
+            k, v = self_kv
+            trimmed.append(
+                (
+                    (k[:, :, :keep_len, :].contiguous(), v[:, :, :keep_len, :].contiguous()),
+                    cross_kv,
+                )
+            )
+    return trimmed
+
+
+def _materialize_past_kvs_prefix(
+    past_kvs: Any,
+    keep_len: int,
+) -> Any:
+    """Return a non-mutating standard ``(k, v)`` prefix copy of ``past_kvs`` up to ``keep_len``.
+
+    Used by ``_apply_measure_repair`` so speculative measure beam search never mutates
+    the caller's live ``StaticSelfKVCache`` (preserving exact fallback if repair fails).
     """
     if isinstance(past_kvs, dict):
         trimmed_self: List[Any] = []
@@ -464,7 +520,7 @@ def _truncate_past_kvs(
             if sb is None:
                 trimmed_self.append(None)
             else:
-                k, v = sb
+                k, v = sb.view() if _is_static_self_kv(sb) else sb
                 trimmed_self.append((
                     k[:, :, :keep_len, :].contiguous(),
                     v[:, :, :keep_len, :].contiguous(),
@@ -478,7 +534,7 @@ def _truncate_past_kvs(
         if self_kv is None:
             trimmed.append((None, cross_kv))
         else:
-            k, v = self_kv
+            k, v = self_kv.view() if _is_static_self_kv(self_kv) else self_kv
             trimmed.append(
                 (
                     (k[:, :, :keep_len, :].contiguous(), v[:, :, :keep_len, :].contiguous()),
@@ -1840,6 +1896,7 @@ def generate_mtp_spec(
     expected_sys_count: Optional[Union[float, Sequence[float]]] = None,
     enforce_declared_staff_cap: bool = False,
     use_mtp: bool = True,
+    use_static_kv: bool = True,
 ) -> Any:
     """MTP-k self-speculative KV-cached decoding using ``model.mtp_heads``.
 
@@ -1899,6 +1956,7 @@ def generate_mtp_spec(
                 ),
                 enforce_declared_staff_cap=enforce_declared_staff_cap,
                 use_mtp=use_mtp,
+                use_static_kv=use_static_kv,
             )
             seqs_b.append(s_b[0])
             tot_prop += int(st_b["draft_proposed"])
@@ -2246,11 +2304,21 @@ def generate_mtp_spec(
 
     # Step 0 (prefill BOS): get first verified token + initial M drafts.
     gen_extra = _init_decode_out_extra(model, router_info, B, device)
-    init_kvs: Optional[Any] = (
-        model.precompute_cross_kv(mem, coord_feat=coord_feat)
-        if hasattr(model, "precompute_cross_kv")
-        else None
-    )
+    static_cap: Optional[int] = None
+    if use_static_kv and hasattr(model, "precompute_cross_kv"):
+        # Reserve room for BOS + max_len + MTP drafts + temporary UTF-8 text span.
+        static_cap = int(max_len) + max(int(n_mtp), 4) + (264 if can_decode_text else 16)
+    init_kvs: Optional[Any] = None
+    if hasattr(model, "precompute_cross_kv"):
+        if static_cap is not None:
+            try:
+                init_kvs = model.precompute_cross_kv(
+                    mem, coord_feat=coord_feat, static_self_kv_capacity=static_cap
+                )
+            except TypeError:
+                init_kvs = model.precompute_cross_kv(mem, coord_feat=coord_feat)
+        else:
+            init_kvs = model.precompute_cross_kv(mem, coord_feat=coord_feat)
     step0_kwargs: Dict[str, Any] = dict(
         memory=mem if init_kvs is None else None,
         return_mtp=(n_mtp > 0),
@@ -2292,7 +2360,7 @@ def generate_mtp_spec(
         assert states is not None and bar_start_state is not None
         measure_beam_triggers += 1
         orig_bar_toks = [row[0] for row in out_ids[bar_start_idx:]]
-        kv_prefix = _truncate_past_kvs(cur_kv, bar_start_idx - 1)
+        kv_prefix = _materialize_past_kvs_prefix(cur_kv, bar_start_idx - 1)
         trigger_id = out_ids[bar_start_idx - 1][0]
         rem_steps = min(max_bar_toks, max_len - (bar_start_idx - 1))
 
@@ -2542,7 +2610,7 @@ def _reorder_beam_kvs(
             if sb is None:
                 reordered_self.append(None)
             else:
-                k_self, v_self = sb
+                k_self, v_self = sb.view() if _is_static_self_kv(sb) else sb
                 reordered_self.append((
                     k_self.index_select(0, parent_idx),
                     v_self.index_select(0, parent_idx),
@@ -2560,7 +2628,7 @@ def _reorder_beam_kvs(
         if self_kv is None:
             reordered_self_kv = None
         else:
-            k_self, v_self = self_kv
+            k_self, v_self = self_kv.view() if _is_static_self_kv(self_kv) else self_kv
             reordered_self_kv = (
                 k_self.index_select(0, parent_idx),
                 v_self.index_select(0, parent_idx),

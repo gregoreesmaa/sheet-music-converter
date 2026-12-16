@@ -4223,6 +4223,82 @@ def _diff_lambda_init(layer_idx: int) -> float:
     return 0.8 - 0.6 * math.exp(-0.3 * float(layer_idx))
 
 
+class StaticSelfKVCache:
+    """Pre-allocated in-place self-attention KV buffer for zero-cat, O(1)-truncate decoding.
+
+    Holds contiguous ``(B, n_kv_heads, capacity, head_dim)`` buffers ``k_buf`` and ``v_buf``
+    plus a mutable integer ``seq_len``. Appending ``T_new`` tokens writes in-place into
+    ``[:, :, seq_len : seq_len + T_new, :]`` and returns zero-copy slice views
+    ``(k_buf[:, :, :new_len, :], v_buf[:, :, :new_len, :])`` for SDPA.
+    """
+
+    __slots__ = ("k_buf", "v_buf", "seq_len")
+
+    def __init__(
+        self,
+        batch_size: int,
+        n_kv_heads: int,
+        capacity: int,
+        head_dim: int,
+        *,
+        device: torch.device,
+        dtype: torch.dtype,
+    ) -> None:
+        cap = max(1, int(capacity))
+        self.k_buf = torch.empty((int(batch_size), int(n_kv_heads), cap, int(head_dim)), device=device, dtype=dtype)
+        self.v_buf = torch.empty((int(batch_size), int(n_kv_heads), cap, int(head_dim)), device=device, dtype=dtype)
+        self.seq_len: int = 0
+
+    @property
+    def capacity(self) -> int:
+        return int(self.k_buf.shape[2])
+
+    @property
+    def batch_size(self) -> int:
+        return int(self.k_buf.shape[0])
+
+    def _ensure_capacity(self, needed: int) -> None:
+        cap = int(self.k_buf.shape[2])
+        if needed <= cap:
+            return
+        new_cap = max(cap * 2, needed + 64)
+        new_k = torch.empty(
+            (self.k_buf.shape[0], self.k_buf.shape[1], new_cap, self.k_buf.shape[3]),
+            device=self.k_buf.device,
+            dtype=self.k_buf.dtype,
+        )
+        new_v = torch.empty_like(new_k)
+        if self.seq_len > 0:
+            new_k[:, :, : self.seq_len, :].copy_(self.k_buf[:, :, : self.seq_len, :])
+            new_v[:, :, : self.seq_len, :].copy_(self.v_buf[:, :, : self.seq_len, :])
+        self.k_buf = new_k
+        self.v_buf = new_v
+
+    def append(self, k_new: torch.Tensor, v_new: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
+        """Write ``(B, n_kv_heads, T_new, head_dim)`` in-place and return zero-copy prefix views."""
+        if self.seq_len == 0 and k_new.dtype != self.k_buf.dtype:
+            self.k_buf = torch.empty(self.k_buf.shape, device=k_new.device, dtype=k_new.dtype)
+            self.v_buf = torch.empty(self.v_buf.shape, device=v_new.device, dtype=v_new.dtype)
+        t_new = int(k_new.shape[2])
+        end = self.seq_len + t_new
+        self._ensure_capacity(end)
+        self.k_buf[:, :, self.seq_len : end, :].copy_(k_new)
+        self.v_buf[:, :, self.seq_len : end, :].copy_(v_new)
+        self.seq_len = end
+        return self.k_buf[:, :, :end, :], self.v_buf[:, :, :end, :]
+
+    def view(self) -> Tuple[torch.Tensor, torch.Tensor]:
+        """Return zero-copy ``(k, v)`` views of the active ``[:seq_len]`` prefix."""
+        return self.k_buf[:, :, : self.seq_len, :], self.v_buf[:, :, : self.seq_len, :]
+
+    def truncate(self, new_len: int) -> None:
+        """O(1) zero-copy truncation: simply rewind ``seq_len``."""
+        new_l = int(new_len)
+        if new_l < 0 or new_l > self.seq_len:
+            raise ValueError(f"Invalid StaticSelfKVCache truncate: new_len={new_l}, seq_len={self.seq_len}")
+        self.seq_len = new_l
+
+
 class GroupedQueryAttention(nn.Module):
     """Grouped-Query Attention for decoder self-attention & cross-attention.
 
@@ -4807,8 +4883,11 @@ class GroupedQueryAttention(nn.Module):
             if self.use_rope and rope_cos is not None and rope_sin is not None:
                 q, k = apply_rope(q, k, rope_cos, rope_sin)
             if past_kv is not None:
-                k = torch.cat([past_kv[0], k], dim=2)
-                v = torch.cat([past_kv[1], v], dim=2)
+                if isinstance(past_kv, StaticSelfKVCache):
+                    k, v = past_kv.append(k, v)
+                else:
+                    k = torch.cat([past_kv[0], k], dim=2)
+                    v = torch.cat([past_kv[1], v], dim=2)
         else:
             assert self.q_norm is not None
             if self.use_coordkey:
@@ -4873,8 +4952,11 @@ class GroupedQueryAttention(nn.Module):
                 if self.use_rope and rope_cos is not None and rope_sin is not None:
                     q, k = apply_rope(q, k, rope_cos, rope_sin)
                 if not is_cross and past_kv is not None:
-                    k = torch.cat([past_kv[0], k], dim=2)
-                    v = torch.cat([past_kv[1], v], dim=2)
+                    if isinstance(past_kv, StaticSelfKVCache):
+                        k, v = past_kv.append(k, v)
+                    else:
+                        k = torch.cat([past_kv[0], k], dim=2)
+                        v = torch.cat([past_kv[1], v], dim=2)
 
         if not self._head_temp_is_unit():
             assert self.head_temp is not None
@@ -6118,14 +6200,29 @@ class UniOMRv2Net(nn.Module):
         self,
         mem_levels: Any,
         coord_feat: Optional[torch.Tensor] = None,
+        static_self_kv_capacity: Optional[int] = None,
     ) -> Any:
-        """Precompute DeepStackFusion + cross-attention K/V once per page for cached decoding."""
+        """Precompute DeepStackFusion + cross-attention K/V once per page for cached decoding.
+
+        When ``static_self_kv_capacity`` is provided (> 0 and not exporting ONNX), also
+        pre-allocates ``StaticSelfKVCache`` buffers for every self-attention KV bank so
+        decoding runs with zero ``torch.cat`` allocations and O(1) KV truncation.
+        """
         if isinstance(mem_levels, (tuple, list)):
             mem_post_merger, mem_global_mid, mem_final = mem_levels
             level_mems: Optional[Tuple[torch.Tensor, torch.Tensor]] = (mem_post_merger, mem_global_mid)
         else:
             mem_final = mem_levels
             level_mems = None
+
+        use_static_self = (
+            static_self_kv_capacity is not None
+            and int(static_self_kv_capacity) > 0
+            and (not torch.onnx.is_in_onnx_export())
+        )
+        kv_dtype = _active_compute_dtype(self.tok_emb.weight) if use_static_self else mem_final.dtype
+        B_kv = int(mem_final.shape[0])
+        dev_kv = mem_final.device
 
         if self.cfg.use_yoco_cla:
             cross_banks: List[Tuple[torch.Tensor, torch.Tensor]] = []
@@ -6147,12 +6244,27 @@ class UniOMRv2Net(nn.Module):
                 if bank_idx == 0:
                     cross_v0 = v
                 cross_banks.append((k, v))
+            if use_static_self:
+                cap = int(static_self_kv_capacity)  # type: ignore[arg-type]
+                self_banks_init: List[Any] = [
+                    StaticSelfKVCache(
+                        B_kv,
+                        self.dec_layers[2 * bi].self_attn.n_kv_heads,
+                        cap,
+                        self.dec_layers[2 * bi].self_attn.head_dim,
+                        device=dev_kv,
+                        dtype=kv_dtype,
+                    )
+                    for bi in range(self._n_self_banks)
+                ]
+            else:
+                self_banks_init = [None] * self._n_self_banks
             return {
-                "self_banks": [None] * self._n_self_banks,
+                "self_banks": self_banks_init,
                 "cross_banks": cross_banks,
             }
 
-        past_kvs: List[Tuple[None, Tuple[torch.Tensor, torch.Tensor]]] = []
+        past_kvs: List[Tuple[Any, Tuple[torch.Tensor, torch.Tensor]]] = []
         cross_v0_std: Optional[torch.Tensor] = None
         for idx, layer in enumerate(self.dec_layers):
             if level_mems is not None and idx < len(self.deepstack_fusions):
@@ -6165,7 +6277,19 @@ class UniOMRv2Net(nn.Module):
                 ca._get_or_build_v12(v, gqa_unexpanded=(ca.use_native_gqa and ca.n_rep > 1))
             if idx == 0:
                 cross_v0_std = v
-            past_kvs.append((None, (k, v)))
+            if use_static_self:
+                sa = layer.self_attn
+                s_init: Any = StaticSelfKVCache(
+                    B_kv,
+                    sa.n_kv_heads,
+                    int(static_self_kv_capacity),  # type: ignore[arg-type]
+                    sa.head_dim,
+                    device=dev_kv,
+                    dtype=kv_dtype,
+                )
+            else:
+                s_init = None
+            past_kvs.append((s_init, (k, v)))
         return past_kvs
 
     def _decode_tokens_impl(
@@ -6271,9 +6395,10 @@ class UniOMRv2Net(nn.Module):
         if isinstance(past_kvs, dict):
             sb0 = past_kvs["self_banks"][0] if past_kvs.get("self_banks") else None
             if sb0 is not None:
-                past_len = int(sb0[0].shape[2])
+                past_len = sb0.seq_len if isinstance(sb0, StaticSelfKVCache) else int(sb0[0].shape[2])
         elif past_kvs is not None and len(past_kvs) > 0 and past_kvs[0] is not None and past_kvs[0][0] is not None:
-            past_len = int(past_kvs[0][0][0].shape[2])
+            skv0 = past_kvs[0][0]
+            past_len = skv0.seq_len if isinstance(skv0, StaticSelfKVCache) else int(skv0[0].shape[2])
 
         if rope_positions is not None:
             req_len = int(rope_max_pos) if rope_max_pos is not None else (int(rope_positions.max().item()) + 1)
@@ -6501,7 +6626,10 @@ class UniOMRv2Net(nn.Module):
 
                 if layer.owns_self_kv:
                     cur_self_kv = self_kv_out
-                    new_self_banks[self_bank_idx] = self_kv_out
+                    sb_in = self_banks_in[self_bank_idx]
+                    new_self_banks[self_bank_idx] = (
+                        sb_in if (use_cache and isinstance(sb_in, StaticSelfKVCache)) else self_kv_out
+                    )
                     if idx == 0:
                         self_v0 = self_v_cur
                 if layer.owns_cross_kv:
@@ -6551,7 +6679,10 @@ class UniOMRv2Net(nn.Module):
                         self_attn_mask=self_attn_mask,
                         cross_attn_mask=layer_cross_mask,
                     )
-                    new_past_kvs.append(layer_kv)
+                    if layer_past is not None and isinstance(layer_past[0], StaticSelfKVCache):
+                        new_past_kvs.append((layer_past[0], layer_kv[1]))
+                    else:
+                        new_past_kvs.append(layer_kv)
                 elif use_dec_full_ckpt:
                     band_alpha_l = self.band_bias_alpha[idx] if (band_d2 is not None and self.band_bias_alpha is not None) else None
                     if want_music_kv:
@@ -6630,7 +6761,10 @@ class UniOMRv2Net(nn.Module):
                         self_attn_mask=self_attn_mask,
                         cross_attn_mask=layer_cross_mask,
                     )
-                    new_past_kvs.append(layer_kv)
+                    if layer_past is not None and isinstance(layer_past[0], StaticSelfKVCache):
+                        new_past_kvs.append((layer_past[0], layer_kv[1]))
+                    else:
+                        new_past_kvs.append(layer_kv)
                 else:
                     layer_cross_mask = _band_cross_mask(idx)
                     x = layer(
@@ -6878,9 +7012,14 @@ class UniOMRv2Net(nn.Module):
     def _slice_past_kvs_batch(self, past_kvs: Any, b: int) -> Any:
         """Return zero-copy single-sample ``b`` view of ``past_kvs``.
 
-        Safe because ``_decode_tokens_impl`` is strictly functional: ``cross_banks``
-        are read-only and ``self_banks`` are extended via ``torch.cat`` (never
-        mutated in-place), so the caller's live music KV cache is never modified.
+        Safe for both standard ``(k, v)`` caches (strictly functional ``torch.cat``)
+        and ``StaticSelfKVCache`` caches:
+          - For ``B == 1`` (``b == 0``), returns the live ``StaticSelfKVCache``
+            objects directly; ``_decode_utf8_text_span`` records ``seq_len`` on
+            entry and resets it in a ``finally:`` block on exit (O(1), zero copy).
+          - For ``B > 1``, slices ``StaticSelfKVCache`` into read-only zero-copy
+            ``(k_b, v_b)`` tensor views so single-row text decoding never mutates
+            other batch rows.
         """
         if past_kvs is None:
             return None
@@ -6891,14 +7030,24 @@ class UniOMRv2Net(nn.Module):
                 ref_kv = next((kv for kv in cross_banks if kv is not None), None)
                 if ref_kv is None:
                     ref_kv = next((kv for kv in self_banks if kv is not None), None)
-                if ref_kv is not None and int(ref_kv[0].shape[0]) == 1:
+                ref_b = (
+                    ref_kv.batch_size
+                    if isinstance(ref_kv, StaticSelfKVCache)
+                    else (int(ref_kv[0].shape[0]) if ref_kv is not None else 0)
+                )
+                if ref_b == 1:
                     return {
                         "self_banks": list(self_banks),
                         "cross_banks": cross_banks,
                     }
             return {
                 "self_banks": [
-                    (kv[0][b : b + 1], kv[1][b : b + 1]) if kv is not None else None
+                    (
+                        kv.k_buf[b : b + 1, :, : kv.seq_len, :],
+                        kv.v_buf[b : b + 1, :, : kv.seq_len, :],
+                    )
+                    if isinstance(kv, StaticSelfKVCache)
+                    else ((kv[0][b : b + 1], kv[1][b : b + 1]) if kv is not None else None)
                     for kv in self_banks
                 ],
                 "cross_banks": [
@@ -6907,17 +7056,17 @@ class UniOMRv2Net(nn.Module):
                 ],
             }
         if b == 0:
-            ref_t: Optional[torch.Tensor] = None
+            ref_b_std = 0
             for entry in past_kvs:
                 if entry is not None:
                     skv, ckv = entry
                     if ckv is not None:
-                        ref_t = ckv[0]
+                        ref_b_std = int(ckv[0].shape[0])
                         break
                     if skv is not None:
-                        ref_t = skv[0]
+                        ref_b_std = skv.batch_size if isinstance(skv, StaticSelfKVCache) else int(skv[0].shape[0])
                         break
-            if ref_t is not None and int(ref_t.shape[0]) == 1:
+            if ref_b_std == 1:
                 return list(past_kvs)
         sliced: List[Any] = []
         for entry in past_kvs:
@@ -6925,7 +7074,13 @@ class UniOMRv2Net(nn.Module):
                 sliced.append(None)
             else:
                 skv, ckv = entry
-                s_out = (skv[0][b : b + 1], skv[1][b : b + 1]) if skv is not None else None
+                if isinstance(skv, StaticSelfKVCache):
+                    s_out: Any = (
+                        skv.k_buf[b : b + 1, :, : skv.seq_len, :],
+                        skv.v_buf[b : b + 1, :, : skv.seq_len, :],
+                    )
+                else:
+                    s_out = (skv[0][b : b + 1], skv[1][b : b + 1]) if skv is not None else None
                 c_out = (ckv[0][b : b + 1], ckv[1][b : b + 1]) if ckv is not None else None
                 sliced.append((s_out, c_out))
         return sliced
@@ -7179,11 +7334,40 @@ class UniOMRv2Net(nn.Module):
         ref_t = mem_b[-1] if isinstance(mem_b, (tuple, list)) else mem_b
         device = ref_t.device
         cur = torch.empty((1, 1), dtype=torch.long, device=device)
-        if past_kvs_b is not None:
-            text_kvs: Any = past_kvs_b
-            if open_tok_id is not None:
-                cur.fill_(int(open_tok_id))
-                _, _, _, _, text_kvs = self._decode_tokens_impl(
+        # If past_kvs_b uses StaticSelfKVCache (B == 1), record music seq_len and
+        # rewind in O(1) on exit so temporary text-span tokens never leak into the
+        # caller's live music KV cache.
+        saved_static_lens: List[Tuple[StaticSelfKVCache, int]] = []
+        if isinstance(past_kvs_b, dict):
+            for sb in past_kvs_b.get("self_banks") or ():
+                if isinstance(sb, StaticSelfKVCache):
+                    saved_static_lens.append((sb, sb.seq_len))
+        elif isinstance(past_kvs_b, (list, tuple)):
+            for entry in past_kvs_b:
+                if entry is not None and isinstance(entry[0], StaticSelfKVCache):
+                    saved_static_lens.append((entry[0], entry[0].seq_len))
+        try:
+            if past_kvs_b is not None:
+                text_kvs: Any = past_kvs_b
+                if open_tok_id is not None:
+                    cur.fill_(int(open_tok_id))
+                    _, _, _, _, text_kvs = self._decode_tokens_impl(
+                        cur,
+                        memory=None,
+                        return_mtp=False,
+                        return_aux=False,
+                        past_kvs=text_kvs,
+                        use_cache=True,
+                        apply_tok_dropout=False,
+                        use_text_emb=False,
+                    )
+            else:
+                text_kvs = self.precompute_cross_kv(mem_b, coord_feat=coord_b)
+            cur.fill_(bekern_full.TEXT_BOS_ID)
+            out_bytes: List[int] = [bekern_full.TEXT_BOS_ID]
+            mask_cache = self._UTF8_INVALID_MASK_CACHE
+            for _ in range(max(1, eff_max_len)):
+                _, _, _, txt_logits, text_kvs = self._decode_tokens_impl(
                     cur,
                     memory=None,
                     return_mtp=False,
@@ -7191,77 +7375,64 @@ class UniOMRv2Net(nn.Module):
                     past_kvs=text_kvs,
                     use_cache=True,
                     apply_tok_dropout=False,
-                    use_text_emb=False,
+                    use_text_emb=True,
                 )
-        else:
-            text_kvs = self.precompute_cross_kv(mem_b, coord_feat=coord_b)
-        cur.fill_(bekern_full.TEXT_BOS_ID)
-        out_bytes: List[int] = [bekern_full.TEXT_BOS_ID]
-        mask_cache = self._UTF8_INVALID_MASK_CACHE
-        for _ in range(max(1, eff_max_len)):
-            _, _, _, txt_logits, text_kvs = self._decode_tokens_impl(
-                cur,
-                memory=None,
-                return_mtp=False,
-                return_aux=False,
-                past_kvs=text_kvs,
-                use_cache=True,
-                apply_tok_dropout=False,
-                use_text_emb=True,
-            )
-            assert txt_logits is not None
-            # Move tiny [V_text] (~259 floats = 1 KB) logits to CPU once and apply
-            # the cached UTF-8 validity mask on CPU (0 H2D copies, 0 list rebuilds,
-            # bit-exact argmax tie-breaking).
-            step_logits_cpu = txt_logits[0, -1, :].float().cpu()
-            v_text = int(step_logits_cpu.shape[0])
-            # Arch-V3-4: Byte-level UTF-8 automaton mask (also masks BOS/PAD and
-            # forbids EOS mid-character, preventing invalid-byte U+FFFD stripping).
-            if not eff_disable_utf8_mask:
-                rem_cont, next_lo, next_hi = text_decode_guards._utf8_automaton_state(out_bytes)
-                in_cont = rem_cont > 0
-                cache_key = (
-                    v_text,
-                    bekern_full.TEXT_EOS_ID,
-                    in_cont,
-                    next_lo if in_cont else 0,
-                    next_hi if in_cont else 0,
-                )
-                invalid_mask = mask_cache.get(cache_key)
-                if invalid_mask is None:
-                    utf8_mask = text_decode_guards.utf8_valid_next_byte_mask(
-                        out_bytes,
-                        vocab_size=v_text,
-                        eos_id=bekern_full.TEXT_EOS_ID,
+                assert txt_logits is not None
+                # Move tiny [V_text] (~259 floats = 1 KB) logits to CPU once and apply
+                # the cached UTF-8 validity mask on CPU (0 H2D copies, 0 list rebuilds,
+                # bit-exact argmax tie-breaking).
+                step_logits_cpu = txt_logits[0, -1, :].float().cpu()
+                v_text = int(step_logits_cpu.shape[0])
+                # Arch-V3-4: Byte-level UTF-8 automaton mask (also masks BOS/PAD and
+                # forbids EOS mid-character, preventing invalid-byte U+FFFD stripping).
+                if not eff_disable_utf8_mask:
+                    rem_cont, next_lo, next_hi = text_decode_guards._utf8_automaton_state(out_bytes)
+                    in_cont = rem_cont > 0
+                    cache_key = (
+                        v_text,
+                        bekern_full.TEXT_EOS_ID,
+                        in_cont,
+                        next_lo if in_cont else 0,
+                        next_hi if in_cont else 0,
                     )
-                    invalid_mask = ~torch.tensor(utf8_mask, dtype=torch.bool)
-                    mask_cache[cache_key] = invalid_mask
-                masked_logits = step_logits_cpu.masked_fill(invalid_mask, float("-inf"))
-            else:
-                masked_logits = step_logits_cpu.clone()
-                # Never emit TEXT_BOS or TEXT_PAD inside a decoded UTF-8 byte span
-                if bekern_full.TEXT_BOS_ID < v_text:
-                    masked_logits[bekern_full.TEXT_BOS_ID] = float("-inf")
-                if bekern_full.TEXT_PAD_ID < v_text:
-                    masked_logits[bekern_full.TEXT_PAD_ID] = float("-inf")
-            nxt = int(masked_logits.argmax(dim=-1).item())
-            out_bytes.append(nxt)
-            if nxt == bekern_full.TEXT_EOS_ID:
-                break
-            if not eff_disable_cycle_guard:
-                # Arch-V3-4: Hard anti-loop guard (1..8-byte periods, @onset chord/lyric
-                # spam, and 1..8-word lyric phrase loops).
-                broke, trimmed_body = text_decode_guards.detect_and_trim_text_loop(out_bytes)
-                if broke:
-                    out_bytes = [bekern_full.TEXT_BOS_ID] + trimmed_body
+                    invalid_mask = mask_cache.get(cache_key)
+                    if invalid_mask is None:
+                        utf8_mask = text_decode_guards.utf8_valid_next_byte_mask(
+                            out_bytes,
+                            vocab_size=v_text,
+                            eos_id=bekern_full.TEXT_EOS_ID,
+                        )
+                        invalid_mask = ~torch.tensor(utf8_mask, dtype=torch.bool)
+                        mask_cache[cache_key] = invalid_mask
+                    masked_logits = step_logits_cpu.masked_fill(invalid_mask, float("-inf"))
+                else:
+                    masked_logits = step_logits_cpu.clone()
+                    # Never emit TEXT_BOS or TEXT_PAD inside a decoded UTF-8 byte span
+                    if bekern_full.TEXT_BOS_ID < v_text:
+                        masked_logits[bekern_full.TEXT_BOS_ID] = float("-inf")
+                    if bekern_full.TEXT_PAD_ID < v_text:
+                        masked_logits[bekern_full.TEXT_PAD_ID] = float("-inf")
+                nxt = int(masked_logits.argmax(dim=-1).item())
+                out_bytes.append(nxt)
+                if nxt == bekern_full.TEXT_EOS_ID:
                     break
-            cur.fill_(nxt)
-        if out_bytes[-1] != bekern_full.TEXT_EOS_ID:
-            if not eff_disable_utf8_mask:
-                clean_body = text_decode_guards.strip_incomplete_utf8_tail(out_bytes[1:])
-                out_bytes = [bekern_full.TEXT_BOS_ID] + clean_body
-            out_bytes.append(bekern_full.TEXT_EOS_ID)
-        return out_bytes
+                if not eff_disable_cycle_guard:
+                    # Arch-V3-4: Hard anti-loop guard (1..8-byte periods, @onset chord/lyric
+                    # spam, and 1..8-word lyric phrase loops).
+                    broke, trimmed_body = text_decode_guards.detect_and_trim_text_loop(out_bytes)
+                    if broke:
+                        out_bytes = [bekern_full.TEXT_BOS_ID] + trimmed_body
+                        break
+                cur.fill_(nxt)
+            if out_bytes[-1] != bekern_full.TEXT_EOS_ID:
+                if not eff_disable_utf8_mask:
+                    clean_body = text_decode_guards.strip_incomplete_utf8_tail(out_bytes[1:])
+                    out_bytes = [bekern_full.TEXT_BOS_ID] + clean_body
+                out_bytes.append(bekern_full.TEXT_EOS_ID)
+            return out_bytes
+        finally:
+            for cache_obj, saved_len in saved_static_lens:
+                cache_obj.truncate(saved_len)
 
     @torch.no_grad()
     def generate(
