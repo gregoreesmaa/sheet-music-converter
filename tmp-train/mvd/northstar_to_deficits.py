@@ -106,6 +106,39 @@ AXIS_ROUTING: Dict[str, Dict[str, Dict[str, float]]] = {
     },
 }
 
+PAIRED_DELTA_ROUTING: Dict[str, Dict[str, Dict[str, float]]] = {
+    "delta_engraver": {
+        # Positive delta_engraver (MuseScore >> LilyPond) is LilyPond-driven;
+        # keep multi-engraver variance via verovio/musescore.
+        "renderers": {"lilypond": 1.0, "verovio": 0.25, "musescore": 0.15},
+        "micro_v6": {
+            "m4_mmrest_style": 0.7,
+            "m6_barline": 0.6,
+            "m2_slur_curve": 0.5,
+            "m1_beam_slope": 0.5,
+        },
+        "var10": {"domain:printed": 0.8, "era:19c": 0.4, "era:20c_21c": 0.4},
+    },
+    "delta_photo": {
+        # Negative delta_photo (RWP < CDR) indicates phone-photo degradation gap.
+        "renderers": {"verovio": 0.5, "musescore": 0.5, "lilypond": 0.3, "hw_sim": 0.25},
+        "micro_v6": {"m10_page_size": 0.6, "m1_beam_slope": 0.4},
+        "var10": {"capture:photo": 1.0, "domain:printed": 0.6},
+    },
+    "delta_hwm_photo": {
+        # Negative delta_hwm_photo (HWM_photo < HWM_clean) indicates handwritten photo gap.
+        "renderers": {"hw_sim": 1.0},
+        "micro_v6": {"m10_page_size": 0.6, "m2_slur_curve": 0.5, "m1_beam_slope": 0.5},
+        "var10": {"domain:hw_sim": 1.0, "capture:photo": 1.0, "era:20c_21c": 0.6},
+    },
+    "delta_handwriting": {
+        # Negative delta_handwriting (HWM < printed) indicates handwriting gap.
+        "renderers": {"hw_sim": 1.0},
+        "micro_v6": {"m2_slur_curve": 0.7, "m1_beam_slope": 0.6, "m5_accidental": 0.5},
+        "var10": {"domain:hw_sim": 1.0, "era:19c": 0.6, "era:20c_21c": 0.8},
+    },
+}
+
 PRIMITIVE_AND_TAXONOMY_ROUTING: Dict[str, Dict[str, Dict[str, float]]] = {
     "tuplets": {
         "renderers": {"verovio": 0.6, "lilypond": 0.6, "musescore": 0.4},
@@ -274,6 +307,20 @@ def _extract_headline(eval_data: Mapping[str, Any]) -> Mapping[str, Any]:
     return eval_data
 
 
+def _extract_paired_deltas(eval_data: Mapping[str, Any]) -> Mapping[str, Any]:
+    layer2 = eval_data.get("layer2_matrix_and_deltas")
+    if isinstance(layer2, Mapping):
+        pd = layer2.get("paired_deltas")
+        if isinstance(pd, Mapping):
+            return pd
+        if any(k in layer2 for k in PAIRED_DELTA_ROUTING):
+            return layer2
+    pd = eval_data.get("paired_deltas")
+    if isinstance(pd, Mapping):
+        return pd
+    return {}
+
+
 def _parse_user_bugs(user_bugs: Any) -> List[Tuple[str, float, float]]:
     """Parse user-bug tag JSON into list of `(canonical_tag, count, severity_01)`."""
     if not user_bugs:
@@ -378,6 +425,45 @@ def build_deficits_from_northstar(
                 "deficit_magnitude": round(gap, 4),
                 "priority_score": round(gap * 1.05, 4),
                 "target_renderers": dict(route["renderers"]),
+                "target_micro_v6": dict(route["micro_v6"]),
+                "target_var10": dict(route["var10"]),
+            })
+
+    # 2b. Layer-2 paired deltas (delta_engraver, delta_photo, delta_hwm_photo, delta_handwriting)
+    paired_deltas = _extract_paired_deltas(eval_data)
+    if isinstance(paired_deltas, Mapping):
+        for dk_raw, raw_d in paired_deltas.items():
+            if raw_d is None:
+                continue
+            dk = str(dk_raw).strip().lower()
+            if dk not in PAIRED_DELTA_ROUTING:
+                continue
+            val = float(raw_d)
+            route = PAIRED_DELTA_ROUTING[dk]
+            if dk == "delta_engraver":
+                if abs(val) <= 0.0:
+                    continue
+                mag = _norm_01_error(abs(val), is_pct=True)
+                if val < 0.0:
+                    target_renderers = {"musescore": 0.85, "verovio": 0.55, "lilypond": 0.20}
+                else:
+                    target_renderers = dict(route["renderers"])
+            else:
+                # delta_photo, delta_hwm_photo, delta_handwriting: negative = degradation gap
+                if val >= 0.0:
+                    continue
+                mag = _norm_01_error(-val, is_pct=True)
+                target_renderers = dict(route["renderers"])
+            if mag <= 0.0:
+                continue
+            deficits.append({
+                "id": f"paired_delta:{dk}",
+                "kind": "paired_delta",
+                "name": dk,
+                "metric_value": round(val, 4),
+                "deficit_magnitude": round(mag, 4),
+                "priority_score": round(mag * 1.20, 4),
+                "target_renderers": target_renderers,
                 "target_micro_v6": dict(route["micro_v6"]),
                 "target_var10": dict(route["var10"]),
             })
