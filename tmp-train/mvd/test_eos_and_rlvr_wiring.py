@@ -1,0 +1,341 @@
+"""CPU-only unit tests for Permanent Root-Cause Fix 2:
+1. --eos-token-loss-weight (default 5.0) CE weight vector & forward_and_loss_v2 wiring.
+2. _cap_token_ids trailing-EOS preservation (len == max_seq_len + 1) & truncation telemetry.
+3. RLVR wiring: sys_count_pred + hit_eos passed to score_bekern_rollout,
+   build_post_sft_rlvr_args disabling online_jit_render & setting T=0.85,
+   and rlvr_stats persisted into train_log.jsonl cleanly.
+"""
+
+from __future__ import annotations
+
+import copy
+import json
+import math
+import os
+from pathlib import Path
+import sys
+from unittest.mock import patch
+
+os.environ["CUDA_VISIBLE_DEVICES"] = ""
+
+import pytest
+import torch
+
+torch.set_num_threads(2)
+
+_THIS_DIR = Path(__file__).resolve().parent
+if str(_THIS_DIR) not in sys.path:
+    sys.path.insert(0, str(_THIS_DIR))
+
+import bekern_full  # noqa: E402
+import data  # noqa: E402
+import train_uni_v2 as tv2  # noqa: E402
+import uni_omr  # noqa: E402
+from uni_omr_v2 import UniOMRv2Net  # noqa: E402
+from train_uni_v2 import build_v2_config  # noqa: E402
+
+
+# ---------------------------------------------------------------------------
+# 1. EOS CE Loss Weight Tests
+# ---------------------------------------------------------------------------
+
+
+def test_eos_token_loss_weight_cli_default_and_override() -> None:
+    ap = tv2.build_arg_parser()
+    defaults = ap.parse_args([])
+    assert math.isclose(defaults.eos_token_loss_weight, 5.0, abs_tol=1e-6)
+
+    custom = ap.parse_args(["--eos-token-loss-weight", "7.5"])
+    assert math.isclose(custom.eos_token_loss_weight, 7.5, abs_tol=1e-6)
+
+
+@pytest.mark.parametrize("vocab_size", [uni_omr.VOCAB_SIZE, bekern_full.FULL_VOCAB_SIZE])
+def test_build_ce_token_weights_assigns_eos_weight(vocab_size: int) -> None:
+    w_base = tv2.build_ce_token_weights(
+        vocab_size,
+        state_weight=2.5,
+        expr_weight=1.5,
+        struct_weight=3.0,
+        eos_weight=1.0,
+    )
+    w_eos = tv2.build_ce_token_weights(
+        vocab_size,
+        state_weight=2.5,
+        expr_weight=1.5,
+        struct_weight=3.0,
+        eos_weight=5.0,
+    )
+    assert math.isclose(float(w_base[tv2.EOS_ID].item()), 1.0, abs_tol=1e-6)
+    assert math.isclose(float(w_eos[tv2.EOS_ID].item()), 5.0, abs_tol=1e-6)
+
+    # Non-EOS tokens must be bit-identical between eos_weight=1.0 and eos_weight=5.0
+    mask = torch.ones(vocab_size, dtype=torch.bool)
+    mask[tv2.EOS_ID] = False
+    assert torch.equal(w_base[mask], w_eos[mask])
+
+
+def test_forward_and_loss_v2_applies_eos_token_loss_weight() -> None:
+    torch.manual_seed(11)
+    cfg = build_v2_config(
+        "tiny",
+        use_sys_y_aux=False,
+        use_sys_count_aux=False,
+        use_staff_seg_aux=False,
+        use_stroke_hog_head=False,
+    )
+    model = UniOMRv2Net(cfg)
+    model.eval()
+    images = torch.rand(1, 3, 64, 64)
+    toks = ["clef-G-2", "key+0", "time-4-4", "quarter", "C", "4", "bar"]
+    seq = torch.tensor([[tv2.BOS_ID] + [data.TOKEN_TO_ID[t] for t in toks] + [tv2.EOS_ID]], dtype=torch.long)
+
+    with torch.no_grad():
+        losses_w1, _ = tv2.forward_and_loss_v2(
+            model,
+            images,
+            seq,
+            eos_token_loss_weight=1.0,
+            mtp_loss_weight=0.0,
+            saliency_loss_weight=0.0,
+            sys_y_loss_weight=0.0,
+            sys_count_loss_weight=0.0,
+            staff_seg_loss_weight=0.0,
+            stroke_hog_weight=0.0,
+            label_smoothing=0.0,
+            device=torch.device("cpu"),
+        )
+        losses_w5, _ = tv2.forward_and_loss_v2(
+            model,
+            images,
+            seq,
+            eos_token_loss_weight=5.0,
+            mtp_loss_weight=0.0,
+            saliency_loss_weight=0.0,
+            sys_y_loss_weight=0.0,
+            sys_count_loss_weight=0.0,
+            staff_seg_loss_weight=0.0,
+            stroke_hog_weight=0.0,
+            label_smoothing=0.0,
+            device=torch.device("cpu"),
+        )
+    assert torch.isfinite(losses_w1["ce_loss"])
+    assert torch.isfinite(losses_w5["ce_loss"])
+    assert not torch.isclose(losses_w1["ce_loss"], losses_w5["ce_loss"], atol=1e-5)
+
+
+def test_eos_token_loss_weight_rejects_below_one() -> None:
+    args = tv2.build_arg_parser().parse_args(
+        ["--preset", "tiny", "--dry-run", "--steps", "1", "--eos-token-loss-weight", "0.5"]
+    )
+    with pytest.raises(ValueError, match="eos-token-loss-weight"):
+        tv2.run_train_v2(args)
+
+
+# ---------------------------------------------------------------------------
+# 2. _cap_token_ids Truncation Cure & Telemetry Tests
+# ---------------------------------------------------------------------------
+
+
+def test_cap_token_ids_preserves_trailing_eos_at_plus_one_and_tracks_truncation() -> None:
+    uni_omr.reset_cap_truncation_stats()
+
+    # 1. Under limit -> unchanged, zero truncations
+    short_ids = [uni_omr.BOS_ID, 10, 11, 12, uni_omr.EOS_ID]
+    assert uni_omr._cap_token_ids(short_ids, 10) == short_ids
+    assert uni_omr.get_cap_truncation_stats() == {
+        "cap_truncated_count": 0,
+        "eos_truncated_count": 0,
+    }
+
+    # 2. Exact boundary len == max_seq_len + 1 ending in EOS_ID -> preserve EOS_ID!
+    boundary_ids = [uni_omr.BOS_ID] + list(range(10, 29)) + [uni_omr.EOS_ID]  # len=21
+    assert len(boundary_ids) == 21
+    kept = uni_omr._cap_token_ids(boundary_ids, 20)
+    assert kept == boundary_ids
+    assert kept[-1] == uni_omr.EOS_ID
+    assert uni_omr.get_cap_truncation_stats() == {
+        "cap_truncated_count": 0,
+        "eos_truncated_count": 0,
+    }
+
+    # 3. Genuine over-length truncation -> never fabricates premature EOS_ID, records telemetry
+    long_ids = [uni_omr.BOS_ID] + list(range(10, 50)) + [uni_omr.EOS_ID]  # len=42
+    capped = uni_omr._cap_token_ids(long_ids, 20)
+    assert len(capped) == 20
+    assert capped == long_ids[:20]
+    assert uni_omr.EOS_ID not in capped
+    assert uni_omr.get_cap_truncation_stats() == {
+        "cap_truncated_count": 1,
+        "eos_truncated_count": 1,
+    }
+
+
+# ---------------------------------------------------------------------------
+# 3. RLVR Wiring Tests (sys_count_pred, hit_eos, build_post_sft_rlvr_args, logging)
+# ---------------------------------------------------------------------------
+
+
+def test_build_post_sft_rlvr_args_disables_jit_and_sets_temp_085(tmp_path: Path) -> None:
+    ap = tv2.build_arg_parser()
+
+    # CLI supports --no-online-jit-render explicitly
+    parsed_no_jit = ap.parse_args(["--online-jit-render", "--no-online-jit-render"])
+    assert parsed_no_jit.online_jit_render is False
+
+    # Default --rlvr-temp is 0.85
+    assert math.isclose(ap.parse_args([]).rlvr_temp, 0.85, abs_tol=1e-6)
+
+    # SFT args with --online-jit-render and lower temp (0.70) -> post-SFT RLVR disables JIT & raises temp to 0.85
+    sft_args = ap.parse_args(
+        [
+            "--preset", "v3_rebalanced_140m",
+            "--steps", "10000",
+            "--out-dir", str(tmp_path / "sft"),
+            "--online-jit-render",
+            "--rlvr-temp", "0.70",
+        ]
+    )
+    assert sft_args.online_jit_render is True
+    rlvr_args = tv2.build_post_sft_rlvr_args(sft_args, tmp_path / "sft" / "ema.pt")
+    assert rlvr_args.online_jit_render is False
+    assert math.isclose(rlvr_args.rlvr_temp, 0.85, abs_tol=1e-6)
+
+    # Higher explicit temp (0.95) is preserved
+    sft_args_hi = ap.parse_args(
+        [
+            "--preset", "v3_rebalanced_140m",
+            "--steps", "10000",
+            "--out-dir", str(tmp_path / "sft_hi"),
+            "--rlvr-temp", "0.95",
+        ]
+    )
+    rlvr_args_hi = tv2.build_post_sft_rlvr_args(sft_args_hi, tmp_path / "sft_hi" / "ema.pt")
+    assert math.isclose(rlvr_args_hi.rlvr_temp, 0.95, abs_tol=1e-6)
+
+
+def test_rlvr_grpo_step_wires_sys_count_pred_and_hit_eos() -> None:
+    torch.manual_seed(13)
+    cfg = build_v2_config(
+        "tiny",
+        use_sys_count_aux=True,
+        use_sys_y_aux=False,
+        use_staff_seg_aux=False,
+        use_stroke_hog_head=False,
+    )
+    model = UniOMRv2Net(cfg)
+    ref_model = copy.deepcopy(model)
+    ref_model.eval()
+    for p in ref_model.parameters():
+        p.requires_grad_(False)
+
+    images = torch.rand(1, 3, 64, 64)
+    ref_toks = ["clef-G-2", "key+0", "time-4-4", "quarter", "C", "4", "bar"]
+    seq = torch.tensor([[tv2.BOS_ID] + [data.TOKEN_TO_ID[t] for t in ref_toks] + [tv2.EOS_ID]], dtype=torch.long)
+
+    captured_calls = []
+    orig_scorer = tv2.score_bekern_rollout
+
+    def _spy_scorer(*args, **kwargs):
+        captured_calls.append(dict(kwargs))
+        return orig_scorer(*args, **kwargs)
+
+    with patch.object(tv2, "score_bekern_rollout", side_effect=_spy_scorer):
+        losses, stats = tv2.rlvr_grpo_step(
+            model,
+            ref_model,
+            images,
+            seq,
+            group_size=2,
+            temperature=0.85,
+            max_len=10,
+            use_bf16=False,
+            device=torch.device("cpu"),
+        )
+
+    assert len(captured_calls) == 2
+    for call_kw in captured_calls:
+        assert "sys_count_pred" in call_kw
+        assert call_kw["sys_count_pred"] is not None
+        assert math.isfinite(float(call_kw["sys_count_pred"]))
+        assert "hit_eos" in call_kw
+        assert isinstance(call_kw["hit_eos"], bool)
+
+    for key in (
+        "tail_bar_loop_penalty_mean",
+        "multirest_double_emit_penalty_mean",
+        "sys_count_alignment_penalty_mean",
+        "hit_eos_rate",
+    ):
+        assert key in stats, f"Missing {key} in rlvr_grpo_step stats"
+        assert math.isfinite(float(stats[key]))
+    assert torch.isfinite(losses["loss"])
+
+
+def test_rlvr_stats_persisted_to_train_log_jsonl(tmp_path: Path) -> None:
+    torch.manual_seed(17)
+    out_dir = tmp_path / "rlvr_log_run"
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    # Create a tiny valid PNG + bekern manifest so run_train_v2 runs real (non-dry-run) train_log.jsonl
+    from PIL import Image
+
+    img_p = tmp_path / "page0.png"
+    Image.new("RGB", (64, 64), color=(255, 255, 255)).save(img_p)
+    bk_p = tmp_path / "page0-bekern.txt"
+    bk_p.write_text("clef-G-2 key+0 time-4-4 quarter C 4 bar\n", encoding="utf-8")
+    manifest_p = tmp_path / "manifest.jsonl"
+    manifest_p.write_text(
+        json.dumps({"image": str(img_p), "bekerns": [str(bk_p)], "domain": "printed"}) + "\n",
+        encoding="utf-8",
+    )
+
+    # Save a tiny ref checkpoint
+    cfg = build_v2_config("tiny", use_sys_count_aux=True)
+    ref_model = UniOMRv2Net(cfg)
+    ref_ckpt = tmp_path / "ref.pt"
+    torch.save({"model": ref_model.state_dict(), "cfg": cfg.__dict__}, ref_ckpt)
+
+    args = tv2.build_arg_parser().parse_args(
+        [
+            "--preset", "tiny",
+            "--fullpage-manifest", str(manifest_p),
+            "--curriculum", "fullpage",
+            "--steps", "2",
+            "--batch-size", "1",
+            "--grad-accum", "1",
+            "--fullpage-max-dim", "64",
+            "--max-seq-len", "32",
+            "--log-every", "1",
+            "--eval-every", "0",
+            "--save-every-minutes", "0",
+            "--no-augment",
+            "--init-from", str(ref_ckpt),
+            "--rlvr-grpo",
+            "--rlvr-ref-ckpt", str(ref_ckpt),
+            "--rlvr-every", "1",
+            "--rlvr-group-size", "2",
+            "--rlvr-temp", "0.85",
+            "--out-dir", str(out_dir),
+            "--num-workers", "0",
+        ]
+    )
+    tv2.run_train_v2(args)
+
+    log_path = out_dir / "train_log.jsonl"
+    assert log_path.is_file(), "train_log.jsonl was not written"
+    rows = [json.loads(line) for line in log_path.read_text(encoding="utf-8").splitlines() if line.strip()]
+    assert len(rows) == 2
+    for row in rows:
+        assert "+rlvr" in row["kind"]
+        for k in (
+            "rlvr_pg_loss",
+            "rlvr_kl_loss",
+            "rlvr_reward_mean",
+            "rlvr_reward_std",
+            "rlvr_tail_bar_loop_penalty_mean",
+            "rlvr_multirest_double_emit_penalty_mean",
+            "rlvr_sys_count_alignment_penalty_mean",
+            "rlvr_hit_eos_rate",
+        ):
+            assert k in row, f"Missing {k} in train_log.jsonl row: {row.keys()}"
+            assert math.isfinite(float(row[k]))

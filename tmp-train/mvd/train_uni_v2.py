@@ -3312,12 +3312,14 @@ def build_ce_token_weights(
     device: torch.device = torch.device("cpu"),
     dtype: torch.dtype = torch.float32,
     struct_weight: float = 1.0,
+    eos_weight: float = 1.0,
 ) -> torch.Tensor:
-    """Return a cached 1D ``(vocab_size,)`` per-token CE weight tensor combining state & expressive weights."""
+    """Return a cached 1D ``(vocab_size,)`` per-token CE weight tensor combining state, expressive, structural & EOS weights."""
     st_w = float(state_weight)
     ex_w = float(expr_weight)
     sr_w = float(struct_weight)
-    key = (int(vocab_size), st_w, ex_w, sr_w, device, dtype)
+    eos_w = float(eos_weight)
+    key = (int(vocab_size), st_w, ex_w, sr_w, eos_w, device, dtype)
     cached = _CE_TOKEN_WEIGHT_CACHE.get(key)
     if cached is not None:
         return cached
@@ -3354,6 +3356,9 @@ def build_ce_token_weights(
         struct_ids = sorted(struct_set)
         if struct_ids:
             weights[struct_ids] *= sr_w
+    if eos_w != 1.0 and 0 <= int(EOS_ID) < int(vocab_size):
+        # Loss-balance weight on <eos> to prevent EOS CE starvation (~0.07% of page CE at 1.0x).
+        weights[int(EOS_ID)] *= eos_w
     _CE_TOKEN_WEIGHT_CACHE[key] = weights
     return weights
 
@@ -4136,6 +4141,7 @@ def forward_and_loss_v2(
     state_token_loss_weight: float = 1.0,
     expr_token_loss_weight: float = 1.0,
     struct_token_loss_weight: float = 1.0,
+    eos_token_loss_weight: float = 1.0,
     logit_z_loss_weight: float = 0.0,
     text_aux_loss_weight: Optional[float] = None,
     text_gate_loss_weight: float = 0.1,
@@ -4616,6 +4622,7 @@ def forward_and_loss_v2(
         ex_w = float(expr_token_loss_weight)
         ce_token_weights: Optional[torch.Tensor] = None
         sr_w = float(struct_token_loss_weight)
+        eos_w = float(eos_token_loss_weight)
         _damp_pseudo_struct_mixed = False
         if (
             rkl_w > 0.0
@@ -4633,7 +4640,7 @@ def forward_and_loss_v2(
                 # Mixed batch (e.g. B=2 with 1 clean + 1 pseudo): keep sr_w on clean/GOLD rows
                 # and damp structural-token CE per-row on pseudo_idx_list right after compute_loss.
                 _damp_pseudo_struct_mixed = True
-        if st_w != 1.0 or ex_w != 1.0 or sr_w != 1.0:
+        if st_w != 1.0 or ex_w != 1.0 or sr_w != 1.0 or eos_w != 1.0:
             s_logits: torch.Tensor = out["logits"]
             ce_token_weights = build_ce_token_weights(
                 int(s_logits.shape[-1]),
@@ -4642,6 +4649,7 @@ def forward_and_loss_v2(
                 device=s_logits.device,
                 dtype=s_logits.dtype,
                 struct_weight=sr_w,
+                eos_weight=eos_w,
             )
         if ce_inv_freq_weights is not None:
             inv_w = ce_inv_freq_weights.to(device=out["logits"].device, dtype=out["logits"].dtype)
@@ -5892,7 +5900,7 @@ def rlvr_grpo_step(
     *,
     id2tok: Optional[Dict[int, str]] = None,
     group_size: int = 4,
-    temperature: float = 0.70,
+    temperature: float = 0.85,
     top_p: float = 0.92,
     kl_beta: float = 0.04,
     clip_eps: float = 0.20,
@@ -5935,7 +5943,18 @@ def rlvr_grpo_step(
     model.eval()
     try:
         with torch.no_grad(), amp_ctx:
-            mem_sample, _, _rinfo_sample = model.encode_image(images, return_aux=False)
+            _want_sc_aux = getattr(model, "sys_count_head", None) is not None
+            mem_sample, _aux_sample, _rinfo_sample = model.encode_image(images, return_aux=_want_sc_aux)
+            _sc_t = _rinfo_sample.get("sys_count_pred")
+            if _sc_t is None and isinstance(_aux_sample, dict):
+                _sc_t = _aux_sample.get("sys_count_pred")
+            if _sc_t is None:
+                _sc_t = _rinfo_sample.get("vprofile_sys_pred")
+            sys_count_pred_cpu: Optional[List[float]] = (
+                [float(x) for x in _sc_t.detach().float().view(-1).cpu().tolist()]
+                if _sc_t is not None
+                else None
+            )
             coord_sample = _rinfo_sample.get("coord_feat")
             base_past_kvs = model.precompute_cross_kv(mem_sample, coord_feat=coord_sample)
             past_kvs = _repeat_past_kvs(base_past_kvs, G)
@@ -6029,6 +6048,7 @@ def rlvr_grpo_step(
 
             rollout_ids = torch.cat(out_tokens, dim=1)  # (B*G, 1 + T_gen)
             old_log_probs = torch.stack(old_logp_steps, dim=1)  # (B*G, T_gen)
+            hit_eos_cpu: List[bool] = [bool(x) for x in finished.detach().cpu().tolist()]
             del past_kvs
     finally:
         if was_training:
@@ -6045,13 +6065,29 @@ def rlvr_grpo_step(
         "sys_completeness": 0.0,
         "rbe_penalty": 0.0,
         "staff_drop_penalty": 0.0,
+        "tail_bar_loop_penalty": 0.0,
+        "multirest_double_emit_penalty": 0.0,
+        "sys_count_alignment_penalty": 0.0,
+        "hit_eos": 0.0,
     }
     group_stds: List[float] = []
     for b in range(B):
         ref_b = ref_cpu[b]
+        sc_pred_b = (
+            sys_count_pred_cpu[b]
+            if (sys_count_pred_cpu is not None and b < len(sys_count_pred_cpu))
+            else None
+        )
         g_rewards: List[float] = []
         for g in range(G):
-            r_val, m_dict = score_bekern_rollout(rollout_cpu[b * G + g], ref_b, tok_map)
+            idx = b * G + g
+            r_val, m_dict = score_bekern_rollout(
+                rollout_cpu[idx],
+                ref_b,
+                tok_map,
+                sys_count_pred=sc_pred_b,
+                hit_eos=hit_eos_cpu[idx],
+            )
             g_rewards.append(r_val)
             all_rewards.append(r_val)
             for mk in metric_sums:
@@ -6179,6 +6215,10 @@ def rlvr_grpo_step(
         "sys_completeness_mean": float(metric_sums["sys_completeness"] / n_total),
         "rbe_penalty_mean": float(metric_sums["rbe_penalty"] / n_total),
         "staff_drop_penalty_mean": float(metric_sums["staff_drop_penalty"] / n_total),
+        "tail_bar_loop_penalty_mean": float(metric_sums["tail_bar_loop_penalty"] / n_total),
+        "multirest_double_emit_penalty_mean": float(metric_sums["multirest_double_emit_penalty"] / n_total),
+        "sys_count_alignment_penalty_mean": float(metric_sums["sys_count_alignment_penalty"] / n_total),
+        "hit_eos_rate": float(metric_sums["hit_eos"] / n_total),
         "gen_len_mean": float(valid_mask.sum().item() / n_total),
     }
     return losses, stats
@@ -6249,12 +6289,16 @@ def build_post_sft_rlvr_args(
         else None
     )
 
-    # Disable SFT-only KD teacher & online HPO during the post-SFT RLVR stage
-    # (rlvr_ref_model already anchors reverse KL to the exact SFT EMA checkpoint).
+    # Disable SFT-only KD teacher, online HPO, and online JIT render during post-SFT RLVR
+    # (rlvr_ref_model already anchors reverse KL to the exact SFT EMA checkpoint, and
+    # online JIT render collapses rollout variance & grad norms ~4x on short RLVR horizons).
     rlvr_args.teacher_ckpt = None
     rlvr_args.kd_prob = 0.0
     rlvr_args.online_hpo_every = 0
+    rlvr_args.online_jit_render = False
     rlvr_args.ema_milestone_steps = ""
+    if float(getattr(rlvr_args, "rlvr_temp", 0.0) or 0.0) < 0.85:
+        rlvr_args.rlvr_temp = 0.85
 
     # Scale warmup / eval / best_min_step safely to the shorter RLVR horizon.
     cur_warmup = int(getattr(args, "warmup_steps", 25) or 0)
@@ -9365,6 +9409,9 @@ def run_train_v2(args: argparse.Namespace) -> Dict[str, Any]:
     state_token_loss_weight = float(getattr(args, "state_token_loss_weight", 1.0))
     expr_token_loss_weight = float(getattr(args, "expr_token_loss_weight", 1.0))
     struct_token_loss_weight = float(getattr(args, "struct_token_loss_weight", 1.0))
+    eos_token_loss_weight = float(getattr(args, "eos_token_loss_weight", 5.0))
+    if eos_token_loss_weight < 1.0:
+        raise ValueError(f"--eos-token-loss-weight must be >= 1.0, got {eos_token_loss_weight}")
     _muon_lr_note = f" | muon_lr={opt.muon_base_lr:.2e}" if opt.muon_base_lr is not None else ""
     _eff_muon_wd = float(args.weight_decay) if muon_weight_decay is None else float(muon_weight_decay)
     print(
@@ -10192,6 +10239,7 @@ def run_train_v2(args: argparse.Namespace) -> Dict[str, Any]:
     pending_history_meta: List[Tuple[int, str, float, float, int, int]] = []
     pending_history_vals: List[torch.Tensor] = []
     pending_history_gn: List[torch.Tensor] = []
+    pending_history_rlvr: List[Optional[Dict[str, float]]] = []
 
     def _flush_pending_history() -> None:
         if not pending_history_vals:
@@ -10200,7 +10248,9 @@ def run_train_v2(args: argparse.Namespace) -> Dict[str, Any]:
         vals_cpu = torch.stack(pending_history_vals, dim=0).cpu().tolist()
         gn_cpu = torch.stack(pending_history_gn, dim=0).cpu().tolist()
         new_rows: List[Dict[str, Any]] = []
-        for meta, row_vals, gn_vals in zip(pending_history_meta, vals_cpu, gn_cpu):
+        for meta, row_vals, gn_vals, rlvr_extra in zip(
+            pending_history_meta, vals_cpu, gn_cpu, pending_history_rlvr
+        ):
             s_idx, s_kind, s_lr, s_kd, s_nin, s_nout = meta
             row: Dict[str, Any] = {
                 "step": s_idx,
@@ -10214,6 +10264,8 @@ def run_train_v2(args: argparse.Namespace) -> Dict[str, Any]:
             }
             for k_name, v in zip(_acc_keys, row_vals):
                 row[k_name] = float(v)
+            if rlvr_extra is not None:
+                row.update(rlvr_extra)
             history.append(row)
             new_rows.append(row)
         if train_log_jsonl_path is not None and new_rows:
@@ -10221,6 +10273,7 @@ def run_train_v2(args: argparse.Namespace) -> Dict[str, Any]:
         pending_history_meta.clear()
         pending_history_vals.clear()
         pending_history_gn.clear()
+        pending_history_rlvr.clear()
 
     ckpt_executor: Optional[ThreadPoolExecutor] = (
         ThreadPoolExecutor(max_workers=1, thread_name_prefix="ckpt-save")
@@ -10515,6 +10568,8 @@ def run_train_v2(args: argparse.Namespace) -> Dict[str, Any]:
             accum_samples = 0
             micro = 0
             step_dual_view_used = False
+            step_rlvr_acc: Optional[Dict[str, float]] = None
+            step_rlvr_w_sum: float = 0.0
 
             while (accum_samples < target_fp_eff_bs) if use_dyn_step else (micro < step_ga):
                 _t_d0 = time.perf_counter()
@@ -10567,7 +10622,7 @@ def run_train_v2(args: argparse.Namespace) -> Dict[str, Any]:
                             seq,
                             id2tok=rlvr_id2tok,
                             group_size=int(getattr(args, "rlvr_group_size", 4)),
-                            temperature=float(getattr(args, "rlvr_temp", 0.70)),
+                            temperature=float(getattr(args, "rlvr_temp", 0.85)),
                             top_p=float(getattr(args, "rlvr_top_p", 0.92)),
                             kl_beta=float(getattr(args, "rlvr_kl_beta", 0.04)),
                             clip_eps=float(getattr(args, "rlvr_clip_eps", 0.20)),
@@ -10593,6 +10648,27 @@ def run_train_v2(args: argparse.Namespace) -> Dict[str, Any]:
                                 ),
                                 alpha=micro_w,
                             )
+                        if step_rlvr_acc is None:
+                            step_rlvr_acc = {}
+                        _rlvr_log_fields: Dict[str, float] = {
+                            "rlvr_pg_loss": float(rlvr_losses["pg_loss"].detach().item()),
+                            "rlvr_kl_loss": float(rlvr_losses["kl_loss"].detach().item()),
+                            "rlvr_reward_mean": float(rlvr_stats["reward_mean"]),
+                            "rlvr_reward_std": float(rlvr_stats["reward_std"]),
+                            "rlvr_tok_lcs_mean": float(rlvr_stats["tok_lcs_mean"]),
+                            "rlvr_bar_note_f1_mean": float(rlvr_stats["bar_note_f1_mean"]),
+                            "rlvr_sys_completeness_mean": float(rlvr_stats["sys_completeness_mean"]),
+                            "rlvr_rbe_penalty_mean": float(rlvr_stats["rbe_penalty_mean"]),
+                            "rlvr_staff_drop_penalty_mean": float(rlvr_stats["staff_drop_penalty_mean"]),
+                            "rlvr_tail_bar_loop_penalty_mean": float(rlvr_stats["tail_bar_loop_penalty_mean"]),
+                            "rlvr_multirest_double_emit_penalty_mean": float(rlvr_stats["multirest_double_emit_penalty_mean"]),
+                            "rlvr_sys_count_alignment_penalty_mean": float(rlvr_stats["sys_count_alignment_penalty_mean"]),
+                            "rlvr_hit_eos_rate": float(rlvr_stats["hit_eos_rate"]),
+                            "rlvr_gen_len_mean": float(rlvr_stats["gen_len_mean"]),
+                        }
+                        for _rk, _rv in _rlvr_log_fields.items():
+                            step_rlvr_acc[_rk] = step_rlvr_acc.get(_rk, 0.0) + _rv * float(micro_w)
+                        step_rlvr_w_sum += float(micro_w)
                         rinfo = rlvr_stats["router_info"]
                         last_n_in = int(rinfo["n_in"])
                         last_n_out = int(rinfo["n_out"])
@@ -10641,6 +10717,7 @@ def run_train_v2(args: argparse.Namespace) -> Dict[str, Any]:
                         state_token_loss_weight=state_token_loss_weight,
                         expr_token_loss_weight=expr_token_loss_weight,
                         struct_token_loss_weight=struct_token_loss_weight,
+                        eos_token_loss_weight=eos_token_loss_weight,
                         logit_z_loss_weight=float(getattr(args, "logit_z_loss_weight", 0.0)),
                         text_aux_loss_weight=(
                             float(text_aux_loss_weight) * cur_text_aux_scale
@@ -10825,9 +10902,15 @@ def run_train_v2(args: argparse.Namespace) -> Dict[str, Any]:
                         flush=True,
                     )
 
+                step_rlvr_row: Optional[Dict[str, float]] = (
+                    {k: float(v / max(step_rlvr_w_sum, 1e-12)) for k, v in step_rlvr_acc.items()}
+                    if (step_rlvr_acc is not None and step_rlvr_w_sum > 0.0)
+                    else None
+                )
                 pending_history_meta.append((step, last_kind, cur_lr, cur_kd_alpha, last_n_in, last_n_out))
                 pending_history_vals.append(acc_t)
                 pending_history_gn.append(gn_step_t)
+                pending_history_rlvr.append(step_rlvr_row)
                 if step == 1 or (step % log_every == 0) or step == steps:
                     _flush_pending_history()
                     recent_rows = history[last_logged_hist_idx:]
@@ -10867,13 +10950,22 @@ def run_train_v2(args: argparse.Namespace) -> Dict[str, Any]:
                         else f" | gn_a={last_row['grad_norm_adamw']:.2f}"
                     )
                     diff_note = _format_diff_hparams_log(model)
+                    rlvr_note = (
+                        f" | rlvr(r={last_row['rlvr_reward_mean']:.3f}±{last_row['rlvr_reward_std']:.3f}, "
+                        f"eos={last_row['rlvr_hit_eos_rate']:.2f}, "
+                        f"loop={last_row['rlvr_tail_bar_loop_penalty_mean']:.3f}, "
+                        f"mr={last_row['rlvr_multirest_double_emit_penalty_mean']:.3f}, "
+                        f"sc={last_row['rlvr_sys_count_alignment_penalty_mean']:.3f})"
+                        if "rlvr_reward_mean" in last_row
+                        else ""
+                    )
                     print(
                         f"[UniOMRv2 {'dry-run' if args.dry_run else 'train'} | {last_kind}] "
                         f"step {step}/{steps} | lr={cur_lr:.2e} | loss={last_row['loss']:.4f} "
                         f"(ce={last_row['ce_loss']:.4f}, mtp={last_row['mtp_loss']:.4f}, "
                         f"hog={last_row['stroke_hog_loss']:.4f}{sys_y_note}{txt_note}{bd3_note}, "
                         f"kd={last_row['kd_loss']:.4f}{kd_gate_note})"
-                        f"{gn_note}{diff_note}{strip_note} | tokens {last_n_in}->{last_n_out} "
+                        f"{gn_note}{diff_note}{rlvr_note}{strip_note} | tokens {last_n_in}->{last_n_out} "
                         f"(ink_rec={last_row['train_ink_recall']:.3f})",
                         flush=True,
                     )
@@ -11922,6 +12014,17 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Per-token CE loss weight for structural anchors (<sys>, <staff>, bar*); default 3.0 (iter29 / goal.md §6.2 #3)",
     )
     p.add_argument(
+        "--eos-token-loss-weight",
+        type=float,
+        default=5.0,
+        help=(
+            "Loss-balance hyperparameter: per-token CE loss weight for EOS_ID (<eos>) "
+            "(default 5.0, must be >= 1.0). Counteracts EOS CE starvation (~0.07%% of "
+            "per-page CE at 1.0x vs 3.0x structural anchors) so the decoder learns crisp "
+            "page termination; exposed cleanly for HPO/recipes."
+        ),
+    )
+    p.add_argument(
         "--expr-token-loss-weight",
         type=float,
         default=1.5,
@@ -12184,9 +12287,16 @@ def build_arg_parser() -> argparse.ArgumentParser:
     )
     p.add_argument(
         "--online-jit-render",
+        dest="online_jit_render",
         action="store_true",
         default=False,
         help="Opt-in (iter33+) non-blocking async JIT renderer for printed & hw_sim training slots (default: False)",
+    )
+    p.add_argument(
+        "--no-online-jit-render",
+        dest="online_jit_render",
+        action="store_false",
+        help="Explicitly disable --online-jit-render (used automatically in post-SFT RLVR)",
     )
     p.add_argument(
         "--online-jit-render-catalog",
@@ -12406,7 +12516,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Opt-in EXP-L1 Verifiable-Reward GRPO interleaved with SFT (default False)",
     )
     p.add_argument("--rlvr-group-size", type=int, default=4, help="GRPO rollouts G per image (default 4)")
-    p.add_argument("--rlvr-temp", type=float, default=0.70, help="GRPO rollout sampling temperature (default 0.70)")
+    p.add_argument("--rlvr-temp", type=float, default=0.85, help="GRPO rollout sampling temperature (default 0.85)")
     p.add_argument("--rlvr-top-p", type=float, default=0.92, help="GRPO rollout nucleus top-p (default 0.92)")
     p.add_argument("--rlvr-kl-beta", type=float, default=0.04, help="GRPO reverse KL penalty weight vs frozen pi_ref (default 0.04)")
     p.add_argument("--rlvr-clip-eps", type=float, default=0.20, help="GRPO PPO-style clip epsilon (default 0.20)")

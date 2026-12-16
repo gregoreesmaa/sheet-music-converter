@@ -654,7 +654,7 @@ def test_rlvr_cli_flags_default_off() -> None:
     args = build_arg_parser().parse_args([])
     assert args.rlvr_grpo is False
     assert args.rlvr_group_size == 4
-    assert math.isclose(args.rlvr_temp, 0.70, abs_tol=1e-6)
+    assert math.isclose(args.rlvr_temp, 0.85, abs_tol=1e-6)
     assert math.isclose(args.rlvr_top_p, 0.92, abs_tol=1e-6)
     assert math.isclose(args.rlvr_kl_beta, 0.04, abs_tol=1e-6)
     assert math.isclose(args.rlvr_clip_eps, 0.20, abs_tol=1e-6)

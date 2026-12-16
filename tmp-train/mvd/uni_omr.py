@@ -6032,10 +6032,53 @@ def _images_to_device_float(
     return t
 
 
+_CAP_TRUNC_LOCK = threading.Lock()
+_CAP_TRUNCATED_COUNT: int = 0
+_CAP_EOS_TRUNCATED_COUNT: int = 0
+
+
+def get_cap_truncation_stats() -> Dict[str, int]:
+    """Return cumulative sequence truncation counts recorded by ``_cap_token_ids``."""
+    with _CAP_TRUNC_LOCK:
+        return {
+            "cap_truncated_count": int(_CAP_TRUNCATED_COUNT),
+            "eos_truncated_count": int(_CAP_EOS_TRUNCATED_COUNT),
+        }
+
+
+def reset_cap_truncation_stats() -> None:
+    """Reset module-level sequence truncation counters (for tests & per-run telemetry)."""
+    global _CAP_TRUNCATED_COUNT, _CAP_EOS_TRUNCATED_COUNT
+    with _CAP_TRUNC_LOCK:
+        _CAP_TRUNCATED_COUNT = 0
+        _CAP_EOS_TRUNCATED_COUNT = 0
+
+
 def _cap_token_ids(ids: List[int], max_seq_len: int) -> List[int]:
-    if len(ids) <= max_seq_len:
+    """Cap token ID sequence to ``max_seq_len`` without fabricating premature ``EOS_ID``.
+
+    - If ``len(ids) <= max_seq_len``: returns ``ids`` unchanged.
+    - If ``len(ids) == max_seq_len + 1`` and ``ids[-1] == EOS_ID``: preserves the
+      trailing ``EOS_ID`` intact (since decoder input ``tgt_in = seq[:-1]`` still has
+      length ``max_seq_len`` and never overflows) rather than silently dropping EOS.
+    - Otherwise (genuine content truncation): slices ``ids[:max(2, max_seq_len)]``
+      without appending a fake ``EOS_ID`` (which would teach premature stopping on
+      incomplete pages) and increments ``cap_truncated_count`` / ``eos_truncated_count``
+      telemetry counters so any over-length truncation is immediately observable.
+    """
+    global _CAP_TRUNCATED_COUNT, _CAP_EOS_TRUNCATED_COUNT
+    cap = max(2, int(max_seq_len))
+    n = len(ids)
+    if n <= cap:
         return ids
-    return ids[: max(2, max_seq_len)]
+    if n == cap + 1 and int(ids[-1]) == int(EOS_ID):
+        return ids
+    eos_dropped = int(ids[-1]) == int(EOS_ID)
+    with _CAP_TRUNC_LOCK:
+        _CAP_TRUNCATED_COUNT += 1
+        if eos_dropped:
+            _CAP_EOS_TRUNCATED_COUNT += 1
+    return ids[:cap]
 
 
 _PRE_DEGRADED_RE = re.compile(r"(?:degraded|photo|_d\d+)", re.IGNORECASE)
@@ -6612,6 +6655,9 @@ class UniFullPageDataset(Dataset):
         self.dedup_offline_photo_stats: Dict[str, int] = {}
         self._l3_poison_clamped_count: int = 0
         self._l3_poison_clamped_logged: int = 0
+        self._cap_truncated_count: int = 0
+        self._eos_truncated_count: int = 0
+        self._cap_truncated_logged: int = 0
         raw_pairs = list(pairs)
         raw_domains = [str(d).strip().lower() for d in domains] if domains is not None else None
         if self.require_bekern_full_gt:
@@ -7203,7 +7249,28 @@ class UniFullPageDataset(Dataset):
                 if _jit_txt and not _jit_txt.startswith("<schema:"):
                     _jit_txt = f"<schema:full> {_jit_txt}"
                 enc = _bf.encode_bekern_full_sequence(_jit_txt, add_bos_eos=True)
-                ids = _cap_token_ids(enc["music_ids"], self.max_seq_len)
+                raw_ids = enc["music_ids"]
+                ids = _cap_token_ids(raw_ids, self.max_seq_len)
+                if len(ids) < len(raw_ids):
+                    self._cap_truncated_count += 1
+                    _eos_drop = bool(raw_ids and int(raw_ids[-1]) == int(EOS_ID))
+                    if _eos_drop:
+                        self._eos_truncated_count += 1
+                    _sample_stream_telemetry["seq_truncated"] = True
+                    _sample_stream_telemetry["eos_truncated"] = _eos_drop
+                    if self._cap_truncated_logged < 10 or (self._cap_truncated_count % 500 == 0):
+                        self._cap_truncated_logged += 1
+                        print(
+                            f"[WARN] [UniFullPageDataset] sequence truncated "
+                            f"(orig_len={len(raw_ids)} > max_seq_len={self.max_seq_len}, "
+                            f"eos_dropped={_eos_drop}, domain={domain or 'unknown'}, "
+                            f"img={Path(img_path).name}, total_truncated={self._cap_truncated_count}, "
+                            f"total_eos_truncated={self._eos_truncated_count})",
+                            flush=True,
+                        )
+                else:
+                    _sample_stream_telemetry["seq_truncated"] = False
+                    _sample_stream_telemetry["eos_truncated"] = False
                 max_open_pos = max(0, len(ids) - 1)
                 tb_in_list: List[int] = []
                 tb_tgt_list: List[int] = []
@@ -7286,7 +7353,28 @@ class UniFullPageDataset(Dataset):
                     text_to_enc = f"{schema_tok} {full_text}".strip()
 
                 enc = _bf.encode_bekern_full_sequence(text_to_enc, add_bos_eos=True)
-                ids = _cap_token_ids(enc["music_ids"], self.max_seq_len)
+                raw_ids = enc["music_ids"]
+                ids = _cap_token_ids(raw_ids, self.max_seq_len)
+                if len(ids) < len(raw_ids):
+                    self._cap_truncated_count += 1
+                    _eos_drop = bool(raw_ids and int(raw_ids[-1]) == int(EOS_ID))
+                    if _eos_drop:
+                        self._eos_truncated_count += 1
+                    _sample_stream_telemetry["seq_truncated"] = True
+                    _sample_stream_telemetry["eos_truncated"] = _eos_drop
+                    if self._cap_truncated_logged < 10 or (self._cap_truncated_count % 500 == 0):
+                        self._cap_truncated_logged += 1
+                        print(
+                            f"[WARN] [UniFullPageDataset] sequence truncated "
+                            f"(orig_len={len(raw_ids)} > max_seq_len={self.max_seq_len}, "
+                            f"eos_dropped={_eos_drop}, domain={domain or 'unknown'}, "
+                            f"img={Path(img_path).name}, total_truncated={self._cap_truncated_count}, "
+                            f"total_eos_truncated={self._eos_truncated_count})",
+                            flush=True,
+                        )
+                else:
+                    _sample_stream_telemetry["seq_truncated"] = False
+                    _sample_stream_telemetry["eos_truncated"] = False
                 max_open_pos = max(0, len(ids) - 1)
                 tb_in_list: List[int] = []
                 tb_tgt_list: List[int] = []
@@ -7352,7 +7440,28 @@ class UniFullPageDataset(Dataset):
         if jit_bekern_text is not None:
             _toks = [t for t in jit_bekern_text.split() if not t.startswith("<schema:")]
             _toks = _maybe_canonicalize_voices(_toks, self.canonicalize_voices)
-            ids = _cap_token_ids(encode_uni(_toks, add_bos_eos=True), self.max_seq_len)
+            raw_ids = encode_uni(_toks, add_bos_eos=True)
+            ids = _cap_token_ids(raw_ids, self.max_seq_len)
+            if len(ids) < len(raw_ids):
+                self._cap_truncated_count += 1
+                _eos_drop = bool(raw_ids and int(raw_ids[-1]) == int(EOS_ID))
+                if _eos_drop:
+                    self._eos_truncated_count += 1
+                _sample_stream_telemetry["seq_truncated"] = True
+                _sample_stream_telemetry["eos_truncated"] = _eos_drop
+                if self._cap_truncated_logged < 10 or (self._cap_truncated_count % 500 == 0):
+                    self._cap_truncated_logged += 1
+                    print(
+                        f"[WARN] [UniFullPageDataset] sequence truncated "
+                        f"(orig_len={len(raw_ids)} > max_seq_len={self.max_seq_len}, "
+                        f"eos_dropped={_eos_drop}, domain={domain or 'unknown'}, "
+                        f"img={Path(img_path).name}, total_truncated={self._cap_truncated_count}, "
+                        f"total_eos_truncated={self._eos_truncated_count})",
+                        flush=True,
+                    )
+            else:
+                _sample_stream_telemetry["seq_truncated"] = False
+                _sample_stream_telemetry["eos_truncated"] = False
             cached_seq = np.asarray(ids, dtype=_SEQ_CACHE_DTYPE)
         else:
             cached_seq = self._seq_cache.get(sample_idx)
@@ -7363,7 +7472,28 @@ class UniFullPageDataset(Dataset):
                         stitched.append(SYS_TOKEN)
                     stitched.extend(data.load_bekern(b_path))
                 stitched = _maybe_canonicalize_voices(stitched, self.canonicalize_voices)
-                ids = _cap_token_ids(encode_uni(stitched, add_bos_eos=True), self.max_seq_len)
+                raw_ids = encode_uni(stitched, add_bos_eos=True)
+                ids = _cap_token_ids(raw_ids, self.max_seq_len)
+                if len(ids) < len(raw_ids):
+                    self._cap_truncated_count += 1
+                    _eos_drop = bool(raw_ids and int(raw_ids[-1]) == int(EOS_ID))
+                    if _eos_drop:
+                        self._eos_truncated_count += 1
+                    _sample_stream_telemetry["seq_truncated"] = True
+                    _sample_stream_telemetry["eos_truncated"] = _eos_drop
+                    if self._cap_truncated_logged < 10 or (self._cap_truncated_count % 500 == 0):
+                        self._cap_truncated_logged += 1
+                        print(
+                            f"[WARN] [UniFullPageDataset] sequence truncated "
+                            f"(orig_len={len(raw_ids)} > max_seq_len={self.max_seq_len}, "
+                            f"eos_dropped={_eos_drop}, domain={domain or 'unknown'}, "
+                            f"img={Path(img_path).name}, total_truncated={self._cap_truncated_count}, "
+                            f"total_eos_truncated={self._eos_truncated_count})",
+                            flush=True,
+                        )
+                else:
+                    _sample_stream_telemetry["seq_truncated"] = False
+                    _sample_stream_telemetry["eos_truncated"] = False
                 cached_seq = np.asarray(ids, dtype=_SEQ_CACHE_DTYPE)
                 self._seq_cache[sample_idx] = cached_seq
         out_sample = {
