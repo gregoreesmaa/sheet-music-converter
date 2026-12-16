@@ -374,7 +374,7 @@ def estimate_span_bboxes_from_sys_y(
       - `<part_name>`: left margin of system `s` (`x in [0.0, 0.20]`, `y` band of system `s`)
       - `<tempo>` / `<reh>`: top band above system `s` at note/measure `x` fraction
       - `<harm>`: top band above system `s` at note/measure `x` fraction
-      - `<dir>`: band below system `s` (or above if near bottom edge) at note/measure `x` fraction
+      - `<dir>`: bi-sided corridor covering both above and below system `s` (bounded by neighboring systems) at note/measure `x` fraction
       - `<sys_lyr>`: lyric strip below `staff_index` inside system `s` (for non-bottom staves
         of multi-staff systems) or below `y_bot` (for bottom/single-staff systems), with
         per-syllable `x_norm` estimated from note-index fraction in the system.

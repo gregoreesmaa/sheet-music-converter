@@ -24,7 +24,7 @@ from bekern_canon import (
 def test_bekern_canon_unpitched_perm_cumulative_i_and_multitoken_attrs():
     """Review Focus #3: `<transpose>`, `unpitched`, `<multirest>`, alternating meter, cumulative `@i`."""
     src = (
-        "<schema:full> <part> <part_name> Perc </text_span> "
+        "<schema:full> <part> <part_name> Horn in F </text_span> "
         "<staff-def> lines-5 clef-perc time-3-4 time-2-4 <transpose> -1 -2 "
         "voice-2 quarter D 4 <chord> unpitched eighth E 4 "
         "voice-1 grace unpitched eighth C 4 "
@@ -34,7 +34,7 @@ def test_bekern_canon_unpitched_perm_cumulative_i_and_multitoken_attrs():
     )
     canon = canonicalize_bekern_full(src)
     assert "time-3-4 time-2-4" in canon
-    assert "<part_name> Perc </text_span>" in canon
+    assert "<part_name> Horn in F </text_span>" in canon
     assert "<transpose> -1 -2" in canon
     assert "<multirest> multirest-2" in canon
     # Original noteheads:
@@ -93,12 +93,14 @@ def test_bekern_canon_leading_headers_no_cross_clef_sort_and_part_name_preserved
     canon = canonicalize_bekern_full(src)
     assert canon.startswith("<schema:full> <score_meta> Title </score_meta>")
     assert "<group> brace <part> <part_name> Piano </text_span>" in canon
-    # Staff 0: clef-G-2 key-2 time-3-4 <transpose> 0 0
+    # Staff 0: clef-G-2 key-2 time-3-4 (unobservable <transpose> 0 0 stripped for Piano)
     # Staff 1: <staff-def> lines-5 clef-F-4 key-2 time-3-4
     idx_g = canon.index("clef-G-2")
     idx_f = canon.index("clef-F-4")
     assert idx_g < idx_f
-    assert "clef-G-2 key-2 time-3-4 <transpose> 0 0 <staff-def> lines-5 clef-F-4 key-2 time-3-4" in canon
+    assert "<transpose>" not in canon
+    assert "clef-G-2 key-2 time-3-4 <staff-def> lines-5 clef-F-4 key-2 time-3-4" in canon
+    assert canonicalize_bekern_full(canon) == canon
 
 
 def test_bekern_canon_measure_attrs_and_atomic_multitoken_peel():

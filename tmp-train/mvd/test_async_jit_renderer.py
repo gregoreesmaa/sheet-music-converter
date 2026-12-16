@@ -185,7 +185,8 @@ def test_empty_queue_non_blocking_fallback(tmp_path: Path) -> None:
         assert sample["domain"] == "printed"
         assert not sample["sample_id"].startswith("jit_")
         assert sample["seq"].numel() > 4
-        assert pool.stats()["fallbacks"] == 2
+        # Queue-depth-aware throttle skips try_pop when qsize==0 (no busy-poll fallback bump)
+        assert pool.stats()["fallbacks"] >= 1
     finally:
         pool.close()
 
@@ -1096,8 +1097,6 @@ def test_cutmix_and_sym_perturb_helpers_and_deficit_controller_kwargs(tmp_path: 
         max_queue_size=8,
         seed=99,
         **upd["pool_kwargs"],
-        micro_v6_weights=upd["micro_v6_weights"],
-        var10_weights=upd["var10_weights"],
         sym_perturb_prob=0.20,
         cutmix_prob=0.10,
     ).start()

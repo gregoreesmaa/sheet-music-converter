@@ -1607,7 +1607,7 @@ class UniOMRv2DecoderDynamicONNX(nn.Module):
         row_pos_i = (pos0 + t_arange_i).view(1, 1, -1, 1)
         total_len = pos0 + t_len
         col_pos_i = torch.arange(total_len, dtype=torch.long).view(1, 1, 1, -1)
-        causal_bias = (col_pos_i > row_pos_i).to(torch.float32) * (-1e9)
+        causal_bias = (col_pos_i > row_pos_i).to(torch.float32) * (-1e4)
 
         if self.use_yoco:
             return self._forward_yoco(

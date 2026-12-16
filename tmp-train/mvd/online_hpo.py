@@ -146,6 +146,7 @@ CONTINUOUS_ARMS: Tuple[str, ...] = (
 
 LEGACY_BANDIT_ARMS: Tuple[str, ...] = (
     "kd_alpha",
+    "kd_prob",
     "aug_prob",
     "tok_dropout",
     "lr_mult",
@@ -637,7 +638,7 @@ class OnlineHPOController:
             if arm in LEGACY_BANDIT_ARMS
             and arm not in excluded
             and not (in_cooldown and arm == "lr_mult")
-            and not ((not kd_active) and arm == "kd_alpha")
+            and not ((not kd_active) and arm in ("kd_alpha", "kd_prob"))
         ]
         if not candidates:
             return None
@@ -967,7 +968,7 @@ class OnlineHPOController:
                     )
                     feedback_updated_arms.add("tok_dropout")
 
-        # Knob 4: KD Probability (student-vs-teacher loss gap)
+        # Knob 4: KD Probability (student-vs-teacher loss gap; falls back to bandit when teacher_loss is None)
         if "kd_prob" in self.arms and kd_active and _is_finite_number(teacher_loss):
             s_loss = (
                 float(student_loss) if _is_finite_number(student_loss) else v_loss
@@ -979,13 +980,12 @@ class OnlineHPOController:
                 self._apply_bounded_knob_delta(
                     "kd_prob", +delta_kp, "teacher_leads_boost_kd", knob_updates
                 )
-                feedback_updated_arms.add("kd_prob")
             elif kd_gap < -self.kd_gap_tol:
                 delta_kp = -(0.03 + 0.05 * min(0.4, -kd_gap))
                 self._apply_bounded_knob_delta(
                     "kd_prob", delta_kp, "student_surpasses_teacher_taper_kd", knob_updates
                 )
-                feedback_updated_arms.add("kd_prob")
+            feedback_updated_arms.add("kd_prob")
 
         # Knob 5: Label Smoothing (validation NLL / overconfidence gap)
         if "label_smoothing" in self.arms:

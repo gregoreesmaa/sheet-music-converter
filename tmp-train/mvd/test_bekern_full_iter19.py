@@ -107,7 +107,7 @@ def test_warm_start_265_to_746_exact_music_logit_parity(tmp_path: Path):
     m746 = v2.UniOMRv2Net(_make_tiny_746_cfg()).eval()
     info = t.load_v2_checkpoint(m746, ckpt_path, encoder_only=False)
     assert info["old_vocab_size"] == 265
-    assert info["new_vocab_size"] == bekern_full.FULL_VOCAB_SIZE == 750
+    assert info["new_vocab_size"] == bekern_full.FULL_VOCAB_SIZE == 760
     assert "tok_emb.weight" in info["vocab_expanded"]
     assert "lm_head.weight" in info["vocab_expanded"]
     assert info["shape_skipped"] == []
@@ -255,14 +255,16 @@ def test_legacy_v2_rows_produce_zero_layer3_suppression_grad(
     model.zero_grad(set_to_none=True)
     losses["loss"].backward()
 
-    l3_start = bekern_full.MUSIC_VOCAB_END  # 471 (all Layer 3 tokens: 471..745)
+    l3_start = bekern_full.MUSIC_VOCAB_END  # 471 (Layer 3 tokens: TOKEN_LAYER_ID == 3, 471..746)
     assert l3_start == 471
+    l3_ids = [i for i, lid in enumerate(bekern_full.TOKEN_LAYER_ID) if lid == 3]
+    assert l3_ids and l3_ids[0] == l3_start
     # 1. Exact 0.0 gradient on all Layer-3 LM-head rows & main logits.
-    assert out["logits"].grad[:, :, l3_start:].abs().max().item() == 0.0
-    assert model.lm_head.weight.grad[l3_start:].abs().max().item() == 0.0
+    assert out["logits"].grad[:, :, l3_ids].abs().max().item() == 0.0
+    assert model.lm_head.weight.grad[l3_ids].abs().max().item() == 0.0
     # 2. Exact 0.0 gradient on all Layer-3 MTP-head logits.
     for idx, ml in enumerate(out["mtp_logits"]):
-        assert ml.grad[:, :, l3_start:].abs().max().item() == 0.0, f"MTP head {idx} leaked L3 grad!"
+        assert ml.grad[:, :, l3_ids].abs().max().item() == 0.0, f"MTP head {idx} leaked L3 grad!"
     # 3. Exact 0.0 gradient on text_mode_gate (weight & bias).
     assert model.text_mode_gate is not None
     if model.text_mode_gate.weight.grad is not None:
@@ -428,7 +430,7 @@ def test_eval_auto_detects_746_vocab_and_exports_layer3_musicxml(tmp_path: Path)
     loaded_model, loaded_cfg, meta = E.load_uni_checkpoint(ckpt_path, torch.device("cpu"))
     assert meta["arch"] == "uni_omr_v2"
     assert loaded_cfg.bekern_full is True
-    assert int(loaded_cfg.vocab_size) == bekern_full.FULL_VOCAB_SIZE == 750
+    assert int(loaded_cfg.vocab_size) == bekern_full.FULL_VOCAB_SIZE == 760
     pad_id, bos_id, eos_id, sys_id, tok_to_id, _ = E._vocab_spec(int(loaded_cfg.vocab_size))
     assert (pad_id, bos_id, eos_id, sys_id) == (261, 262, 263, 264)
     assert "<schema:full>" in tok_to_id and "<sys_lyr>" in tok_to_id
@@ -512,7 +514,7 @@ def test_recipe_iter19_dry_parse_all_platforms(platform: str, stage: str):
     # Build real UniOMRv2Config from parsed CLI args and verify 746-vocab + aniso1x2.
     cfg = t._build_cfg_from_args(ns)
     assert cfg.bekern_full is True
-    assert cfg.vocab_size == bekern_full.FULL_VOCAB_SIZE == 750
+    assert cfg.vocab_size == bekern_full.FULL_VOCAB_SIZE == 760
     assert cfg.aniso_patch_merger is True
     assert cfg.max_mem_tokens == 6144
     assert cfg.use_sys_y_aux is True
@@ -1109,7 +1111,7 @@ def test_quartet_sparse_staff_rust_musicxml_routes_all_four_parts():
 def test_part_name_747_append_only_compat_codec_mask_and_fsa():
     """<part_name> is strictly appended at index 746 (0..745 unchanged for 746-vocab iter19 checkpoints)."""
     assert bekern_full.LEGACY_FULL_VOCAB_SIZE == 746
-    assert bekern_full.FULL_VOCAB_SIZE == 750
+    assert bekern_full.FULL_VOCAB_SIZE == 760
     assert bekern_full.MUSIC_VOCAB_END == 471
     assert bekern_full.FULL_TOKEN_TO_ID["<part_name>"] == 746
     assert bekern_full.FULL_ID_TO_TOKEN[746] == "<part_name>"

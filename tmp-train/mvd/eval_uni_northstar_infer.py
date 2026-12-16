@@ -1513,6 +1513,13 @@ def build_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
         help="Minimum OCR confidence in [0, 1] required to replace a Layer-3 text span payload (default: 0.65).",
     )
     ap.add_argument(
+        "--ocr-escalate-thresh",
+        dest="escalate_thresh",
+        type=float,
+        default=None,
+        help="Optional Tier-1 -> Tier-2 escalation confidence threshold for --ocr-backend=hybrid (default: None = backend default 0.70).",
+    )
+    ap.add_argument(
         "--device",
         default="cuda" if torch.cuda.is_available() else "cpu",
         choices=("cuda", "cpu"),
@@ -1909,11 +1916,16 @@ def _build_ocr_backend_from_args(
     ocr_dev = str(device_str if device_str is not None else getattr(args, "device", "cpu") or "cpu")
     rapid_kw = {"rec_version": ocr_rec_version}
     if ocr_backend_name == "hybrid":
+        escalate_thresh = getattr(args, "escalate_thresh", None)
+        hybrid_extra: Dict[str, Any] = (
+            {"escalate_thresh": float(escalate_thresh)} if escalate_thresh is not None else {}
+        )
         if ocr_tier2_name == "none":
             return ocr_bridge.build_ocr_backend(
                 "hybrid",
                 enable_tier2=False,
                 rapidocr_kwargs=rapid_kw,
+                **hybrid_extra,
             )
         if ocr_tier2_name == "paddleocr_vl":
             return ocr_bridge.build_ocr_backend(
@@ -1922,6 +1934,7 @@ def _build_ocr_backend_from_args(
                 tier2_backend="paddleocr_vl",
                 rapidocr_kwargs=rapid_kw,
                 paddleocr_vl_kwargs={"device": ocr_dev},
+                **hybrid_extra,
             )
         return ocr_bridge.build_ocr_backend(
             "hybrid",
@@ -1929,6 +1942,7 @@ def _build_ocr_backend_from_args(
             tier2_backend="trocr",
             rapidocr_kwargs=rapid_kw,
             trocr_kwargs={"device": ocr_dev},
+            **hybrid_extra,
         )
     if ocr_backend_name == "rapidocr":
         if ocr_rec_version == "v5":

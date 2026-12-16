@@ -208,6 +208,8 @@ def _build_var10_catalog_cdf(
             w *= 1.0 + 3.0 * era_boost[row_era]
 
         row_tier = str(row.get("tier", "")).strip().lower()
+        if row_tier == "t7_orchestra":
+            row_tier = "t6_large_band_orch"
         if not row_tier:
             n_p = int(row.get("n_parts") or row.get("n_staves") or 0)
             src_lo = str(row.get("source", "")).lower()
@@ -1831,9 +1833,44 @@ def _worker_loop(
     draw_idx = int(worker_id) * 7
     ms_buffer: List[Dict[str, Any]] = []
     cutmix_donor_by_bucket: Dict[str, Dict[str, Any]] = {}
+    _hot_weights_path = temp_dir / "_hot_weights.json"
+    _hot_weights_mtime: float = -1.0
+    _hot_poll_counter = 0
 
     try:
         while not stop_event.is_set():
+            _hot_poll_counter += 1
+            if (_hot_poll_counter & 15) == 1 and _hot_weights_path.is_file():
+                try:
+                    _cur_mt = float(_hot_weights_path.stat().st_mtime)
+                    if _cur_mt > _hot_weights_mtime + 1e-6:
+                        _hw_payload = json.loads(_hot_weights_path.read_text(encoding="utf-8"))
+                        if isinstance(_hw_payload, dict):
+                            if "hw_sim_prob" in _hw_payload and _hw_payload["hw_sim_prob"] is not None:
+                                hw_sim_prob = float(max(0.0, min(1.0, float(_hw_payload["hw_sim_prob"]))))
+                            if isinstance(_hw_payload.get("printed_weights"), dict) and not is_pinned_lp:
+                                printed_weights, _ = resolve_printed_renderer_weights(
+                                    renderers,
+                                    has_verovio=bool(vrv_pool),
+                                    has_lilypond=bool(lp_tools is not None and vrv_pool),
+                                    has_musescore=bool(ms_bin is not None and ms_pool),
+                                    custom_weights=_hw_payload["printed_weights"],
+                                )
+                            if isinstance(_hw_payload.get("var10_weights"), dict):
+                                var10_weights = dict(_hw_payload["var10_weights"])
+                                vrv_cdf = _build_var10_catalog_cdf(vrv_pool, var10_weights)
+                                hw_cdf = _build_var10_catalog_cdf(hw_pool, var10_weights)
+                                ms_cdf = _build_var10_catalog_cdf(ms_pool, var10_weights)
+                            if isinstance(_hw_payload.get("micro_v6_weights"), dict):
+                                micro_v6_weights = dict(_hw_payload["micro_v6_weights"])
+                                eff_sym_perturb_prob, eff_enable_v64_perturb = _apply_micro_v6_weights(
+                                    micro_v6_weights,
+                                    base_sym_perturb_prob=float(sym_perturb_prob),
+                                    base_enable_v64_perturb=bool(enable_v64_perturb),
+                                )
+                        _hot_weights_mtime = _cur_mt
+                except Exception:
+                    pass
             # Decide target bucket based on hw_sim_prob and queue fullness
             if want_hw and want_pr:
                 pr_full = printed_q.full()
@@ -2132,6 +2169,13 @@ class AsyncJitRenderPool:
         self._printed_orch_8plus_q: Any = self._ctx.Queue(maxsize=sub_cap)
         self._printed_perc_tab_q: Any = self._ctx.Queue(maxsize=sub_cap)
         self._hw_sim_8plus_q: Any = self._ctx.Queue(maxsize=sub_cap)
+        self._q_caps: Dict[str, int] = {
+            "printed": int(pr_cap),
+            "hw_sim": int(hw_cap),
+            "printed_orch_8plus": int(sub_cap),
+            "printed_perc_tab": int(sub_cap),
+            "hw_sim_8plus": int(sub_cap),
+        }
         self._stop_event: Any = self._ctx.Event()
         self._workers: List[Any] = []
         self._started = False
@@ -2248,6 +2292,70 @@ class AsyncJitRenderPool:
         with self._pop_lock:
             self._popped_cnt += 1
         return item
+
+    def queue_depth(self, bucket: Optional[str] = None) -> Tuple[int, int]:
+        """Return ``(qsize, max_qsize)`` for ``bucket`` (or combined primary queues if ``bucket`` is None)."""
+        if self._closed:
+            return 0, max(1, int(self.max_queue_size))
+        q_map = {
+            "hw_sim": self._hw_sim_q,
+            "printed": self._printed_q,
+            "printed_orch_8plus": self._printed_orch_8plus_q,
+            "printed_perc_tab": self._printed_perc_tab_q,
+            "hw_sim_8plus": self._hw_sim_8plus_q,
+        }
+        if bucket is not None:
+            b = normalize_jit_bucket(bucket)
+            if b is not None and b in q_map:
+                cap = max(1, int(self._q_caps.get(b, self.max_queue_size)))
+                try:
+                    return max(0, int(q_map[b].qsize())), cap
+                except Exception:
+                    return cap, cap
+        try:
+            total_q = max(0, int(self._printed_q.qsize())) + max(0, int(self._hw_sim_q.qsize()))
+            return total_q, max(1, int(self.max_queue_size))
+        except Exception:
+            cap = max(1, int(self.max_queue_size))
+            return cap, cap
+
+    def update_weights(
+        self,
+        *,
+        printed_weights: Optional[Dict[str, float]] = None,
+        hw_sim_prob: Optional[float] = None,
+        renderer_weights: Optional[Dict[str, float]] = None,
+        var10_weights: Optional[Dict[str, float]] = None,
+        micro_v6_weights: Optional[Dict[str, float]] = None,
+    ) -> None:
+        """Hot-reload sampling weights on the pool and broadcast atomically to running workers."""
+        if printed_weights is not None:
+            self.printed_weights = dict(printed_weights)
+        if hw_sim_prob is not None:
+            self.hw_sim_prob = float(max(0.0, min(1.0, float(hw_sim_prob))))
+        if renderer_weights is not None:
+            self.renderer_weights = dict(renderer_weights)
+        if var10_weights is not None:
+            self.var10_weights = dict(var10_weights)
+        if micro_v6_weights is not None:
+            self.micro_v6_weights = dict(micro_v6_weights)
+        if self._closed:
+            return
+        payload = {
+            "printed_weights": self.printed_weights,
+            "hw_sim_prob": self.hw_sim_prob,
+            "renderer_weights": self.renderer_weights,
+            "var10_weights": self.var10_weights,
+            "micro_v6_weights": self.micro_v6_weights,
+        }
+        try:
+            self._temp_dir.mkdir(parents=True, exist_ok=True)
+            tmp_p = self._temp_dir / f"_hot_weights_{os.getpid()}.tmp"
+            dst_p = self._temp_dir / "_hot_weights.json"
+            tmp_p.write_text(json.dumps(payload), encoding="utf-8")
+            os.replace(tmp_p, dst_p)
+        except Exception:
+            pass
 
     def release_item(self, item: Optional[Dict[str, Any]]) -> None:
         """Delete the temporary clean PNG owned by this pool after the caller has consumed it."""

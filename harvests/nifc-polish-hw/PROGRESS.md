@@ -21,7 +21,10 @@
 5. **Standalone Partbooks Staging & Kaggle `2×T4` Alignment:**
    - Staged **`1,158` works / `25,970` page images / `13,891` part XMLs** in `D:\tmp\nifc_partbooks_staged\`.
    - Kaggle `2×T4` (`omr-hw-gold-align-nifc-pb-t4`, `75`-work batch, teacher `iter27_s2 step_006000_ema.pt`, `10,859.7 s`): **COMPLETE** → **`+55` promoted GOLD pages** (`246` bekern files) uploaded to HF `datasets/iter28/hw_gold_align_nifc_pb_t4/`.
-6. **Active Training Manifest Integration:**
+6. **2026-12-16 CPU Model-Free Multi-Staff Alignment (`D:\tmp\rism-gold-aligned-imslp-nifc-v2\`):**
+   - Filtered `D:\tmp\nifc-polish-hw\manifest.jsonl` (`150` works) for unaligned dated `1..7`-part works: `103` already active in `v5`/`nifc_all_clean_gold_65_35`, `20` parts out of range (`>=8` orchestral scores), `12` undated `Anonim` (`era=unknown`), leaving **`15` unaligned multi-staff works** (`93` canvases / `161` spread-expanded pages, prioritizing `20c_21c` Paderewski & `19c` Szymanowska/Kurpiński/Dobrzyński).
+   - Promoted **`0` pages**: `107` `rej_staff_count_mismatch`, `23` `rej_dp:rej_part_measure_mismatch` (Humdrum→MusicXML RH/LH measure-count mismatch in Paderewski keyboard works), `12` `rej_dp:no_valid_dp_path`, `14` `rej_dp:tier1_decoy_fail` (`11` `s0`, `3` `s1`), `3` `rej_dp:tier3_low_sys_score_s0`, `3` `skip_xml_shape_out_of_range`, `2` `rej_dp:tier2_low_staff_r_s0`.
+7. **Active Training Manifest Integration:**
    - **`712` real-scan NIFC rows** (`350` `real_hw_gold` + `362` `pre_engraved`) + **`3,223` synthetic HW rows** (`2,757` `hw_sim` + `466` `synth_hw`) live in `D:\tmp\uni_fullpage_v3_140m_v5.jsonl` (`711` real + `2,670` `hw_sim` in `iter29`).
 
 ## Remaining / Active Backlog

@@ -396,7 +396,7 @@ def test_strip_redundant_octave_clef_transpose_strips_8vb_preserves_transposing_
 
     # 3. Genuine transposing instrument: Bb Clarinet (`clef-G-2 ... <transpose> -1 -2`) MUST be preserved!
     src_cl = (
-        "<schema:full> <part> <part_name> Clarinet </text_span> "
+        "<schema:full> <part> <part_name> Clarinet in Bb </text_span> "
         "<staff-def> lines-5 clef-G-2 key+2 time-4-4 <transpose> -1 -2 "
         "voice-1 quarter D 4 bar"
     )

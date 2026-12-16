@@ -163,13 +163,13 @@ def test_train_uni_v2_cli_exposes_v3_rebalanced_140m_preset():
 def test_v3_rebalanced_140m_config_vocab_and_batched_router_parity():
     import iter_recipe
 
-    # 1. Vocab 750 + LAYER_PROMPT_ONLY=-2 + PARTIAL_BAR_ID=749 + COMPAT_FULL_VOCAB_SIZES
-    assert bekern_full.VOCAB_SIZE == 750
-    assert bekern_full.FULL_VOCAB_SIZE == 750
+    # 1. Vocab 760 + LAYER_PROMPT_ONLY=-2 + PARTIAL_BAR_ID=749 + COMPAT_FULL_VOCAB_SIZES
+    assert bekern_full.VOCAB_SIZE == 760
+    assert bekern_full.FULL_VOCAB_SIZE == 760
     assert bekern_full.PARTIAL_BAR_ID == 749
     assert bekern_full.PREV_STATE_OPEN_ID == 747
     assert bekern_full.PREV_STATE_CLOSE_ID == 748
-    assert bekern_full.COMPAT_FULL_VOCAB_SIZES == frozenset({746, 747, 750})
+    assert bekern_full.COMPAT_FULL_VOCAB_SIZES == frozenset({746, 747, 750, 753, 760})
     assert bekern_full.LAYER_PROMPT_ONLY == -2
     assert bekern_full._classify_token_layer("<prev_state>") == bekern_full.LAYER_PROMPT_ONLY == -2
     assert bekern_full._classify_token_layer("</prev_state>") == bekern_full.LAYER_PROMPT_ONLY == -2

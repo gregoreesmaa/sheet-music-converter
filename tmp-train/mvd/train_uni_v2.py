@@ -334,11 +334,18 @@ def _build_cfg_from_args(
         cfg_overrides["staff_geometry_field"] = True
     # EXP-DIFF-01..03: Live differentiable hyperparameters (all default False; preserve on --resume if saved in ckpt cfg)
     _rcfg_diff = (resume_ckpt.get("cfg") or resume_ckpt.get("config")) if isinstance(resume_ckpt, Mapping) else None
-    for _diff_flag in ("learnable_task_weights", "learnable_coordkey_scale", "learnable_router_temp"):
+    for _diff_flag in (
+        "learnable_task_weights",
+        "learnable_coordkey_scale",
+        "learnable_router_temp",
+        "learnable_router_blend",
+    ):
         _on_cli = bool(getattr(args, _diff_flag, False))
         _on_res = bool(isinstance(_rcfg_diff, Mapping) and _rcfg_diff.get(_diff_flag, False))
         if _on_cli or _on_res:
             cfg_overrides[_diff_flag] = True
+    if float(getattr(args, "part_name_drop_prob", 0.0) or 0.0) > 0.0:
+        cfg_overrides["part_name_drop_prob"] = float(args.part_name_drop_prob)
     # G11 GPU Model Visual Invariance (strictly opt-in; default 0.0 / False)
     if float(getattr(args, "g11_batch_fda_prob", 0.0) or 0.0) > 0.0:
         cfg_overrides["g11_batch_fda_prob"] = float(args.g11_batch_fda_prob)
@@ -442,6 +449,8 @@ DIFF_HPARAM_KEY_SUFFIXES: Tuple[str, ...] = (
     "coordkey_log_scale",
     "router_log_tau",
     "router_thresh_bias",
+    "vrfm_band_alpha_logit",
+    "ink_max_weight_logit",
 )
 
 
@@ -521,6 +530,8 @@ def _format_diff_hparams_log(model: nn.Module) -> str:
     router = getattr(getattr(raw, "encoder", None), "router", None)
     if router is not None and getattr(router, "router_log_tau", None) is not None:
         parts.append(f"r_tau={router.effective_tau():.2f}/r_bias={router.effective_thresh_bias():+.2f}")
+    if router is not None and getattr(router, "vrfm_band_alpha_logit", None) is not None:
+        parts.append(f"r_vrfm={router.effective_vrfm_band_alpha():.2f}/r_imax={router.effective_ink_max_weight():.2f}")
     return (" | " + " ".join(parts)) if parts else ""
 
 
@@ -2859,17 +2870,31 @@ def compute_ema_decay_for_step(
     cooldown_decay: float = 0.990,
     schedule: str = "wsd",
     wsd_decay_frac: float = 0.25,
+    lr_coupled: bool = False,
+    cur_lr: Optional[float] = None,
+    max_lr: Optional[float] = None,
 ) -> float:
-    """Return EMA decay at ``step``, linearly annealing ``base_decay -> cooldown_decay`` during WSD cooldown."""
+    """Return EMA decay at ``step``, linearly annealing ``base_decay -> cooldown_decay`` during WSD cooldown.
+
+    When ``lr_coupled=True`` and ``cur_lr``/``max_lr`` are provided, scales ``1 - d_t``
+    proportionally to ``cur_lr / max_lr`` so EMA half-life tracks actual LR.
+    """
     base_d = float(max(0.0, min(0.99999, base_decay)))
     cd_d = float(cooldown_decay)
     if str(schedule).lower() != "wsd" or cd_d <= 0.0 or cd_d >= base_d:
-        return base_d
-    decay_start, decay_steps = wsd_decay_bounds(total_steps, warmup_steps, wsd_decay_frac)
-    if decay_steps <= 0 or step <= decay_start:
-        return base_d
-    d_prog = min(1.0, max(0.0, float(step - decay_start) / float(max(1, decay_steps))))
-    return base_d + d_prog * (cd_d - base_d)
+        d_out = base_d
+    else:
+        decay_start, decay_steps = wsd_decay_bounds(total_steps, warmup_steps, wsd_decay_frac)
+        if decay_steps <= 0 or step <= decay_start:
+            d_out = base_d
+        else:
+            d_prog = min(1.0, max(0.0, float(step - decay_start) / float(max(1, decay_steps))))
+            d_out = base_d + d_prog * (cd_d - base_d)
+    if lr_coupled and cur_lr is not None and max_lr is not None and float(max_lr) > 0.0:
+        lr_ratio = max(0.0, float(cur_lr) / float(max_lr))
+        d_out = 1.0 - (1.0 - d_out) * lr_ratio
+        d_out = float(max(0.0, min(0.99999, d_out)))
+    return float(d_out)
 
 
 def prepare_v2_pre_cooldown_payload(
@@ -4340,6 +4365,251 @@ def _compute_unlikelihood_loss(
     return ul_terms.sum() / n_neg.to(dtype=probs.dtype)
 
 
+_GROUNDING_ANCHOR_LUT_CACHE: Dict[Tuple[int, bool, torch.device], torch.Tensor] = {}
+
+
+def _get_grounding_anchor_lut(
+    vocab_size: int,
+    is_bekern_full: bool,
+    device: torch.device,
+) -> torch.Tensor:
+    key = (int(vocab_size), bool(is_bekern_full), device)
+    lut = _GROUNDING_ANCHOR_LUT_CACHE.get(key)
+    if lut is not None:
+        return lut
+    tok2id = bekern_full.FULL_TOKEN_TO_ID if is_bekern_full else data.TOKEN_TO_ID
+    flags = [False] * int(vocab_size)
+    for tok, tid in tok2id.items():
+        ti = int(tid)
+        if not (0 <= ti < int(vocab_size)):
+            continue
+        if (
+            tok == "<sys>"
+            or tok == "bar"
+            or tok.startswith("bar-")
+            or tok == "<part>"
+            or tok.startswith("part-")
+            or tok == "<dir>"
+        ):
+            flags[ti] = True
+    lut = torch.tensor(flags, dtype=torch.bool, device=device)
+    _GROUNDING_ANCHOR_LUT_CACHE[key] = lut
+    return lut
+
+
+def compute_visual_grounding_loss(
+    model: UniOMRv2Net,
+    out: Dict[str, Any],
+    target_ids: torch.Tensor,
+    *,
+    has_content: Optional[torch.Tensor] = None,
+    max_anchors: int = 128,
+    grid_bins: int = 16,
+) -> torch.Tensor:
+    """Training-only Flash-safe foreground-mass + 2D over-coverage loss on the last cross-attention bank.
+
+    Operates strictly on up to ``|S| <= 128`` structural anchor positions (``<sys>``, ``bar*``,
+    ``<part>``/``part-*``, ``<dir>``) using ``routed_coords``, with zero inference/ONNX overhead.
+    """
+    dec_h: Optional[torch.Tensor] = out.get("dec_h")
+    router_info: Dict[str, Any] = out.get("router_info") or {}
+    routed_coords: Optional[torch.Tensor] = router_info.get("routed_coords")
+    if (
+        dec_h is None
+        or routed_coords is None
+        or not hasattr(model, "dec_layers")
+        or len(model.dec_layers) == 0
+    ):
+        ref_t = out["logits"] if "logits" in out else target_ids
+        return ref_t.new_zeros((), dtype=torch.float32)
+
+    B, T, D = dec_h.shape
+    dev = dec_h.device
+    is_bf = bool(getattr(model.cfg, "bekern_full", False))
+    vocab_size = int(getattr(model.cfg, "vocab_size", 748 if is_bf else 265))
+    pad_id = int(model.cfg.resolved_pad_id())
+    anchor_lut = _get_grounding_anchor_lut(vocab_size, is_bf, dev)
+    t_len = min(T, int(target_ids.shape[1]))
+    tgt_slice = target_ids[:, :t_len].to(device=dev)
+    is_anchor = anchor_lut[tgt_slice.clamp(0, vocab_size - 1)] & (tgt_slice != pad_id)
+    if has_content is not None:
+        is_anchor = is_anchor & (has_content.to(device=dev).view(B, 1) > 0.5)
+
+    max_s = max(1, int(max_anchors))
+    pos_lists: List[torch.Tensor] = []
+    max_found = 0
+    for b in range(B):
+        pos_b = torch.nonzero(is_anchor[b], as_tuple=False).squeeze(-1)
+        if pos_b.numel() > max_s:
+            sub_idx = torch.linspace(0, pos_b.numel() - 1, steps=max_s, device=dev).long()
+            pos_b = pos_b[sub_idx]
+        pos_lists.append(pos_b)
+        if pos_b.numel() > max_found:
+            max_found = int(pos_b.numel())
+    if max_found == 0:
+        return dec_h.new_zeros((), dtype=torch.float32)
+
+    anchor_idx = torch.zeros((B, max_found), dtype=torch.long, device=dev)
+    anchor_mask = torch.zeros((B, max_found), dtype=torch.float32, device=dev)
+    for b, pos_b in enumerate(pos_lists):
+        n_b = int(pos_b.numel())
+        if n_b > 0:
+            anchor_idx[b, :n_b] = pos_b
+            anchor_mask[b, :n_b] = 1.0
+
+    # Gather decoder hidden states at <= 128 structural anchors
+    h_s = dec_h.gather(1, anchor_idx.unsqueeze(-1).expand(B, max_found, D))  # (B, S, D)
+    last_layer = model.dec_layers[-1]
+    ca = last_layer.cross_attn
+    q_in = last_layer.norm2(h_s)
+    if getattr(ca, "use_mode_gate", False):
+        alpha = torch.sigmoid(ca.mode_gate(q_in)).to(q_in.dtype)
+        q_mod = (
+            q_in * (1.0 + alpha * ca.film_gamma.to(q_in.dtype))
+            + alpha * (ca.film_beta.to(q_in.dtype) + ca.q_up(F.silu(ca.q_down(q_in))))
+        )
+    else:
+        q_mod = q_in
+
+    # Fetch last cross-attention bank keys K (prefer already-computed attached cross_banks)
+    k_bank: Optional[torch.Tensor] = None
+    mpk = out.get("music_past_kvs")
+    if isinstance(mpk, dict):
+        cbanks = mpk.get("cross_banks") or []
+        for entry in reversed(cbanks):
+            if entry is not None and entry[0] is not None:
+                k_bank = entry[0]
+                break
+    elif isinstance(mpk, (list, tuple)):
+        for entry in reversed(mpk):
+            if entry is not None and len(entry) >= 2 and entry[1] is not None and entry[1][0] is not None:
+                k_bank = entry[1][0]
+                break
+    if k_bank is None:
+        mem_final = out.get("mem_final")
+        if mem_final is None:
+            return dec_h.new_zeros((), dtype=torch.float32)
+        owner_layer = last_layer
+        for lyr in reversed(model.dec_layers):
+            if getattr(lyr, "owns_cross_kv", False):
+                owner_layer = lyr
+                break
+        k_bank, _ = owner_layer.cross_attn.project_kv(
+            mem_final,
+            coord_feat=router_info.get("coord_feat"),
+        )
+
+    if getattr(ca, "use_diff_attn", False):
+        q_c_raw = ca.q_proj(q_mod).view(B, max_found, ca.n_heads, 2, ca.half_dim)
+        q1 = ca.q1_norm(q_c_raw[:, :, :, 0, :]).transpose(1, 2)
+        if getattr(ca, "use_coordkey", False) and ca.q_coord_proj is not None and ca.q_s1_norm is not None:
+            q_s_raw = ca.q_coord_proj(q_mod).view(B, max_found, ca.n_heads, 2, ca.half_coord_dim)
+            q_s1 = ca.q_s1_norm(q_s_raw[:, :, :, 0, :]).transpose(1, 2)
+            ck_scale = ca._get_coordkey_scale(q_s1.dtype)
+            if ck_scale is not None:
+                q_s1 = q_s1 * ck_scale
+            q_s = torch.cat([q1, q_s1], dim=-1)
+        else:
+            q_s = q1
+        k_s = k_bank[:, : ca.n_kv_heads]
+    else:
+        q_c = ca.q_norm(ca.q_proj(q_mod).view(B, max_found, ca.n_heads, ca.head_dim)).transpose(1, 2)
+        if getattr(ca, "use_coordkey", False) and ca.q_coord_proj is not None and ca.q_coord_norm is not None:
+            q_sp = ca.q_coord_norm(
+                ca.q_coord_proj(q_mod).view(B, max_found, ca.n_heads, ca.coord_dim)
+            ).transpose(1, 2)
+            ck_scale = ca._get_coordkey_scale(q_sp.dtype)
+            if ck_scale is not None:
+                q_sp = q_sp * ck_scale
+            q_s = torch.cat([q_c, q_sp], dim=-1)
+        else:
+            q_s = q_c
+        k_s = k_bank
+
+    n_kv = int(k_s.shape[1])
+    if n_kv != ca.n_heads:
+        k_s = k_s.repeat_interleave(max(1, ca.n_heads // max(1, n_kv)), dim=1)
+
+    scale = 1.0 / math.sqrt(float(max(1, int(q_s.shape[-1]))))
+    scores = torch.matmul(q_s.float(), k_s.float().transpose(-2, -1)) * scale  # (B, H, S, L_mem)
+    evm = router_info.get("enc_valid_mask")
+    if isinstance(evm, torch.Tensor) and int(evm.shape[-1]) == int(scores.shape[-1]):
+        scores = scores.masked_fill(~evm.to(device=dev, dtype=torch.bool)[:, None, None, :], -1e4)
+    attn = torch.softmax(scores, dim=-1).mean(dim=1)  # (B, S, L_mem)
+
+    L_mem = int(attn.shape[-1])
+    n_bg = max(0, min(L_mem, int(router_info.get("n_bg_summary", 0))))
+    L_fg = L_mem - n_bg
+    denom_a = anchor_mask.sum().clamp(min=1.0)
+    if n_bg > 0 and L_fg > 0:
+        fg_mass = attn[:, :, :L_fg].sum(dim=-1)  # (B, S)
+        loss_fg = ((1.0 - fg_mass) * anchor_mask).sum() / denom_a
+    else:
+        loss_fg = attn.new_zeros(())
+
+    if L_fg > 0 and int(routed_coords.shape[1]) >= L_fg:
+        gb = max(2, int(grid_bins))
+        rc_fg = routed_coords[:, :L_fg].to(device=dev, dtype=torch.float32)
+        grid_hw = router_info.get("grid_hw") or (1, 1)
+        gh = max(1, int(grid_hw[0]))
+        gw = max(1, int(grid_hw[1]))
+        y_bin = (rc_fg[:, :, 0] / float(max(1, gh - 1)) * float(gb - 1)).round().long().clamp(0, gb - 1)
+        x_bin = (rc_fg[:, :, 1] / float(max(1, gw - 1)) * float(gb - 1)).round().long().clamp(0, gb - 1)
+        cell_idx = y_bin * gb + x_bin  # (B, L_fg)
+        tok_cov = (attn[:, :, :L_fg] * anchor_mask.unsqueeze(-1)).sum(dim=1)  # (B, L_fg)
+        n_cells = gb * gb
+        cell_cov = attn.new_zeros((B, n_cells))
+        cell_cov.scatter_add_(1, cell_idx, tok_cov)
+        occ = attn.new_zeros((B, n_cells))
+        occ.scatter_add_(1, cell_idx, torch.ones_like(tok_cov))
+        n_occ = (occ > 0.5).float().sum(dim=1, keepdim=True).clamp(min=1.0)
+        n_anch_b = anchor_mask.sum(dim=1, keepdim=True)
+        tau = (2.0 * n_anch_b / n_occ).clamp(min=1.5)
+        over = F.relu(cell_cov - tau)
+        valid_b = (n_anch_b.squeeze(1) > 0.5).float()
+        loss_cov = (over.sum(dim=1) / n_anch_b.squeeze(1).clamp(min=1.0) * valid_b).sum() / valid_b.sum().clamp(min=1.0)
+    else:
+        loss_cov = attn.new_zeros(())
+
+    return (loss_fg + loss_cov).to(dtype=torch.float32)
+
+
+def maybe_hot_reload_deficit_jit_controller(
+    deficit_json_path: str,
+    deficit_ctrl: Optional[Any],
+    jit_render_pool: Optional[Any],
+    last_mtime: Optional[float],
+    step: int,
+    check_every: int = 1000,
+) -> Tuple[Optional[Any], Optional[float], bool]:
+    """Check ``deficit_json_path`` mtime every ``check_every`` steps and hot-reload DeficitJitController weights."""
+    if not deficit_json_path or step <= 0 or (step % max(1, int(check_every)) != 0):
+        return deficit_ctrl, last_mtime, False
+    p = Path(deficit_json_path)
+    if not p.is_file():
+        return deficit_ctrl, last_mtime, False
+    try:
+        cur_mtime = float(p.stat().st_mtime)
+    except OSError:
+        return deficit_ctrl, last_mtime, False
+    if last_mtime is not None and cur_mtime <= float(last_mtime) + 1e-6:
+        return deficit_ctrl, last_mtime, False
+    from deficit_jit_controller import DeficitJitController  # type: ignore
+
+    ctrl = deficit_ctrl if deficit_ctrl is not None else DeficitJitController()
+    ctrl.update_from_file(p)
+    pool_kwargs = ctrl.get_pool_kwargs()
+    if jit_render_pool is not None:
+        upd_fn = getattr(jit_render_pool, "update_weights", None)
+        if callable(upd_fn):
+            upd_fn(**pool_kwargs)
+        else:
+            for k, v in pool_kwargs.items():
+                if hasattr(jit_render_pool, k):
+                    setattr(jit_render_pool, k, v)
+    return ctrl, cur_mtime, True
+
+
 def forward_and_loss_v2(
     model: UniOMRv2Net,
     images: torch.Tensor,
@@ -4418,12 +4688,29 @@ def forward_and_loss_v2(
     prose_photometric_aug: bool = False,
     prefix_corrupt_prob: float = 0.0,
     unlikelihood_weight: float = 0.0,
+    visual_grounding_loss_weight: float = 0.0,
+    scale_id: Optional[torch.Tensor] = None,
+    y_range_norm: Optional[torch.Tensor] = None,
     amp_dtype: Optional[torch.dtype] = None,
     use_bf16: bool = False,
     device: Optional[torch.device] = None,
 ) -> Tuple[Dict[str, torch.Tensor], Dict[str, Any]]:
     """Run one forward + full loss computation (Supervised + Layout Aux + Sobel-HOG + KD + CASS + EXP-U05 M-PLM/RKL)."""
     dev = device if device is not None else images.device
+    eff_scale_id: Optional[torch.Tensor] = scale_id
+    if eff_scale_id is None and isinstance(l3_packed, dict):
+        sid_cand = l3_packed.get("scale_id")
+        if isinstance(sid_cand, torch.Tensor):
+            eff_scale_id = sid_cand
+    if eff_scale_id is not None:
+        eff_scale_id = eff_scale_id.to(device=dev, dtype=torch.long)
+    eff_y_range_norm: Optional[torch.Tensor] = y_range_norm
+    if eff_y_range_norm is None and isinstance(l3_packed, dict):
+        yrn_cand = l3_packed.get("y_range_norm")
+        if isinstance(yrn_cand, torch.Tensor):
+            eff_y_range_norm = yrn_cand
+    if eff_y_range_norm is not None:
+        eff_y_range_norm = eff_y_range_norm.to(device=dev, dtype=torch.float32)
     eff_content_hw_px: Optional[torch.Tensor] = content_hw_px
     if eff_content_hw_px is None and isinstance(l3_packed, dict):
         chw_cand = l3_packed.get("content_hw_px")
@@ -4588,6 +4875,8 @@ def forward_and_loss_v2(
             (eff_soft_w is not None)
             or (text_byte_targets is not None)
             or (isinstance(l3_packed, dict) and bool(l3_packed.get("has_spans", False)))
+            or (eff_trust_masks is not None)
+            or (teacher_cache is not None)
         )
         new_rows_pc: List[List[int]] = []
         new_masks_pc: List[List[bool]] = []
@@ -4674,6 +4963,18 @@ def forward_and_loss_v2(
             content_hw_px=eff_content_hw_px,
             close_prev_state_idx=eff_close_ps_idx,
         )
+        if eff_y_range_norm is not None:
+            yr_t = eff_y_range_norm.to(device=sys_y_target.device, dtype=torch.float32)
+            if yr_t.ndim == 1:
+                y0_t, y1_t = yr_t[0], yr_t[1]
+            else:
+                y0_t = yr_t[:, 0:1]
+                y1_t = yr_t[:, 1:2]
+            sys_y_target = torch.where(
+                sys_y_target >= 0.0,
+                (y0_t + sys_y_target * (y1_t - y0_t)).clamp(0.0, 1.0),
+                sys_y_target,
+            )
         if tm_out is not None:
             sys_y_target = torch.where(tm_out, sys_y_target, torch.full_like(sys_y_target, -1.0))
     if sys_y_target is not None and page_valid_sw is not None:
@@ -4747,10 +5048,13 @@ def forward_and_loss_v2(
                 and tgt_in.shape[1] > 1
                 and (cass_bp >= 1.0 or (cass_bp > 0.0 and random.random() < cass_bp))
             )
+            want_visual_grounding = (float(visual_grounding_loss_weight) > 0.0) and model.training
             if run_cass:
                 mem_levels, aux_enc, router_info = model.encode_image(
                     images,
                     return_aux=need_any_enc_aux,
+                    scale_id=eff_scale_id,
+                    y_range_norm=eff_y_range_norm,
                     content_hw_px=eff_content_hw_px,
                     is_neg_control=g11_is_neg_control,
                     offline_polarity=g11_offline_polarity,
@@ -4837,6 +5141,8 @@ def forward_and_loss_v2(
                         dim=1,
                     )
                 cass_extra: Dict[str, Any] = {}
+                if want_visual_grounding:
+                    cass_extra["want_dec_h"] = True
                 if (
                     aux_enc.get("vprofile_sys_pred") is not None
                     and aux_enc.get("vprofile_staves_pred") is not None
@@ -4890,7 +5196,9 @@ def forward_and_loss_v2(
                     out["text_logits"] = text_logits
                 if "text_gate_logits" in cass_extra:
                     out["text_gate_logits"] = cass_extra["text_gate_logits"]
-                if model.bd3_repair_head is not None or model.cfg.bekern_full or float(g11_dual_view_prob) > 0.0:
+                if "dec_h" in cass_extra:
+                    out["dec_h"] = cass_extra["dec_h"]
+                if model.bd3_repair_head is not None or model.cfg.bekern_full or float(g11_dual_view_prob) > 0.0 or want_visual_grounding:
                     out["mem_final"] = mem_levels[-1]
                 if model.cfg.bekern_full:
                     out["mem_levels"] = mem_levels
@@ -4909,9 +5217,12 @@ def forward_and_loss_v2(
                     ),
                     return_mtp=(model.cfg.mtp_k > 1),
                     targets=tgt_out_for_loss,
+                    scale_id=eff_scale_id,
+                    y_range_norm=eff_y_range_norm,
                     content_hw_px=eff_content_hw_px,
                     is_neg_control=g11_is_neg_control,
                     offline_polarity=g11_offline_polarity,
+                    return_dec_h=want_visual_grounding,
                 )
 
         # Optional per-token CE upweighting on musical state tokens (time-*, key*, clef-*, tuplet-start-*)
@@ -5964,6 +6275,19 @@ def forward_and_loss_v2(
         losses["unlikelihood_loss"] = _ul_loss
         losses["loss"] = losses["loss"] + float(unlikelihood_weight) * _ul_loss
 
+    # Training-only Flash-safe anchor 2D visual grounding & coverage loss (0% overhead when weight == 0.0).
+    if float(visual_grounding_loss_weight) > 0.0 and model.training and "ce_loss" in losses:
+        _vg_loss = compute_visual_grounding_loss(
+            model,
+            out,
+            tgt_out_for_loss,
+            has_content=has_content,
+            max_anchors=128,
+            grid_bins=16,
+        ).to(dtype=losses["loss"].dtype)
+        losses["visual_grounding_loss"] = _vg_loss
+        losses["loss"] = losses["loss"] + float(visual_grounding_loss_weight) * _vg_loss
+
     # G11 Visual-Group-DRO per-sample CE re-weighting for non-bekern_full-dead-ce paths (0 extra forward pass)
     if (
         g11_visual_group_dro is not None
@@ -6416,6 +6740,10 @@ def rlvr_grpo_step(
         "span_balance_penalty": 0.0,
         "spine_collapse_penalty": 0.0,
         "staff_count_consistency_penalty": 0.0,
+        "transpose_mismatch_penalty": 0.0,
+        "header_explosion_penalty": 0.0,
+        "ngram_spam_penalty": 0.0,
+        "cross_system_dup_penalty": 0.0,
         "hit_eos": 0.0,
     }
     group_stds: List[float] = []
@@ -6443,7 +6771,7 @@ def rlvr_grpo_step(
             g_rewards.append(r_val)
             all_rewards.append(r_val)
             for mk in metric_sums:
-                metric_sums[mk] += float(m_dict[mk])
+                metric_sums[mk] += float(m_dict.get(mk, 0.0))
         batch_is_nc.append(is_nc_b)
         g_advs = compute_grpo_advantages(g_rewards)
         all_advs.extend(g_advs)
@@ -6616,6 +6944,10 @@ def rlvr_grpo_step(
         "span_balance_penalty_mean": float(metric_sums["span_balance_penalty"] / n_total),
         "spine_collapse_penalty_mean": float(metric_sums["spine_collapse_penalty"] / n_total),
         "staff_count_consistency_penalty_mean": float(metric_sums["staff_count_consistency_penalty"] / n_total),
+        "transpose_mismatch_penalty_mean": float(metric_sums["transpose_mismatch_penalty"] / n_total),
+        "header_explosion_penalty_mean": float(metric_sums["header_explosion_penalty"] / n_total),
+        "ngram_spam_penalty_mean": float(metric_sums["ngram_spam_penalty"] / n_total),
+        "cross_system_dup_penalty_mean": float(metric_sums["cross_system_dup_penalty"] / n_total),
         "hit_eos_rate": float(metric_sums["hit_eos"] / n_total),
         "gen_len_mean": float(valid_mask.sum().item() / n_total),
     }
@@ -6664,6 +6996,49 @@ def should_run_auto_post_sft_rlvr(args: argparse.Namespace) -> bool:
     )
 
 
+def _is_usable_labeled_rlvr_manifest(path: Path, sample_lines: int = 50) -> bool:
+    """Return True iff ``path`` is a JSONL manifest containing at least 1 labeled row
+    (non-empty ``bekerns``) whose referenced image file exists on disk.
+
+    Guards against unlabeled tar-index JSONL files (e.g. ``rlvr_megacorp_unlabeled_10k.jsonl``
+    with 0 ``bekerns`` and relative ``pages/`` archive members) overwriting a valid
+    ``--fullpage-manifest`` during automatic post-SFT RLVR.
+    """
+    if not path.is_file():
+        return False
+    checked = 0
+    try:
+        with path.open("r", encoding="utf-8", errors="ignore") as fh:
+            for raw_line in fh:
+                line = raw_line.strip()
+                if not line:
+                    continue
+                checked += 1
+                try:
+                    row = json.loads(line)
+                except Exception:
+                    if checked >= sample_lines:
+                        break
+                    continue
+                if isinstance(row, Mapping):
+                    bek = row.get("bekerns")
+                    has_bek = (
+                        (isinstance(bek, str) and bool(bek.strip()))
+                        or (isinstance(bek, (list, tuple)) and any(str(x).strip() for x in bek))
+                    )
+                    if has_bek:
+                        img_raw = row.get("image") or row.get("image_path") or row.get("img") or row.get("path")
+                        if isinstance(img_raw, str) and img_raw.strip():
+                            img_p = Path(img_raw.strip())
+                            if img_p.is_file() or (path.parent / img_p).is_file():
+                                return True
+                if checked >= sample_lines:
+                    break
+    except OSError:
+        return False
+    return False
+
+
 def build_post_sft_rlvr_args(
     args: argparse.Namespace,
     sft_ema_ckpt: Union[str, Path],
@@ -6672,7 +7047,7 @@ def build_post_sft_rlvr_args(
     rlvr_args = copy.deepcopy(args)
     ckpt_str = str(sft_ema_ckpt)
     rlvr_steps = max(1, int(getattr(args, "post_sft_rlvr_steps", 400) or 400))
-    rlvr_lr = float(getattr(args, "post_sft_rlvr_lr", 1e-5))
+    rlvr_lr = float(getattr(args, "post_sft_rlvr_lr", 1.5e-5))
 
     rlvr_args.rlvr_grpo = True
     rlvr_args.auto_post_sft_rlvr = False  # Hard recursion guard
@@ -6688,13 +7063,16 @@ def build_post_sft_rlvr_args(
         else None
     )
 
-    # Disable SFT-only KD teacher, online HPO, and online JIT render during post-SFT RLVR
+    # Disable SFT-only KD teacher, online HPO, online JIT render, prefix corruption,
+    # and SFT cooldown regularization decay during post-SFT RLVR
     # (rlvr_ref_model already anchors reverse KL to the exact SFT EMA checkpoint, and
     # online JIT render collapses rollout variance & grad norms ~4x on short RLVR horizons).
     rlvr_args.teacher_ckpt = None
     rlvr_args.kd_prob = 0.0
     rlvr_args.online_hpo_every = 0
     rlvr_args.online_jit_render = False
+    rlvr_args.prefix_corrupt_prob = 0.0
+    rlvr_args.reg_cooldown_decay = False
     rlvr_args.ema_milestone_steps = ""
     if float(getattr(rlvr_args, "rlvr_temp", 0.0) or 0.0) < 0.85:
         rlvr_args.rlvr_temp = 0.85
@@ -6710,20 +7088,21 @@ def build_post_sft_rlvr_args(
         rlvr_args.best_min_step = min(cur_best_min, max(1, rlvr_steps // 4))
 
     # Resolve manifest: explicit --post-sft-rlvr-manifest, else companion JSONL for
-    # DEFAULT_POST_SFT_RLVR_TAR if present, cleanly falling back to --fullpage-manifest.
+    # DEFAULT_POST_SFT_RLVR_TAR if usable (labeled with existing images), cleanly
+    # falling back to --fullpage-manifest.
     explicit_manifest = getattr(args, "post_sft_rlvr_manifest", None)
     if explicit_manifest:
         exp_p = Path(str(explicit_manifest))
         if exp_p.suffix.lower() == ".tar":
             sib_jsonl = exp_p.with_suffix(".jsonl")
-            if sib_jsonl.is_file():
+            if _is_usable_labeled_rlvr_manifest(sib_jsonl):
                 rlvr_args.fullpage_manifest = str(sib_jsonl)
         else:
             rlvr_args.fullpage_manifest = str(explicit_manifest)
     else:
         for _cand_tar in (DEFAULT_POST_SFT_RLVR_TAR, FALLBACK_POST_SFT_RLVR_TAR):
             default_jsonl = Path(_cand_tar).with_suffix(".jsonl")
-            if default_jsonl.is_file():
+            if _is_usable_labeled_rlvr_manifest(default_jsonl):
                 rlvr_args.fullpage_manifest = str(default_jsonl)
                 break
 
@@ -8761,6 +9140,8 @@ def _build_datasets_and_iters(
     fp_batch_sampler: Optional[MultiScaleBatchSampler] = None
     fp_strat_sampler: Optional[StratifiedFullPageSampler] = None
     jit_render_pool: Optional[Any] = None
+    deficit_ctrl: Optional[Any] = None
+    deficit_json_mtime: Optional[float] = None
     if fp_tr or fp_va or fp_hw_va:
         if bool(getattr(args, "dedup_offline_photos", False)) and len(fp_tr) > 0:
             fp_tr, _, _dedup_st = dedup_offline_photo_pairs(fp_tr)
@@ -8873,9 +9254,13 @@ def _build_datasets_and_iters(
             if _jit_deficit_json and Path(_jit_deficit_json).is_file():
                 from deficit_jit_controller import DeficitJitController  # type: ignore
 
-                _deficit_ctrl = DeficitJitController()
-                _deficit_ctrl.update_from_file(_jit_deficit_json)
-                _deficit_pool_kwargs = _deficit_ctrl.get_pool_kwargs()
+                deficit_ctrl = DeficitJitController()
+                deficit_ctrl.update_from_file(_jit_deficit_json)
+                _deficit_pool_kwargs = deficit_ctrl.get_pool_kwargs()
+                try:
+                    deficit_json_mtime = float(Path(_jit_deficit_json).stat().st_mtime)
+                except OSError:
+                    deficit_json_mtime = None
             jit_render_pool = AsyncJitRenderPool(
                 catalog_path=_jit_cat,
                 n_workers=_jit_workers,
@@ -8928,6 +9313,7 @@ def _build_datasets_and_iters(
             enable_g6_visual_aug=bool(getattr(args, "enable_g6_visual_aug", False)),
             enable_g9_loader_parity=bool(getattr(args, "enable_g9_loader_parity", False)),
             load_paired_images=bool(getattr(args, "load_paired_images", False)),
+            gear2_cotrain_prob=float(getattr(args, "gear2_cotrain_prob", 0.0) or 0.0),
         )
         if fp_train_ds.online_rust_degrade:
             print(
@@ -9079,6 +9465,8 @@ def _build_datasets_and_iters(
         "fullpage_hw_val_ds": fullpage_hw_val_ds,
         "prefetchers": prefetchers,
         "jit_render_pool": jit_render_pool,
+        "deficit_ctrl": deficit_ctrl,
+        "deficit_json_mtime": deficit_json_mtime,
         "clean_datasets_for_cache": clean_datasets_for_cache,
     }
 
@@ -10116,6 +10504,8 @@ def run_train_v2(args: argparse.Namespace) -> Dict[str, Any]:
         "fullpage_hw_val_ds": None,
         "prefetchers": [],
         "jit_render_pool": None,
+        "deficit_ctrl": None,
+        "deficit_json_mtime": None,
     }
     if use_real_data:
         init_step_frac = float(start_step) / float(max(1, steps))
@@ -10148,6 +10538,9 @@ def run_train_v2(args: argparse.Namespace) -> Dict[str, Any]:
     fullpage_hw_val_ds = ds_bundle.get("fullpage_hw_val_ds")
     prefetchers: List[AsyncThreadPrefetcher] = ds_bundle["prefetchers"]
     jit_render_pool: Optional[Any] = ds_bundle.get("jit_render_pool")
+    deficit_ctrl: Optional[Any] = ds_bundle.get("deficit_ctrl")
+    deficit_json_mtime: Optional[float] = ds_bundle.get("deficit_json_mtime")
+    deficit_json_path: str = str(getattr(args, "online_jit_deficit_json", "") or "").strip()
     prog_res_sched = parse_prog_res_schedule(getattr(args, "prog_res_schedule", ""))
     cass_start_frac = float(getattr(args, "cass_start_frac", 0.0))
     eval_ema_only = bool(getattr(args, "eval_ema_only", True))
@@ -10304,6 +10697,16 @@ def run_train_v2(args: argparse.Namespace) -> Dict[str, Any]:
                 if l3_packed is None:
                     l3_packed = {}
                 l3_packed["prose_gt_boxes"] = pgb
+            sid = batch_dict.get("scale_id")
+            if isinstance(sid, torch.Tensor):
+                if l3_packed is None:
+                    l3_packed = {}
+                l3_packed["scale_id"] = sid.to(device, non_blocking=nb)
+            yrn = batch_dict.get("y_range_norm")
+            if isinstance(yrn, torch.Tensor):
+                if l3_packed is None:
+                    l3_packed = {}
+                l3_packed["y_range_norm"] = yrn.to(device, non_blocking=nb)
             return (
                 lm.to(device, non_blocking=nb) if isinstance(lm, torch.Tensor) else None,
                 tbi.to(device, non_blocking=nb) if isinstance(tbi, torch.Tensor) else None,
@@ -10923,6 +11326,7 @@ def run_train_v2(args: argparse.Namespace) -> Dict[str, Any]:
             bucket_weights=_init_hpo_weights,
             initial_knobs={
                 "kd_alpha": float(args.kd_alpha),
+                "kd_prob": float(getattr(args, "kd_prob", 1.0)),
                 "aug_prob": float(args.aug_prob),
                 "tok_dropout": float(args.tok_dropout),
                 "lr_mult": 1.0,
@@ -11245,6 +11649,10 @@ def run_train_v2(args: argparse.Namespace) -> Dict[str, Any]:
                             "rlvr_span_balance_penalty_mean": float(rlvr_stats["span_balance_penalty_mean"]),
                             "rlvr_spine_collapse_penalty_mean": float(rlvr_stats["spine_collapse_penalty_mean"]),
                             "rlvr_staff_count_consistency_penalty_mean": float(rlvr_stats["staff_count_consistency_penalty_mean"]),
+                            "rlvr_transpose_mismatch_penalty_mean": float(rlvr_stats["transpose_mismatch_penalty_mean"]),
+                            "rlvr_header_explosion_penalty_mean": float(rlvr_stats["header_explosion_penalty_mean"]),
+                            "rlvr_ngram_spam_penalty_mean": float(rlvr_stats["ngram_spam_penalty_mean"]),
+                            "rlvr_cross_system_dup_penalty_mean": float(rlvr_stats["cross_system_dup_penalty_mean"]),
                             "rlvr_hit_eos_rate": float(rlvr_stats["hit_eos_rate"]),
                             "rlvr_gen_len_mean": float(rlvr_stats["gen_len_mean"]),
                             "rlvr_kl_beta": float(_cur_rlvr_kl_beta),
@@ -11274,6 +11682,11 @@ def run_train_v2(args: argparse.Namespace) -> Dict[str, Any]:
                         if (_pc_prob_base > 0.0 and _pc_start <= step_frac <= _pc_end)
                         else 0.0
                     )
+                    eff_kd_prob = (
+                        float(online_hpo.knobs["kd_prob"])
+                        if (online_hpo is not None and "kd_prob" in online_hpo.continuous_arms)
+                        else float(getattr(args, "kd_prob", 1.0))
+                    )
                     losses, out = forward_and_loss_v2(
                         model,
                         images,
@@ -11288,7 +11701,7 @@ def run_train_v2(args: argparse.Namespace) -> Dict[str, Any]:
                         kd_teacher_ce_cap=kd_teacher_ce_cap,
                         kd_rel_adv_margin=kd_rel_adv_margin,
                         kd_hw_scale=kd_hw_scale,
-                        kd_prob=float(getattr(args, "kd_prob", 1.0)),
+                        kd_prob=eff_kd_prob,
                         teacher_max_dim=int(getattr(args, "teacher_max_dim", 0)),
                         cass_prob=cur_cass_prob,
                         cass_batch_prob=float(getattr(args, "cass_batch_prob", 1.0)),
@@ -11319,6 +11732,7 @@ def run_train_v2(args: argparse.Namespace) -> Dict[str, Any]:
                         logit_z_loss_weight=float(getattr(args, "logit_z_loss_weight", 0.0)),
                         prefix_corrupt_prob=_cur_pc_prob,
                         unlikelihood_weight=float(getattr(args, "unlikelihood_weight", 0.0) or 0.0),
+                        visual_grounding_loss_weight=float(getattr(args, "visual_grounding_loss_weight", 0.0) or 0.0),
                         text_aux_loss_weight=(
                             float(text_aux_loss_weight) * cur_text_aux_scale
                             if text_aux_loss_weight is not None
@@ -11484,6 +11898,9 @@ def run_train_v2(args: argparse.Namespace) -> Dict[str, Any]:
                         cooldown_decay=gpu_ema_cooldown_decay,
                         schedule=str(args.lr_schedule),
                         wsd_decay_frac=float(args.wsd_decay_frac),
+                        lr_coupled=bool(getattr(args, "lr_coupled_ema", False)),
+                        cur_lr=cur_lr,
+                        max_lr=float(args.lr),
                     )
                     gpu_ema.update(model, step, decay=cur_ema_decay)
 
@@ -11563,7 +11980,11 @@ def run_train_v2(args: argparse.Namespace) -> Dict[str, Any]:
                         f"sc={last_row['rlvr_sys_count_alignment_penalty_mean']:.3f}, "
                         f"span={last_row.get('rlvr_span_balance_penalty_mean', 0.0):.3f}, "
                         f"spine={last_row.get('rlvr_spine_collapse_penalty_mean', 0.0):.3f}, "
-                        f"stf={last_row.get('rlvr_staff_count_consistency_penalty_mean', 0.0):.3f})"
+                        f"stf={last_row.get('rlvr_staff_count_consistency_penalty_mean', 0.0):.3f}, "
+                        f"tr={last_row.get('rlvr_transpose_mismatch_penalty_mean', 0.0):.3f}, "
+                        f"hdr={last_row.get('rlvr_header_explosion_penalty_mean', 0.0):.3f}, "
+                        f"ng={last_row.get('rlvr_ngram_spam_penalty_mean', 0.0):.3f}, "
+                        f"dup={last_row.get('rlvr_cross_system_dup_penalty_mean', 0.0):.3f})"
                         if "rlvr_reward_mean" in last_row
                         else ""
                     )
@@ -11575,6 +11996,23 @@ def run_train_v2(args: argparse.Namespace) -> Dict[str, Any]:
                         f"kd={last_row['kd_loss']:.4f}{kd_gate_note})"
                         f"{gn_note}{diff_note}{rlvr_note}{strip_note} | tokens {last_n_in}->{last_n_out} "
                         f"(ink_rec={last_row['train_ink_recall']:.3f})",
+                        flush=True,
+                    )
+
+            # Periodic DeficitJitController hot-reload every 1000 steps if --online-jit-deficit-json mtime changed
+            if deficit_json_path and jit_render_pool is not None and (step % 1000 == 0):
+                deficit_ctrl, deficit_json_mtime, _reloaded_def = maybe_hot_reload_deficit_jit_controller(
+                    deficit_json_path=deficit_json_path,
+                    deficit_ctrl=deficit_ctrl,
+                    jit_render_pool=jit_render_pool,
+                    last_mtime=deficit_json_mtime,
+                    step=step,
+                    check_every=1000,
+                )
+                if _reloaded_def and deficit_ctrl is not None:
+                    print(
+                        f"[UniOMRv2 deficit-jit] hot-reloaded weights at step {step} from {deficit_json_path}: "
+                        f"hw_sim_prob={deficit_ctrl.hw_sim_prob:.3f}, printed={deficit_ctrl.printed_weights}",
                         flush=True,
                     )
 
@@ -12777,6 +13215,24 @@ def build_arg_parser() -> argparse.ArgumentParser:
     )
     p.add_argument("--gpu-ema-every", type=int, default=5)
     p.add_argument(
+        "--lr-coupled-ema",
+        action="store_true",
+        default=False,
+        help="Scale (1 - d_t) proportionally to cur_lr / max_lr so EMA half-life tracks actual LR (default: False)",
+    )
+    p.add_argument(
+        "--gear2-cotrain-prob",
+        type=float,
+        default=0.0,
+        help="Probability of Two-Gear scale_id=1 system-subset crop co-training on >=3-system fullpage samples (default: 0.0 = off)",
+    )
+    p.add_argument(
+        "--visual-grounding-loss-weight",
+        type=float,
+        default=0.0,
+        help="Weight for training-only Flash-safe anchor 2D visual grounding & coverage loss on last cross-attn bank (default: 0.0 = off)",
+    )
+    p.add_argument(
         "--save-pre-cooldown",
         action="store_true",
         default=True,
@@ -13280,8 +13736,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument(
         "--post-sft-rlvr-lr",
         type=float,
-        default=1e-5,
-        help="Learning rate (and Muon LR) for the automatic post-SFT RLVR stage (default: 1e-5)",
+        default=1.5e-5,
+        help="Learning rate (and Muon LR) for the automatic post-SFT RLVR stage (default: 1.5e-5)",
     )
     p.add_argument(
         "--post-sft-rlvr-manifest",
@@ -13313,7 +13769,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "--learnable-task-weights",
         action="store_true",
         default=False,
-        help="EXP-DIFF-01: Clamped Kendall homoscedastic aux task-loss weights (log_var in [-1, 3], step-0 identical)",
+        help="EXP-DIFF-01: Clamped Kendall homoscedastic aux task-loss weights (log_var in [-0.5, 1.5], step-0 identical)",
     )
     p.add_argument(
         "--learnable-coordkey-scale",
@@ -13326,6 +13782,18 @@ def build_arg_parser() -> argparse.ArgumentParser:
         action="store_true",
         default=False,
         help="EXP-DIFF-03: Learnable InkTokenRouterV2 temperature tau in [0.25, 4.0] and thresh_bias in [-0.5, 0.5]",
+    )
+    p.add_argument(
+        "--learnable-router-blend",
+        action="store_true",
+        default=False,
+        help="EXP-DIFF-04: Learnable InkTokenRouterV2 bounded sigmoid vrfm_band_alpha and ink_max_weight blend scalars (step-0 identical)",
+    )
+    p.add_argument(
+        "--part-name-drop-prob",
+        type=float,
+        default=0.0,
+        help="Probability of dropping part-name tokens during SFT training to prevent part-name hallucination (default: 0.0)",
     )
     # G6/G9 Loader flags & G11 GPU Model Visual Invariance (ALL strictly opt-in, default False / 0.0)
     p.add_argument(

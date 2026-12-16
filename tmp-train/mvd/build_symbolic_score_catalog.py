@@ -24,12 +24,17 @@ from __future__ import annotations
 
 import argparse
 import collections
+from concurrent.futures import ProcessPoolExecutor
+import hashlib
 import json
+import math
 import os
 from pathlib import Path
+import random
 import re
 import sys
 from typing import Any, Dict, Iterable, List, Optional, Set, Tuple
+import zipfile
 
 os.environ["CUDA_VISIBLE_DEVICES"] = ""
 
@@ -121,8 +126,8 @@ def is_commercial_clean_license(license_str: str, commercial_flag: Optional[bool
         return False
     if lic in ALLOWED_LICENSES:
         return True
-    # Handle variants like "CC0 1.0 Universal", "Public Domain (PDM 1.0)", or "PD-US-EU-Life70"
-    for ok in ("CC0", "PUBLIC DOMAIN", "PDM-1.0", "PD-", "MIT", "BSD", "APACHE-2.0", "CC-BY"):
+    # Handle variants like "CC0 1.0 Universal", "Public Domain (PDM 1.0)", "PDM 1.0", or "PD-US-EU-Life70"
+    for ok in ("CC0", "PUBLIC DOMAIN", "PDM-1.0", "PDM 1.0", "PD-", "MIT", "BSD", "APACHE-2.0", "CC-BY"):
         if lic.startswith(ok):
             return True
     return False
@@ -147,7 +152,7 @@ def normalize_era(raw_era: Any, source: str = "") -> str:
 
 
 def infer_n_staves(row: Dict[str, Any]) -> int:
-    for key in ("n_staves", "staves", "num_staves", "n_parts", "parts"):
+    for key in ("n_staves", "n_staves_est", "staves_per_system", "staves", "num_staves", "n_parts", "parts"):
         val = row.get(key)
         if val is not None:
             try:
@@ -167,10 +172,129 @@ def infer_n_staves(row: Dict[str, Any]) -> int:
     if "quartet" in src or "_sq" in src or "chorale" in src or "hymn" in src:
         return 4
     if "orchestra" in src or "hauptstimme" in src:
-        return 6
+        return 8
     if "chopin" in src:
         return 2
     return 0
+
+
+def n_staves_to_tier(n_staves: int) -> str:
+    if n_staves >= 8:
+        return "T7_orchestra"
+    if n_staves >= 5:
+        return "T6_chamber"
+    if n_staves == 4:
+        return "T4_quartet_satb"
+    if n_staves == 3:
+        return "T5_vocal_ensemble"
+    if n_staves == 2:
+        return "T3_keyboard"
+    if n_staves == 1:
+        return "T1_solo"
+    return "unknown"
+
+
+_RE_SCORE_PART = re.compile(rb"<score-part\b")
+_RE_STAVES_TAG = re.compile(rb"<staves>\s*(\d+)\s*</staves>")
+_RE_MSCX_STAFF = re.compile(rb"<Staff\s+id=")
+_RE_MEI_STAFFDEF = re.compile(rb"<staffDef\b")
+_RE_PERC = re.compile(
+    rb"<unpitched\b|<sign>\s*percussion\s*</sign>|clef-p-|group=[\"']percussion[\"']",
+    re.IGNORECASE,
+)
+_RE_TAB = re.compile(
+    rb"<sign>\s*TAB\s*</sign>|<fret\b|group=[\"']tablature[\"']|clef-T\b",
+    re.IGNORECASE,
+)
+_RE_MREST = re.compile(rb"<multiple-rest\b|<multiMeasureRest\b", re.IGNORECASE)
+_RE_PEDAL = re.compile(rb"<pedal\b|<Pedal\b")
+_RE_CUTAWAY = re.compile(
+    rb"<staff-details[^>]*print-object\s*=\s*[\"']no[\"']|<cutaway>\s*1\s*</cutaway>|hideWhenEmpty",
+    re.IGNORECASE,
+)
+_RE_SLASH = re.compile(
+    rb"<slash\b|<notehead[^>]*>\s*slash\s*</notehead>|<slashNote\b|<Head>\s*slash\s*</Head>",
+    re.IGNORECASE,
+)
+
+
+def scan_score_features(path_str: str) -> Dict[str, Any]:
+    """Fast raw-bytes XML/MSCX/MEI scanner for exact n_staves and rare notation features."""
+    p = Path(path_str)
+    ext = p.suffix.lower().lstrip(".")
+    out: Dict[str, Any] = {
+        "n_staves": 0,
+        "has_percussion": False,
+        "has_tab": False,
+        "has_multirest": False,
+        "has_pedal": False,
+        "has_cutaway": False,
+        "has_slash": False,
+        "content_sha256": "",
+        "scan_ok": False,
+    }
+    if ext == "abc" or not p.is_file():
+        return out
+    try:
+        if ext == "mxl":
+            with zipfile.ZipFile(p, "r") as zf:
+                names = [
+                    n for n in zf.namelist()
+                    if n.lower().endswith((".xml", ".musicxml")) and "meta-inf" not in n.lower()
+                ]
+                if not names:
+                    return out
+                data = zf.read(names[0])
+        elif ext == "mscz":
+            with zipfile.ZipFile(p, "r") as zf:
+                names = [n for n in zf.namelist() if n.lower().endswith(".mscx")]
+                if not names:
+                    return out
+                data = zf.read(names[0])
+        else:
+            data = p.read_bytes()
+    except Exception:
+        return out
+
+    if not data:
+        return out
+
+    out["content_sha256"] = hashlib.sha256(data).hexdigest()
+    out["scan_ok"] = True
+
+    if ext in ("musicxml", "mxl", "xml"):
+        n_parts = len(_RE_SCORE_PART.findall(data))
+        extra = 0
+        if n_parts > 0:
+            for chunk in data.split(b"<part ")[1:]:
+                m = _RE_STAVES_TAG.search(chunk[:12000])
+                if m:
+                    v = int(m.group(1))
+                    if v > 1:
+                        extra += v - 1
+            out["n_staves"] = n_parts + extra
+    elif ext in ("mscx", "mscz"):
+        # Each <Staff id="N"> appears once in <Part> header and once in score body; count unique IDs
+        ids = set(re.findall(rb"<Staff\s+id=[\"'](\d+)[\"']", data[:65536]))
+        if ids:
+            out["n_staves"] = len(ids)
+        else:
+            n_st = len(_RE_MSCX_STAFF.findall(data))
+            out["n_staves"] = max(1, n_st // 2) if n_st else 0
+    elif ext == "mei":
+        out["n_staves"] = len(_RE_MEI_STAFFDEF.findall(data[:65536]))
+
+    out["has_percussion"] = bool(_RE_PERC.search(data))
+    out["has_tab"] = bool(_RE_TAB.search(data))
+    out["has_multirest"] = bool(_RE_MREST.search(data))
+    out["has_pedal"] = bool(_RE_PEDAL.search(data))
+    out["has_cutaway"] = bool(_RE_CUTAWAY.search(data))
+    out["has_slash"] = bool(_RE_SLASH.search(data))
+    return out
+
+
+def _scan_batch_worker(paths: List[str]) -> List[Dict[str, Any]]:
+    return [scan_score_features(p) for p in paths]
 
 
 class CatalogQuarantineFilter:
@@ -321,6 +445,29 @@ def _iter_dir_scores(root: Path) -> Iterable[Path]:
                 yield Path(dirpath) / fn
 
 
+def _load_mutopia_license_map(mutopia_catalog_path: Path) -> Dict[str, Tuple[str, str]]:
+    """Map normalized rel_dir/stem tokens -> (license_spdx, era_bucket) from mutopia_catalog_1377.json."""
+    out: Dict[str, Tuple[str, str]] = {}
+    if not mutopia_catalog_path.is_file():
+        return out
+    try:
+        obj = json.loads(mutopia_catalog_path.read_text(encoding="utf-8"))
+        pieces = obj.get("pieces") if isinstance(obj, dict) else (obj if isinstance(obj, list) else [])
+        for p in pieces:
+            lic = str(p.get("license_spdx") or p.get("license_raw") or "").strip()
+            era = str(p.get("era_bucket") or "19c").strip()
+            rel = str(p.get("rel_dir") or "").replace("\\", "/").strip("/")
+            main_ly = Path(str(p.get("main_ly") or "")).stem
+            if rel:
+                key = norm_token(rel.replace("/", "_"))
+                out[key] = (lic, era)
+                if main_ly:
+                    out[norm_token(f"{rel.replace('/', '_')}_{main_ly}")] = (lic, era)
+    except Exception:
+        pass
+    return out
+
+
 def build_catalog(
     out_path: Path = DEFAULT_OUT_PATH,
     pdmx_rows_path: Path = DEFAULT_PDMX_ROWS,
@@ -329,6 +476,11 @@ def build_catalog(
     score_corpus_root: Path = DEFAULT_SCORE_CORPUS_ROOT,
     northstar_manifest: Path = DEFAULT_NORTHSTAR_MANIFEST,
     verify_exists: bool = True,
+    include_iter36_pools: bool = False,
+    scan_features: bool = False,
+    max_thesession_share: float = 1.0,
+    workers: int = 12,
+    seed: int = 36,
 ) -> Dict[str, Any]:
     qfilter = CatalogQuarantineFilter(
         repo_root=REPO_ROOT,
@@ -526,8 +678,160 @@ def build_catalog(
                     commercial_flag=True,
                 )
 
+    # 6. Iter36 expanded commercial-clean orchestral / percussion / TAB / Mutopia / wave pools
+    if include_iter36_pools and dtmp_root.is_dir():
+        # 6a. OpenScore Orchestra / Hauptstimme full .mxl scores (MIT, skip *_melody.mxl mono reductions)
+        oo_dir = dtmp_root / "mined_2026_12_14" / "openscore_orchestra" / "data"
+        if oo_dir.is_dir():
+            for fp in _iter_dir_scores(oo_dir):
+                if fp.stem.lower().endswith("_melody"):
+                    continue
+                _consider(
+                    path_str=str(fp),
+                    work_id=f"openscore_orch_{fp.stem}",
+                    source="openscore_orchestra_full",
+                    era="19c",
+                    license_str="MIT",
+                    fmt=fp.suffix.lstrip("."),
+                    n_staves=8,
+                    commercial_flag=True,
+                )
+
+        # 6b. Mutopia Wave 1 MusicXML (PDM 1.0 / CC-BY verified via mutopia_catalog_1377.json)
+        mut_dir = dtmp_root / "mutopia_wave1" / "musicxml"
+        if mut_dir.is_dir():
+            mut_lic_map = _load_mutopia_license_map(dtmp_root / "mutopia_wave1" / "mutopia_catalog_1377.json")
+            for fp in _iter_dir_scores(mut_dir):
+                stem = fp.stem
+                # Stems look like mut_<Composer>_<Piece>_<File>_<hash8>_<ltm|ply>
+                lic_str, era_str = "PDM-1.0", "19c"
+                parts = stem.split("_")
+                if len(parts) >= 4 and parts[0] == "mut":
+                    core = "_".join(parts[1:-2]) if parts[-1] in ("ltm", "ply") else "_".join(parts[1:])
+                    core_n = norm_token(core)
+                    if core_n in mut_lic_map:
+                        lic_str, era_str = mut_lic_map[core_n]
+                _consider(
+                    path_str=str(fp),
+                    work_id=f"mutopia_w1_{stem}",
+                    source="mutopia_wave1",
+                    era=era_str,
+                    license_str=lic_str,
+                    fmt=fp.suffix.lstrip("."),
+                    n_staves=0,
+                    commercial_flag=True,
+                )
+
+        # 6c. Verified CC0-1.0 printed-tail & orchestral wave pools (deduped by content_sha256 later)
+        wave_specs: Tuple[Tuple[Path, str, str, str], ...] = (
+            (dtmp_root / "iter25_v4_waves" / "bigband_jazz" / "raw_xml", "wave_bigband_jazz", "CC0-1.0", "20c_21c"),
+            (dtmp_root / "iter25_v4_waves" / "pvg_tab" / "candidates", "wave_pvg_tab", "CC0-1.0", "20c_21c"),
+            (dtmp_root / "rerender_full" / "perc_tab_rare_500" / "_work" / "musescore", "wave_perc_tab_rare", "CC0-1.0", "20c_21c"),
+            (dtmp_root / "rerender_full" / "jazz_slash_600" / "_work" / "musescore", "wave_jazz_slash", "CC0-1.0", "20c_21c"),
+            (dtmp_root / "rerender_full" / "instruments_5k" / "_work" / "musescore", "wave_instruments_5k", "CC0-1.0", "20c_21c"),
+            (dtmp_root / "iter24_orchestral_boost" / "part_a_printed" / "_staged_scores", "wave_iter24_orch", "CC0-1.0", "19c"),
+            (dtmp_root / "iter24_printed_tails" / "_staged_scores", "wave_iter24_tails", "CC0-1.0", "20c_21c"),
+            (dtmp_root / "openscore-lieder", "openscore_lieder_local", "CC0-1.0", "19c"),
+            (dtmp_root / "openscore-sq-repo", "openscore_sq_local", "CC0-1.0", "19c"),
+        )
+        for wdir, wsrc, wlic, wera in wave_specs:
+            if not wdir.is_dir():
+                continue
+            for fp in _iter_dir_scores(wdir):
+                rel_key = norm_token(str(fp.relative_to(wdir)))
+                _consider(
+                    path_str=str(fp),
+                    work_id=f"{wsrc}_{rel_key}",
+                    source=wsrc,
+                    era=wera,
+                    license_str=wlic,
+                    fmt=fp.suffix.lstrip("."),
+                    n_staves=0,
+                    commercial_flag=True,
+                )
+
     rows = list(by_work_key.values())
     rows.sort(key=lambda r: (r["source"], r["work_id"]))
+
+    # Cap zenodo_thesession share BEFORE scanning features (saves scanning ~37k redundant monophonic tunes)
+    if 0.0 < max_thesession_share < 1.0:
+        ts_rows = [r for r in rows if "thesession" in r["source"].lower()]
+        other_rows = [r for r in rows if "thesession" not in r["source"].lower()]
+        max_ts = int(math.floor(len(other_rows) * max_thesession_share / (1.0 - max_thesession_share)))
+        if len(ts_rows) > max_ts:
+            rng = random.Random(seed)
+            rng.shuffle(ts_rows)
+            dropped_ts = len(ts_rows) - max_ts
+            ts_rows = ts_rows[:max_ts]
+            stats["capped_thesession_dropped"] += dropped_ts
+        rows = other_rows + ts_rows
+        rows.sort(key=lambda r: (r["source"], r["work_id"]))
+
+    # Optional fast parallel CPU content feature scan (exact n_staves + perc/tab/multirest/pedal/cutaway/slash + content dedup)
+    if scan_features and rows:
+        all_paths = [r["path"] for r in rows]
+        batch_size = 128
+        batches = [all_paths[i : i + batch_size] for i in range(0, len(all_paths), batch_size)]
+        feats: List[Dict[str, Any]] = []
+        eff_workers = max(1, min(int(workers), len(batches)))
+        if eff_workers > 1:
+            with ProcessPoolExecutor(max_workers=eff_workers) as ex:
+                for b_res in ex.map(_scan_batch_worker, batches):
+                    feats.extend(b_res)
+        else:
+            for b in batches:
+                feats.extend(_scan_batch_worker(b))
+
+        deduped_rows: List[Dict[str, Any]] = []
+        seen_content_shas: Set[str] = set()
+        for r, ft in zip(rows, feats):
+            csha = ft.get("content_sha256") or ""
+            if csha:
+                if csha in seen_content_shas:
+                    stats["dup_content_sha"] += 1
+                    continue
+                seen_content_shas.add(csha)
+            scanned_staves = int(ft.get("n_staves") or 0)
+            if scanned_staves > 0:
+                r["n_staves"] = scanned_staves
+            r["tier"] = n_staves_to_tier(int(r["n_staves"]))
+            r["has_percussion"] = bool(ft.get("has_percussion"))
+            r["has_tab"] = bool(ft.get("has_tab"))
+            r["has_multirest"] = bool(ft.get("has_multirest"))
+            r["has_pedal"] = bool(ft.get("has_pedal"))
+            r["has_cutaway"] = bool(ft.get("has_cutaway"))
+            r["has_slash"] = bool(ft.get("has_slash"))
+            tags: List[str] = []
+            if r["n_staves"] >= 8:
+                tags.append("orch_8plus")
+            if r["has_percussion"]:
+                tags.append("percussion")
+            if r["has_tab"]:
+                tags.append("tab")
+            if r["has_multirest"]:
+                tags.append("multirest")
+            if r["has_pedal"]:
+                tags.append("pedal")
+            if r["has_cutaway"]:
+                tags.append("cutaway")
+            if r["has_slash"]:
+                tags.append("slash")
+            r["tags"] = tags
+            deduped_rows.append(r)
+
+        rows = deduped_rows
+        # Re-check thesession cap after content_sha dedup in case non-thesession shrunk
+        if 0.0 < max_thesession_share < 1.0:
+            ts_rows = [r for r in rows if "thesession" in r["source"].lower()]
+            other_rows = [r for r in rows if "thesession" not in r["source"].lower()]
+            max_ts = int(math.floor(len(other_rows) * max_thesession_share / (1.0 - max_thesession_share)))
+            if len(ts_rows) > max_ts:
+                rng = random.Random(seed + 1)
+                rng.shuffle(ts_rows)
+                stats["capped_thesession_dropped_post_dedup"] += len(ts_rows) - max_ts
+                ts_rows = ts_rows[:max_ts]
+            rows = other_rows + ts_rows
+        rows.sort(key=lambda r: (r["source"], r["work_id"]))
 
     out_path.parent.mkdir(parents=True, exist_ok=True)
     tmp_out = out_path.with_suffix(".jsonl.tmp")
@@ -540,10 +844,42 @@ def build_catalog(
     by_era = collections.Counter(r["era"] for r in rows)
     by_format = collections.Counter(r["format"] for r in rows)
     by_license = collections.Counter(r["license"] for r in rows)
+    by_staves_bucket = collections.Counter()
+    by_feature = collections.Counter()
+    for r in rows:
+        ns = int(r.get("n_staves") or 0)
+        if ns >= 16:
+            by_staves_bucket["16+"] += 1
+        elif ns >= 8:
+            by_staves_bucket["8-15"] += 1
+        elif ns >= 5:
+            by_staves_bucket["5-7"] += 1
+        elif ns == 4:
+            by_staves_bucket["4"] += 1
+        elif ns == 3:
+            by_staves_bucket["3"] += 1
+        elif ns == 2:
+            by_staves_bucket["2"] += 1
+        elif ns == 1:
+            by_staves_bucket["1"] += 1
+        else:
+            by_staves_bucket["0_unknown"] += 1
+        if ns >= 8:
+            by_feature["n_staves>=8"] += 1
+        for fk in ("has_percussion", "has_tab", "has_multirest", "has_pedal", "has_cutaway", "has_slash"):
+            if r.get(fk):
+                by_feature[fk] += 1
+
+    ts_total = sum(v for k, v in by_source.items() if "thesession" in k.lower())
+    ts_share = (ts_total / len(rows)) if rows else 0.0
 
     summary = {
         "out_path": str(out_path),
         "total_unique_works": len(rows),
+        "thesession_count": ts_total,
+        "thesession_share": round(ts_share, 6),
+        "by_feature": dict(by_feature.most_common()),
+        "by_staves_bucket": dict(by_staves_bucket.most_common()),
         "by_source": dict(by_source.most_common()),
         "by_era": dict(by_era.most_common()),
         "by_format": dict(by_format.most_common()),
@@ -554,7 +890,7 @@ def build_catalog(
 
 
 def main() -> None:
-    ap = argparse.ArgumentParser(description="Build iter33+ commercial-clean symbolic score catalog.")
+    ap = argparse.ArgumentParser(description="Build iter33+/iter36 commercial-clean symbolic score catalog.")
     ap.add_argument("--out", type=Path, default=DEFAULT_OUT_PATH)
     ap.add_argument("--pdmx-rows", type=Path, default=DEFAULT_PDMX_ROWS)
     ap.add_argument("--mega-manifest", type=Path, default=DEFAULT_MEGA_MANIFEST)
@@ -562,18 +898,45 @@ def main() -> None:
     ap.add_argument("--score-corpus", type=Path, default=DEFAULT_SCORE_CORPUS_ROOT)
     ap.add_argument("--northstar-manifest", type=Path, default=DEFAULT_NORTHSTAR_MANIFEST)
     ap.add_argument("--no-verify-exists", action="store_true", default=False)
+    ap.add_argument("--iter36", action="store_true", default=False, help="Build iter36 catalog with expanded pools, feature scan, and <=3% thesession cap.")
+    ap.add_argument("--include-iter36-pools", action="store_true", default=False)
+    ap.add_argument("--scan-features", action="store_true", default=False)
+    ap.add_argument("--max-thesession-share", type=float, default=1.0)
+    ap.add_argument("--workers", type=int, default=12)
+    ap.add_argument("--summary-out", type=Path, default=None)
     args = ap.parse_args()
 
+    out_path = args.out
+    include_iter36 = bool(args.include_iter36_pools or args.iter36)
+    scan_feats = bool(args.scan_features or args.iter36)
+    max_ts = float(args.max_thesession_share)
+    if args.iter36:
+        if out_path == DEFAULT_OUT_PATH:
+            out_path = Path(r"D:\tmp\symbolic_score_catalog_iter36.jsonl")
+        if max_ts >= 1.0:
+            max_ts = 0.03
+
     summary = build_catalog(
-        out_path=args.out,
+        out_path=out_path,
         pdmx_rows_path=args.pdmx_rows,
         mega_manifest_path=args.mega_manifest,
         mined_root=args.mined_root,
         score_corpus_root=args.score_corpus,
         northstar_manifest=args.northstar_manifest,
         verify_exists=not args.no_verify_exists,
+        include_iter36_pools=include_iter36,
+        scan_features=scan_feats,
+        max_thesession_share=max_ts,
+        workers=args.workers,
     )
+    summary_out = args.summary_out or (out_path.with_name(out_path.stem + "_summary.json") if args.iter36 else None)
+    if summary_out is not None:
+        summary_out.write_text(json.dumps(summary, indent=2, ensure_ascii=False), encoding="utf-8")
+
     print(f"[build_symbolic_score_catalog] Wrote {summary['total_unique_works']:,} unique works -> {summary['out_path']}")
+    print(f"  thesession: {summary['thesession_count']:,} ({summary['thesession_share']*100:.2f}%)")
+    print("  By feature:", json.dumps(summary["by_feature"], indent=2))
+    print("  By staves bucket:", json.dumps(summary["by_staves_bucket"], indent=2))
     print("  By source:", json.dumps(summary["by_source"], indent=2))
     print("  By era:", json.dumps(summary["by_era"], indent=2))
     print("  By format:", json.dumps(summary["by_format"], indent=2))

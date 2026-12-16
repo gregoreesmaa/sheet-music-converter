@@ -4350,6 +4350,8 @@ def decode_two_gear_page(
         staff_centers,
         sp_px if sp_px > 0.0 else 12.0,
         max_band_h=max_dim,
+        est_sp_px=(sp_px if sp_conf >= 0.25 and sp_px > 0.0 else None),
+        est_staves=(len(staff_centers) if staff_centers else None),
     )
 
     if len(plan.bands) <= 1:

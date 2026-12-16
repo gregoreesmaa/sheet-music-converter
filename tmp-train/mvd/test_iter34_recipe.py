@@ -694,12 +694,20 @@ EXPECTED_ITER36_FLAGS: Dict[str, Any] = {
         "printed_tails_perc_tab:10,real_hw_pseudo:4,neg_control:6"
     ),
     "--online-jit-render-prob": 0.50,
+    "--online-jit-render-catalog": r"D:\tmp\symbolic_score_catalog_iter36.jsonl",
+    "--online-jit-deficit-json": r"D:\tmp\iter35_12k_northstar_deficits.json",
     "--post-sft-rlvr-steps": 600,
+    "--post-sft-rlvr-lr": 1.5e-5,
     "--prefix-corrupt-prob": 0.20,
     "--unlikelihood-weight": 0.15,
     "--reg-cooldown-decay": True,
     "--learnable-task-weights": True,
+    "--learnable-router-blend": True,
+    "--part-name-drop-prob": 0.15,
     "--online-hpo-arms": "buckets,kd_alpha,kd_prob,tok_dropout,lr_mult,online_rust_degrade_prob",
+    "--gear2-cotrain-prob": 0.25,
+    "--visual-grounding-loss-weight": 0.05,
+    "--lr-coupled-ema": True,
 }
 
 
@@ -751,13 +759,8 @@ def test_iter36_recipe_resolves_and_all_flags_parse(
             assert st.flags[k] == expected, f"mismatch for {k}: {st.flags[k]!r} != {expected!r}"
 
     parser = train_uni_v2.build_arg_parser()
-    pending_cli_flags = {
-        fl
-        for fl in ("--prefix-corrupt-prob", "--unlikelihood-weight")
-        if fl not in parser._option_string_actions
-    }
 
-    for plat in ("local", "colab_a100_80"):
+    for plat in ("local", "colab_a100_80", "colab_h100"):
         cmd, _warns = iter_recipe.build_train_cmd(
             recipe=rec,
             stage="s2_full",
@@ -771,34 +774,41 @@ def test_iter36_recipe_resolves_and_all_flags_parse(
         assert "--unlikelihood-weight" in cli_args
         assert "--reg-cooldown-decay" in cli_args
         assert "--learnable-task-weights" in cli_args
+        assert "--learnable-router-blend" in cli_args
+        assert "--part-name-drop-prob" in cli_args
         assert "--online-hpo-arms" in cli_args
 
-        parse_args: List[str] = []
-        i = 0
-        while i < len(cli_args):
-            if cli_args[i] in pending_cli_flags:
-                i += 2
-                continue
-            parse_args.append(cli_args[i])
-            i += 1
-
-        parsed = parser.parse_args(parse_args)
+        parsed = parser.parse_args(cli_args)
         assert parsed.stratified_preset == "v14_iter30"
         assert parsed.max_run_epochs_per_bucket == (
             "real_hw_archival:12,pre_engraved:12,orchestral_8plus:10,"
             "printed_tails_perc_tab:10,real_hw_pseudo:4,neg_control:6"
         )
         assert parsed.online_jit_render_prob == pytest.approx(0.50)
+        assert parsed.online_jit_render_catalog == r"D:\tmp\symbolic_score_catalog_iter36.jsonl"
+        assert parsed.online_jit_deficit_json == r"D:\tmp\iter35_12k_northstar_deficits.json"
         assert parsed.post_sft_rlvr_steps == 600
+        assert parsed.post_sft_rlvr_lr == pytest.approx(1.5e-5)
         assert parsed.eos_token_loss_weight == pytest.approx(2.5)
         assert parsed.auto_post_sft_rlvr is True
         assert parsed.reg_cooldown_decay is True
         assert parsed.learnable_task_weights is True
+        assert parsed.learnable_router_blend is True
+        assert parsed.part_name_drop_prob == pytest.approx(0.15)
         assert parsed.online_hpo_arms == "buckets,kd_alpha,kd_prob,tok_dropout,lr_mult,online_rust_degrade_prob"
-        if "--prefix-corrupt-prob" not in pending_cli_flags:
-            assert parsed.prefix_corrupt_prob == pytest.approx(0.20)
-        if "--unlikelihood-weight" not in pending_cli_flags:
-            assert parsed.unlikelihood_weight == pytest.approx(0.15)
+        assert parsed.gear2_cotrain_prob == pytest.approx(0.25)
+        assert parsed.visual_grounding_loss_weight == pytest.approx(0.05)
+        assert parsed.lr_coupled_ema is True
+        assert parsed.prefix_corrupt_prob == pytest.approx(0.20)
+        assert parsed.unlikelihood_weight == pytest.approx(0.15)
+
+    defaults = parser.parse_args([])
+    assert defaults.gear2_cotrain_prob == pytest.approx(0.0)
+    assert defaults.visual_grounding_loss_weight == pytest.approx(0.0)
+    assert defaults.lr_coupled_ema is False
+    assert defaults.learnable_router_blend is False
+    assert defaults.part_name_drop_prob == pytest.approx(0.0)
+    assert defaults.post_sft_rlvr_lr == pytest.approx(1.5e-5)
 
     rc = iter_recipe.main(["--recipe", "iter36", "--stage", "s2_full", "--print-cmd"])
     assert rc == 0
@@ -810,5 +820,174 @@ def test_iter36_recipe_resolves_and_all_flags_parse(
     assert "--unlikelihood-weight 0.15" in out
     assert "--reg-cooldown-decay" in out
     assert "--learnable-task-weights" in out
+    assert "--gear2-cotrain-prob 0.25" in out
+    assert "--visual-grounding-loss-weight 0.05" in out
+    assert "--lr-coupled-ema" in out
     assert "--online-hpo-arms buckets,kd_alpha,kd_prob,tok_dropout,lr_mult,online_rust_degrade_prob" in out
     assert "real_hw_archival:12,pre_engraved:12,orchestral_8plus:10,printed_tails_perc_tab:10,real_hw_pseudo:4,neg_control:6" in out
+
+
+def test_queue_depth_jit_throttle_and_deficit_hot_reload(tmp_path: Path) -> None:
+    """Queue-depth-aware JIT pop throttle and 1000-step DeficitJitController mtime hot-reload."""
+    import os
+    import uni_omr
+
+    class _MockDepthPool:
+        def __init__(self, q: int, cap: int) -> None:
+            self._q = q
+            self._cap = cap
+
+        def queue_depth(self, bucket: Any = None) -> Any:
+            return self._q, self._cap
+
+    # Formula: min(target_prob, qsize / max(1, 0.25 * max_qsize))
+    assert uni_omr.compute_effective_jit_render_prob(0.50, _MockDepthPool(0, 48), "printed") == pytest.approx(0.0)
+    assert uni_omr.compute_effective_jit_render_prob(0.50, _MockDepthPool(3, 48), "printed") == pytest.approx(3.0 / 12.0)
+    assert uni_omr.compute_effective_jit_render_prob(0.50, _MockDepthPool(6, 48), "printed") == pytest.approx(0.50)
+    assert uni_omr.compute_effective_jit_render_prob(0.50, _MockDepthPool(48, 48), "printed") == pytest.approx(0.50)
+    # High target_prob=0.80 throttles below 25% capacity
+    assert uni_omr.compute_effective_jit_render_prob(0.80, _MockDepthPool(9, 48), "printed") == pytest.approx(9.0 / 12.0)
+
+    # DeficitJitController 1000-step mtime hot-reload
+    def_path = tmp_path / "deficits.json"
+    cat_path = tmp_path / "cat.jsonl"
+    cat_path.write_text("", encoding="utf-8")
+    def_v1 = {
+        "renderer_signals": {"verovio": 0.1, "lilypond": 0.1, "musescore": 0.1, "hw_sim": 1.0},
+    }
+    def_path.write_text(json.dumps(def_v1), encoding="utf-8")
+    t1 = float(def_path.stat().st_mtime)
+
+    pool = ajr.AsyncJitRenderPool(
+        catalog_path=cat_path,
+        n_workers=0,
+        max_queue_size=16,
+        temp_dir=tmp_path / "pool_hot",
+    )
+    try:
+        # Non-multiple of 1000 does not trigger
+        ctrl, mt, reloaded = train_uni_v2.maybe_hot_reload_deficit_jit_controller(
+            str(def_path), None, pool, None, step=500, check_every=1000
+        )
+        assert reloaded is False and ctrl is None
+
+        # Step 1000 loads initial file
+        ctrl, mt, reloaded = train_uni_v2.maybe_hot_reload_deficit_jit_controller(
+            str(def_path), None, pool, None, step=1000, check_every=1000
+        )
+        assert reloaded is True and ctrl is not None and mt is not None
+        hw_prob_v1 = float(pool.hw_sim_prob)
+        assert (tmp_path / "pool_hot" / "_hot_weights.json").is_file()
+
+        # Step 2000 with unchanged mtime does NOT reload
+        ctrl2, mt2, reloaded2 = train_uni_v2.maybe_hot_reload_deficit_jit_controller(
+            str(def_path), ctrl, pool, mt, step=2000, check_every=1000
+        )
+        assert reloaded2 is False and mt2 == mt
+
+        # Update file with newer mtime -> step 3000 hot-reloads shifted weights
+        def_v2 = {
+            "renderer_signals": {"verovio": 1.0, "lilypond": 0.8, "musescore": 0.1, "hw_sim": 0.0},
+        }
+        def_path.write_text(json.dumps(def_v2), encoding="utf-8")
+        os.utime(def_path, (t1 + 10.0, t1 + 10.0))
+
+        ctrl3, mt3, reloaded3 = train_uni_v2.maybe_hot_reload_deficit_jit_controller(
+            str(def_path), ctrl2, pool, mt2, step=3000, check_every=1000
+        )
+        assert reloaded3 is True and mt3 is not None and mt3 > mt2
+        assert float(pool.hw_sim_prob) < hw_prob_v1
+    finally:
+        pool.close()
+
+
+def test_build_post_sft_rlvr_args_skips_unlabeled_companion_and_resets_sft_knobs(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """build_post_sft_rlvr_args must not overwrite fullpage_manifest with an unlabeled tar index JSONL."""
+    # Create an unlabeled tar-index JSONL (0 bekerns, nonexistent relative pages/ paths)
+    unlabeled_tar = tmp_path / "rlvr_megacorp_unlabeled_10k.tar"
+    unlabeled_jsonl = unlabeled_tar.with_suffix(".jsonl")
+    unlabeled_jsonl.write_text(
+        json.dumps({"image": "pages/0001.jpg", "source": "imslp"}) + "\n"
+        + json.dumps({"image": "pages/0002.jpg", "bekerns": []}) + "\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(train_uni_v2, "DEFAULT_POST_SFT_RLVR_TAR", str(unlabeled_tar))
+    monkeypatch.setattr(train_uni_v2, "FALLBACK_POST_SFT_RLVR_TAR", str(tmp_path / "missing.tar"))
+
+    orig_manifest = str(tmp_path / "sft_fullpage_manifest.jsonl")
+    parser = train_uni_v2.build_arg_parser()
+    args = parser.parse_args([
+        "--fullpage-manifest", orig_manifest,
+        "--prefix-corrupt-prob", "0.20",
+        "--reg-cooldown-decay",
+        "--out-dir", str(tmp_path / "run"),
+    ])
+
+    rlvr_args = train_uni_v2.build_post_sft_rlvr_args(args, tmp_path / "ema.pt")
+    assert rlvr_args.fullpage_manifest == orig_manifest
+    assert rlvr_args.prefix_corrupt_prob == pytest.approx(0.0)
+    assert rlvr_args.reg_cooldown_decay is False
+    assert rlvr_args.lr == pytest.approx(1.5e-5)
+    assert rlvr_args.muon_lr == pytest.approx(1.5e-5)
+
+    # Now verify that a genuinely labeled companion JSONL with an existing image file IS accepted.
+    img_file = tmp_path / "valid_page.png"
+    img_file.write_bytes(b"fake-png")
+    labeled_tar = tmp_path / "rlvr_labeled.tar"
+    labeled_jsonl = labeled_tar.with_suffix(".jsonl")
+    labeled_jsonl.write_text(
+        json.dumps({"image": str(img_file), "bekerns": ["**kern\t4c"]}) + "\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(train_uni_v2, "DEFAULT_POST_SFT_RLVR_TAR", str(labeled_tar))
+    rlvr_args_ok = train_uni_v2.build_post_sft_rlvr_args(args, tmp_path / "ema.pt")
+    assert rlvr_args_ok.fullpage_manifest == str(labeled_jsonl)
+
+
+def test_online_hpo_kd_prob_bandit_updates_without_teacher_loss() -> None:
+    """When teacher_loss is None (train_uni_v2 default), OnlineHPO still explores & updates kd_prob via bandit."""
+    import online_hpo
+
+    ctrl = online_hpo.OnlineHPOController(
+        initial_knobs={"kd_prob": 0.45, "kd_alpha": 0.20},
+        arms="kd_prob",
+    )
+    assert "kd_prob" in ctrl.continuous_arms
+    assert "kd_prob" in online_hpo.LEGACY_BANDIT_ARMS
+
+    # With kd_active=False, kd_prob must remain untouched
+    r0 = ctrl.step(step=500, val_loss=1.50, kd_active=False)
+    assert r0["next_trial"] is None
+    assert ctrl.knobs["kd_prob"] == pytest.approx(0.45)
+
+    # With kd_active=True and teacher_loss=None, bandit proposes a kd_prob trial
+    r1 = ctrl.step(step=1000, val_loss=1.40, kd_active=True)
+    assert r1["next_trial"] is not None
+    assert r1["next_trial"]["arm"] == "kd_prob"
+    assert ctrl.knobs["kd_prob"] != pytest.approx(0.45)
+
+    # Improved val_loss keeps the trial
+    trial_val = ctrl.knobs["kd_prob"]
+    r2 = ctrl.step(step=2000, val_loss=1.30, kd_active=True)
+    assert r2["prev_trial_verdict"] == "keep"
+    assert r2["prev_trial"]["final_value"] == pytest.approx(trial_val)
+
+
+def test_async_jit_renderer_t7_orchestra_aliases_to_t6_large_band_orch() -> None:
+    """Catalog rows tagged T7_orchestra / t7_orchestra must receive t6_large_band_orch var10 boost."""
+    pool = [
+        {"tier": "t1_solo", "era": "19c", "source": "solo"},
+        {"tier": "T7_orchestra", "era": "19c", "source": "orch_a"},
+        {"tier": "t7_orchestra", "era": "19c", "source": "orch_b"},
+    ]
+    cdf = ajr._build_var10_catalog_cdf(pool, {"tier:t6_large_band_orch": 1.0})
+    assert cdf is not None
+    assert len(cdf) == 3
+    w0 = cdf[0]
+    w1 = cdf[1] - cdf[0]
+    w2 = cdf[2] - cdf[1]
+    assert w0 == pytest.approx(1.0)
+    assert w1 == pytest.approx(4.0)
+    assert w2 == pytest.approx(4.0)

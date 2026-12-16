@@ -6929,6 +6929,8 @@ class UniOMRv2Net(nn.Module):
                 ]
 
         h = self.dec_norm(x)
+        if out_extra is not None and bool(out_extra.get("want_dec_h", False)):
+            out_extra["dec_h"] = h
 
         want_mtp = self.training if return_mtp is None else bool(return_mtp)
         mtp_logits_stacked: Optional[torch.Tensor] = None
@@ -7785,6 +7787,7 @@ class UniOMRv2Net(nn.Module):
         content_hw_px: Optional[torch.Tensor] = None,
         is_neg_control: Optional[torch.Tensor] = None,
         offline_polarity: Optional[torch.Tensor] = None,
+        return_dec_h: bool = False,
     ) -> Dict[str, Any]:
         mem, aux_enc, router_info = self.encode_image(
             images,
@@ -7798,6 +7801,8 @@ class UniOMRv2Net(nn.Module):
         )
         eff_coord_feat = coord_feat if coord_feat is not None else router_info.get("coord_feat")
         extra: Dict[str, Any] = {}
+        if return_dec_h and self.training and (not torch.onnx.is_in_onnx_export()):
+            extra["want_dec_h"] = True
         if aux_enc.get("vprofile_sys_pred") is not None and aux_enc.get("vprofile_staves_pred") is not None:
             extra["vprofile_struct"] = (aux_enc["vprofile_sys_pred"], aux_enc["vprofile_staves_pred"])
         if aux_enc.get("vprofile_sys_pred") is not None:
@@ -7842,7 +7847,9 @@ class UniOMRv2Net(nn.Module):
             out["text_logits"] = text_logits
         if "text_gate_logits" in extra:
             out["text_gate_logits"] = extra["text_gate_logits"]
-        if getattr(self, "bd3_repair_head", None) is not None or self.cfg.bekern_full:
+        if "dec_h" in extra:
+            out["dec_h"] = extra["dec_h"]
+        if getattr(self, "bd3_repair_head", None) is not None or self.cfg.bekern_full or ("dec_h" in extra):
             out["mem_final"] = mem[-1]
         if self.cfg.bekern_full:
             out["mem_levels"] = mem

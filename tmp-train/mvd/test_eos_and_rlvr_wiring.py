@@ -479,14 +479,22 @@ def test_default_post_sft_rlvr_tar_resolution_and_fallback(
     out_none = tv2.build_post_sft_rlvr_args(sft_args, tmp_path / "sft" / "ema.pt")
     assert out_none.fullpage_manifest == str(sft_manifest)
 
-    # 2. Only fallback exists -> resolves fallback JSONL
+    # 1b. Unlabeled companion JSONL (0 bekerns) -> rejected, keeps --fullpage-manifest
     fallback_jsonl.write_text("{}\n", encoding="utf-8")
+    out_unlabeled = tv2.build_post_sft_rlvr_args(sft_args, tmp_path / "sft" / "ema.pt")
+    assert out_unlabeled.fullpage_manifest == str(sft_manifest)
+
+    # 2. Only valid labeled fallback exists -> resolves fallback JSONL
+    dummy_img = tmp_path / "rlvr_page.png"
+    dummy_img.write_bytes(b"fake-png")
+    valid_row = json.dumps({"image": str(dummy_img), "bekerns": ["**kern\t4c"]}) + "\n"
+    fallback_jsonl.write_text(valid_row, encoding="utf-8")
     out_fb = tv2.build_post_sft_rlvr_args(sft_args, tmp_path / "sft" / "ema.pt")
     assert out_fb.fullpage_manifest == str(fallback_jsonl)
 
-    # 3. Both exist -> prefers primary mega_corpus_200gb JSONL
+    # 3. Both valid labeled JSONLs exist -> prefers primary mega_corpus_200gb JSONL
     primary_jsonl.parent.mkdir(parents=True, exist_ok=True)
-    primary_jsonl.write_text("{}\n", encoding="utf-8")
+    primary_jsonl.write_text(valid_row, encoding="utf-8")
     out_pri = tv2.build_post_sft_rlvr_args(sft_args, tmp_path / "sft" / "ema.pt")
     assert out_pri.fullpage_manifest == str(primary_jsonl)
 
@@ -704,3 +712,141 @@ def test_online_hpo_val_slice_default_64() -> None:
 
     sig = inspect.signature(tv2._build_online_hpo_val_slice)
     assert sig.parameters["max_pages"].default == 64
+
+
+def test_gear2_cotrain_crop_and_forward_scale_id(tmp_path: Path) -> None:
+    """Two-Gear scale_id=1 co-training crops 1..n_sys//2 systems, sets y_range_norm, and flows through encode_image."""
+    import numpy as np
+    from PIL import Image
+    import uni_omr
+
+    # Create a 4-system synthetic page with 4 distinct horizontal dark bands
+    H, W = 256, 192
+    arr = np.full((H, W, 3), 255, dtype=np.uint8)
+    for y_c in (32, 96, 160, 224):
+        arr[y_c - 6 : y_c + 6, 16 : W - 16] = 20
+    img_path = tmp_path / "page4sys.png"
+    Image.fromarray(arr, mode="RGB").save(img_path)
+
+    bek_paths = []
+    for i in range(4):
+        bp = tmp_path / f"s{i}.bekern"
+        prefix = "<schema:full> " if i == 0 else ""
+        bp.write_text(f"{prefix}clef-G-2 bar bar", encoding="utf-8")
+        bek_paths.append(bp)
+
+    pair = {
+        "image": str(img_path),
+        "bekerns": [str(p) for p in bek_paths],
+        "domain": "printed",
+        "bekern_version": "full",
+        "layer_mask": 15,
+        "sys_y_norms": [0.125, 0.375, 0.625, 0.875],
+    }
+
+    # Backward parity: gear2_cotrain_prob=0.0 omits scale_id / y_range_norm
+    ds_off = uni_omr.UniFullPageDataset(
+        [pair], fullpage_max_dim=256, max_seq_len=256, bekern_full=True, gear2_cotrain_prob=0.0
+    )
+    sample_off = ds_off[0]
+    assert "scale_id" not in sample_off
+    assert "y_range_norm" not in sample_off
+    batch_off = uni_omr.collate_uni_batch([sample_off])
+    assert "scale_id" not in batch_off
+
+    # Active: gear2_cotrain_prob=1.0 crops 1..2 systems, sets scale_id=1, y_range_norm=[y0, y1]
+    ds_on = uni_omr.UniFullPageDataset(
+        [pair], fullpage_max_dim=256, max_seq_len=256, bekern_full=True, gear2_cotrain_prob=1.0
+    )
+    sample_on = ds_on[0]
+    assert sample_on["scale_id"] == 1
+    y0, y1 = sample_on["y_range_norm"]
+    assert 0.0 <= y0 < y1 <= 1.0
+    assert int(sample_on["image"].shape[1]) < H
+    sys_id = bekern_full.FULL_TOKEN_TO_ID["<sys>"]
+    n_sys_off = int((sample_off["seq"] == sys_id).sum().item()) + 1
+    n_sys_on = int((sample_on["seq"] == sys_id).sum().item()) + 1
+    assert n_sys_off == 4
+    assert 1 <= n_sys_on <= 2
+
+    batch_on = uni_omr.collate_uni_batch([sample_on])
+    assert batch_on["scale_id"].tolist() == [1]
+    assert batch_on["y_range_norm"].shape == (1, 2)
+
+    cfg = build_v2_config("tiny", bekern_full=True, vocab_size=bekern_full.FULL_VOCAB_SIZE, use_scale_id_emb=True)
+    model = UniOMRv2Net(cfg).train()
+    losses, out = tv2.forward_and_loss_v2(
+        model,
+        batch_on["images"].float(),
+        batch_on["seq"],
+        scale_id=batch_on["scale_id"],
+        y_range_norm=batch_on["y_range_norm"],
+        use_sys_y_aux=True,
+        sys_y_loss_weight=0.25,
+        device=torch.device("cpu"),
+    )
+    assert torch.isfinite(losses["loss"])
+    assert "scale_id" in out["router_info"]
+    assert out["router_info"]["scale_id"].tolist() == [1]
+    losses["loss"].backward()
+
+
+def test_visual_grounding_loss_and_lr_coupled_ema() -> None:
+    """Visual grounding loss (<=128 anchors) backprops cleanly when >0, skips when 0; --lr-coupled-ema scales (1-d_t)."""
+    # 1) LR-coupled EMA scaling
+    d_base = tv2.compute_ema_decay_for_step(
+        step=500, total_steps=2000, warmup_steps=100, base_decay=0.998,
+        cooldown_decay=0.0, schedule="wsd", wsd_decay_frac=0.2, lr_coupled=False,
+    )
+    assert math.isclose(d_base, 0.998, abs_tol=1e-9)
+    d_full = tv2.compute_ema_decay_for_step(
+        step=500, total_steps=2000, warmup_steps=100, base_decay=0.998,
+        cooldown_decay=0.0, schedule="wsd", wsd_decay_frac=0.2,
+        lr_coupled=True, cur_lr=1.0e-4, max_lr=1.0e-4,
+    )
+    assert math.isclose(d_full, 0.998, abs_tol=1e-9)
+    d_half = tv2.compute_ema_decay_for_step(
+        step=500, total_steps=2000, warmup_steps=100, base_decay=0.998,
+        cooldown_decay=0.0, schedule="wsd", wsd_decay_frac=0.2,
+        lr_coupled=True, cur_lr=0.5e-4, max_lr=1.0e-4,
+    )
+    assert math.isclose(1.0 - d_half, 0.5 * (1.0 - 0.998), abs_tol=1e-9)
+    d_tenth = tv2.compute_ema_decay_for_step(
+        step=500, total_steps=2000, warmup_steps=100, base_decay=0.998,
+        cooldown_decay=0.0, schedule="wsd", wsd_decay_frac=0.2,
+        lr_coupled=True, cur_lr=0.1e-4, max_lr=1.0e-4,
+    )
+    assert math.isclose(1.0 - d_tenth, 0.1 * (1.0 - 0.998), abs_tol=1e-9)
+
+    # 2) Training-only anchor 2D visual grounding & coverage loss
+    torch.manual_seed(7)
+    cfg = build_v2_config("tiny", bekern_full=True, vocab_size=bekern_full.FULL_VOCAB_SIZE)
+    model = UniOMRv2Net(cfg).train()
+    images = torch.rand((1, 3, 64, 64), dtype=torch.float32)
+    bos_id = cfg.resolved_bos_id()
+    eos_id = cfg.resolved_eos_id()
+    sys_id = bekern_full.FULL_TOKEN_TO_ID["<sys>"]
+    bar_id = bekern_full.FULL_TOKEN_TO_ID["bar"]
+    part_id = bekern_full.FULL_TOKEN_TO_ID.get("<part>", bar_id)
+    dir_id = bekern_full.FULL_TOKEN_TO_ID.get("<dir>", bar_id)
+    seq = torch.tensor([[bos_id, part_id, 33, 54, bar_id, dir_id, 62, sys_id, 33, bar_id, eos_id]], dtype=torch.long)
+
+    # weight == 0.0: skipped completely (no dec_h, no visual_grounding_loss)
+    losses_off, out_off = tv2.forward_and_loss_v2(
+        model, images, seq, visual_grounding_loss_weight=0.0, device=torch.device("cpu")
+    )
+    assert "visual_grounding_loss" not in losses_off
+    assert "dec_h" not in out_off
+
+    # weight > 0.0: computes finite >= 0 loss and backpropagates through last cross-attn bank
+    model.zero_grad(set_to_none=True)
+    losses_on, out_on = tv2.forward_and_loss_v2(
+        model, images, seq, visual_grounding_loss_weight=0.05, device=torch.device("cpu")
+    )
+    assert "visual_grounding_loss" in losses_on
+    assert "dec_h" in out_on
+    vg = losses_on["visual_grounding_loss"]
+    assert torch.isfinite(vg) and float(vg.item()) >= 0.0
+    losses_on["loss"].backward()
+    q_grad = model.dec_layers[-1].cross_attn.q_proj.weight.grad
+    assert q_grad is not None and float(q_grad.abs().sum().item()) > 0.0

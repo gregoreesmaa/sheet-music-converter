@@ -12,6 +12,7 @@
 | **Historic engraved prints (`nifc_engraved_wave1` + `wave2`)** | — | **`331`** + `2` | `271` `20c_21c`, `60` `19c`; `65/35` photo/clean; `100%` `CC-BY-4.0` |
 | Staged standalone partbooks (`D:\tmp\nifc_partbooks_staged`) | `1,158` | `25,970` | `13,891` part XMLs staged on disk for GPU alignment |
 | Kaggle `2×T4` partbook alignment (`omr-hw-gold-align-nifc-pb-t4`, `75`-work batch) | `75` | **`+55`** | Promoted GOLD pages (`246` bekern files) uploaded to HF `datasets/iter28/hw_gold_align_nifc_pb_t4/` |
+| **2026-12-16 CPU Model-Free Multi-Staff Pass (`rism-gold-aligned-imslp-nifc-v2`)** | `15` (`103` already active) | **`0`** (`161` pages) | `107` `rej_staff_count_mismatch`, `23` `rej_part_measure_mismatch` (Paderewski Humdrum XML), `31` DP tier/path rejections |
 | **Active real scans in `uni_fullpage_v3_140m_v5.jsonl` (`58,352` rows)** | — | **`712`** | **`350` `real_hw_gold`** (`287` `19c`, `63` `20c_21c`) + **`362` `pre_engraved`** (`276` `20c_21c`, `86` `19c`); `711` in `iter29` |
 | **Active synthetic HW from NIFC XML in `v5`** | — | **`3,223`** | `2,757` `hw_sim` + `466` `synth_hw` (`1,891` `20c_21c`, `924` `19c`, `408` `<=18c`) |
 

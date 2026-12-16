@@ -874,7 +874,8 @@ def recipe_iter36() -> Recipe:
         "--online-jit-render-prob 0.50 (with tail-bucket non-dilution, DeficitJitController var10/micro_v6 wiring, "
         "hw_sim 16-part cap lift, and pinned LilyPond worker), --post-sft-rlvr-steps 600, "
         "--prefix-corrupt-prob 0.20, --unlikelihood-weight 0.15, --reg-cooldown-decay, "
-        "--learnable-task-weights, and expanded --online-hpo-arms."
+        "--learnable-task-weights, expanded --online-hpo-arms, "
+        "--gear2-cotrain-prob 0.25, --visual-grounding-loss-weight 0.05, and --lr-coupled-ema."
     )
     s2.flags.update(
         {
@@ -884,12 +885,20 @@ def recipe_iter36() -> Recipe:
                 "printed_tails_perc_tab:10,real_hw_pseudo:4,neg_control:6"
             ),
             "--online-jit-render-prob": 0.50,
+            "--online-jit-render-catalog": r"D:\tmp\symbolic_score_catalog_iter36.jsonl",
+            "--online-jit-deficit-json": r"D:\tmp\iter35_12k_northstar_deficits.json",
             "--post-sft-rlvr-steps": 600,
+            "--post-sft-rlvr-lr": 1.5e-5,
             "--prefix-corrupt-prob": 0.20,
             "--unlikelihood-weight": 0.15,
             "--reg-cooldown-decay": True,
             "--learnable-task-weights": True,
+            "--learnable-router-blend": True,
+            "--part-name-drop-prob": 0.15,
             "--online-hpo-arms": "buckets,kd_alpha,kd_prob,tok_dropout,lr_mult,online_rust_degrade_prob",
+            "--gear2-cotrain-prob": 0.25,
+            "--visual-grounding-loss-weight": 0.05,
+            "--lr-coupled-ema": True,
         }
     )
     return Recipe(
@@ -899,7 +908,8 @@ def recipe_iter36() -> Recipe:
             "Iter 36 (NS >= 90 Phase 1) Two-Gear UniOMR-144M (v3_rebalanced_140m): inherits iter35 and adds "
             "v14_iter30 stratified preset (neg_control=3%, synth_hw_8plus), per-bucket run epoch caps, "
             "--online-jit-render-prob 0.50, --post-sft-rlvr-steps 600, --prefix-corrupt-prob 0.20, "
-            "--unlikelihood-weight 0.15, --reg-cooldown-decay, --learnable-task-weights, and expanded --online-hpo-arms."
+            "--unlikelihood-weight 0.15, --reg-cooldown-decay, --learnable-task-weights, expanded --online-hpo-arms, "
+            "--gear2-cotrain-prob 0.25, --visual-grounding-loss-weight 0.05, and --lr-coupled-ema."
         ),
         stages=[
             s2,

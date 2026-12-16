@@ -3705,6 +3705,7 @@ async function warmupWebGpuSessions(ort, encSession, decSession, vocab, target =
   );
 
   let imgT = null;
+  let scaleIdT = null;
   let encOut = null;
   let stagedCrossKv = null;
   let tokT1 = null;
@@ -3719,7 +3720,16 @@ async function warmupWebGpuSessions(ort, encSession, decSession, vocab, target =
   try {
     // 1. Minimal encoder run (respect staticHw when present, else 64x64)
     imgT = new ort.Tensor('float32', new Float32Array(1 * 3 * imgH * imgW), [1, 3, imgH, imgW]);
-    encOut = await encSession.run({ image: imgT });
+    const encFeeds = { image: imgT };
+    if ((encSession.inputNames || []).includes('scale_id')) {
+      scaleIdT = new ort.Tensor('int64', BigInt64Array.from([0n]), [1]);
+      encFeeds.scale_id = scaleIdT;
+    }
+    encOut = await encSession.run(encFeeds);
+    if (scaleIdT) {
+      disposeTensorSafeWorker(scaleIdT);
+      scaleIdT = null;
+    }
 
     // On low-RAM mobile with FP16 cross-KV, snapshot raw FP16 bits via copyFp16RawBits
     // before optionally releasing encoderSession prior to decoder warmup.
@@ -3783,7 +3793,7 @@ async function warmupWebGpuSessions(ort, encSession, decSession, vocab, target =
     }
   } finally {
     const toDispose = new Set();
-    for (const t of [imgT, tokT1, posT1, tokT4, posT4, ...emptyK, ...emptyV]) {
+    for (const t of [imgT, scaleIdT, tokT1, posT1, tokT4, posT4, ...emptyK, ...emptyV]) {
       if (t) toDispose.add(t);
     }
     for (const bag of [encOut, stagedCrossKv, decOut1, decOut4]) {
@@ -4162,6 +4172,7 @@ async function handleRecognizePage(msg, queuedCancelEpoch = state.cancelEpoch) {
     pageCount = 1,
     prevStateIds = null,
     prevTailState = null,
+    scaleId = 0,
   } = msg;
   if (!state.modelsReady || !state.ort) {
     self.postMessage({ type: 'error', requestId, message: 'UniOMR models are not loaded yet.' });
@@ -4184,6 +4195,7 @@ async function handleRecognizePage(msg, queuedCancelEpoch = state.cancelEpoch) {
 
   const t0 = performance.now();
   let imgTensor = null;
+  let scaleIdTensor = null;
   let encOutputs = null;
   let pastK = [];
   let pastV = [];
@@ -4213,10 +4225,19 @@ async function handleRecognizePage(msg, queuedCancelEpoch = state.cancelEpoch) {
     });
 
     const tEnc0 = performance.now();
-    encOutputs = await state.encoderSession.run({ image: imgTensor });
+    const encFeeds = { image: imgTensor };
+    if ((state.encoderSession.inputNames || []).includes('scale_id')) {
+      scaleIdTensor = new ort.Tensor('int64', BigInt64Array.from([BigInt(scaleId || 0)]), [1]);
+      encFeeds.scale_id = scaleIdTensor;
+    }
+    encOutputs = await state.encoderSession.run(encFeeds);
     const encMs = Math.round(performance.now() - tEnc0);
     disposeTensorSafeWorker(imgTensor);
     imgTensor = null;
+    if (scaleIdTensor) {
+      disposeTensorSafeWorker(scaleIdTensor);
+      scaleIdTensor = null;
+    }
     const ck0 = encOutputs.cross_k_0;
     if (ck0 && Array.isArray(ck0.dims) && ck0.dims.length >= 3) {
       nMem = ck0.dims[2];
@@ -4512,6 +4533,8 @@ async function handleRecognizePage(msg, queuedCancelEpoch = state.cancelEpoch) {
   } finally {
     disposeTensorSafeWorker(imgTensor);
     imgTensor = null;
+    disposeTensorSafeWorker(scaleIdTensor);
+    scaleIdTensor = null;
     for (const t of pastK) disposeTensorSafeWorker(t);
     for (const t of pastV) disposeTensorSafeWorker(t);
     pastK = [];

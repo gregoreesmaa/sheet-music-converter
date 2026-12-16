@@ -1930,6 +1930,7 @@ def canonicalize_bekern_tokens(tokens: list[str]) -> list[str]:
             initial_barlen=barlen,
         )
         out.extend(canon_sys)
+    out = strip_unobservable_transpose_tokens(out)
     return out
 
 

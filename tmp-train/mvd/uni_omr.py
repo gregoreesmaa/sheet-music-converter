@@ -6682,6 +6682,200 @@ def dedup_offline_photo_pairs(
     return kept_pairs, kept_domains, stats
 
 
+def compute_effective_jit_render_prob(
+    target_prob: float,
+    pool: Any,
+    bucket: Optional[str] = None,
+) -> float:
+    """Queue-depth-aware JIT pop probability throttle.
+
+    Scales ``target_prob`` down by ``min(target_prob, qsize / max(1, 0.25 * max_qsize))``
+    whenever queue depth drops below 25% of capacity so slow LilyPond/MuseScore renders
+    never starve GPU workers. Falls back cleanly to ``target_prob`` if ``pool`` does not
+    expose queue-depth introspection.
+    """
+    p = float(max(0.0, min(1.0, float(target_prob))))
+    if p <= 0.0 or pool is None:
+        return 0.0
+    qsize: Optional[int] = None
+    max_qsize: Optional[int] = None
+    qdepth_fn = getattr(pool, "queue_depth", None)
+    if callable(qdepth_fn):
+        try:
+            q_val, max_val = qdepth_fn(bucket)
+            qsize = int(q_val)
+            max_qsize = int(max_val)
+        except Exception:
+            qsize = None
+            max_qsize = None
+    if qsize is None:
+        qsize_fn = getattr(pool, "qsize", None)
+        mq = getattr(pool, "max_queue_size", None)
+        if callable(qsize_fn) and mq is not None:
+            try:
+                qsize = int(qsize_fn())
+                max_qsize = int(mq)
+            except Exception:
+                qsize = None
+                max_qsize = None
+    if qsize is None or max_qsize is None or max_qsize <= 0:
+        return p
+    denom = max(1.0, 0.25 * float(max_qsize))
+    return float(max(0.0, min(1.0, min(p, float(max(0, qsize)) / denom))))
+
+
+def estimate_sys_y_norms_np(arr: np.ndarray, n_systems: int) -> List[float]:
+    """Fast numpy 1D horizontal ink-profile k-means estimating normalized system y-centroids in (0, 1)."""
+    n_sys = int(n_systems)
+    if n_sys <= 0:
+        return []
+    uniform = [(float(k) + 0.5) / float(n_sys) for k in range(n_sys)]
+    if arr is None or arr.ndim < 2 or arr.shape[0] < 16 or arr.shape[1] < 16:
+        return uniform
+    try:
+        H = int(arr.shape[0])
+        step_y = max(1, H // 128)
+        step_x = max(1, int(arr.shape[1]) // 128)
+        sub = arr[::step_y, ::step_x]
+        if sub.ndim == 3:
+            gray = sub.astype(np.float32).mean(axis=2) / 255.0
+        else:
+            gray = sub.astype(np.float32) / 255.0
+        p95 = float(np.percentile(gray, 95))
+        p05 = float(np.percentile(gray, 5))
+        dyn = p95 - p05
+        if dyn <= 1e-3:
+            return uniform
+        row_p90 = np.percentile(gray, 90, axis=1)
+        is_paper = row_p90 >= (p95 - 0.35 * dyn)
+        ink = np.maximum(0.0, row_p90[:, None] - gray).mean(axis=1) * is_paper.astype(np.float32)
+        if ink.size >= 5:
+            kernel = np.ones(5, dtype=np.float32) / 5.0
+            ink = np.convolve(ink, kernel, mode="same")
+        p_max = float(ink.max())
+        if p_max <= 1e-3:
+            return uniform
+        ink = np.where(ink >= 0.08 * p_max, ink, 0.0).astype(np.float32)
+        p_sum = float(ink.sum())
+        if p_sum <= 1e-4:
+            return uniform
+        hp = int(ink.shape[0])
+        w = ink / p_sum
+        cdf = np.cumsum(w)
+        cdf[-1] = 1.0
+        y_grid = (np.arange(hp, dtype=np.float32) + 0.5) / float(hp)
+        q = np.array(uniform, dtype=np.float32)
+        init_idx = np.clip(np.searchsorted(cdf, q), 0, hp - 1)
+        centroids = (init_idx.astype(np.float32) + 0.5) / float(hp)
+        for _ in range(8):
+            dist = np.abs(y_grid[:, None] - centroids[None, :])
+            assign = np.argmin(dist, axis=1)
+            for k in range(n_sys):
+                m = assign == k
+                ws = float(w[m].sum())
+                if ws > 1e-6:
+                    centroids[k] = float((w[m] * y_grid[m]).sum() / ws)
+        centroids = np.sort(np.clip(centroids, 0.01, 0.99))
+        if n_sys >= 2:
+            min_gap = float(np.min(np.diff(centroids)))
+            if min_gap < 0.30 / float(max(n_sys, 2)):
+                return uniform
+        return [float(c) for c in centroids]
+    except Exception:
+        return uniform
+
+
+def apply_gear2_system_crop(
+    arr: np.ndarray,
+    sys_parts: Sequence[str],
+    *,
+    sys_y_norms: Optional[Sequence[float]] = None,
+    rng: Optional[Any] = None,
+    prose_gt_boxes: Optional[List[Dict[str, Any]]] = None,
+    pad_frac: float = 0.02,
+) -> Tuple[np.ndarray, List[str], Tuple[float, float], Tuple[int, int], Tuple[int, int], Optional[List[Dict[str, Any]]]]:
+    """Crop a contiguous subset of ``1..max(1, n_sys // 2)`` systems for Two-Gear ``scale_id=1`` co-training.
+
+    Returns ``(cropped_arr, sliced_sys_parts, (y0_norm, y1_norm), (s_start, s_end), (r0, r1), remapped_prose_boxes)``.
+    """
+    n_sys = len(sys_parts)
+    if n_sys < 3 or arr is None or arr.ndim < 2 or int(arr.shape[0]) < 32:
+        H = int(arr.shape[0]) if (arr is not None and arr.ndim >= 2) else 0
+        return arr, list(sys_parts), (0.0, 1.0), (0, n_sys), (0, H), prose_gt_boxes
+
+    r = rng if rng is not None else random
+    k_len = int(r.randint(1, max(1, n_sys // 2)))
+    s_start = int(r.randint(0, n_sys - k_len))
+    s_end = s_start + k_len
+
+    centers: Optional[List[float]] = None
+    if sys_y_norms is not None and len(sys_y_norms) == n_sys:
+        try:
+            cand = [float(v) for v in sys_y_norms]
+            if all(0.0 < v < 1.0 for v in cand) and all(cand[i] < cand[i + 1] for i in range(n_sys - 1)):
+                centers = cand
+        except Exception:
+            centers = None
+    if centers is None:
+        centers = estimate_sys_y_norms_np(arr, n_sys)
+
+    avg_gap = (centers[-1] - centers[0]) / float(max(1, n_sys - 1)) if n_sys >= 2 else 0.5
+    top_y = (
+        max(0.0, centers[0] - 0.65 * avg_gap)
+        if s_start == 0
+        else 0.5 * (centers[s_start - 1] + centers[s_start])
+    )
+    bot_y = (
+        min(1.0, centers[-1] + 0.65 * avg_gap)
+        if s_end == n_sys
+        else 0.5 * (centers[s_end - 1] + centers[s_end])
+    )
+    pad = max(0.0, float(pad_frac))
+    y0_f = max(0.0, top_y - pad)
+    y1_f = min(1.0, bot_y + pad)
+    H = int(arr.shape[0])
+    r0 = max(0, min(H - 16, int(round(y0_f * H))))
+    r1 = max(r0 + 16, min(H, int(round(y1_f * H))))
+    # Keep cropped height a multiple of 16 so collate_uni_batch (_round_mult16) never truncates rows.
+    raw_h = r1 - r0
+    max_mult16_h = max(16, (H // 16) * 16)
+    target_h = min(max_mult16_h, max(16, ((raw_h + 15) // 16) * 16))
+    if target_h != raw_h:
+        extra = target_h - raw_h
+        r0 = max(0, r0 - extra // 2)
+        r1 = r0 + target_h
+        if r1 > H:
+            r1 = H
+            r0 = max(0, r1 - target_h)
+    y0_exact = float(r0) / float(H)
+    y1_exact = float(r1) / float(H)
+    cropped = np.ascontiguousarray(arr[r0:r1, :, :]) if arr.ndim == 3 else np.ascontiguousarray(arr[r0:r1, :])
+
+    remapped_boxes: Optional[List[Dict[str, Any]]] = None
+    if prose_gt_boxes is not None:
+        span_y = max(1e-6, y1_exact - y0_exact)
+        remapped_boxes = []
+        for bx in prose_gt_boxes:
+            if not isinstance(bx, dict):
+                continue
+            nb = dict(bx)
+            if "y0" in nb and "y1" in nb:
+                by0, by1 = float(nb["y0"]), float(nb["y1"])
+                if by1 <= y0_exact or by0 >= y1_exact:
+                    continue
+                nb["y0"] = max(0.0, min(1.0, (by0 - y0_exact) / span_y))
+                nb["y1"] = max(0.0, min(1.0, (by1 - y0_exact) / span_y))
+            elif "cy" in nb and "h" in nb:
+                bcy, bh = float(nb["cy"]), float(nb["h"])
+                if (bcy + 0.5 * bh) <= y0_exact or (bcy - 0.5 * bh) >= y1_exact:
+                    continue
+                nb["cy"] = max(0.0, min(1.0, (bcy - y0_exact) / span_y))
+                nb["h"] = max(1e-4, min(1.0, bh / span_y))
+            remapped_boxes.append(nb)
+
+    return cropped, list(sys_parts[s_start:s_end]), (y0_exact, y1_exact), (s_start, s_end), (r0, r1), remapped_boxes
+
+
 class UniFullPageDataset(Dataset):
     """Real full-page dataset stitching ordered systems with ``<sys>``."""
 
@@ -6726,6 +6920,7 @@ class UniFullPageDataset(Dataset):
         g6_aug_prob: float = 0.50,
         g9_parity_prob: float = 0.50,
         load_paired_images: bool = False,
+        gear2_cotrain_prob: float = 0.0,
     ) -> None:
         self.require_bekern_full_gt = bool(require_bekern_full_gt)
         self.dropped_non_bekern_full_counts: Dict[str, int] = {}
@@ -6807,6 +7002,7 @@ class UniFullPageDataset(Dataset):
         self.g6_aug_prob: float = float(max(0.0, min(1.0, g6_aug_prob)))
         self.g9_parity_prob: float = float(max(0.0, min(1.0, g9_parity_prob)))
         self.load_paired_images: bool = bool(load_paired_images)
+        self.gear2_cotrain_prob: float = float(max(0.0, min(1.0, gear2_cotrain_prob)))
         # Measure offline pre-degraded (*_photo.jpg) share globally and per domain so online
         # augmentation preserves VARIANCE.md v5 65/35 parity instead of starving clean rows (91/9 bug).
         _dom_tot: Dict[str, int] = {}
@@ -6972,12 +7168,19 @@ class UniFullPageDataset(Dataset):
             _jit_pop_bucket = _TAIL_BUCKET_TO_JIT_SUBQUEUE.get(_tail_bucket)
         elif domain in ("printed", "hw_sim"):
             _jit_pop_bucket = domain
+        _eff_jit_prob = (
+            compute_effective_jit_render_prob(
+                self.online_jit_render_prob,
+                self.online_jit_render_pool,
+                _jit_pop_bucket,
+            )
+            if (self.online_jit_render_pool is not None and self.online_jit_render_prob > 0.0 and _jit_pop_bucket is not None)
+            else 0.0
+        )
         if (
-            self.online_jit_render_pool is not None
-            and self.online_jit_render_prob > 0.0
-            and _jit_pop_bucket is not None
+            _eff_jit_prob > 0.0
             and not _is_neg_control_fullpage_entry(img_path, domain)
-            and random.random() < self.online_jit_render_prob
+            and random.random() < _eff_jit_prob
         ):
             _cand_jit = self.online_jit_render_pool.try_pop(_jit_pop_bucket)
             if _cand_jit is not None:
@@ -7252,6 +7455,64 @@ class UniFullPageDataset(Dataset):
                 _rel = getattr(self.online_jit_render_pool, "release_item", None)
                 if callable(_rel):
                     _rel(jit_item)
+        # Opt-in Two-Gear scale_id=1 co-training (default 0.0 = 100% disabled)
+        gear2_scale_id: int = 0
+        gear2_y_range: Tuple[float, float] = (0.0, 1.0)
+        gear2_crop_rows: Optional[Tuple[int, int]] = None
+        gear2_sliced_bekern_text: Optional[str] = None
+        if (
+            self.gear2_cotrain_prob > 0.0
+            and not _is_neg_control_fullpage_entry(img_path, domain)
+            and row_trust_meta is None
+            and row_soft_meta is None
+            and random.random() < self.gear2_cotrain_prob
+        ):
+            _g2_schema_prefixes = frozenset(("<schema:v1>", "<schema:v2>", "<schema:v2a>", "<schema:full>"))
+            _g2_schema_tok: Optional[str] = None
+            _g2_sys_parts: List[str] = []
+            if jit_bekern_text is not None:
+                _txt_g2 = jit_bekern_text.strip()
+                while True:
+                    _sp = _txt_g2.split(None, 1)
+                    if not _sp or _sp[0] not in _g2_schema_prefixes:
+                        break
+                    if _g2_schema_tok is None:
+                        _g2_schema_tok = "<schema:v2a>" if _sp[0] == "<schema:v2>" else _sp[0]
+                    _txt_g2 = _sp[1].strip() if len(_sp) > 1 else ""
+                if _txt_g2:
+                    _g2_sys_parts = [s.strip() for s in _txt_g2.split(SYS_TOKEN) if s.strip()]
+            else:
+                for _bp in bekern_paths:
+                    _pt = Path(_bp).read_text(encoding="utf-8").strip()
+                    if not _pt:
+                        continue
+                    while True:
+                        _sp = _pt.split(None, 1)
+                        if not _sp or _sp[0] not in _g2_schema_prefixes:
+                            break
+                        if _g2_schema_tok is None and not _g2_sys_parts:
+                            _g2_schema_tok = "<schema:v2a>" if _sp[0] == "<schema:v2>" else _sp[0]
+                        _pt = _sp[1].strip() if len(_sp) > 1 else ""
+                    if _pt:
+                        for _sub in _pt.split(SYS_TOKEN):
+                            _sub_s = _sub.strip()
+                            if _sub_s:
+                                _g2_sys_parts.append(_sub_s)
+            if len(_g2_sys_parts) >= 3:
+                arr, _g2_sliced, gear2_y_range, _, gear2_crop_rows, row_prose_gt_boxes = apply_gear2_system_crop(
+                    arr,
+                    _g2_sys_parts,
+                    sys_y_norms=entry_meta.get("sys_y_norms"),
+                    rng=random,
+                    prose_gt_boxes=row_prose_gt_boxes,
+                )
+                gear2_scale_id = 1
+                _joined = f" {SYS_TOKEN} ".join(_g2_sliced)
+                if _g2_schema_tok is not None:
+                    gear2_sliced_bekern_text = f"{_g2_schema_tok} {_joined}".strip()
+                else:
+                    gear2_sliced_bekern_text = _joined
+
         img_t = _hwc_u8_to_chw_tensor(arr, self.return_uint8)
         paired_img_t: Optional[torch.Tensor] = None
         if self.load_paired_images:
@@ -7272,6 +7533,8 @@ class UniFullPageDataset(Dataset):
                     _paired_cand = _cand
             if _paired_cand is not None:
                 _p_arr = _load_and_resize_fullpage_array(_paired_cand, target_dim)
+                if gear2_crop_rows is not None and _p_arr.shape[0] > gear2_crop_rows[1]:
+                    _p_arr = np.ascontiguousarray(_p_arr[gear2_crop_rows[0] : gear2_crop_rows[1], :, :])
                 if _p_arr.shape[:2] != arr.shape[:2]:
                     _p_arr = np.asarray(
                         Image.fromarray(_p_arr, mode="RGB").resize(
@@ -7329,8 +7592,9 @@ class UniFullPageDataset(Dataset):
         if self.bekern_full:
             import bekern_full as _bf
 
-            if jit_bekern_text is not None:
-                _jit_txt = jit_bekern_text.strip()
+            _inline_bf_text = gear2_sliced_bekern_text if gear2_sliced_bekern_text is not None else jit_bekern_text
+            if _inline_bf_text is not None:
+                _jit_txt = _inline_bf_text.strip()
                 if _jit_txt and not _jit_txt.startswith("<schema:"):
                     _jit_txt = f"<schema:full> {_jit_txt}"
                 enc = _bf.encode_bekern_full_sequence(
@@ -7377,7 +7641,7 @@ class UniFullPageDataset(Dataset):
             else:
                 cached_seq = self._seq_cache.get(sample_idx)
                 cached_extra = self._bf_extra_cache.get(sample_idx)
-            if jit_bekern_text is None and (cached_seq is None or cached_extra is None):
+            if _inline_bf_text is None and (cached_seq is None or cached_extra is None):
                 _schema_prefixes = frozenset(
                     ("<schema:v1>", "<schema:v2>", "<schema:v2a>", "<schema:full>")
                 )
@@ -7526,10 +7790,14 @@ class UniFullPageDataset(Dataset):
                 out_sample["prose_gt_boxes"] = row_prose_gt_boxes
             if paired_img_t is not None:
                 out_sample["paired_image"] = paired_img_t
+            if self.gear2_cotrain_prob > 0.0:
+                out_sample["scale_id"] = int(gear2_scale_id)
+                out_sample["y_range_norm"] = [float(gear2_y_range[0]), float(gear2_y_range[1])]
             return out_sample
 
-        if jit_bekern_text is not None:
-            _toks = [t for t in jit_bekern_text.split() if not t.startswith("<schema:")]
+        _inline_v2_text = gear2_sliced_bekern_text if gear2_sliced_bekern_text is not None else jit_bekern_text
+        if _inline_v2_text is not None:
+            _toks = [t for t in _inline_v2_text.split() if not t.startswith("<schema:")]
             _toks = _maybe_canonicalize_voices(_toks, self.canonicalize_voices)
             raw_ids = encode_uni(_toks, add_bos_eos=True)
             ids = _cap_token_ids(raw_ids, self.max_seq_len)
@@ -7622,6 +7890,9 @@ class UniFullPageDataset(Dataset):
             out_sample["prose_gt_boxes"] = row_prose_gt_boxes
         if paired_img_t is not None:
             out_sample["paired_image"] = paired_img_t
+        if self.gear2_cotrain_prob > 0.0:
+            out_sample["scale_id"] = int(gear2_scale_id)
+            out_sample["y_range_norm"] = [float(gear2_y_range[0]), float(gear2_y_range[1])]
         return out_sample
 
 
@@ -8812,6 +9083,15 @@ def collate_uni_batch(
         out_batch["mask_expressive_ce"] = torch.tensor(
             [bool(s.get("mask_expressive_ce", False)) for s in samples],
             dtype=torch.bool,
+        )
+    if any("scale_id" in s for s in samples):
+        out_batch["scale_id"] = torch.tensor(
+            [int(s.get("scale_id", 0)) for s in samples],
+            dtype=torch.long,
+        )
+        out_batch["y_range_norm"] = torch.tensor(
+            [list(s.get("y_range_norm", (0.0, 1.0))) for s in samples],
+            dtype=torch.float32,
         )
     if has_bekern_full:
         lm_vals: List[int] = []

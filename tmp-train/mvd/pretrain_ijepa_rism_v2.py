@@ -1520,7 +1520,7 @@ def _resolve_vocab_for_size(vocab_size: int, ckpt_vocab: Optional[Sequence[str]]
     if _bekern_full is not None and (
         _bekern_full.is_bekern_full_vocab_size(int(vocab_size))
         if hasattr(_bekern_full, "is_bekern_full_vocab_size")
-        else int(vocab_size) in (746, 747, 750)
+        else int(vocab_size) in (746, 747, 750, 753, 760)
     ):
         return list(_bekern_full.FULL_VOCAB[: int(vocab_size)])
     if int(vocab_size) == len(data.VOCAB):
