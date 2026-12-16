@@ -584,7 +584,7 @@ def _run_with_hard_timeout(
 
 def _probe_lilypond_version(lilypond_bin: str) -> Optional[str]:
     try:
-        res = _run_with_hard_timeout([lilypond_bin, "--version"], timeout_sec=5.0)
+        res = _run_with_hard_timeout([lilypond_bin, "--version"], timeout_sec=10.0)
         first_line = (res.stdout or res.stderr or "").splitlines()
         if first_line:
             m = re.search(r"LilyPond\s+([0-9]+(?:\.[0-9]+)+)", first_line[0])
@@ -1873,12 +1873,13 @@ def render_musicxml_lilypond(
     stem: Optional[str] = None,
     dpi: Optional[int] = None,
     max_pages: int = 24,
-    musicxml2ly_timeout_sec: float = 10.0,
-    lilypond_timeout_sec: float = 15.0,
+    musicxml2ly_timeout_sec: float = 20.0,
+    lilypond_timeout_sec: float = 40.0,
     tools: Optional[LilyPondTools] = None,
     fonts: Optional[Sequence[LilyPondFont]] = None,
     fonts_dir: Optional[Union[str, Path]] = None,
     style_override: Optional[LilyPondStyle] = None,
+    raise_on_timeout: bool = False,
 ) -> Optional[Dict[str, Any]]:
     """Render MusicXML via GNU LilyPond SVG backend -> white-background RGB PNG page(s).
 
@@ -1933,6 +1934,8 @@ def render_musicxml_lilypond(
             )
         except subprocess.TimeoutExpired:
             logger.warning("musicxml2ly timed out after %.1fs (seed=%s)", musicxml2ly_timeout_sec, seed)
+            if raise_on_timeout:
+                raise
             return None
         m2l_ms = (time.perf_counter() - t_m2l0) * 1000.0
 
@@ -1977,6 +1980,8 @@ def render_musicxml_lilypond(
             )
         except subprocess.TimeoutExpired:
             logger.warning("lilypond timed out after %.1fs (seed=%s)", lilypond_timeout_sec, seed)
+            if raise_on_timeout:
+                raise
             return None
         ly_ms = (time.perf_counter() - t_ly0) * 1000.0
 

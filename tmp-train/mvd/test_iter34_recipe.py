@@ -43,6 +43,7 @@ EXPECTED_ITER34_FLAGS: Dict[str, Any] = {
     "--online-jit-render": True,
     "--online-jit-render-prob": 0.20,
     "--online-jit-render-workers": 4,
+    "--online-jit-render-timeout-sec": 40.0,
     "--online-jit-render-catalog": r"D:\tmp\symbolic_score_catalog_iter33.jsonl",
     "--online-jit-v64-perturb": True,
     "--online-jit-sym-perturb-prob": 0.18,
@@ -84,6 +85,7 @@ def test_iter34_recipe_resolves_and_all_flags_parse(tmp_path: Path) -> None:
 
     # Verify backwards-compatible defaults when new JIT flags are omitted
     defaults = parser.parse_args([])
+    assert defaults.online_jit_render_timeout_sec == pytest.approx(40.0)
     assert defaults.online_jit_v64_perturb is False
     assert defaults.online_jit_sym_perturb_prob == 0.0
     assert defaults.online_jit_cutmix_prob == 0.0
@@ -112,6 +114,7 @@ def test_iter34_recipe_resolves_and_all_flags_parse(tmp_path: Path) -> None:
         assert parsed.online_jit_render is True
         assert parsed.online_jit_render_prob == pytest.approx(0.20)
         assert parsed.online_jit_render_workers == 4
+        assert parsed.online_jit_render_timeout_sec == pytest.approx(40.0)
         assert parsed.online_jit_render_catalog == r"D:\tmp\symbolic_score_catalog_iter33.jsonl"
         assert parsed.online_jit_v64_perturb is True
         assert parsed.online_jit_sym_perturb_prob == pytest.approx(0.18)

@@ -1570,7 +1570,7 @@ def render_batch_musescore(
     dpi_range: Tuple[int, int] = DEFAULT_DPI_RANGE,
     archetype: Optional[str] = None,
     export_musicxml: bool = False,
-    timeout_sec: float = 90.0,
+    timeout_sec: float = 120.0,
     fonts_root: Union[str, Path] = DEFAULT_FONTS_10X_DIR,
 ) -> List[Dict[str, Any]]:
     """Render a batch of symbolic scores via MuseScore 4.70 ``-j`` micro-batching.

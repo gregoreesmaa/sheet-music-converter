@@ -1110,3 +1110,142 @@ def test_cutmix_and_sym_perturb_helpers_and_deficit_controller_kwargs(tmp_path: 
         assert pytest.approx(pool.cutmix_prob, abs=1e-6) == 0.10
     finally:
         pool.close()
+
+
+def test_generous_renderer_timeout_defaults_and_lilypond_no_slash(tmp_path: Path) -> None:
+    """Verify bumped timeout defaults across all JIT renderers and that LilyPond is no longer slashed by 0.7x."""
+    import inspect
+    import jit_lilypond as jl
+    import jit_musescore as jm
+    import jit_verovio as jv
+
+    assert inspect.signature(ajr.AsyncJitRenderPool.__init__).parameters["timeout_sec"].default == pytest.approx(40.0)
+    assert inspect.signature(ajr.render_lilypond_page).parameters["timeout_sec"].default >= 35.0
+    assert inspect.signature(ajr.render_musescore_page).parameters["timeout_sec"].default >= 45.0
+    assert inspect.signature(ajr.render_musescore_batch).parameters["timeout_sec"].default >= 90.0
+    assert inspect.signature(ajr.render_verovio_page).parameters["timeout_sec"].default >= 25.0
+    assert inspect.signature(ajr.render_hw_sim_page).parameters["timeout_sec"].default >= 30.0
+    assert inspect.signature(jl.render_musicxml_lilypond).parameters["lilypond_timeout_sec"].default >= 35.0
+    assert inspect.signature(jl.render_musicxml_lilypond).parameters["musicxml2ly_timeout_sec"].default >= 20.0
+    assert inspect.signature(jm.render_batch_musescore).parameters["timeout_sec"].default >= 90.0
+    assert inspect.signature(jv.render_verovio_page_v2).parameters["timeout_sec"].default >= 25.0
+
+    # Verify render_lilypond_page passes full remaining budget (no 0.7x slash, no 15s cap)
+    mini_xml = tmp_path / "lp_to_test.musicxml"
+    mini_xml.write_text(
+        '<?xml version="1.0" encoding="UTF-8"?>'
+        '<score-partwise version="3.1">'
+        '<part-list><score-part id="P1"><part-name>P1</part-name></score-part></part-list>'
+        '<part id="P1"><measure number="1"></measure><measure number="2"></measure></part>'
+        "</score-partwise>",
+        encoding="utf-8",
+    )
+    captured_lp_kwargs: Dict[str, Any] = {}
+
+    def _capture_lp(*args: Any, **kwargs: Any) -> None:
+        captured_lp_kwargs.update(kwargs)
+        return None
+
+    with mock.patch.object(jl, "render_musicxml_lilypond", side_effect=_capture_lp):
+        res = ajr.render_lilypond_page(
+            score_entry={"path": str(mini_xml), "work_id": "lp_to"},
+            out_png=tmp_path / "lp_out.png",
+            seed=123,
+            timeout_sec=40.0,
+            tools=object(),
+        )
+    assert res is None
+    assert captured_lp_kwargs["lilypond_timeout_sec"] >= 35.0
+    assert captured_lp_kwargs["musicxml2ly_timeout_sec"] >= 18.0
+
+
+def test_per_renderer_timeout_telemetry_and_dispatch_floors(tmp_path: Path) -> None:
+    """Verify timeout_count_by_renderer stats contract, dispatch timeout floors, and graceful Verovio fallback."""
+    cat_path = tmp_path / "empty_cat_to.jsonl"
+    cat_path.write_text("", encoding="utf-8")
+    pool = ajr.AsyncJitRenderPool(catalog_path=cat_path, n_workers=0, max_queue_size=8, seed=13).start()
+    try:
+        assert pool.timeout_sec == pytest.approx(40.0)
+        st = pool.stats()
+        assert st["timeout_sec"] == pytest.approx(40.0)
+        assert st["timeout_count_by_renderer"] == {
+            "verovio": 0,
+            "lilypond": 0,
+            "musescore": 0,
+            "hw_sim": 0,
+        }
+    finally:
+        pool.close()
+
+    dummy_entry = {"path": str(tmp_path / "d.musicxml"), "work_id": "w1", "source": "test", "era": "19c"}
+    seen_lp_to: List[float] = []
+    seen_ms_to: List[float] = []
+    seen_vrv_to: List[float] = []
+
+    def _timeout_lp(**kwargs: Any) -> None:
+        seen_lp_to.append(float(kwargs["timeout_sec"]))
+        raise TimeoutError("lilypond timed out")
+
+    def _timeout_ms(**kwargs: Any) -> List[Dict[str, Any]]:
+        seen_ms_to.append(float(kwargs["timeout_sec"]))
+        raise TimeoutError("musescore timed out")
+
+    def _ok_vrv(**kwargs: Any) -> Dict[str, Any]:
+        seen_vrv_to.append(float(kwargs["timeout_sec"]))
+        return ajr._attach_micro_v6(
+            {
+                "image_path": str(kwargs["out_png"]),
+                "bekern": "<schema:full> clef-G-2 quarter C 4 bar",
+                "domain": "printed",
+                "renderer": "verovio",
+                "work_id": "w1",
+                "render_ms": 10.0,
+                "meta": {"engraver": "verovio_v2"},
+            }
+        )
+
+    with (
+        mock.patch.object(ajr, "render_lilypond_page", side_effect=_timeout_lp),
+        mock.patch.object(ajr, "render_musescore_batch", side_effect=_timeout_ms),
+        mock.patch.object(ajr, "render_verovio_page", side_effect=_ok_vrv),
+    ):
+        to_events_lp: List[str] = []
+        it_lp, fb_lp = ajr._dispatch_printed_item(
+            rng=random.Random(1),
+            printed_weights={"lilypond": 1.0},
+            vrv_pool=[dummy_entry],
+            ms_pool=[dummy_entry],
+            ms_buffer=[],
+            temp_dir=tmp_path,
+            out_png=tmp_path / "fb_lp_to.png",
+            draw_seed=101,
+            aser_bin=ajr.DEFAULT_ASER_BIN,
+            timeout_sec=40.0,
+            lp_tools=object(),
+            timeout_events=to_events_lp,
+        )
+        assert it_lp is not None and it_lp["renderer"] == "verovio"
+        assert fb_lp is True
+        assert to_events_lp == ["lilypond"]
+        assert seen_lp_to == [40.0]
+
+        to_events_ms: List[str] = []
+        it_ms, fb_ms = ajr._dispatch_printed_item(
+            rng=random.Random(2),
+            printed_weights={"musescore": 1.0},
+            vrv_pool=[dummy_entry],
+            ms_pool=[dummy_entry],
+            ms_buffer=[],
+            temp_dir=tmp_path,
+            out_png=tmp_path / "fb_ms_to.png",
+            draw_seed=102,
+            aser_bin=ajr.DEFAULT_ASER_BIN,
+            timeout_sec=40.0,
+            ms_bin=Path("fake_ms.exe"),
+            timeout_events=to_events_ms,
+        )
+        assert it_ms is not None and it_ms["renderer"] == "verovio"
+        assert fb_ms is True
+        assert to_events_ms == ["musescore"]
+        assert seen_ms_to == [90.0]
+        assert all(t >= 25.0 for t in seen_vrv_to)

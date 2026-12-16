@@ -137,6 +137,12 @@ DEFAULT_PRINTED_RENDERER_WEIGHTS: Dict[str, float] = {
 }
 DEFAULT_MUSESCORE_BATCH_SIZE: int = 4
 G10_MAX_JIT_FALLBACK_RATE: float = 0.15
+DEFAULT_JIT_TIMEOUT_SEC: float = 40.0
+DEFAULT_VEROVIO_TIMEOUT_SEC: float = 25.0
+DEFAULT_HWSIM_TIMEOUT_SEC: float = 30.0
+DEFAULT_LILYPOND_TIMEOUT_SEC: float = 40.0
+DEFAULT_MUSESCORE_PAGE_TIMEOUT_SEC: float = 45.0
+DEFAULT_MUSESCORE_BATCH_TIMEOUT_SEC: float = 90.0
 
 
 def normalize_jit_bucket(domain: str) -> Optional[str]:
@@ -625,14 +631,19 @@ def render_verovio_page(
     out_png: Path,
     seed: int,
     aser_bin: Path = DEFAULT_ASER_BIN,
-    timeout_sec: float = 12.0,
+    timeout_sec: float = DEFAULT_VEROVIO_TIMEOUT_SEC,
     enable_svg_perturb: bool = True,
     enable_tuplet_rewrite: bool = True,
     sym_perturb_prob: float = 0.0,
     enable_v64_perturb: bool = False,
+    raise_on_timeout: bool = False,
 ) -> Optional[Dict[str, Any]]:
     """Render one randomized Verovio v2 page via ``jit_verovio.render_verovio_page_v2`` + ``micro_v6``."""
     import jit_verovio  # type: ignore
+
+    extra_v2_kwargs: Dict[str, Any] = {}
+    if raise_on_timeout:
+        extra_v2_kwargs["raise_on_timeout"] = True
 
     if float(sym_perturb_prob) > 0.0:
         with tempfile.TemporaryDirectory(prefix="vrv_sym_") as sym_td:
@@ -651,6 +662,7 @@ def render_verovio_page(
                 enable_svg_perturb=enable_svg_perturb,
                 enable_tuplet_rewrite=enable_tuplet_rewrite,
                 enable_v64_perturb=bool(enable_v64_perturb),
+                **extra_v2_kwargs,
             )
             if item is None:
                 return None
@@ -667,6 +679,7 @@ def render_verovio_page(
         enable_svg_perturb=enable_svg_perturb,
         enable_tuplet_rewrite=enable_tuplet_rewrite,
         enable_v64_perturb=bool(enable_v64_perturb),
+        **extra_v2_kwargs,
     )
     if item is None:
         return None
@@ -713,7 +726,8 @@ def render_hw_sim_page(
     era_styles: Optional[Dict[str, List[str]]] = None,
     modern_preset_names: Optional[Tuple[str, ...]] = None,
     aser_bin: Path = DEFAULT_ASER_BIN,
-    timeout_sec: float = 12.0,
+    timeout_sec: float = DEFAULT_HWSIM_TIMEOUT_SEC,
+    raise_on_timeout: bool = False,
 ) -> Optional[Dict[str, Any]]:
     """Render one randomized hw-score-sim clean_for_degrade page + exact canonical bekern + handoff_meta."""
     import bekern_canon as bc  # type: ignore
@@ -799,6 +813,8 @@ def render_hw_sim_page(
 
         for s_idx, s in enumerate(nonblank):
             if (time.perf_counter() - t0) > timeout_sec:
+                if raise_on_timeout:
+                    raise TimeoutError(f"hw_sim render timed out after {timeout_sec:.1f}s")
                 return None
             k = int(s["system_index"])
             m0, m1 = int(s["measure_start"]), int(s["measure_end"])
@@ -806,15 +822,20 @@ def render_hw_sim_page(
             e = exports.get(k)
             if not e or not e.get("musicxml") or not Path(e["musicxml"]).is_file():
                 return None
-            raw = _emit_system_bekern_full(
-                xml_path=Path(e["musicxml"]),
-                start_m=1,
-                end_m=n_meas,
-                tmp_dir=bek_tmp,
-                stem=f"hw_{seed}_s{s_idx:02d}",
-                aser_bin=aser_bin,
-                timeout_sec=max(2.0, timeout_sec - (time.perf_counter() - t0)),
-            )
+            try:
+                raw = _emit_system_bekern_full(
+                    xml_path=Path(e["musicxml"]),
+                    start_m=1,
+                    end_m=n_meas,
+                    tmp_dir=bek_tmp,
+                    stem=f"hw_{seed}_s{s_idx:02d}",
+                    aser_bin=aser_bin,
+                    timeout_sec=max(5.0, timeout_sec - (time.perf_counter() - t0)),
+                )
+            except subprocess.TimeoutExpired:
+                if raise_on_timeout:
+                    raise
+                return None
             if not raw or not raw.startswith("<schema:full>"):
                 return None
             if s_idx > 0:
@@ -881,8 +902,9 @@ def render_lilypond_page(
     out_png: Path,
     seed: int,
     aser_bin: Path = DEFAULT_ASER_BIN,
-    timeout_sec: float = 15.0,
+    timeout_sec: float = DEFAULT_LILYPOND_TIMEOUT_SEC,
     tools: Optional[Any] = None,
+    raise_on_timeout: bool = False,
 ) -> Optional[Dict[str, Any]]:
     """Render one randomized LilyPond 1-page score via ``jit_lilypond.render_musicxml_lilypond``.
 
@@ -917,15 +939,21 @@ def render_lilypond_page(
             return None
 
         rem = max(4.0, float(timeout_sec) - (time.perf_counter() - t0))
+        m2l_to = max(4.0, min(rem, max(20.0, rem * 0.50)))
+        ly_to = rem
         ly_out_dir = td_p / "pages"
+        lp_extra_kwargs: Dict[str, Any] = {}
+        if raise_on_timeout:
+            lp_extra_kwargs["raise_on_timeout"] = True
         res = jit_lilypond.render_musicxml_lilypond(
             xml_path,
             seed=int(seed),
             out_dir=ly_out_dir,
             max_pages=1,
-            musicxml2ly_timeout_sec=min(10.0, rem * 0.45),
-            lilypond_timeout_sec=min(15.0, rem * 0.70),
+            musicxml2ly_timeout_sec=m2l_to,
+            lilypond_timeout_sec=ly_to,
             tools=resolved_tools,
+            **lp_extra_kwargs,
         )
         if not res or int(res.get("n_pages", 0)) != 1 or not res.get("page_paths"):
             return None
@@ -934,15 +962,20 @@ def render_lilypond_page(
         if not page_png.is_file():
             return None
 
-        raw = _emit_system_bekern_full(
-            xml_path=xml_path,
-            start_m=1,
-            end_m=total_xml_measures,
-            tmp_dir=td_p,
-            stem=f"ly_{seed}",
-            aser_bin=aser_bin,
-            timeout_sec=max(2.0, float(timeout_sec) - (time.perf_counter() - t0)),
-        )
+        try:
+            raw = _emit_system_bekern_full(
+                xml_path=xml_path,
+                start_m=1,
+                end_m=total_xml_measures,
+                tmp_dir=td_p,
+                stem=f"ly_{seed}",
+                aser_bin=aser_bin,
+                timeout_sec=max(5.0, float(timeout_sec) - (time.perf_counter() - t0)),
+            )
+        except subprocess.TimeoutExpired:
+            if raise_on_timeout:
+                raise
+            return None
         if not raw or not raw.startswith("<schema:full>"):
             return None
         full_page_bekern = unicodedata.normalize("NFC", bc.canonicalize_bekern_text(raw))
@@ -993,7 +1026,7 @@ def render_lilypond_page(
 def _parse_musescore_system_breaks(
     mxl_path: Path,
     aser_bin: Path,
-    timeout_sec: float = 15.0,
+    timeout_sec: float = 20.0,
 ) -> Tuple[Optional[Dict[int, List[Tuple[int, int]]]], int]:
     """Run ``assembly-serialize system-breaks`` on MuseScore-exported MusicXML."""
     try:
@@ -1033,8 +1066,9 @@ def render_musescore_batch(
     temp_dir: Path,
     seed: int,
     aser_bin: Path = DEFAULT_ASER_BIN,
-    timeout_sec: float = 60.0,
+    timeout_sec: float = DEFAULT_MUSESCORE_BATCH_TIMEOUT_SEC,
     musescore_bin: Optional[Union[str, Path]] = None,
+    raise_on_timeout: bool = False,
 ) -> List[Dict[str, Any]]:
     """Render a micro-batch of scores via ``jit_musescore.render_batch_musescore`` with exact GT parity."""
     import bekern_canon as bc  # type: ignore
@@ -1062,10 +1096,15 @@ def render_musescore_batch(
                 batch_size=len(score_entries),
                 musescore_bin=ms_bin,
                 export_musicxml=True,
-                timeout_sec=max(15.0, float(timeout_sec)),
+                timeout_sec=max(45.0, float(timeout_sec)),
             )
         except Exception:
             return []
+
+        if raise_on_timeout and any(
+            isinstance(r, dict) and bool(r.get("timed_out")) for r in batch_results
+        ):
+            raise TimeoutError(f"musescore batch timed out after {max(45.0, float(timeout_sec)):.1f}s")
 
         bek_tmp = td_p / "bek"
         bek_tmp.mkdir(parents=True, exist_ok=True)
@@ -1087,7 +1126,7 @@ def render_musescore_batch(
                 continue
 
             pages_map, sb_total_m = _parse_musescore_system_breaks(
-                re_xml, aser_bin=aser_bin, timeout_sec=12.0
+                re_xml, aser_bin=aser_bin, timeout_sec=20.0
             )
             if pages_map is None or len(pages) != len(pages_map) or sb_total_m != total_xml_m:
                 continue
@@ -1110,7 +1149,7 @@ def render_musescore_batch(
                     tmp_dir=bek_tmp,
                     stem=f"ms_{seed}_{idx}_p{chosen_pg_num}_s{s_idx:02d}",
                     aser_bin=aser_bin,
-                    timeout_sec=10.0,
+                    timeout_sec=15.0,
                 )
                 if not raw or not raw.startswith("<schema:full>"):
                     ok_sys = False
@@ -1195,7 +1234,7 @@ def render_musescore_page(
     out_png: Path,
     seed: int,
     aser_bin: Path = DEFAULT_ASER_BIN,
-    timeout_sec: float = 30.0,
+    timeout_sec: float = DEFAULT_MUSESCORE_PAGE_TIMEOUT_SEC,
     musescore_bin: Optional[Union[str, Path]] = None,
 ) -> Optional[Dict[str, Any]]:
     """Single-score convenience wrapper around ``render_musescore_batch``."""
@@ -1282,31 +1321,46 @@ def _dispatch_printed_item(
     forced_verovio_fallback: bool = False,
     sym_perturb_prob: float = 0.0,
     enable_v64_perturb: bool = False,
+    timeout_events: Optional[List[str]] = None,
 ) -> Tuple[Optional[Dict[str, Any]], bool]:
     """Dispatch one printed JIT render across verovio/lilypond/musescore with graceful fallback to verovio.
 
     Returns ``(item_or_none, used_fallback_to_verovio)``.
+    If ``timeout_events`` is provided, appends the renderer name whenever a timeout occurs.
     """
     chosen = select_printed_renderer(rng, printed_weights)
     used_fallback = bool(forced_verovio_fallback)
     item: Optional[Dict[str, Any]] = None
+    track_timeouts = timeout_events is not None
     vrv_kwargs: Dict[str, Any] = {}
     if float(sym_perturb_prob) > 0.0:
         vrv_kwargs["sym_perturb_prob"] = float(sym_perturb_prob)
     if bool(enable_v64_perturb):
         vrv_kwargs["enable_v64_perturb"] = True
+    if track_timeouts:
+        vrv_kwargs["raise_on_timeout"] = True
+
+    vrv_timeout = max(DEFAULT_VEROVIO_TIMEOUT_SEC, float(timeout_sec))
 
     if chosen == "lilypond":
         entry = vrv_pool[rng.randrange(len(vrv_pool))]
+        lp_kwargs: Dict[str, Any] = {}
+        if track_timeouts:
+            lp_kwargs["raise_on_timeout"] = True
         try:
             item = render_lilypond_page(
                 score_entry=entry,
                 out_png=out_png,
                 seed=draw_seed,
                 aser_bin=aser_bin,
-                timeout_sec=max(12.0, timeout_sec),
+                timeout_sec=max(35.0, float(timeout_sec)),
                 tools=lp_tools,
+                **lp_kwargs,
             )
+        except (TimeoutError, subprocess.TimeoutExpired):
+            if timeout_events is not None:
+                timeout_events.append("lilypond")
+            item = None
         except Exception:
             item = None
         if item is None and vrv_pool:
@@ -1317,9 +1371,13 @@ def _dispatch_printed_item(
                     out_png=out_png,
                     seed=draw_seed,
                     aser_bin=aser_bin,
-                    timeout_sec=timeout_sec,
+                    timeout_sec=vrv_timeout,
                     **vrv_kwargs,
                 )
+            except (TimeoutError, subprocess.TimeoutExpired):
+                if timeout_events is not None:
+                    timeout_events.append("verovio")
+                item = None
             except Exception:
                 item = None
         return item, used_fallback
@@ -1333,15 +1391,23 @@ def _dispatch_printed_item(
         if ms_pool and ms_bin is not None:
             b_sz = max(1, min(int(musescore_batch_size), len(ms_pool)))
             batch_entries = [ms_pool[rng.randrange(len(ms_pool))] for _ in range(b_sz)]
+            ms_kwargs: Dict[str, Any] = {}
+            if track_timeouts:
+                ms_kwargs["raise_on_timeout"] = True
             try:
                 refilled = render_musescore_batch(
                     score_entries=batch_entries,
                     temp_dir=temp_dir,
                     seed=draw_seed,
                     aser_bin=aser_bin,
-                    timeout_sec=max(30.0, timeout_sec * 3.0),
+                    timeout_sec=max(45.0, float(timeout_sec) * 2.25),
                     musescore_bin=ms_bin,
+                    **ms_kwargs,
                 )
+            except (TimeoutError, subprocess.TimeoutExpired):
+                if timeout_events is not None:
+                    timeout_events.append("musescore")
+                refilled = []
             except Exception:
                 refilled = []
             if refilled:
@@ -1358,9 +1424,13 @@ def _dispatch_printed_item(
                     out_png=out_png,
                     seed=draw_seed,
                     aser_bin=aser_bin,
-                    timeout_sec=timeout_sec,
+                    timeout_sec=vrv_timeout,
                     **vrv_kwargs,
                 )
+            except (TimeoutError, subprocess.TimeoutExpired):
+                if timeout_events is not None:
+                    timeout_events.append("verovio")
+                item = None
             except Exception:
                 item = None
         return item, used_fallback
@@ -1374,9 +1444,13 @@ def _dispatch_printed_item(
                 out_png=out_png,
                 seed=draw_seed,
                 aser_bin=aser_bin,
-                timeout_sec=timeout_sec,
+                timeout_sec=vrv_timeout,
                 **vrv_kwargs,
             )
+        except (TimeoutError, subprocess.TimeoutExpired):
+            if timeout_events is not None:
+                timeout_events.append("verovio")
+            item = None
         except Exception:
             item = None
     return item, used_fallback
@@ -1402,6 +1476,10 @@ def _worker_loop(
     lilypond_cnt: Any,
     musescore_cnt: Any,
     renderer_fallback_cnt: Any,
+    verovio_timeout_cnt: Any = None,
+    lilypond_timeout_cnt: Any = None,
+    musescore_timeout_cnt: Any = None,
+    hwsim_timeout_cnt: Any = None,
     printed_weights_arg: Optional[Dict[str, float]] = None,
     musescore_batch_size: int = DEFAULT_MUSESCORE_BATCH_SIZE,
     sym_perturb_prob: float = 0.0,
@@ -1486,19 +1564,25 @@ def _worker_loop(
             item: Optional[Dict[str, Any]] = None
             used_fallback = False
 
+            timeout_events: List[str] = []
             try:
                 if use_hw:
                     entry = hw_pool[rng.randrange(len(hw_pool))]
-                    item = render_hw_sim_page(
-                        score_entry=entry,
-                        out_png=out_png,
-                        seed=draw_seed,
-                        draw_idx=draw_idx,
-                        era_styles=era_styles,
-                        modern_preset_names=modern_preset_names,
-                        aser_bin=aser_bin,
-                        timeout_sec=timeout_sec,
-                    )
+                    try:
+                        item = render_hw_sim_page(
+                            score_entry=entry,
+                            out_png=out_png,
+                            seed=draw_seed,
+                            draw_idx=draw_idx,
+                            era_styles=era_styles,
+                            modern_preset_names=modern_preset_names,
+                            aser_bin=aser_bin,
+                            timeout_sec=max(DEFAULT_HWSIM_TIMEOUT_SEC, float(timeout_sec)),
+                            raise_on_timeout=True,
+                        )
+                    except (TimeoutError, subprocess.TimeoutExpired):
+                        timeout_events.append("hw_sim")
+                        item = None
                 else:
                     item, used_fallback = _dispatch_printed_item(
                         rng=rng,
@@ -1517,9 +1601,24 @@ def _worker_loop(
                         forced_verovio_fallback=forced_vrv_fb,
                         sym_perturb_prob=float(sym_perturb_prob),
                         enable_v64_perturb=bool(enable_v64_perturb),
+                        timeout_events=timeout_events,
                     )
             except Exception:
                 item = None
+
+            for to_rend in timeout_events:
+                if to_rend == "lilypond" and lilypond_timeout_cnt is not None:
+                    with lilypond_timeout_cnt.get_lock():
+                        lilypond_timeout_cnt.value += 1
+                elif to_rend == "musescore" and musescore_timeout_cnt is not None:
+                    with musescore_timeout_cnt.get_lock():
+                        musescore_timeout_cnt.value += 1
+                elif to_rend == "hw_sim" and hwsim_timeout_cnt is not None:
+                    with hwsim_timeout_cnt.get_lock():
+                        hwsim_timeout_cnt.value += 1
+                elif to_rend == "verovio" and verovio_timeout_cnt is not None:
+                    with verovio_timeout_cnt.get_lock():
+                        verovio_timeout_cnt.value += 1
 
             if used_fallback:
                 with renderer_fallback_cnt.get_lock():
@@ -1642,7 +1741,7 @@ class AsyncJitRenderPool:
         seed: int = 42,
         renderers: Sequence[str] = ("verovio", "lilypond", "musescore", "hw_sim"),
         hw_sim_prob: float = 0.45,
-        timeout_sec: float = 12.0,
+        timeout_sec: float = DEFAULT_JIT_TIMEOUT_SEC,
         aser_bin: Optional[Union[str, Path]] = None,
         temp_dir: Optional[Union[str, Path]] = None,
         printed_weights: Optional[Dict[str, float]] = None,
@@ -1711,6 +1810,10 @@ class AsyncJitRenderPool:
         self._lilypond_cnt = self._ctx.Value("q", 0)
         self._musescore_cnt = self._ctx.Value("q", 0)
         self._renderer_fallback_cnt = self._ctx.Value("q", 0)
+        self._verovio_timeout_cnt = self._ctx.Value("q", 0)
+        self._lilypond_timeout_cnt = self._ctx.Value("q", 0)
+        self._musescore_timeout_cnt = self._ctx.Value("q", 0)
+        self._hwsim_timeout_cnt = self._ctx.Value("q", 0)
 
         self._pop_lock = threading.Lock()
         self._popped_cnt = 0
@@ -1752,6 +1855,10 @@ class AsyncJitRenderPool:
                     self._lilypond_cnt,
                     self._musescore_cnt,
                     self._renderer_fallback_cnt,
+                    self._verovio_timeout_cnt,
+                    self._lilypond_timeout_cnt,
+                    self._musescore_timeout_cnt,
+                    self._hwsim_timeout_cnt,
                     self.printed_weights,
                     self.musescore_batch_size,
                     self.sym_perturb_prob,
@@ -1844,6 +1951,13 @@ class AsyncJitRenderPool:
                 "musescore": int(self._musescore_cnt.value),
                 "hw_sim": int(self._hwsim_cnt.value),
             },
+            "timeout_count_by_renderer": {
+                "verovio": int(self._verovio_timeout_cnt.value),
+                "lilypond": int(self._lilypond_timeout_cnt.value),
+                "musescore": int(self._musescore_timeout_cnt.value),
+                "hw_sim": int(self._hwsim_timeout_cnt.value),
+            },
+            "timeout_sec": float(self.timeout_sec),
         }
 
     def close(self) -> None:

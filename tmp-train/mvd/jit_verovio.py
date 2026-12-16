@@ -916,13 +916,14 @@ def render_verovio_page_v2(
     out_png: Path,
     seed: int,
     aser_bin: Path = DEFAULT_ASER_BIN,
-    timeout_sec: float = 12.0,
+    timeout_sec: float = 25.0,
     font_registry: Optional[FontRegistry] = None,
     enable_svg_perturb: bool = True,
     perturb_mode: Optional[str] = None,
     fonts_root: Optional[Path] = DEFAULT_FONTS_10X_DIR,
     enable_tuplet_rewrite: bool = True,
     enable_v64_perturb: bool = False,
+    raise_on_timeout: bool = False,
 ) -> Optional[Dict[str, Any]]:
     """Render one randomized Verovio v2 page -> clean RGB PNG + exact canonical bekern + metadata.
 
@@ -984,6 +985,8 @@ def render_verovio_page_v2(
         total_svg_measures = 0
         for p_idx in range(1, n_pages + 1):
             if (time.perf_counter() - t0) > timeout_sec:
+                if raise_on_timeout:
+                    raise TimeoutError(f"verovio SVG render timed out after {timeout_sec:.1f}s")
                 return None
             svg = tk.renderToSVG(p_idx)
             sc = _parse_verovio_svg_measure_counts(svg)
@@ -1013,16 +1016,23 @@ def render_verovio_page_v2(
         sys_texts: List[str] = []
         for s_idx, (sm, em) in enumerate(spans):
             if (time.perf_counter() - t0) > timeout_sec:
+                if raise_on_timeout:
+                    raise TimeoutError(f"verovio bekern emit timed out after {timeout_sec:.1f}s")
                 return None
-            raw = _emit_system_bekern_full(
-                xml_path=xml_path,
-                start_m=sm,
-                end_m=em,
-                tmp_dir=td_p,
-                stem=f"vrv2_{seed}_p{chosen_pi}_s{s_idx:02d}",
-                aser_bin=aser_bin,
-                timeout_sec=max(2.0, timeout_sec - (time.perf_counter() - t0)),
-            )
+            try:
+                raw = _emit_system_bekern_full(
+                    xml_path=xml_path,
+                    start_m=sm,
+                    end_m=em,
+                    tmp_dir=td_p,
+                    stem=f"vrv2_{seed}_p{chosen_pi}_s{s_idx:02d}",
+                    aser_bin=aser_bin,
+                    timeout_sec=max(5.0, timeout_sec - (time.perf_counter() - t0)),
+                )
+            except subprocess.TimeoutExpired:
+                if raise_on_timeout:
+                    raise
+                return None
             if not raw or not raw.startswith("<schema:full>"):
                 return None
             if s_idx > 0:

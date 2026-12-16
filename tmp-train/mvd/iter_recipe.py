@@ -781,6 +781,7 @@ def recipe_iter34() -> Recipe:
             "--online-jit-render": True,
             "--online-jit-render-prob": 0.20,
             "--online-jit-render-workers": 4,
+            "--online-jit-render-timeout-sec": 40.0,
             "--online-jit-render-catalog": r"D:\tmp\symbolic_score_catalog_iter33.jsonl",
             "--online-jit-v64-perturb": True,
             "--online-jit-sym-perturb-prob": 0.18,

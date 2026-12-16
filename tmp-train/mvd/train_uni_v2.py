@@ -8404,6 +8404,7 @@ def _build_datasets_and_iters(
             _jit_workers = int(getattr(args, "online_jit_render_workers", 2))
             _jit_qsize = int(getattr(args, "online_jit_render_queue_size", 48))
             _jit_prob = float(getattr(args, "online_jit_render_prob", 0.50))
+            _jit_timeout_sec = float(getattr(args, "online_jit_render_timeout_sec", 40.0) or 40.0)
             _jit_v64_perturb = bool(getattr(args, "online_jit_v64_perturb", False))
             _jit_sym_perturb_prob = float(getattr(args, "online_jit_sym_perturb_prob", 0.0) or 0.0)
             _jit_cutmix_prob = float(getattr(args, "online_jit_cutmix_prob", 0.0) or 0.0)
@@ -8420,6 +8421,7 @@ def _build_datasets_and_iters(
                 n_workers=_jit_workers,
                 max_queue_size=_jit_qsize,
                 seed=int(args.seed),
+                timeout_sec=_jit_timeout_sec,
                 enable_v64_perturb=_jit_v64_perturb,
                 sym_perturb_prob=_jit_sym_perturb_prob,
                 cutmix_prob=_jit_cutmix_prob,
@@ -8427,7 +8429,7 @@ def _build_datasets_and_iters(
             ).start()
             print(
                 f"[UniOMRv2 online-jit-render] enabled: workers={_jit_workers} queue_size={_jit_qsize} "
-                f"prob={_jit_prob:.2f} v64_perturb={_jit_v64_perturb} sym_perturb={_jit_sym_perturb_prob:.2f} "
+                f"prob={_jit_prob:.2f} timeout_sec={_jit_timeout_sec:.1f} v64_perturb={_jit_v64_perturb} sym_perturb={_jit_sym_perturb_prob:.2f} "
                 f"cutmix={_jit_cutmix_prob:.2f} deficit_json={_jit_deficit_json or 'none'} "
                 f"deficit_loaded={bool(_deficit_pool_kwargs)} catalog={_jit_cat}",
                 flush=True,
@@ -12209,6 +12211,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
         type=int,
         default=48,
         help="Total bounded async ring-buffer queue capacity across printed & hw_sim buckets (default: 48)",
+    )
+    p.add_argument(
+        "--online-jit-render-timeout-sec",
+        type=float,
+        default=40.0,
+        help="Base per-score timeout in seconds for AsyncJitRenderPool background workers (default: 40.0; LilyPond >=35s, MuseScore batch >=45s, Verovio >=25s, hw_sim >=30s)",
     )
     p.add_argument(
         "--online-jit-v64-perturb",
