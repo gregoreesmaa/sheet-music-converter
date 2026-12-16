@@ -1449,7 +1449,7 @@ def _preprocess_page_image(
                 page_dec_args.max_dim = int(_up_rgb.width)
     pil_im: Optional[Image.Image] = None
     img_t_cpu: Optional[torch.Tensor] = None
-    if not two_gear:
+    if not two_gear and pre_tensor:
         pil_im = uni_omr._resize_fullpage_pil(
             page_work_rgb,
             int(page_dec_args.max_dim),
@@ -1457,8 +1457,7 @@ def _preprocess_page_image(
             area_budget=bool(area_budget),
             max_edge=int(area_budget_max_edge or 2048),
         )
-        if pre_tensor:
-            img_t_cpu = uni_omr._pil_to_chw_tensor(pil_im).unsqueeze(0)
+        img_t_cpu = uni_omr._pil_to_chw_tensor(pil_im).unsqueeze(0)
     return {
         "work_rgb": work_rgb,
         "page_work_rgb": page_work_rgb,
@@ -1853,15 +1852,15 @@ def _run_replay_ocr_from(
                             topk=int(getattr(args, "prose_topk", 64)),
                             sys_y_norms=_row_sys_y,
                         )
-                    _domain = str(row.get("domain") or rec.get("domain") or "").upper()
-                    _is_hw = _domain == "HWM"
+                    # Inference must NEVER peek at benchmark manifest GT domain labels;
+                    # HybridOCRBackend escalates strictly on Tier-1 confidence/image signals.
                     toks_clean, _ocr_bridge_stats = ocr_bridge.refine_bekern_with_ocr(
                         toks_clean,
                         np.asarray(page_work_rgb.convert("RGB")),
                         _bridge_regions or [],
                         ocr_backend,
                         conf_thresh=ocr_conf_thresh,
-                        is_handwritten=_is_hw,
+                        is_handwritten=False,
                     )
                     pf["ocr_bridge"] = _ocr_bridge_stats
                 elif ocr_backend is None:
@@ -2582,7 +2581,7 @@ def main() -> int:
                             "page_id": str(pid),
                             "domain": str(rec.get("domain", "")),
                             "toks_clean": list(toks_clean),
-                            "ocr_regions": list(_extracted_regions or []),
+                            "ocr_regions": list(_extracted_regions or []) if emit_ocr_active else None,
                             "sys_y_norms": _page_sys_y,
                             "preprocess_cfg": dict(_preprocess_cfg_snapshot),
                             "pf": dict(pf),
@@ -2591,14 +2590,15 @@ def main() -> int:
                         save_bekern_fh.flush()
 
                     if ocr_backend is not None and not is_empty_abstention(toks_clean):
-                        _is_hw = str(rec.get("domain", "")).upper() == "HWM"
+                        # Inference must NEVER peek at benchmark manifest GT domain labels;
+                        # HybridOCRBackend escalates strictly on Tier-1 confidence/image signals.
                         toks_clean, _ocr_bridge_stats = ocr_bridge.refine_bekern_with_ocr(
                             toks_clean,
                             np.asarray(page_work_rgb.convert("RGB")),
                             _bridge_regions or [],
                             ocr_backend,
                             conf_thresh=ocr_conf_thresh,
-                            is_handwritten=_is_hw,
+                            is_handwritten=False,
                         )
                         pf["ocr_bridge"] = _ocr_bridge_stats
 

@@ -752,3 +752,59 @@ def test_score_bekern_rollout_spine_collapse_and_consistency_integration() -> No
     )
     assert math.isclose(r_drop, expected_drop, abs_tol=1e-6)
     assert r_drop < r_ok - 0.24
+
+
+def test_span_balance_cross_sys_slur_and_hairpin_zero_penalty() -> None:
+    """Valid cross-<sys> slurs and hairpins must NOT be falsely flagged as unclosed."""
+    cross_sys = [
+        "clef-G-2", "key+0", "time-4-4",
+        "voice-1", "hairpin-cresc-start", "quarter", "C", "4", "slur-start", "quarter", "D", "4", "bar",
+        "<sys>",
+        "voice-1", "quarter", "E", "4", "slur-stop", "quarter", "F", "4", "hairpin-stop", "bar",
+    ]
+    pen, unclosed, orphan = compute_span_balance_penalty(cross_sys)
+    assert pen == 0.0
+    assert unclosed == 0
+    assert orphan == 0
+
+
+def test_span_balance_and_multirest_net_excess_against_ref_toks() -> None:
+    """When ref_toks is provided, exact-GT rollouts get 0.0 penalty and only net excess is penalized."""
+    # Ref has 1 page-break unclosed slur + 1 degenerate multirest-1
+    ref_toks = [
+        "clef-G-2", "key+0", "time-4-4",
+        "<multirest>", "multirest-1", "bar",
+        "voice-1", "quarter", "C", "4", "slur-start", "quarter", "D", "4", "bar",
+    ]
+    # Without ref_toks, raw issues are still reported (preserves legacy unit-test contract)
+    raw_span_pen, raw_unclosed, raw_orphan = compute_span_balance_penalty(ref_toks)
+    assert raw_unclosed == 1 and raw_orphan == 0 and math.isclose(raw_span_pen, 0.04, abs_tol=1e-6)
+    raw_mr_pen, raw_mr_v = compute_multirest_double_emit_penalty(ref_toks)
+    assert raw_mr_v == 1 and math.isclose(raw_mr_pen, 0.25, abs_tol=1e-6)
+
+    # With ref_toks == hyp_toks, net excess is 0 -> 0.0 penalty
+    assert compute_span_balance_penalty(ref_toks, ref_toks=ref_toks) == (0.0, 0, 0)
+    assert compute_multirest_double_emit_penalty(ref_toks, ref_toks=ref_toks) == (0.0, 0)
+
+    # Hyp adds +1 extra unclosed hairpin and +1 extra inline bar-rest violation -> net excess = 1 each
+    hyp_extra = [
+        "clef-G-2", "key+0", "time-4-4",
+        "<multirest>", "multirest-1", "bar-rest", "bar",
+        "voice-1", "hairpin-cresc-start", "quarter", "C", "4", "slur-start", "quarter", "D", "4", "bar",
+    ]
+    net_span_pen, net_unclosed, net_orphan = compute_span_balance_penalty(hyp_extra, ref_toks=ref_toks)
+    assert net_unclosed == 1 and net_orphan == 0 and math.isclose(net_span_pen, 0.04, abs_tol=1e-6)
+    net_mr_pen, net_mr_v = compute_multirest_double_emit_penalty(hyp_extra, ref_toks=ref_toks)
+    assert net_mr_v == 1 and math.isclose(net_mr_pen, 0.25, abs_tol=1e-6)
+
+    # End-to-end score_bekern_rollout: exact-GT rollout MUST achieve 0.90 reward with 0.0 penalties
+    encoded, id2tok = _build_vocab_and_encode(ref_toks, ref_toks, hyp_extra)
+    ref_ids, exact_ids, extra_ids = encoded
+    r_exact, m_exact = score_bekern_rollout(exact_ids, ref_ids, id2tok)
+    assert math.isclose(r_exact, 0.90, abs_tol=1e-6)
+    assert m_exact["span_balance_penalty"] == 0.0
+    assert m_exact["multirest_double_emit_penalty"] == 0.0
+
+    _, m_extra = score_bekern_rollout(extra_ids, ref_ids, id2tok)
+    assert math.isclose(m_extra["span_balance_penalty"], 0.04, abs_tol=1e-6)
+    assert math.isclose(m_extra["multirest_double_emit_penalty"], 0.25, abs_tol=1e-6)

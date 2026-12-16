@@ -421,3 +421,32 @@ def test_prose_head_only_keeps_backbone_eval_and_recipe_flags():
     assert m.encoder.prose_layout_head.training is True
     assert torch.isfinite(losses["loss"])
 
+
+def test_prose_recall_metrics_strict_one_to_one_matching():
+    """A1 #3 regression: 1 pred cannot match 2 overlapping GTs; preds sorted by conf desc."""
+    gts = [
+        {"cls": "title", "bbox": [0.10, 0.10, 0.50, 0.20], "orientation_deg": 0},
+        {"cls": "title", "bbox": [0.11, 0.10, 0.51, 0.20], "orientation_deg": 0},
+    ]
+    single_pred = [
+        {"cls": "title", "bbox": [0.105, 0.10, 0.505, 0.20], "orientation_deg": 0, "conf": 0.9},
+    ]
+    m = compute_prose_recall_metrics([single_pred], [gts], iou_thresh=0.5)
+    assert m["n_gt"] == 2
+    assert m["n_pred"] == 1
+    assert m["class_aware_recall"] == 0.5
+    assert m["class_agnostic_recall"] == 0.5
+    assert m["precision"] == 1.0
+    assert m["orient_acc"] == 1.0
+
+    # Unsorted predictions with identical bbox: higher-conf pred must claim the GT first.
+    unsorted_preds = [
+        {"cls": "title", "bbox": [0.10, 0.10, 0.50, 0.20], "orientation_deg": 0, "conf": 0.4},
+        {"cls": "title", "bbox": [0.10, 0.10, 0.50, 0.20], "orientation_deg": 90, "conf": 0.95},
+    ]
+    m_sort = compute_prose_recall_metrics([unsorted_preds], [[gts[0]]], iou_thresh=0.5)
+    assert m_sort["class_aware_recall"] == 1.0
+    assert m_sort["class_agnostic_recall"] == 1.0
+    assert m_sort["orient_acc"] == 0.0
+
+

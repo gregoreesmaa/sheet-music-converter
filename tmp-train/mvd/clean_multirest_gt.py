@@ -126,95 +126,137 @@ def clean_manifest_multirest_gt(
     output_jsonl.parent.mkdir(parents=True, exist_ok=True)
     tmp_out = output_jsonl.with_suffix(output_jsonl.suffix + f".{os.getpid()}.tmp")
 
-    with input_jsonl.open("r", encoding="utf-8") as fin, tmp_out.open("w", encoding="utf-8") as fout:
-        for raw_line in fin:
-            line = raw_line.strip()
-            if not line:
-                continue
-            total_rows += 1
-            row = json.loads(line)
-            row_changed = False
-            row_has_mr = False
-            row_inline = 0
-            row_tail = 0
-            row_eq1 = 0
+    try:
+        with input_jsonl.open("r", encoding="utf-8") as fin, tmp_out.open("w", encoding="utf-8") as fout:
+            for raw_line in fin:
+                line = raw_line.strip()
+                if not line:
+                    continue
+                total_rows += 1
+                row = json.loads(line)
+                row_changed = False
+                row_has_mr = False
+                row_inline = 0
+                row_tail = 0
+                row_eq1 = 0
 
-            bks = row.get("bekerns")
-            if isinstance(bks, list):
-                new_bks: list[Any] = []
-                resolved_texts: list[str] = []
-                for entry in bks:
-                    if _is_file_path_str(entry):
-                        was_poisoned, new_path, txt, viols = process_sidecar_path(entry)
-                        if "multirest" in txt:
+                bks = row.get("bekerns")
+                if isinstance(bks, list):
+                    new_bks: list[Any] = []
+                    resolved_texts: list[str] = []
+                    for entry in bks:
+                        if _is_file_path_str(entry):
+                            was_poisoned, new_path, txt, viols = process_sidecar_path(entry)
+                            if "multirest" in txt:
+                                row_has_mr = True
+                            if was_poisoned:
+                                row_changed = True
+                                poisoned_unique_sidecars.add(entry)
+                                sidecar_files_written.add(new_path)
+                                row_inline += viols["multirest_inline_bar_rest"]
+                                row_tail += viols["multirest_uncollapsed_tail"]
+                                row_eq1 += viols["multirest_eq1"]
+                            new_bks.append(new_path)
+                            resolved_texts.append(txt)
+                        elif isinstance(entry, str) and "multirest" in entry:
                             row_has_mr = True
-                        if was_poisoned:
-                            row_changed = True
-                            poisoned_unique_sidecars.add(entry)
-                            sidecar_files_written.add(new_path)
-                            row_inline += viols["multirest_inline_bar_rest"]
-                            row_tail += viols["multirest_uncollapsed_tail"]
-                            row_eq1 += viols["multirest_eq1"]
-                        new_bks.append(new_path)
-                        resolved_texts.append(txt)
-                    elif isinstance(entry, str) and "multirest" in entry:
-                        row_has_mr = True
-                        viols = detect_multirest_hygiene_violations(entry)
-                        if sum(viols.values()) > 0:
-                            cleaned = canonicalize_bekern_text(entry)
-                            row_changed = True
-                            row_inline += viols["multirest_inline_bar_rest"]
-                            row_tail += viols["multirest_uncollapsed_tail"]
-                            row_eq1 += viols["multirest_eq1"]
-                            new_bks.append(cleaned)
-                            resolved_texts.append(cleaned)
+                            viols = detect_multirest_hygiene_violations(entry)
+                            if sum(viols.values()) > 0:
+                                cleaned = canonicalize_bekern_text(entry)
+                                post_viols = detect_multirest_hygiene_violations(cleaned)
+                                if sum(post_viols.values()) != 0:
+                                    raise RuntimeError(
+                                        f"Post-clean multirest violation persisted for inline bekerns on row {total_rows}: {post_viols}"
+                                    )
+                                row_changed = True
+                                row_inline += viols["multirest_inline_bar_rest"]
+                                row_tail += viols["multirest_uncollapsed_tail"]
+                                row_eq1 += viols["multirest_eq1"]
+                                new_bks.append(cleaned)
+                                resolved_texts.append(cleaned)
+                            else:
+                                new_bks.append(entry)
+                                resolved_texts.append(entry)
                         else:
                             new_bks.append(entry)
-                            resolved_texts.append(entry)
-                    else:
-                        new_bks.append(entry)
-                        resolved_texts.append(str(entry) if isinstance(entry, str) else "")
+                            resolved_texts.append(str(entry) if isinstance(entry, str) else "")
 
-                if row_changed:
-                    row["bekerns"] = new_bks
-                    if "n_tokens" in row:
-                        row["n_tokens"] = sum(len(t.split()) for t in resolved_texts if t)
-                    if "bekern_sha256" in row:
-                        joined = "\n".join(resolved_texts)
-                        row["bekern_sha256"] = hashlib.sha256(joined.encode("utf-8")).hexdigest()
+                    if row_changed:
+                        row["bekerns"] = new_bks
+                        if "n_tokens" in row:
+                            row["n_tokens"] = sum(len(t.split()) for t in resolved_texts if t)
+                        if "bekern_sha256" in row:
+                            joined = "\n".join(resolved_texts)
+                            row["bekern_sha256"] = hashlib.sha256(joined.encode("utf-8")).hexdigest()
 
-            # Also check optional single `bekern` field if it points to a file
-            bk_single = row.get("bekern")
-            if _is_file_path_str(bk_single):
-                was_poisoned, new_path, txt, viols = process_sidecar_path(bk_single)
-                if "multirest" in txt:
+                # Also check optional single `bekern` field (file path OR inline text)
+                bk_single = row.get("bekern")
+                single_changed = False
+                single_text = ""
+                if _is_file_path_str(bk_single):
+                    was_poisoned, new_path, txt, viols = process_sidecar_path(bk_single)
+                    single_text = txt
+                    if "multirest" in txt:
+                        row_has_mr = True
+                    if was_poisoned:
+                        row_changed = True
+                        single_changed = True
+                        row["bekern"] = new_path
+                        poisoned_unique_sidecars.add(bk_single)
+                        sidecar_files_written.add(new_path)
+                        row_inline += viols["multirest_inline_bar_rest"]
+                        row_tail += viols["multirest_uncollapsed_tail"]
+                        row_eq1 += viols["multirest_eq1"]
+                elif isinstance(bk_single, str) and "multirest" in bk_single:
                     row_has_mr = True
-                if was_poisoned:
-                    row_changed = True
-                    row["bekern"] = new_path
-                    poisoned_unique_sidecars.add(bk_single)
-                    sidecar_files_written.add(new_path)
-                    row_inline += viols["multirest_inline_bar_rest"]
-                    row_tail += viols["multirest_uncollapsed_tail"]
-                    row_eq1 += viols["multirest_eq1"]
+                    viols = detect_multirest_hygiene_violations(bk_single)
+                    if sum(viols.values()) > 0:
+                        cleaned = canonicalize_bekern_text(bk_single)
+                        post_viols = detect_multirest_hygiene_violations(cleaned)
+                        if sum(post_viols.values()) != 0:
+                            raise RuntimeError(
+                                f"Post-clean multirest violation persisted for inline bekern on row {total_rows}: {post_viols}"
+                            )
+                        row_changed = True
+                        single_changed = True
+                        row["bekern"] = cleaned
+                        single_text = cleaned
+                        row_inline += viols["multirest_inline_bar_rest"]
+                        row_tail += viols["multirest_uncollapsed_tail"]
+                        row_eq1 += viols["multirest_eq1"]
+                    else:
+                        single_text = bk_single
 
-            if row_has_mr:
-                rows_with_multirest += 1
-            if row_changed:
-                rows_cleaned += 1
-                if row_inline > 0:
-                    rows_with_inline_violation += 1
-                if row_tail > 0:
-                    rows_with_tail_violation += 1
-                if row_eq1 > 0:
-                    rows_with_eq1_violation += 1
-                if len(cleaned_rows_sample) < 10:
-                    cleaned_rows_sample.append(str(row.get("work_id") or row.get("image") or f"row_{total_rows}"))
-                fout.write(json.dumps(row, ensure_ascii=False) + "\n")
-            else:
-                fout.write(line + "\n")
+                if single_changed and not isinstance(bks, list):
+                    if "n_tokens" in row:
+                        row["n_tokens"] = len(single_text.split()) if single_text else 0
+                    if "bekern_sha256" in row:
+                        row["bekern_sha256"] = hashlib.sha256(single_text.encode("utf-8")).hexdigest()
 
-    tmp_out.replace(output_jsonl)
+                if row_has_mr:
+                    rows_with_multirest += 1
+                if row_changed:
+                    rows_cleaned += 1
+                    if row_inline > 0:
+                        rows_with_inline_violation += 1
+                    if row_tail > 0:
+                        rows_with_tail_violation += 1
+                    if row_eq1 > 0:
+                        rows_with_eq1_violation += 1
+                    if len(cleaned_rows_sample) < 10:
+                        cleaned_rows_sample.append(str(row.get("work_id") or row.get("image") or f"row_{total_rows}"))
+                    fout.write(json.dumps(row, ensure_ascii=False) + "\n")
+                else:
+                    fout.write(line + "\n")
+
+        tmp_out.replace(output_jsonl)
+    except BaseException:
+        try:
+            if tmp_out.exists():
+                tmp_out.unlink()
+        except OSError:
+            pass
+        raise
 
     post_verify: dict[str, int] = {
         "verified_rows": 0,
@@ -233,7 +275,10 @@ def clean_manifest_multirest_gt(
                 post_verify["verified_rows"] += 1
                 row = json.loads(line)
                 row_bad = False
-                for entry in (row.get("bekerns") or []):
+                verify_entries: list[Any] = list(row.get("bekerns") or [])
+                if row.get("bekern") is not None:
+                    verify_entries.append(row.get("bekern"))
+                for entry in verify_entries:
                     if _is_file_path_str(entry):
                         v = verify_cache.get(entry)
                         if v is None:

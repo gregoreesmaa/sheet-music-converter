@@ -687,22 +687,12 @@ def _is_pure_rest_bar(bar_toks: Sequence[str]) -> bool:
     return not _bar_has_note_or_multirest(bar_toks)
 
 
-def compute_multirest_double_emit_penalty(
-    toks: Sequence[str],
-) -> Tuple[float, int]:
-    """Detect ``<multirest> multirest-N`` double-emissions and degenerate ``multirest-1``.
-
-    Counts violations for:
-      1. Degenerate ``multirest-N`` with ``N <= 1``.
-      2. Inline ``bar-rest`` emitted inside the same bar as ``<multirest> multirest-N``.
-      3. Pure-rest bars immediately following a ``multirest-N`` bar (up to ``N - 1`` bars).
-
-    Returns ``(penalty, violation_count)`` with ``penalty = min(0.50, 0.25 * violations)``.
-    """
+def _count_multirest_violations(toks: Sequence[str]) -> int:
+    """Count raw multirest double-emission & degenerate ``multirest-1`` violations."""
     systems, _ = _extract_system_bars(toks)
     bars = [b[0] for sys_b in systems for b in sys_b]
     if not bars:
-        return 0.0, 0
+        return 0
 
     violations = 0
     n_bars = len(bars)
@@ -754,6 +744,32 @@ def compute_multirest_double_emit_penalty(
                 else:
                     break
 
+    return int(violations)
+
+
+def compute_multirest_double_emit_penalty(
+    toks: Sequence[str],
+    ref_toks: Optional[Sequence[str]] = None,
+) -> Tuple[float, int]:
+    """Detect ``<multirest> multirest-N`` double-emissions and degenerate ``multirest-1``.
+
+    Counts violations for:
+      1. Degenerate ``multirest-N`` with ``N <= 1``.
+      2. Inline ``bar-rest`` emitted inside the same bar as ``<multirest> multirest-N``.
+      3. Pure-rest bars immediately following a ``multirest-N`` bar (up to ``N - 1`` bars).
+
+    When ``ref_toks`` is provided, only net excess violations
+    ``max(0, hyp_violations - ref_violations)`` are penalized so exact-GT rollouts
+    always receive ``0.0`` penalty.
+
+    Returns ``(penalty, violation_count)`` with ``penalty = min(0.50, 0.25 * violations)``.
+    """
+    hyp_violations = _count_multirest_violations(toks)
+    if ref_toks is not None:
+        ref_violations = _count_multirest_violations(ref_toks)
+        violations = max(0, hyp_violations - ref_violations)
+    else:
+        violations = hyp_violations
     penalty = min(_MULTIREST_CAP, _MULTIREST_PER_VIOLATION * float(violations))
     return float(penalty), int(violations)
 
@@ -787,38 +803,12 @@ def _is_l3_text_open(tok: str) -> bool:
     return tok in _LAYER3_TEXT_OPENS or tok.startswith("<sys_lyr:")
 
 
-def compute_span_balance_penalty(
+def _count_span_balance_issues(
     toks: Sequence[str],
-) -> Tuple[float, int, int]:
-    """Count unclosed spans and orphan closers in a cleaned beKern token stream.
-
-    Mirrors ``mscz-rs`` lenient-decode span tracking in O(T) pure Python:
-      - Tuplets (``tup-open`` / ``tup-open-*`` / ``tuplet-start*`` vs
-        ``tup-close`` / ``tuplet-stop``): scoped per ``(staff, voice)`` within
-        a measure (auto-closed at barline, ``<staff>``, ``<sys>``, or EOF).
-      - Slurs (``slur-start`` / ``slur-open`` vs ``slur-stop`` / ``slur-close``,
-        and numbered ``slur-N-open`` / ``slur-N-close``): scoped per
-        ``(staff, voice)`` within a system (auto-closed at ``<sys>`` or EOF).
-      - Hairpins (``hairpin-cresc-start`` / ``hairpin-dim-start`` / ``*-open``
-        vs ``hairpin-stop`` / ``hairpin-close``, and numbered
-        ``hairpin-N-cresc`` / ``hairpin-N-dim`` vs ``hairpin-N-close`` / ``-stop``):
-        scoped per ``staff`` within a system (re-opening while open counts the
-        prior span as unclosed; auto-closed at ``<sys>`` or EOF).
-      - Text blocks: ``<txt>`` / ``</txt>`` (auto-closed at barline, ``<staff>``,
-        ``<sys>``, or EOF) and Layer-3 text spans (``<part_name>``, ``<sys_lyr>``,
-        ``<harm>``, ``<tempo>``, ``<dir>``, ``<reh>``, ``<fb>`` vs ``</text_span>``).
-      - Page-scoped paired spans (``trill-line-open``/``-close``,
-        ``gliss-open``/``-close``, ``ottava-8va``/``8vb``/``-stop``,
-        ``8va-open``/``-close``, ``15ma-open``/``-close``, ``pedal-*``,
-        ``beam-open``/``-close``, ``tie-open``/``-close``, and any other
-        ``*-open`` / ``*-close`` pair): scoped per ``staff`` across the page
-        (auto-closed at EOF).
-
-    Returns ``(penalty, unclosed_spans, orphan_closers)`` with
-    ``penalty = min(0.20, 0.04 * (unclosed_spans + orphan_closers))``.
-    """
+) -> Tuple[int, int]:
+    """Count raw ``(unclosed_spans, orphan_closers)`` in a cleaned beKern token stream."""
     if not toks:
-        return 0.0, 0, 0
+        return 0, 0
 
     unclosed_spans = 0
     orphan_closers = 0
@@ -879,12 +869,8 @@ def compute_span_balance_penalty(
             if open_tups:
                 unclosed_spans += sum(open_tups.values())
                 open_tups.clear()
-            if open_slurs:
-                unclosed_spans += sum(open_slurs.values())
-                open_slurs.clear()
-            if open_hairpins:
-                unclosed_spans += sum(1 for is_open in open_hairpins.values() if is_open)
-                open_hairpins.clear()
+            # Slurs and hairpins may legitimately span across <sys> boundaries
+            # (like _PAGE_SPAN_TOKENS); only flush them at EOF.
             cur_staff = 1
             cur_voice = 1
             continue
@@ -1037,11 +1023,60 @@ def compute_span_balance_penalty(
     if open_page_spans:
         unclosed_spans += sum(open_page_spans.values())
 
+    return int(unclosed_spans), int(orphan_closers)
+
+
+def compute_span_balance_penalty(
+    toks: Sequence[str],
+    ref_toks: Optional[Sequence[str]] = None,
+) -> Tuple[float, int, int]:
+    """Count unclosed spans and orphan closers in a cleaned beKern token stream.
+
+    Mirrors ``mscz-rs`` lenient-decode span tracking in O(T) pure Python:
+      - Tuplets (``tup-open`` / ``tup-open-*`` / ``tuplet-start*`` vs
+        ``tup-close`` / ``tuplet-stop``): scoped per ``(staff, voice)`` within
+        a measure (auto-closed at barline, ``<staff>``, ``<sys>``, or EOF).
+      - Slurs (``slur-start`` / ``slur-open`` vs ``slur-stop`` / ``slur-close``,
+        and numbered ``slur-N-open`` / ``slur-N-close``): scoped per
+        ``(staff, voice)`` across ``<sys>`` boundaries (auto-closed at EOF).
+      - Hairpins (``hairpin-cresc-start`` / ``hairpin-dim-start`` / ``*-open``
+        vs ``hairpin-stop`` / ``hairpin-close``, and numbered
+        ``hairpin-N-cresc`` / ``hairpin-N-dim`` vs ``hairpin-N-close`` / ``-stop``):
+        scoped per ``staff`` across ``<sys>`` boundaries (re-opening while open
+        counts the prior span as unclosed; auto-closed at EOF).
+      - Text blocks: ``<txt>`` / ``</txt>`` (auto-closed at barline, ``<staff>``,
+        ``<sys>``, or EOF) and Layer-3 text spans (``<part_name>``, ``<sys_lyr>``,
+        ``<harm>``, ``<tempo>``, ``<dir>``, ``<reh>``, ``<fb>`` vs ``</text_span>``).
+      - Page-scoped paired spans (``trill-line-open``/``-close``,
+        ``gliss-open``/``-close``, ``ottava-8va``/``8vb``/``-stop``,
+        ``8va-open``/``-close``, ``15ma-open``/``-close``, ``pedal-*``,
+        ``beam-open``/``-close``, ``tie-open``/``-close``, and any other
+        ``*-open`` / ``*-close`` pair): scoped per ``staff`` across the page
+        (auto-closed at EOF).
+
+    When ``ref_toks`` is provided, only net excess issues
+    ``max(0, hyp_issues - ref_issues)`` are penalized so exact-GT rollouts
+    (including legitimate cross-page unclosed spans) always receive ``0.0`` penalty.
+
+    Returns ``(penalty, unclosed_spans, orphan_closers)`` with
+    ``penalty = min(0.20, 0.04 * net_issues)``.
+    """
+    hyp_unclosed, hyp_orphans = _count_span_balance_issues(toks)
+    if ref_toks is not None:
+        ref_unclosed, ref_orphans = _count_span_balance_issues(ref_toks)
+        net_unclosed = max(0, hyp_unclosed - ref_unclosed)
+        net_orphans = max(0, hyp_orphans - ref_orphans)
+        net_issues = max(0, (hyp_unclosed + hyp_orphans) - (ref_unclosed + ref_orphans))
+    else:
+        net_unclosed = hyp_unclosed
+        net_orphans = hyp_orphans
+        net_issues = hyp_unclosed + hyp_orphans
+
     penalty = min(
         _SPAN_BALANCE_CAP,
-        _SPAN_BALANCE_PER_ISSUE * float(unclosed_spans + orphan_closers),
+        _SPAN_BALANCE_PER_ISSUE * float(net_issues),
     )
-    return float(penalty), int(unclosed_spans), int(orphan_closers)
+    return float(penalty), int(net_unclosed), int(net_orphans)
 
 
 def _parse_staff_spine_stats(
@@ -1349,7 +1384,7 @@ def score_bekern_rollout(
 
     # 8. Multirest double-emission & degenerate multirest-1 penalty
     multirest_double_emit_penalty, multirest_violations = (
-        compute_multirest_double_emit_penalty(hyp_toks)
+        compute_multirest_double_emit_penalty(hyp_toks, ref_toks=ref_toks)
     )
 
     # 9. Smooth encoder sys_count_pred alignment penalty
@@ -1359,7 +1394,7 @@ def score_bekern_rollout(
 
     # 10. Span balance penalty (unclosed spans & orphan closers)
     span_balance_penalty, unclosed_spans, orphan_closers = (
-        compute_span_balance_penalty(hyp_toks)
+        compute_span_balance_penalty(hyp_toks, ref_toks=ref_toks)
     )
 
     # 11. Multi-staff empty-spine collapse & whole-staff drop penalty

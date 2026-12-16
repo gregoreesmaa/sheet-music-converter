@@ -81,13 +81,21 @@ OSMD_RUNNER_MJS = pathlib.Path(r"D:\tmp\osmd-runner\render_osmd_batch.mjs")
 PRE_ENGRAVED_ROOT = pathlib.Path(r"D:\tmp\hw_scale_100x\pre_engraved")
 
 ACTIVE_TRAIN_MANIFEST_PATTERNS: Tuple[str, ...] = (
+    r"D:\tmp\uni_fullpage_*.jsonl",
     r"D:\tmp\uni_fullpage_iter16*.jsonl",
     r"D:\tmp\uni_fullpage_commercial_clean.jsonl",
     r"D:\tmp\hw_scale_100x\pre_engraved\**\manifest.jsonl",
     r"D:\tmp\hw_scale_100x\unified_*.jsonl",
+    r"D:\tmp\iter*\manifest*.jsonl",
     r"D:\tmp\iter19_bekern_full\manifest_bekern_full_text.jsonl",
+    r"D:\tmp\colab-iter*\manifest*.jsonl",
     r"D:\tmp\colab-iter19\manifest_real_hw_gold_*.jsonl",
+    r"D:\tmp\hw_gold_harvest_v*\manifest_gold_promoted*.jsonl",
     r"D:\tmp\hw_gold_harvest_v2\manifest_gold_promoted*.jsonl",
+    r"D:\tmp\hw_gold_harvest_v3\manifest_gold_promoted*.jsonl",
+    r"D:\tmp\hw_gold_harvest_v4\manifest_gold_promoted*.jsonl",
+    r"D:\tmp\hw_gold_harvest_v5\manifest_gold_promoted*.jsonl",
+    r"D:\tmp\hw_gold_harvest_v6\manifest_gold_promoted*.jsonl",
     r"D:\tmp\rism-gold-modelfree-iter16\manifest.jsonl",
     r"D:\tmp\real-hw-pseudolabels*\manifest_real_hw_pseudo.jsonl",
 )
@@ -1540,8 +1548,11 @@ def build_engraving_variance_metadata(
 ) -> Dict[str, Any]:
     """Build a dict conforming strictly to omr-northstar page_metadata.schema.json#/properties/engraving_variance."""
     schema_fields = dict((v64_preset or {}).get("schema_fields") or {})
-    svg_pt = str((v64_preset or {}).get("svg_print_tech") or "clean_vector")
-    print_tech = _SVG_PRINT_TECH_TO_SCHEMA.get(svg_pt, "digital_vector")
+    if v64_preset and v64_preset.get("svg_perturb_applied") is False:
+        print_tech = "digital_vector"
+    else:
+        svg_pt = str((v64_preset or {}).get("svg_print_tech") or "clean_vector")
+        print_tech = _SVG_PRINT_TECH_TO_SCHEMA.get(svg_pt, "digital_vector")
     tuplet_style = schema_fields.get("tuplet_style") or (v64_preset or {}).get("tuplet_style")
     rastral_pt = (
         float(v64_preset["lilypond_staff_size"])
@@ -2565,8 +2576,18 @@ def _render_verovio_single_page(
                 svg = svg_out[0]
             elif isinstance(svg_out, str):
                 svg = svg_out
-        except Exception:
-            pass
+            if isinstance(v64_preset, dict):
+                v64_preset["svg_perturb_applied"] = True
+        except Exception as exc:
+            print(
+                f"[WARN] jit_svg_perturb failed on {xml_path.stem}: {exc}; "
+                "downgrading print_technology to digital_vector",
+                flush=True,
+            )
+            if isinstance(v64_preset, dict):
+                v64_preset["svg_print_tech"] = "clean_vector"
+                v64_preset["print_technology"] = "digital_vector"
+                v64_preset["svg_perturb_applied"] = False
     base_w = 2100 if landscape else 1650
     target_w = max(900, min(2480, int(round(base_w * (int(dpi) / 200.0)))))
     png_bytes = resvg_py.svg_to_bytes(svg_string=svg, width=target_w, background="#ffffff")

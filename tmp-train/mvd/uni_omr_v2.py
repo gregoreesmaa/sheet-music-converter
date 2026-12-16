@@ -6457,10 +6457,32 @@ class UniOMRv2Net(nn.Module):
             sigma_y = (0.5 / n_sys_est).clamp(min=0.08, max=0.50).unsqueeze(-1)  # (B, 1, 1)
             band_d2 = ((y_q.unsqueeze(-1) - mem_y.unsqueeze(1)) / sigma_y).pow(2).unsqueeze(1)  # (B, 1, T, Lk)
 
+        enc_valid_bool_4d: Optional[torch.Tensor] = None
+        if out_extra is not None and out_extra.get("enc_valid_mask") is not None:
+            evm = out_extra["enc_valid_mask"].to(device=x.device, dtype=torch.bool)
+            if not bool(evm.all().item()):
+                enc_valid_bool_4d = evm[:, None, None, :]  # (B, 1, 1, Lk)
+
+        def _combine_cross_mask(
+            _bd2: Optional[torch.Tensor],
+            _balpha: Optional[torch.Tensor],
+            _ev_bool: Optional[torch.Tensor],
+            _dtype: torch.dtype,
+        ) -> Optional[torch.Tensor]:
+            if _bd2 is not None and _balpha is not None:
+                cm = (-(F.softplus(_balpha).view(1, -1, 1, 1) * _bd2)).to(_dtype)
+                if _ev_bool is not None:
+                    cm = cm.masked_fill(~_ev_bool, -1e4)
+                return cm
+            return _ev_bool
+
         def _band_cross_mask(layer_idx: int) -> Optional[torch.Tensor]:
-            if band_d2 is None or self.band_bias_alpha is None:
-                return None
-            return (-(F.softplus(self.band_bias_alpha[layer_idx]).view(1, -1, 1, 1) * band_d2)).to(x.dtype)
+            balpha = (
+                self.band_bias_alpha[layer_idx]
+                if (band_d2 is not None and self.band_bias_alpha is not None)
+                else None
+            )
+            return _combine_cross_mask(band_d2, balpha, enc_valid_bool_4d, x.dtype)
 
         if self.cfg.use_yoco_cla:
             n_cross_banks = len(self.yoco_cross_banks)
@@ -6548,6 +6570,7 @@ class UniOMRv2Net(nn.Module):
                         _cv0: Optional[torch.Tensor],
                         _bd2: Optional[torch.Tensor],
                         _balpha: Optional[torch.Tensor],
+                        _ev_bool: Optional[torch.Tensor],
                         _layer: GQADecoderLayer = layer,
                     ) -> Any:
                         _ss = (_ssk, _ssv) if (_ssk is not None and _ssv is not None) else None
@@ -6560,11 +6583,7 @@ class UniOMRv2Net(nn.Module):
                                 _sc = (_sck, _scv)
                         else:
                             _sc = None
-                        _cmask = (
-                            (-(F.softplus(_balpha).view(1, -1, 1, 1) * _bd2)).to(_x.dtype)
-                            if (_bd2 is not None and _balpha is not None)
-                            else None
-                        )
+                        _cmask = _combine_cross_mask(_bd2, _balpha, _ev_bool, _x.dtype)
                         return _layer(
                             _x,
                             _mem,
@@ -6597,6 +6616,7 @@ class UniOMRv2Net(nn.Module):
                         cross_v0,
                         band_d2,
                         band_alpha_l,
+                        enc_valid_bool_4d,
                     )
                 else:
                     layer_cross_mask = _band_cross_mask(idx)
@@ -6694,13 +6714,10 @@ class UniOMRv2Net(nn.Module):
                             _cf: Optional[torch.Tensor],
                             _bd2: Optional[torch.Tensor],
                             _balpha: Optional[torch.Tensor],
+                            _ev_bool: Optional[torch.Tensor],
                             _l: GQADecoderLayer = layer,
                         ) -> Any:
-                            _cmask = (
-                                (-(F.softplus(_balpha).view(1, -1, 1, 1) * _bd2)).to(_x.dtype)
-                                if (_bd2 is not None and _balpha is not None)
-                                else None
-                            )
+                            _cmask = _combine_cross_mask(_bd2, _balpha, _ev_bool, _x.dtype)
                             _out, (_skv, _ckv) = _l(
                                 _x,
                                 memory=_m,
@@ -6722,6 +6739,7 @@ class UniOMRv2Net(nn.Module):
                             coord_feat,
                             band_d2,
                             band_alpha_l,
+                            enc_valid_bool_4d,
                         )
                         new_past_kvs.append(((_sk.detach(), _sv.detach()), (_ck, _cv)))
                     else:
@@ -6733,13 +6751,10 @@ class UniOMRv2Net(nn.Module):
                             _cf: Optional[torch.Tensor],
                             _bd2: Optional[torch.Tensor],
                             _balpha: Optional[torch.Tensor],
+                            _ev_bool: Optional[torch.Tensor],
                             _l: GQADecoderLayer = layer,
                         ) -> Any:
-                            _cmask = (
-                                (-(F.softplus(_balpha).view(1, -1, 1, 1) * _bd2)).to(_x.dtype)
-                                if (_bd2 is not None and _balpha is not None)
-                                else None
-                            )
+                            _cmask = _combine_cross_mask(_bd2, _balpha, _ev_bool, _x.dtype)
                             return _l(_x, _m, _c, _s, coord_feat=_cf, cross_attn_mask=_cmask)
 
                         x = _ckpt_call(
@@ -6752,6 +6767,7 @@ class UniOMRv2Net(nn.Module):
                             coord_feat,
                             band_d2,
                             band_alpha_l,
+                            enc_valid_bool_4d,
                         )
                 elif want_music_kv:
                     layer_cross_mask = _band_cross_mask(idx)
@@ -7445,6 +7461,8 @@ class UniOMRv2Net(nn.Module):
         max_text_span_len: Optional[int] = None,
         use_mtp_draft: bool = False,
         disable_cycle_guard: bool = False,
+        scale_id: Optional[torch.Tensor] = None,
+        y_range_norm: Optional[torch.Tensor] = None,
     ) -> Any:
         """Fast KV-cached GQA greedy decoding (with optional bekern-full UTF-8 text span decoding)."""
         if use_mtp_draft:
@@ -7455,7 +7473,11 @@ class UniOMRv2Net(nn.Module):
                 stacklevel=2,
             )
         mem, _, router_info = self.encode_image(
-            images, keep_ratio_override=keep_ratio_override, return_aux=False
+            images,
+            keep_ratio_override=keep_ratio_override,
+            return_aux=False,
+            scale_id=scale_id,
+            y_range_norm=y_range_norm,
         )
         coord_feat = router_info.get("coord_feat")
         B = images.shape[0]
@@ -7524,6 +7546,10 @@ class UniOMRv2Net(nn.Module):
                 gen_extra["band_n_sys_est"] = router_info["sys_count_pred"].detach()
             if router_info.get("mem_y_norm") is not None:
                 gen_extra["mem_y_norm"] = router_info["mem_y_norm"]
+        if router_info.get("enc_valid_mask") is not None and not bool(router_info["enc_valid_mask"].all().item()):
+            if gen_extra is None:
+                gen_extra = {}
+            gen_extra["enc_valid_mask"] = router_info["enc_valid_mask"]
 
         step = 0
         while step < max_len:
@@ -7640,6 +7666,8 @@ class UniOMRv2Net(nn.Module):
             extra["band_n_sys_est"] = router_info["sys_count_pred"].detach()
         if router_info.get("mem_y_norm") is not None:
             extra["mem_y_norm"] = router_info["mem_y_norm"]
+        if router_info.get("enc_valid_mask") is not None:
+            extra["enc_valid_mask"] = router_info["enc_valid_mask"]
         logits, mtp_logits, sys_y_pred, text_logits, _ = self._decode_tokens_impl(
             tgt_ids,
             mem,
@@ -7860,7 +7888,7 @@ class UniOMRv2Net(nn.Module):
         mtp_stacked_opt: Optional[torch.Tensor] = out.get("mtp_logits_stacked")
         T = targets.shape[1]
         mtp_active = bool((mtp_stacked_opt is not None or mtp_logits) and T > 1 and mtp_loss_weight > 0.0)
-        if (mtp_stacked_opt is not None or mtp_logits) and T > 1:
+        if mtp_active:
             if mtp_stacked_opt is not None and not any(ml.retains_grad for ml in mtp_logits):
                 mtp_stacked = mtp_stacked_opt
             else:

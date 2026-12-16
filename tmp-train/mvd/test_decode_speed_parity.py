@@ -700,3 +700,161 @@ def test_generate_mtp_spec_static_kv_bit_exact_parity(
             assert isinstance(spans_sta, list) and len(spans_sta) >= 1
         else:
             assert isinstance(spans_sta, list) and all(len(s) >= 1 for s in spans_sta)
+
+
+# ---------------------------------------------------------------------------
+# 5. A1 #1, #2, #6 regression tests
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("use_band_bias", [False, True])
+def test_enc_valid_mask_blocks_padded_tokens_in_decoder_cross_attn(use_band_bias: bool):
+    """A1 #1 regression: padded encoder tokens with enc_valid_mask=False have zero effect on logits."""
+    torch.manual_seed(42)
+    kw: dict[str, Any] = dict(
+        d_model=64,
+        n_heads=4,
+        n_kv_heads=2,
+        n_axial_layers=0,
+        n_global_layers=1,
+        n_dec_layers=2,
+        ffn_mult=2.0,
+        dec_ffn_mult=2.0,
+        axial_ffn_mult=2.0,
+        backbone_channels=(16, 32, 48, 64),
+        backbone_blocks=(1, 1, 1, 1),
+        backbone_expand=2.0,
+        router_hidden=32,
+        max_mem_tokens=64,
+        mtp_k=2,
+        aniso_patch_merger=True,
+        use_yoco_cla=True,
+        yoco_cross_banks=(0, 1),
+        yoco_cross_kv_heads=4,
+        yoco_self_kv_heads=2,
+        use_resformer_v_res=True,
+        use_diff_cross_attn=True,
+        use_coordkey_ca=False,
+        soft_band_cross_attn=use_band_bias,
+        dropout=0.0,
+        tok_dropout=0.0,
+        mixstyle_prob=0.0,
+        bekern_full=False,
+        vocab_size=265,
+    )
+    model = v2.UniOMRv2Net(v2.UniOMRv2Config(**kw)).eval()
+    B, Lk, D, T = 2, 12, 64, 5
+    mem_a = torch.randn(B, Lk, D)
+    mem_b = mem_a.clone()
+    # Corrupt padded tail of sample 0 with huge values
+    mem_b[0, 6:, :] = 1e5
+    enc_valid_mask = torch.ones((B, Lk), dtype=torch.bool)
+    enc_valid_mask[0, 6:] = False
+    tgt_ids = torch.randint(1, 50, (B, T), dtype=torch.long)
+    out_extra: dict[str, Any] = {
+        "enc_valid_mask": enc_valid_mask,
+        "mem_y_norm": torch.linspace(0.0, 1.0, Lk).unsqueeze(0).expand(B, Lk),
+    }
+    with torch.no_grad():
+        logits_a, _, _, _, _ = model._decode_tokens_impl(
+            tgt_ids, mem_a, return_mtp=False, return_aux=False, apply_tok_dropout=False, out_extra=out_extra
+        )
+        logits_b, _, _, _, _ = model._decode_tokens_impl(
+            tgt_ids, mem_b, return_mtp=False, return_aux=False, apply_tok_dropout=False, out_extra=out_extra
+        )
+    assert torch.allclose(logits_a[0], logits_b[0], atol=1e-4), (
+        f"Padded encoder tokens leaked into decoder logits (use_band_bias={use_band_bias}): "
+        f"max_diff={(logits_a[0] - logits_b[0]).abs().max().item()}"
+    )
+    assert torch.allclose(logits_a[1], logits_b[1], atol=1e-6)
+
+
+def test_scale_id_and_y_range_forwarded_and_ckpt_autodetected(tmp_path: Path):
+    """A1 #2 regression: load_uni_checkpoint auto-detects use_scale_id_emb & decode forwards scale_id/y_range_norm."""
+    torch.manual_seed(17)
+    cfg = v2.UniOMRv2Config(
+        d_model=64,
+        n_heads=4,
+        n_kv_heads=2,
+        n_axial_layers=0,
+        n_global_layers=1,
+        n_dec_layers=2,
+        ffn_mult=2.0,
+        dec_ffn_mult=2.0,
+        axial_ffn_mult=2.0,
+        backbone_channels=(16, 32, 48, 64),
+        backbone_blocks=(1, 1, 1, 1),
+        backbone_expand=2.0,
+        router_hidden=32,
+        max_mem_tokens=64,
+        mtp_k=2,
+        aniso_patch_merger=True,
+        use_yoco_cla=True,
+        yoco_cross_banks=(0, 1),
+        yoco_cross_kv_heads=4,
+        yoco_self_kv_heads=2,
+        use_scale_id_emb=True,
+        dropout=0.0,
+        tok_dropout=0.0,
+        mixstyle_prob=0.0,
+        bekern_full=False,
+        vocab_size=265,
+    )
+    model = v2.UniOMRv2Net(cfg).eval()
+    with torch.no_grad():
+        assert model.encoder.scale_id_emb is not None
+        model.encoder.scale_id_emb.weight[1].fill_(0.5)
+
+    # Save checkpoint with use_scale_id_emb omitted from config dict to test auto-detection
+    ckpt_path = tmp_path / "scale_id_ckpt.pt"
+    cfg_dict = {k: getattr(cfg, k) for k in cfg.__dataclass_fields__ if k != "use_scale_id_emb"}
+    torch.save({"arch": "uni_omr_v2", "config": cfg_dict, "model": model.state_dict()}, ckpt_path)
+    loaded_model, loaded_cfg, _ = E.load_uni_checkpoint(ckpt_path, torch.device("cpu"))
+    assert loaded_cfg.use_scale_id_emb is True
+    assert loaded_model.encoder.scale_id_emb is not None
+
+    # Verify generate_mtp_spec forwards scale_id=1 and y_range_norm into encode_image
+    seen_calls: list[tuple[Any, Any]] = []
+    orig_encode = loaded_model.encode_image
+
+    def _spy_encode(images: torch.Tensor, **kwargs: Any):
+        seen_calls.append((kwargs.get("scale_id"), kwargs.get("y_range_norm")))
+        return orig_encode(images, **kwargs)
+
+    loaded_model.encode_image = _spy_encode  # type: ignore[method-assign]
+    imgs = torch.randn(1, 3, 64, 64)
+    _, st = E.generate_mtp_spec(
+        loaded_model,
+        imgs,
+        max_len=4,
+        use_grammar=False,
+        use_mtp=False,
+        return_stats=True,
+        scale_id=1,
+        y_range_norm=[0.25, 0.75],
+    )
+    assert len(seen_calls) == 1
+    sid_arg, yr_arg = seen_calls[0]
+    assert isinstance(sid_arg, torch.Tensor) and int(sid_arg.item()) == 1
+    assert isinstance(yr_arg, torch.Tensor) and torch.allclose(yr_arg, torch.tensor([0.25, 0.75]))
+    assert "scale_id" in st["router_info"] and int(st["router_info"]["scale_id"].item()) == 1
+
+
+def test_compute_loss_skips_mtp_ce_when_weight_zero():
+    """A1 #6 regression: compute_loss skips MTP CE entirely when mtp_loss_weight == 0.0."""
+    model = _make_tiny_model(use_yoco_cla=True, bekern_full_mode=False, mtp_k=2, seed=99)
+    B, T, V = 1, 6, int(model.cfg.vocab_size)
+    logits = torch.randn(B, T, V)
+    # Inject NaNs into mtp_logits_stacked: if MTP CE ran, mtp_loss would become NaN.
+    nan_mtp = torch.full((2, B, T, V), float("nan"))
+    out = {
+        "logits": logits,
+        "mtp_logits": list(nan_mtp.unbind(0)),
+        "mtp_logits_stacked": nan_mtp,
+        "router_info": {},
+    }
+    targets = torch.randint(1, 40, (B, T), dtype=torch.long)
+    losses = model.compute_loss(out, targets, mtp_loss_weight=0.0, saliency_loss_weight=0.0)
+    assert torch.isfinite(losses["loss"])
+    assert float(losses["mtp_loss"].item()) == 0.0
+

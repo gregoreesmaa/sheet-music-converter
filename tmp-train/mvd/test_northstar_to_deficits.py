@@ -275,3 +275,24 @@ def test_delta_hwm_photo_and_sub_1_point_delta_photo_routing() -> None:
     assert deficits["var10_signals"]["capture:photo"] > 0.0
     assert deficits["var10_signals"]["domain:hw_sim"] > 0.0
     assert deficits["var10_signals"]["era:20c_21c"] > 0.0
+
+
+def test_primitive_deficits_deduplicated_by_max_priority_score() -> None:
+    """Overlapping sub_metrics/primitive_scores/expressive_axes/axes_detail must deduplicate by max priority_score."""
+    eval_payload = {
+        "system_name": "dup-primitive-test",
+        "sub_metrics": {"slurs": 0.80, "dynamics": 0.70},
+        "primitive_scores": {"slur": 0.55},  # aliases to slurs with larger deficit gap
+        "expressive_axes": {"slurs": {"f1": 0.75}, "dynamics": 0.85},
+        "axes_detail": {"dynamics": {"score": 0.60}},  # larger deficit gap for dynamics
+    }
+    deficits = n2d.build_deficits_from_northstar(eval_payload, top_k=16)
+    prim_entries = [d for d in deficits["prioritized_deficits"] if d["kind"] == "primitive"]
+    ids = [d["id"] for d in prim_entries]
+    assert len(ids) == len(set(ids)), f"Duplicate primitive IDs found: {ids}"
+    by_id = {d["id"]: d for d in prim_entries}
+    # slurs keeps 0.55 (gap=0.40, priority=0.46), dynamics keeps 0.60 (gap=0.35, priority=0.4025)
+    assert math.isclose(by_id["primitive:slurs"]["metric_value"], 0.55, abs_tol=1e-4)
+    assert math.isclose(by_id["primitive:slurs"]["priority_score"], 0.40 * 1.15, abs_tol=1e-4)
+    assert math.isclose(by_id["primitive:dynamics"]["metric_value"], 0.60, abs_tol=1e-4)
+    assert math.isclose(by_id["primitive:dynamics"]["priority_score"], 0.35 * 1.15, abs_tol=1e-4)

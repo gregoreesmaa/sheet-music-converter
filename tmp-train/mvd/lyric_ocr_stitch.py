@@ -1551,14 +1551,19 @@ def split_ocr_text_to_syllables(
         flat_slots = [slot for grp in word_groups for slot in grp.slots]
         # Strip leading verse number token if present before CJK text
         cjk_words = list(ocr_words)
+        stripped_verse_num = False
         if len(cjk_words) > 1 and _VERSE_NUM_ONLY_RE.match(cjk_words[0]):
-            if len(flat_slots) > 1 and word_groups[0].slots[0].affix == "single":
-                cjk_words = cjk_words[1:]
-                flat_slots = flat_slots[1:]
-            else:
-                cjk_words = cjk_words[1:]
+            cjk_words = cjk_words[1:]
+            stripped_verse_num = True
         cjk_stream = re.sub(r"[-–—_\s]+", "", "".join(cjk_words))
         cjk_clusters = _split_grapheme_clusters(cjk_stream)
+        if (
+            stripped_verse_num
+            and len(flat_slots) > 1
+            and word_groups[0].slots[0].affix == "single"
+            and len(cjk_clusters) == len(flat_slots) - 1
+        ):
+            flat_slots = flat_slots[1:]
         if len(cjk_clusters) == len(flat_slots):
             return [
                 RecoveredSyllable(

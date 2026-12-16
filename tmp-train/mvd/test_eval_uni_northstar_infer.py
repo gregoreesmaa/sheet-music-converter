@@ -1121,8 +1121,8 @@ def test_eval_uni_northstar_infer_main_ocr_bridge_mock_and_none_parity(tmp_path,
         "4e",
         "bar",
     ]
-    # First 3 spans came from CDR (is_handwritten=False), 4th from HWM (is_handwritten=True)
-    assert hw_ocr == [False, False, False, True]
+    # Inference must NEVER leak manifest GT domain="HWM" into is_handwritten (all spans False)
+    assert hw_ocr == [False, False, False, False]
     assert flags_ocr["ocr_bridge_backend"] == "hybrid"
     assert flags_ocr["ocr_bridge_spans_replaced"] == 4
     assert flags_ocr["ocr_bridge_spans_kept_omr"] == 0
@@ -1467,7 +1467,7 @@ def test_save_bekern_and_replay_ocr_from_bit_exact_and_rapidocr_cpu(tmp_path, mo
     assert r_score["domain"] == "CDR"
     assert r_score["toks_clean"] == init_toks
     assert r_score["sys_y_norms"] == [[0.42, 0.56]]
-    assert isinstance(r_score["ocr_regions"], list) and len(r_score["ocr_regions"]) >= 1
+    assert r_score["ocr_regions"] is None
     assert r_score["preprocess_cfg"]["max_dim"] == 1536
     assert r_score["preprocess_cfg"]["dewarp"] is True
     assert "ocr_bridge" not in r_score["pf"]
@@ -1475,7 +1475,7 @@ def test_save_bekern_and_replay_ocr_from_bit_exact_and_rapidocr_cpu(tmp_path, mo
     r_nc = rows["neg_blank"]
     assert r_nc["domain"] == "NC"
     assert r_nc["toks_clean"] == []
-    assert r_nc["ocr_regions"] == []
+    assert r_nc["ocr_regions"] is None
 
     # 3. Forbid any checkpoint/model loading during replay!
     def _boom_load(*_a, **_kw):
@@ -1509,8 +1509,8 @@ def test_save_bekern_and_replay_ocr_from_bit_exact_and_rapidocr_cpu(tmp_path, mo
         assert (replay_none_dir / f"{pid}.musicxml").read_bytes() == (
             orig_dir / f"{pid}.musicxml"
         ).read_bytes()
-    assert (replay_none_dir / "ocr_regions" / "p_allegro.ocr.json").is_file()
-    assert (replay_none_dir / "ocr_regions" / "neg_blank.ocr.json").is_file()
+    assert not (replay_none_dir / "ocr_regions" / "p_allegro.ocr.json").exists()
+    assert not (replay_none_dir / "ocr_regions" / "neg_blank.ocr.json").exists()
     flags_none = json.loads((replay_none_dir / "ns_infer_flags.json").read_text(encoding="utf-8"))
     assert flags_none["replay_source"] == str(bekern_jsonl)
     assert flags_none["ocr_bridge_backend"] == "none"
@@ -1706,6 +1706,126 @@ def test_save_bekern_captures_strictly_pre_ocr_tokens_even_when_ocr_active(tmp_p
     saved_rows = nsi.load_bekern_jsonl(explicit_jsonl)
     assert saved_rows["p1"]["toks_clean"] == raw_toks
     assert "ocr_bridge" not in saved_rows["p1"]["pf"]
+
+
+def test_preprocess_page_image_skips_resize_when_not_pre_tensor(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    from PIL import Image
+    import uni_omr
+
+    img_path = tmp_path / "p_replay.png"
+    Image.new("RGB", (600, 800), (255, 255, 255)).save(img_path)
+
+    resize_called = False
+
+    def _boom_resize(*a, **kw):
+        nonlocal resize_called
+        resize_called = True
+        raise AssertionError("_resize_fullpage_pil must be skipped when pre_tensor=False")
+
+    monkeypatch.setattr(uni_omr, "_resize_fullpage_pil", _boom_resize)
+    dec_args = SimpleNamespace(max_dim=1536, min_max_dim=1280, area_budget=False, area_budget_max_edge=2048, raw_decode=True)
+    out = nsi._preprocess_page_image(
+        img_path,
+        raw_decode=True,
+        use_crop_dark_borders=False,
+        use_router_pbt=False,
+        use_auto_bg_flat=False,
+        use_gated_no_dewarp=False,
+        use_dewarp_2d_3band=False,
+        landscape_min_short_edge=0,
+        max_dim=1536,
+        min_max_dim=1280,
+        area_budget=False,
+        area_budget_max_edge=2048,
+        two_gear=False,
+        dec_args=dec_args,
+        pre_tensor=False,
+    )
+    assert not resize_called
+    assert out["pil_im"] is None
+    assert out["img_t_cpu"] is None
+    assert out["page_work_rgb"].size == (600, 800)
+
+
+def test_replay_ocr_no_gt_hwm_leak_and_respects_null_ocr_regions(tmp_path, monkeypatch):
+    from PIL import Image
+    import ocr_bridge
+
+    img_path = tmp_path / "p_hwm.png"
+    Image.new("RGB", (512, 512), (255, 255, 255)).save(img_path)
+    manifest_path = tmp_path / "manifest.json"
+    manifest_path.write_text(
+        json.dumps(
+            {
+                "pages": [
+                    {"page_id": "p_hwm", "domain": "HWM", "image_path": str(img_path)},
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+    bekern_jsonl = tmp_path / "decoded_bekern.jsonl"
+    bekern_jsonl.write_text(
+        json.dumps(
+            {
+                "page_id": "p_hwm",
+                "domain": "HWM",
+                "toks_clean": ["<sys>", "clef-G-2", "<dir>", "@0", "espr", "</text_span>", "4e", "bar"],
+                "ocr_regions": None,
+                "sys_y_norms": [[0.2, 0.4]],
+                "preprocess_cfg": {"raw_decode": True},
+                "pf": {},
+            }
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    observed_hw: list[bool] = []
+
+    class _SpyOCR(ocr_bridge.HybridOCRBackend):
+        def __init__(self):
+            self.name = "spy_hybrid"
+
+        def recognize_crop(self, crop_rgb, *, is_handwritten=None, multiline=False):
+            observed_hw.append(bool(is_handwritten))
+            return ("espressivo", 0.95)
+
+    fake_rust = tmp_path / "fake_rust.exe"
+    fake_rust.write_text("", encoding="utf-8")
+    monkeypatch.setattr(ocr_bridge, "build_ocr_backend", lambda name, **kw: _SpyOCR())
+    monkeypatch.setattr(nsi, "find_assembly_serialize_bin", lambda: fake_rust)
+    monkeypatch.setattr(
+        nsi,
+        "bekern_to_musicxml",
+        lambda toks, **kw: '<score-partwise version="3.1"><part id="P1"><measure number="1"/></part></score-partwise>',
+    )
+
+    pred_dir = tmp_path / "pred_replay"
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "eval_uni_northstar_infer.py",
+            "--replay-ocr-from",
+            str(bekern_jsonl),
+            "--manifest",
+            str(manifest_path),
+            "--pred-dir",
+            str(pred_dir),
+            "--ocr-backend",
+            "hybrid",
+            "--prefetch-workers",
+            "0",
+            "--export-workers",
+            "0",
+        ],
+    )
+    assert nsi.main() == 0
+    assert observed_hw == [False]
+    assert not (pred_dir / "ocr_regions" / "p_hwm.ocr.json").exists()
+
 
 
 

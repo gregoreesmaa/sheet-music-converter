@@ -1013,6 +1013,7 @@ export async function runV2DynamicDecodeLoop({
   nDecLayers: optLayers,
   nKvHeads: optKvHeads,
   headDim: optHeadDim,
+  kvDtype = 'float32',
   vocabSize: optVocabSize,
   idToToken = null,
   detectLoop = true,
@@ -1039,10 +1040,15 @@ export async function runV2DynamicDecodeLoop({
   const presentKKeys = new Array(nDecLayers);
   const presentVKeys = new Array(nDecLayers);
   const mtpKeys = Array.from({ length: nMtpHeads }, (_, m) => `mtp_logits_${m}`);
+  const useFp16Kv = String(kvDtype || '').toLowerCase() === 'float16';
   const feeds = { token_ids: null, step_pos: null };
   for (let i = 0; i < nDecLayers; i++) {
-    pastK[i] = new ort.Tensor('float32', new Float32Array(0), [1, nKvHeads, 0, headDim]);
-    pastV[i] = new ort.Tensor('float32', new Float32Array(0), [1, nKvHeads, 0, headDim]);
+    pastK[i] = useFp16Kv
+      ? new ort.Tensor('float16', new Uint16Array(0), [1, nKvHeads, 0, headDim])
+      : new ort.Tensor('float32', new Float32Array(0), [1, nKvHeads, 0, headDim]);
+    pastV[i] = useFp16Kv
+      ? new ort.Tensor('float16', new Uint16Array(0), [1, nKvHeads, 0, headDim])
+      : new ort.Tensor('float32', new Float32Array(0), [1, nKvHeads, 0, headDim]);
     pastKKeys[i] = `past_k_${i}`;
     pastVKeys[i] = `past_v_${i}`;
     presentKKeys[i] = `present_k_${i}`;

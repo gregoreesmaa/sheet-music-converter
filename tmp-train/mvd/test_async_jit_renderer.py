@@ -1249,3 +1249,196 @@ def test_per_renderer_timeout_telemetry_and_dispatch_floors(tmp_path: Path) -> N
         assert to_events_ms == ["musescore"]
         assert seen_ms_to == [90.0]
         assert all(t >= 25.0 for t in seen_vrv_to)
+
+
+def test_render_lilypond_page_multisystem_sys_breaks_and_mismatch_rejection_e2e(tmp_path: Path) -> None:
+    """A4 #1: Real LilyPond E2E wrapper emits multi-system `<sys>` breaks and rejects missing/mismatched spans."""
+    import jit_lilypond as jl
+
+    tools = ajr.detect_lilypond_tools(probe_version=False)
+    if tools is None or not ajr.DEFAULT_ASER_BIN.is_file():
+        pytest.skip("LilyPond or assembly-serialize not available")
+
+    # Build a clean 16-measure 1-staff MusicXML guaranteed to wrap into >=2 systems on 1 page
+    measures = []
+    for m in range(1, 17):
+        attrs = (
+            "<attributes><divisions>2</divisions><key><fifths>0</fifths></key>"
+            "<time><beats>4</beats><beat-type>4</beat-type></time>"
+            "<clef><sign>G</sign><line>2</line></clef></attributes>"
+            if m == 1
+            else ""
+        )
+        measures.append(
+            f'<measure number="{m}">{attrs}'
+            "<note><pitch><step>C</step><octave>4</octave></pitch><duration>2</duration><type>quarter</type></note>"
+            "<note><pitch><step>D</step><octave>4</octave></pitch><duration>2</duration><type>quarter</type></note>"
+            "<note><pitch><step>E</step><octave>4</octave></pitch><duration>2</duration><type>quarter</type></note>"
+            "<note><pitch><step>F</step><octave>4</octave></pitch><duration>2</duration><type>quarter</type></note>"
+            "</measure>"
+        )
+    xml_path = tmp_path / "ly_multi16.musicxml"
+    xml_path.write_text(
+        '<?xml version="1.0" encoding="UTF-8"?>\n'
+        '<score-partwise version="3.1"><part-list><score-part id="P1"><part-name>P1</part-name></score-part></part-list>'
+        f'<part id="P1">{"".join(measures)}</part></score-partwise>\n',
+        encoding="utf-8",
+    )
+
+    out_png = tmp_path / "ly_multi16.png"
+    entry = {"path": str(xml_path), "work_id": "ly_multi16", "source": "test", "era": "19c"}
+    item = ajr.render_lilypond_page(
+        score_entry=entry,
+        out_png=out_png,
+        seed=4242,
+        aser_bin=ajr.DEFAULT_ASER_BIN,
+        timeout_sec=45.0,
+        tools=tools,
+    )
+    assert item is not None
+    assert out_png.is_file()
+    n_sys = int(item["meta"]["n_systems"])
+    assert n_sys >= 2, f"Expected >=2 systems, got {item['meta']}"
+    assert item["bekern"].count("<sys>") == n_sys - 1
+
+    # Mismatch / missing sidecar spans MUST reject the page cleanly (return None)
+    fake_png = tmp_path / "fake_page.png"
+    _make_clean_sheet().save(fake_png)
+    for bad_spans in (None, [], [(1, 8)]):  # missing, empty, or wrong measure count (!= 16)
+        with mock.patch.object(
+            jl,
+            "render_musicxml_lilypond",
+            return_value={
+                "n_pages": 1,
+                "page_paths": [str(fake_png)],
+                "system_measure_spans": bad_spans,
+                "meta": {},
+            },
+        ):
+            rejected = ajr.render_lilypond_page(
+                score_entry=entry,
+                out_png=tmp_path / "should_not_exist.png",
+                seed=4242,
+                aser_bin=ajr.DEFAULT_ASER_BIN,
+                timeout_sec=20.0,
+                tools=tools,
+            )
+            assert rejected is None, f"Expected rejection for bad_spans={bad_spans}"
+
+
+def test_pool_close_windows_tree_kills_stuck_worker(tmp_path: Path) -> None:
+    """A4 #5: AsyncJitRenderPool.close() tree-kills live workers on Windows via taskkill /F /T /PID."""
+    cat_path = tmp_path / "cat.jsonl"
+    cat_path.write_text("", encoding="utf-8")
+    pool = ajr.AsyncJitRenderPool(catalog_path=cat_path, n_workers=0, max_queue_size=4)
+
+    class _StuckProc:
+        pid = 98765
+
+        def __init__(self) -> None:
+            self.alive = True
+            self.joins = 0
+
+        def join(self, timeout: float = 0.0) -> None:
+            self.joins += 1
+
+        def is_alive(self) -> bool:
+            return self.alive
+
+        def terminate(self) -> None:
+            self.alive = False
+
+    stuck = _StuckProc()
+    pool._workers = [stuck]  # type: ignore[list-item]
+
+    recorded_cmds: List[List[str]] = []
+
+    def _fake_subproc_run(cmd: List[str], **kwargs: Any) -> Any:
+        recorded_cmds.append(list(cmd))
+        stuck.alive = False
+        return mock.MagicMock(returncode=0)
+
+    with mock.patch.object(ajr.os, "name", "nt"), mock.patch.object(ajr.subprocess, "run", side_effect=_fake_subproc_run):
+        pool.close()
+
+    assert recorded_cmds == [["taskkill", "/F", "/T", "/PID", "98765"]]
+    assert stuck.joins == 2
+
+
+def test_audit_hw_variance_phys_v7_p0_gates() -> None:
+    """A4 #4: audit_micro_v6 enforces phys_v7 P0 gates for hollow counter, visible staff lines, and layer dy."""
+    import audit_hw_variance as ahv
+
+    bad_rows = [
+        {
+            "source_id": "r_hollow",
+            "domain": "printed",
+            "phys_v7": {"min_hollow_counter_frac": 0.12, "visible_staff_lines_ge10pct": 5, "layer_dy_rel_sp": 0.02, "phi_clean_anchor": True},
+        },
+        {
+            "source_id": "r_lines",
+            "domain": "printed",
+            "phys_v7": {"min_hollow_counter_frac": 0.35, "visible_staff_lines_ge10pct": 2, "layer_dy_rel_sp": 0.02, "phi_clean_anchor": True},
+        },
+        {
+            "source_id": "r_dy",
+            "domain": "printed",
+            "phys_v7": {"min_hollow_counter_frac": 0.35, "visible_staff_lines_ge10pct": 5, "layer_dy_rel_sp": -0.19, "phi_clean_anchor": True},
+        },
+    ]
+    rep_bad = ahv.audit_micro_v6(bad_rows)
+    assert rep_bad["p0_pass"] is False
+    codes = {v["code"] for v in rep_bad["p0_violations"]}
+    assert "micro_v6_phys_hollow_counter_frac" in codes
+    assert "micro_v6_phys_visible_staff_lines" in codes
+    assert "micro_v6_phys_layer_dy_rel_sp" in codes
+
+    good_rows = [
+        {
+            "source_id": "r_ok",
+            "domain": "printed",
+            "phys_v7": {"min_hollow_counter_frac": 0.25, "visible_staff_lines_ge10pct": 5, "layer_dy_rel_sp": 0.08, "phi_clean_anchor": True},
+        }
+    ]
+    rep_ok = ahv.audit_micro_v6(good_rows)
+    assert rep_ok["p0_pass"] is True
+
+
+def test_clean_multirest_gt_inline_bekern_and_tmp_cleanup(tmp_path: Path) -> None:
+    """A4 #6: clean_multirest_gt cleans inline row['bekern'], updates n_tokens/bekern_sha256, and unlinks tmp_out on error."""
+    import hashlib
+    import clean_multirest_gt as cmg
+
+    poisoned_bk = "<schema:full> clef-G-2 time-4-4 multirest-1 bar quarter C 4 bar"
+    in_jsonl = tmp_path / "in.jsonl"
+    out_jsonl = tmp_path / "out.jsonl"
+    sidecar_dir = tmp_path / "sidecars"
+    in_jsonl.write_text(
+        json.dumps(
+            {
+                "work_id": "inline_test",
+                "bekern": poisoned_bk,
+                "n_tokens": len(poisoned_bk.split()),
+                "bekern_sha256": hashlib.sha256(poisoned_bk.encode("utf-8")).hexdigest(),
+            }
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    summary = cmg.clean_manifest_multirest_gt(in_jsonl, out_jsonl, sidecar_dir, verify=True)
+    assert summary["rows_cleaned"] == 1
+    assert summary["post_verify"]["remaining_poisoned_rows"] == 0
+
+    cleaned_row = json.loads(out_jsonl.read_text(encoding="utf-8").strip())
+    assert "multirest-1" not in cleaned_row["bekern"]
+    assert cleaned_row["n_tokens"] == len(cleaned_row["bekern"].split())
+    assert cleaned_row["bekern_sha256"] == hashlib.sha256(cleaned_row["bekern"].encode("utf-8")).hexdigest()
+
+    # Verify tmp_out is unlinked on error (malformed JSON line)
+    bad_in = tmp_path / "bad.jsonl"
+    bad_out = tmp_path / "bad_out.jsonl"
+    bad_in.write_text("{not valid json\n", encoding="utf-8")
+    with pytest.raises(json.JSONDecodeError):
+        cmg.clean_manifest_multirest_gt(bad_in, bad_out, sidecar_dir, verify=False)
+    assert list(tmp_path.glob("bad_out.jsonl*.tmp")) == []

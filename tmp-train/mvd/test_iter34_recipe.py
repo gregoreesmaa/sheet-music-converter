@@ -495,7 +495,7 @@ def test_iter35_recipe_resolves_and_all_flags_parse(
     st = rec.stage("s2_full")
     assert st.steps == 32000
     assert "v6_r2" in st.notes
-    assert "--eos-token-loss-weight 5.0" in st.notes
+    assert "--eos-token-loss-weight 2.5" in st.notes
     assert "tail_bar_loop_penalty" in st.notes
     assert "multirest_double_emit_penalty" in st.notes
     assert "sys_count_alignment_penalty" in st.notes
@@ -650,3 +650,37 @@ def test_g10_stream_telemetry_sid_precedence_and_epoch_reset(tmp_path: Path) -> 
     assert train_uni_v2.resolve_stream_telemetry_epoch_size(_StratRawOnly(), [1, 2, 3]) == 4096
     assert train_uni_v2.resolve_stream_telemetry_epoch_size(None, [1, 2, 3, 4, 5]) == 5
     assert train_uni_v2.resolve_stream_telemetry_epoch_size(None, None) == 0
+
+
+def test_iter35_notes_match_eos_25_and_teacher_drop_step_stripped_without_teacher() -> None:
+    rec = iter_recipe.get_recipe("iter35")
+    s2 = rec.stage("s2_full")
+    assert float(s2.flags["--eos-token-loss-weight"]) == pytest.approx(2.5)
+    assert "--eos-token-loss-weight 2.5" in s2.notes
+    assert "--eos-token-loss-weight 2.5" in rec.description
+    assert "5.0" not in s2.notes
+    assert "5.0" not in rec.description
+
+    argv_no_teacher, _ = iter_recipe.build_train_cmd(
+        recipe=rec,
+        stage="s2_full",
+        platform="local",
+        python_exe="python",
+        train_script="train_uni_v2.py",
+        out_dir="OUT",
+        teacher_ckpt=None,
+        overrides=["--teacher-drop-step=4000"],
+    )
+    assert "--teacher-drop-step" not in argv_no_teacher
+
+    argv_with_teacher, _ = iter_recipe.build_train_cmd(
+        recipe=rec,
+        stage="s2_full",
+        platform="local",
+        python_exe="python",
+        train_script="train_uni_v2.py",
+        out_dir="OUT",
+        teacher_ckpt="teacher.pt",
+        overrides=["--teacher-drop-step=4000"],
+    )
+    assert "--teacher-drop-step" in argv_with_teacher

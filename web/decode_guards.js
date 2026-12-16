@@ -418,6 +418,9 @@ export function shouldSuppressEarlyEos(
   { isNegativeControl = false, eosMinSysGap = 2, nTokens = null, safetyMaxTokens = null } = {},
 ) {
   if (isNegativeControl) return false;
+  if (typeof nTokens === 'number' && Number.isFinite(nTokens) && nTokens <= 0) {
+    return false;
+  }
   if (typeof emittedSystems !== 'number' || !Number.isFinite(emittedSystems) || emittedSystems <= 0) {
     return false;
   }

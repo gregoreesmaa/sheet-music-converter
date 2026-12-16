@@ -364,3 +364,19 @@ test('Task 2: filterAllRestSystems exemptions & truncateDuplicateTrailingSystems
   });
   assert.equal(resCa.droppedSystems, 0, 'must not drop vertically separated strophic system');
 });
+
+test('S6 #7 parity: nTokens===0 step-0 EOS suppression & closing-barline semantics', () => {
+  // Matches decode_flags.py:308,327 (nTokens === 0 must never suppress step-0 <eos>, even if emittedSystems=1)
+  assert.equal(
+    shouldSuppressEarlyEos(1, 4.94, { isNegativeControl: false, nTokens: 0 }),
+    false,
+  );
+  assert.equal(
+    shouldSuppressEarlyEos(1, 4.94, { isNegativeControl: false, nTokens: 1 }),
+    true,
+  );
+  // bar-repeat-left is measure-opening (not closing), tested by test_bekern_fsa & test_confidence_overlay
+  assert.equal(isBarlineToken('bar-repeat-left'), false);
+  assert.equal(isBarlineToken('bar-repeat-right'), true);
+  assert.equal(isBarlineToken('bar-rest'), false);
+});

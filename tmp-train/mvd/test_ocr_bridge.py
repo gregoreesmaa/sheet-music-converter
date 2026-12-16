@@ -1181,3 +1181,107 @@ def test_validate_ocr_text_for_sys_lyr_archival_shorthand():
         assert ob.validate_ocr_text_for_tag("<sys_lyr>", valid_sh) is True, valid_sh
     for invalid_lyr in ("", ".", "---", "///", "© 1920 Publisher"):
         assert ob.validate_ocr_text_for_tag("<sys_lyr>", invalid_lyr) is False, invalid_lyr
+
+
+def test_a2_span_index_and_leading_sys_alignment():
+    """A2 #1: _match_region_for_span honors musical_anchor.span_index and leading <schema:full> <sys> stays sys 0."""
+    regions = [
+        {"cls": "tempo_prose", "bbox": [0.1, 0.05, 0.3, 0.1], "musical_anchor": {"span_index": 0, "system_index": 0}},
+        {"cls": "lyric_block", "bbox": [0.1, 0.25, 0.9, 0.3], "musical_anchor": {"span_index": 1, "system_index": 0}},
+    ]
+    used = set()
+    m0 = ob._match_region_for_span(0, "<tempo>", ["Andante"], 0, 1, regions, used)
+    assert m0 is not None and m0[0] == 0
+    used.add(0)
+    m1 = ob._match_region_for_span(1, "<sys_lyr>", ["v=1", "@0", "la"], 0, 1, regions, used)
+    assert m1 is not None and m1[0] == 1
+
+    toks = [
+        "<schema:full>",
+        "<sys>",
+        "<part_name>", "Soprano", "</text_span>",
+        "quarter", "C", "4", "<staff>", "quarter", "C", "3", "bar",
+        "<sys>",
+        "<part_name>", "Alto", "</text_span>",
+        "quarter", "D", "4", "bar",
+    ]
+    staves_per_sys, part_names_per_sys, has_ref = ob._analyze_token_systems(toks)
+    assert has_ref is True
+    assert staves_per_sys[0] == 2
+    assert part_names_per_sys[0] == 1
+    assert part_names_per_sys[1] == 1
+
+
+def test_a2_dp_no_shift_by_1_with_missing_first_syllable_and_corridor_mapping():
+    """A2 #2: missing syllable 0 in corridor-relative OCR coords maps to page space without shift-by-1."""
+    import lyric_ocr_stitch as los
+
+    # Corridor spans x in [0.10, 0.90] (width 0.80).
+    # 4 notes at page x = [0.18, 0.42, 0.66, 0.82] -> corridor-relative [0.10, 0.40, 0.70, 0.90].
+    # OCR drops syllable 0 ("so"), returning only syllables 1..3 at corridor x = [0.40, 0.70, 0.90].
+    ocr_corridor = [("la", 0.40), ("ti", 0.70), ("do", 0.90)]
+    omr_page = [("so", 0.18), ("xy", 0.42), ("zz", 0.66), ("qq", 0.82)]
+    res = ob._align_syllables_monotonic_dp(
+        ocr_corridor,
+        omr_page,
+        corridor_x_range=(0.10, 0.90),
+        x_note_is_synthetic=False,
+    )
+    assert res == {1: "la", 2: "ti", 3: "do"}
+
+    body = ["v=1", "@0", "so", "@1", "xy", "@2", "zz", "@3", "qq"]
+    anchor = {
+        "syllables": [
+            {"note_index": 0, "x_norm": 0.18},
+            {"note_index": 1, "x_norm": 0.42},
+            {"note_index": 2, "x_norm": 0.66},
+            {"note_index": 3, "x_norm": 0.82},
+        ]
+    }
+    recovered = [
+        los.RecoveredSyllable("la", "single", 0.40, False),
+        los.RecoveredSyllable("ti", "single", 0.70, False),
+        los.RecoveredSyllable("do", "single", 0.90, False),
+    ]
+    out = ob._replace_lyric_body_from_recovered(
+        body,
+        recovered,
+        musical_anchor=anchor,
+        corridor_bbox=[0.10, 0.40, 0.90, 0.48],
+    )
+    assert out == ["v=1", "@0", "so", "@1", "la", "@2", "ti", "@3", "do"]
+
+
+def test_a2_resolve_verse_number_and_sanitize_and_tier2_char_x():
+    """A2 #3, #4, #6: <sys_lyr:v=2> verse parsing, control-token sanitization, and Tier-2 char_x escalation."""
+    assert ob._resolve_lyric_verse_number("<sys_lyr:v=2>", ["@0", "la"], {}) == 2
+    assert ob._resolve_lyric_verse_number("<sys_lyr:v3>", ["@0", "la"], {}) == 3
+    assert ob._resolve_lyric_verse_number("<sys_lyr:4>", ["@0", "la"], {}) == 4
+
+    assert ob._sanitize_ocr_text("Hello @0 <sys> world @12 </text_span>!") == "Hello world !"
+
+    class _DummyTier1:
+        name = "dummy_t1"
+        def recognize_crop(self, crop, **kw):
+            return ("bad", 0.30)
+        def recognize_crop_with_char_x(self, crop):
+            return ("bad", 0.30, [("b", 1.0), ("a", 2.0), ("d", 3.0)])
+
+    class _DummyTier2:
+        name = "dummy_t2"
+        def recognize_crop(self, crop, **kw):
+            return ("Blümlein", 0.95)
+
+    img = np.full((32, 96, 3), 255, dtype=np.uint8)
+    img[10:22, 10:80, :] = 20  # dark ink so _has_ink(img) is True
+    hybrid = ob.HybridOCRBackend(
+        tier1=_DummyTier1(),
+        tier2=_DummyTier2(),
+        escalate_thresh=0.80,
+        enable_tier2=True,
+    )
+    txt, conf, chars = hybrid.recognize_crop_with_char_x(img, is_handwritten=True)
+    assert txt == "Blümlein"
+    assert conf == pytest.approx(0.95)
+    assert chars == []
+    assert hybrid.tier2_escalations == 1

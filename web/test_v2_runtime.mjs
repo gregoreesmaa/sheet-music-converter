@@ -1524,6 +1524,64 @@ async function testTask3SafariNpuRingTailAndRouting() {
   console.log('[PASS] Test 16: Task 3 Safari 72MiB, shader-f16 guard, NPU wasm fallback, ring-tail UTF-8 rewind, host routing');
 }
 
+async function testDynamicDecodeLoopFp16Kv() {
+  const nLayers = 2;
+  const nKvHeads = 2;
+  const headDim = 8;
+  const vocabSize = 16;
+  const bosId = 1;
+  const eosId = 2;
+  const crossKv = {};
+  for (let i = 0; i < nLayers; i++) {
+    crossKv[`cross_k_${i}`] = new MockTensor('float16', new Uint16Array(1 * nKvHeads * 4 * headDim), [1, nKvHeads, 4, headDim]);
+    crossKv[`cross_v_${i}`] = new MockTensor('float16', new Uint16Array(1 * nKvHeads * 4 * headDim), [1, nKvHeads, 4, headDim]);
+  }
+  const seenPastTypes = [];
+  const seenPastIsUint16 = [];
+  let callIdx = 0;
+  const seq = [5, eosId];
+  const decoderSession = {
+    async run(feeds) {
+      if (callIdx === 0) {
+        for (let i = 0; i < nLayers; i++) {
+          seenPastTypes.push(feeds[`past_k_${i}`].type, feeds[`past_v_${i}`].type);
+          seenPastIsUint16.push(
+            feeds[`past_k_${i}`]._data instanceof Uint16Array,
+            feeds[`past_v_${i}`]._data instanceof Uint16Array,
+          );
+        }
+      }
+      const nextTok = seq[Math.min(callIdx, seq.length - 1)];
+      callIdx += 1;
+      const out = { logits: makeOneHotLogits(vocabSize, [nextTok]) };
+      for (let i = 0; i < nLayers; i++) {
+        out[`present_k_${i}`] = new MockTensor('float16', new Uint16Array(1 * nKvHeads * callIdx * headDim), [1, nKvHeads, callIdx, headDim]);
+        out[`present_v_${i}`] = new MockTensor('float16', new Uint16Array(1 * nKvHeads * callIdx * headDim), [1, nKvHeads, callIdx, headDim]);
+      }
+      return out;
+    },
+  };
+  const res = await runV2DynamicDecodeLoop({
+    decoderSession,
+    crossKv,
+    bosId,
+    eosId,
+    maxTokens: 8,
+    mtpK: 1,
+    kvDtype: 'float16',
+    ort: mockOrt,
+    nDecLayers: nLayers,
+    nKvHeads,
+    headDim,
+    vocabSize,
+  });
+  assert.deepEqual(res.tokenIds, [5]);
+  assert.equal(res.hitEos, true);
+  assert.deepEqual(seenPastTypes, ['float16', 'float16', 'float16', 'float16']);
+  assert.deepEqual(seenPastIsUint16, [true, true, true, true]);
+  console.log('[PASS] Test 17: runV2DynamicDecodeLoop honors kvDtype=float16 with Uint16Array(0) initial KV');
+}
+
 async function main() {
   testSelectV2Target();
   await testDynamicDecodeLoop();
@@ -1541,7 +1599,8 @@ async function main() {
   testSymmetricInt4WebGpuAllowed();
   await testRound1V2RuntimeFixes();
   await testTask3SafariNpuRingTailAndRouting();
-  console.log('ALL v2_runtime TESTS PASSED (16/16)');
+  await testDynamicDecodeLoopFp16Kv();
+  console.log('ALL v2_runtime TESTS PASSED (17/17)');
 }
 
 main().catch((err) => {

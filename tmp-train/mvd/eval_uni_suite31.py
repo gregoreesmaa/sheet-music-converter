@@ -679,6 +679,9 @@ def _beam_repair_measure(
     max_lp_drop: Optional[float] = 2.0,
     meter_w: float = 6.0,
     voice_w: float = 4.0,
+    base_extra: Optional[Dict[str, Any]] = None,
+    bar_start_sys_count: int = 0,
+    bar_start_staff_def_count: int = 0,
 ) -> Tuple[Optional[List[int]], Optional[grammar.PrefixState], List[Any], float]:
     """Run a ``beam_size``-beam search over one measure starting after ``trigger_id``.
 
@@ -691,15 +694,25 @@ def _beam_repair_measure(
     ``kv_prefix + [trigger_id]`` (so caller can fast-prefill ``best_toks[:-1]``).
     If no beam closes a bar within ``max_bar_toks``, returns ``(None, None, kv0, -inf)``.
     """
-    _, _, eos_id, sys_id, _, id_to_tok = _vocab_spec(vocab_size)
+    _, _, eos_id, sys_id, tok_to_id, id_to_tok = _vocab_spec(vocab_size)
+    staff_def_id: Optional[int] = tok_to_id.get("<staff-def>")
     _forbidden_text_open_ids = (
         frozenset(tid for tid in bekern_full.TEXT_SPAN_OPEN_TOKEN_IDS if 0 <= tid < vocab_size)
         if _is_bekern_full_vocab(vocab_size)
         else frozenset()
     )
     trig_t = torch.tensor([[trigger_id]], dtype=torch.long, device=device)
-    logits0, _, kv0 = model.decode_tokens(
+    trig_extra = (
+        _expand_decode_out_extra(
+            base_extra, 1, [bar_start_sys_count], [bar_start_staff_def_count], device
+        )
+        if base_extra is not None
+        else None
+    )
+    logits0, _, kv0 = _decode_tokens_step(
+        model,
         trig_t,
+        out_extra=trig_extra,
         memory=None,
         return_mtp=False,
         past_kvs=kv_prefix,
@@ -707,6 +720,10 @@ def _beam_repair_measure(
     )
     if max_bar_toks <= 0:
         return None, None, kv0, float("-inf")
+    bar_sys_off = bar_start_sys_count + (1 if trigger_id == sys_id else 0)
+    bar_staff_off = bar_start_staff_def_count + (
+        1 if (staff_def_id is not None and trigger_id == int(staff_def_id)) else 0
+    )
 
     # Active beams: (bar_toks, raw_log_prob, grammar_state)
     active_beams: List[Tuple[List[int], float, grammar.PrefixState]] = [
@@ -726,8 +743,29 @@ def _beam_repair_measure(
                 dtype=torch.long,
                 device=device,
             )
-            logits, _, past_kvs = model.decode_tokens(
+            beam_extra = (
+                _expand_decode_out_extra(
+                    base_extra,
+                    len(active_beams),
+                    [bar_sys_off for _ in active_beams],
+                    [
+                        bar_staff_off
+                        + (
+                            sum(1 for t in b_toks[:-1] if t == int(staff_def_id))
+                            if staff_def_id is not None
+                            else 0
+                        )
+                        for b_toks, _, _ in active_beams
+                    ],
+                    device,
+                )
+                if base_extra is not None
+                else None
+            )
+            logits, _, past_kvs = _decode_tokens_step(
+                model,
                 cur_ids,
+                out_extra=beam_extra,
                 memory=None,
                 return_mtp=False,
                 past_kvs=past_kvs,
@@ -1245,10 +1283,13 @@ def _init_decode_out_extra(
     *,
     batch_idx: Optional[int] = None,
 ) -> Optional[Dict[str, Any]]:
-    """Build ``out_extra`` dict for ``band_bias_alpha`` / ``eos_progress_gate`` models."""
+    """Build ``out_extra`` dict for ``band_bias_alpha`` / ``eos_progress_gate`` / ``enc_valid_mask``."""
+    enc_vm = router_info.get("enc_valid_mask")
+    has_enc_vm = enc_vm is not None and not bool(enc_vm.all().item())
     if (
         getattr(model, "band_bias_alpha", None) is None
         and getattr(model, "eos_progress_gate", None) is None
+        and not has_enc_vm
     ):
         return None
     extra: Dict[str, Any] = {
@@ -1282,6 +1323,8 @@ def _init_decode_out_extra(
             )
     if router_info.get("mem_y_norm") is not None:
         extra["mem_y_norm"] = _slice_b(router_info["mem_y_norm"])
+    if has_enc_vm and enc_vm is not None:
+        extra["enc_valid_mask"] = _slice_b(enc_vm)
     return extra
 
 
@@ -1312,7 +1355,38 @@ def _expand_decode_out_extra(
         out["band_n_sys_est"] = _exp(base_extra["band_n_sys_est"])
     if "mem_y_norm" in base_extra:
         out["mem_y_norm"] = _exp(base_extra["mem_y_norm"])
+    if "enc_valid_mask" in base_extra:
+        out["enc_valid_mask"] = _exp(base_extra["enc_valid_mask"])
     return out
+
+
+def _encode_image_compat(
+    model: Any,
+    images: torch.Tensor,
+    *,
+    keep_ratio_override: Optional[float] = None,
+    return_aux: bool = False,
+    scale_id: Optional[Any] = None,
+    y_range_norm: Optional[Any] = None,
+) -> Any:
+    """Call ``model.encode_image`` forwarding ``scale_id`` / ``y_range_norm`` only when provided."""
+    enc_kwargs: Dict[str, Any] = dict(
+        keep_ratio_override=keep_ratio_override,
+        return_aux=return_aux,
+    )
+    if scale_id is not None:
+        enc_kwargs["scale_id"] = (
+            scale_id.to(device=images.device, dtype=torch.long)
+            if isinstance(scale_id, torch.Tensor)
+            else torch.as_tensor(scale_id, device=images.device, dtype=torch.long)
+        )
+    if y_range_norm is not None:
+        enc_kwargs["y_range_norm"] = (
+            y_range_norm.to(device=images.device, dtype=torch.float32)
+            if isinstance(y_range_norm, torch.Tensor)
+            else torch.as_tensor(y_range_norm, device=images.device, dtype=torch.float32)
+        )
+    return model.encode_image(images, **enc_kwargs)
 
 
 def _decode_tokens_step(
@@ -1360,6 +1434,8 @@ def generate_constrained(
     decode_guard_cfg: Optional[_dflags.DecodeGuardConfig] = None,
     expected_sys_count: Optional[Union[float, Sequence[float]]] = None,
     enforce_declared_staff_cap: bool = False,
+    scale_id: Optional[Any] = None,
+    y_range_norm: Optional[Any] = None,
 ) -> Any:
     """KV-cached greedy decoding with per-item ``grammar.PrefixState`` masking.
 
@@ -1375,10 +1451,13 @@ def generate_constrained(
             and expected_sys_count is None
         )
     )
-    mem, aux_enc, router_info = model.encode_image(
+    mem, aux_enc, router_info = _encode_image_compat(
+        model,
         images,
         keep_ratio_override=keep_ratio_override,
         return_aux=need_aux,
+        scale_id=scale_id,
+        y_range_norm=y_range_norm,
     )
     coord_feat = router_info.get("coord_feat")
     B = int(images.shape[0])
@@ -1619,6 +1698,8 @@ def generate_conf_gated_ilms(
     decode_guard_cfg: Optional[_dflags.DecodeGuardConfig] = None,
     expected_sys_count: Optional[Union[float, Sequence[float]]] = None,
     enforce_declared_staff_cap: bool = False,
+    scale_id: Optional[Any] = None,
+    y_range_norm: Optional[Any] = None,
 ) -> Any:
     """KV-cached greedy/FSA decoding with promoted ``i13-18b`` confidence-gated lazy ILMS.
 
@@ -1641,10 +1722,13 @@ def generate_conf_gated_ilms(
             and expected_sys_count is None
         )
     )
-    mem_orig, aux_enc, router_info = model.encode_image(
+    mem_orig, aux_enc, router_info = _encode_image_compat(
+        model,
         images,
         keep_ratio_override=keep_ratio_override,
         return_aux=need_aux,
+        scale_id=scale_id,
+        y_range_norm=y_range_norm,
     )
     coord_feat = router_info.get("coord_feat")
     sys_preds = _extract_sys_count_pred(aux_enc, 1)
@@ -1897,6 +1981,8 @@ def generate_mtp_spec(
     enforce_declared_staff_cap: bool = False,
     use_mtp: bool = True,
     use_static_kv: bool = True,
+    scale_id: Optional[Any] = None,
+    y_range_norm: Optional[Any] = None,
 ) -> Any:
     """MTP-k self-speculative KV-cached decoding using ``model.mtp_heads``.
 
@@ -1957,6 +2043,16 @@ def generate_mtp_spec(
                 enforce_declared_staff_cap=enforce_declared_staff_cap,
                 use_mtp=use_mtp,
                 use_static_kv=use_static_kv,
+                scale_id=(
+                    scale_id[b : b + 1]
+                    if isinstance(scale_id, torch.Tensor) and scale_id.ndim >= 1 and int(scale_id.shape[0]) == B
+                    else scale_id
+                ),
+                y_range_norm=(
+                    y_range_norm[b : b + 1]
+                    if isinstance(y_range_norm, torch.Tensor) and y_range_norm.ndim >= 2 and int(y_range_norm.shape[0]) == B
+                    else y_range_norm
+                ),
             )
             seqs_b.append(s_b[0])
             tot_prop += int(st_b["draft_proposed"])
@@ -2008,10 +2104,13 @@ def generate_mtp_spec(
             and expected_sys_count is None
         )
     )
-    mem, aux_enc, router_info = model.encode_image(
+    mem, aux_enc, router_info = _encode_image_compat(
+        model,
         images,
         keep_ratio_override=keep_ratio_override,
         return_aux=need_aux,
+        scale_id=scale_id,
+        y_range_norm=y_range_norm,
     )
     coord_feat = router_info.get("coord_feat")
     sys_preds = _extract_sys_count_pred(aux_enc, B)
@@ -2364,6 +2463,12 @@ def generate_mtp_spec(
         trigger_id = out_ids[bar_start_idx - 1][0]
         rem_steps = min(max_bar_toks, max_len - (bar_start_idx - 1))
 
+        bar_start_sys_count = sum(1 for row in out_ids[: bar_start_idx - 1] if row[0] == sys_id)
+        bar_start_staff_def_count = (
+            sum(1 for row in out_ids[: bar_start_idx - 1] if row[0] == int(staff_def_id))
+            if staff_def_id is not None
+            else 0
+        )
         best_toks, best_state, kv0, _ = _beam_repair_measure(
             model=model,
             kv_prefix=kv_prefix,
@@ -2377,6 +2482,9 @@ def generate_mtp_spec(
             strict_grammar=strict_grammar,
             device=device,
             max_lp_drop=measure_beam_lp,
+            base_extra=gen_extra,
+            bar_start_sys_count=bar_start_sys_count,
+            bar_start_staff_def_count=bar_start_staff_def_count,
         )
         if best_toks is not None and best_state is not None:
             if best_toks != orig_bar_toks:
@@ -2405,8 +2513,25 @@ def generate_mtp_spec(
                     prefill_ids = torch.tensor(
                         [best_toks[:-1]], dtype=torch.long, device=device
                     )
-                    _, _, past_kvs = model.decode_tokens(
+                    prefill_extra = (
+                        _expand_decode_out_extra(
+                            gen_extra,
+                            1,
+                            [sum(1 for row in out_ids[:bar_start_idx] if row[0] == sys_id)],
+                            [
+                                sum(1 for row in out_ids[:bar_start_idx] if row[0] == int(staff_def_id))
+                                if staff_def_id is not None
+                                else 0
+                            ],
+                            device,
+                        )
+                        if gen_extra is not None
+                        else None
+                    )
+                    _, _, past_kvs = _decode_tokens_step(
+                        model,
                         prefill_ids,
+                        out_extra=prefill_extra,
                         memory=None,
                         return_mtp=False,
                         past_kvs=kv0,
@@ -2665,6 +2790,8 @@ def generate_beam(
     decode_guard_cfg: Optional[_dflags.DecodeGuardConfig] = None,
     expected_sys_count: Optional[Union[float, Sequence[float]]] = None,
     enforce_declared_staff_cap: bool = False,
+    scale_id: Optional[Any] = None,
+    y_range_norm: Optional[Any] = None,
 ) -> Any:
     """KV-cached, length-normalized, FSA-grammar-constrained beam search.
 
@@ -2687,10 +2814,13 @@ def generate_beam(
             and expected_sys_count is None
         )
     )
-    mem, aux_enc, router_info = model.encode_image(
+    mem, aux_enc, router_info = _encode_image_compat(
+        model,
         images,
         keep_ratio_override=keep_ratio_override,
         return_aux=need_aux,
+        scale_id=scale_id,
+        y_range_norm=y_range_norm,
     )
     coord_feat = router_info.get("coord_feat")
     B = int(images.shape[0])
@@ -3448,6 +3578,10 @@ def load_uni_checkpoint(
             isinstance(k, str) and k.startswith("encoder.prose_layout_head.") for k in sd
         ):
             filtered_cfg["use_prose_layout_head"] = True
+        if not filtered_cfg.get("use_scale_id_emb") and any(
+            isinstance(k, str) and k.startswith("encoder.scale_id_emb.") for k in sd
+        ):
+            filtered_cfg["use_scale_id_emb"] = True
         cfg: Any = uni_omr_v2.UniOMRv2Config(**filtered_cfg)
         model: Any = uni_omr_v2.UniOMRv2Net(cfg)
         arch_name = "uni_omr_v2"
@@ -3970,6 +4104,8 @@ def _decode_single_view(
     ilms_conf_thr: float = 0.85,
     mem_blank: Optional[Any] = None,
     aux_out: Optional[Dict[str, Any]] = None,
+    scale_id: Optional[Any] = None,
+    y_range_norm: Optional[Any] = None,
 ) -> Tuple[torch.Tensor, Optional[Dict[str, Any]], float, Optional[float]]:
     """Decode one ``(1, 3, H, W)`` image tensor using the configured decoder mode."""
     pad_id, _, _, _, _, _ = _vocab_spec(int(cfg.vocab_size))
@@ -4033,6 +4169,8 @@ def _decode_single_view(
                     return_info=True,
                     decode_guard_cfg=decode_guard_cfg,
                     enforce_declared_staff_cap=enforce_staff_cap,
+                    scale_id=scale_id,
+                    y_range_norm=y_range_norm,
                 )
             elif float(ilms_alpha) > 0.0 and mem_blank is not None:
                 seq, _ilms_st = generate_conf_gated_ilms(
@@ -4047,6 +4185,8 @@ def _decode_single_view(
                     return_stats=True,
                     decode_guard_cfg=decode_guard_cfg,
                     enforce_declared_staff_cap=enforce_staff_cap,
+                    scale_id=scale_id,
+                    y_range_norm=y_range_norm,
                 )
                 if isinstance(_ilms_st, dict):
                     router_info_out = _ilms_st.get("router_info")
@@ -4064,6 +4204,8 @@ def _decode_single_view(
                     measure_beam_lp=measure_beam_lp,
                     decode_guard_cfg=decode_guard_cfg,
                     enforce_declared_staff_cap=enforce_staff_cap,
+                    scale_id=scale_id,
+                    y_range_norm=y_range_norm,
                 )
                 if isinstance(mtp_stats, dict):
                     router_info_out = mtp_stats.get("router_info")
@@ -4076,8 +4218,15 @@ def _decode_single_view(
                     return_info=True,
                     decode_guard_cfg=decode_guard_cfg,
                     enforce_declared_staff_cap=enforce_staff_cap,
+                    scale_id=scale_id,
+                    y_range_norm=y_range_norm,
                 )
-            elif int(cfg.vocab_size) != uni_omr.VOCAB_SIZE or decode_guard_cfg is not None:
+            elif (
+                int(cfg.vocab_size) != uni_omr.VOCAB_SIZE
+                or decode_guard_cfg is not None
+                or scale_id is not None
+                or y_range_norm is not None
+            ):
                 seq, _st = generate_mtp_spec(
                     model,
                     img_t,
@@ -4087,6 +4236,8 @@ def _decode_single_view(
                     decode_guard_cfg=decode_guard_cfg,
                     enforce_declared_staff_cap=enforce_staff_cap,
                     use_mtp=False,
+                    scale_id=scale_id,
+                    y_range_norm=y_range_norm,
                 )
                 if isinstance(_st, dict):
                     router_info_out = _st.get("router_info")
@@ -4282,6 +4433,7 @@ def decode_two_gear_page(
         b_aux: Dict[str, Any] = {}
         if band_prev_state:
             b_aux["prev_state"] = band_prev_state
+        band_y_range = [float(b.y0) / float(page_h_px), float(b.y1) / float(page_h_px)]
         seq, mtp_stats, elapsed, mean_lp = _decode_single_view(
             model=model,
             cfg=cfg,
@@ -4300,6 +4452,8 @@ def decode_two_gear_page(
             ilms_conf_thr=ilms_conf_thr,
             mem_blank=mem_blank,
             aux_out=b_aux,
+            scale_id=1,
+            y_range_norm=band_y_range,
         )
         seq_ids = seq[0].detach().cpu().tolist()
         del img_t, seq

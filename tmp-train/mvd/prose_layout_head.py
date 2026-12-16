@@ -303,25 +303,29 @@ def decode_prose_boxes(
             continue
         flat = peaks[b].reshape(-1)
         scores, indices = torch.topk(flat, k=k_cand)
+        rem_t = indices % hw
+        cy_t = torch.div(rem_t, w3, rounding_mode="floor")
+        cx_t = rem_t % w3
+        cand_boxes = boxes_norm[b, cy_t, cx_t].float().detach().cpu().tolist()
+        cand_orients = torch.argmax(orient_logits[b, cy_t, cx_t], dim=-1).detach().cpu().tolist()
+        scores_list = scores.detach().cpu().tolist()
+        indices_list = indices.detach().cpu().tolist()
         dets: List[Dict[str, object]] = []
         kept_by_cls: Dict[int, List[List[float]]] = {}
-        for sc, idx in zip(scores.tolist(), indices.tolist()):
+        for pos, (sc, idx) in enumerate(zip(scores_list, indices_list)):
             if sc < min_thresh:
                 break
             cls_idx = idx // hw
             if sc < per_cls_thresh[cls_idx]:
                 continue
-            rem = idx % hw
-            cy = rem // w3
-            cx = rem % w3
-            box = [float(v) for v in boxes_norm[b, cy, cx].float().tolist()]
+            box = [float(v) for v in cand_boxes[pos]]
             if nms_iou_f > 0.0:
                 kept = kept_by_cls.get(cls_idx)
                 if kept and any(_box_iou_py(box, kb) >= nms_iou_f for kb in kept):
                     continue
                 kept_by_cls.setdefault(cls_idx, []).append(box)
             cls_name = PROSE_CLASSES[cls_idx]
-            orient_idx = int(torch.argmax(orient_logits[b, cy, cx]).item())
+            orient_idx = int(cand_orients[pos])
             dets.append(
                 {
                     "cls": cls_name,
@@ -482,7 +486,13 @@ def compute_prose_recall_metrics(
             if len(preds) > 0:
                 nc_fp_pages += 1
                 nc_fp_boxes += len(preds)
-        used_pred_agn = set()
+        sorted_preds = sorted(
+            preds,
+            key=lambda p: float(p.get("conf", 0.0)),
+            reverse=True,
+        )
+        used_pred_agn: set[int] = set()
+        used_pred_cls: set[int] = set()
         for gt in gts:
             cls_name = str(gt["cls"])
             gb = [float(v) for v in gt["bbox"]]  # type: ignore[index]
@@ -494,19 +504,22 @@ def compute_prose_recall_metrics(
                 pn_gt += 1
 
             best_same_iou = 0.0
+            best_same_idx = -1
             best_agn_iou = 0.0
             best_agn_idx = -1
-            for pi, p in enumerate(preds):
+            for pi, p in enumerate(sorted_preds):
                 pb = [float(v) for v in p["bbox"]]  # type: ignore[index]
                 iv = _box_iou_py(gb, pb)
-                if str(p["cls"]) == cls_name and iv > best_same_iou:
+                if pi not in used_pred_cls and str(p["cls"]) == cls_name and iv > best_same_iou:
                     best_same_iou = iv
-                if iv > best_agn_iou:
+                    best_same_idx = pi
+                if pi not in used_pred_agn and iv > best_agn_iou:
                     best_agn_iou = iv
                     best_agn_idx = pi
 
-            if best_same_iou >= iou_thresh:
+            if best_same_iou >= iou_thresh and best_same_idx >= 0:
                 tot_cls_hit += 1
+                used_pred_cls.add(best_same_idx)
                 if cls_name in per_cls_hit:
                     per_cls_hit[cls_name] += 1
             if best_agn_iou >= iou_thresh and best_agn_idx >= 0:
@@ -514,7 +527,7 @@ def compute_prose_recall_metrics(
                 if cls_name in per_cls_agn_hit:
                     per_cls_agn_hit[cls_name] += 1
                 used_pred_agn.add(best_agn_idx)
-                mp = preds[best_agn_idx]
+                mp = sorted_preds[best_agn_idx]
                 orient_tot += 1
                 if int(mp.get("orientation_deg", 0)) == gt_orient:
                     orient_ok += 1

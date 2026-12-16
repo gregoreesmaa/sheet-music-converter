@@ -31,7 +31,24 @@ _LYR_AFFIX_MAP: Dict[str, str] = {
     "lyr-beg": "begin",
     "lyr-mid": "middle",
     "lyr-end": "end",
+    "lyr-ext": "single",
 }
+
+
+def _is_lyric_open_tag(tok: str) -> bool:
+    return tok == "<sys_lyr>" or (tok.startswith("<sys_lyr:") and tok.endswith(">"))
+
+
+def _parse_lyric_tag_verse(open_tok: str) -> Optional[int]:
+    if open_tok.startswith("<sys_lyr:") and open_tok.endswith(">"):
+        inner = open_tok[len("<sys_lyr:") : -1].strip()
+        if inner.startswith("v="):
+            inner = inner[2:]
+        elif inner.startswith("v"):
+            inner = inner[1:]
+        if inner.isdigit() and int(inner) >= 1:
+            return int(inner)
+    return None
 
 _NOTE_DURATION_TOKENS = frozenset({
     "longa",
@@ -345,7 +362,7 @@ def estimate_span_bboxes_from_sys_y(
             m_in_sys += 1
             i += 1
             continue
-        if tok in _L3_TAG_TO_CLS or tok == "<sys_lyr>":
+        if tok in _L3_TAG_TO_CLS or _is_lyric_open_tag(tok):
             open_tok = tok
             j = i + 1
             body: List[str] = []
@@ -359,7 +376,10 @@ def estimate_span_bboxes_from_sys_y(
             verse = 1
             anchor_nidx: Optional[int] = None
             lyr_nidxs: List[int] = []
-            if open_tok == "<sys_lyr>":
+            if _is_lyric_open_tag(open_tok):
+                tag_v = _parse_lyric_tag_verse(open_tok)
+                if tag_v is not None:
+                    verse = tag_v
                 k = 0
                 if body:
                     parsed_v = _parse_verse_token(body[0])
@@ -545,7 +565,7 @@ def _extract_layer3_regions(
             i += 1
             continue
 
-        if tok in _L3_TAG_TO_CLS or tok == "<sys_lyr>":
+        if tok in _L3_TAG_TO_CLS or _is_lyric_open_tag(tok):
             open_tok = tok
             j = i + 1
             body: List[str] = []
@@ -558,9 +578,9 @@ def _extract_layer3_regions(
             span_idx += 1
             i = j + 1 if j < n else n
 
-            if open_tok == "<sys_lyr>":
-                # Parse verse (`v1` or `v=1`) and (@nidx, text) pairs
-                verse = 1
+            if _is_lyric_open_tag(open_tok):
+                # Parse verse (`<sys_lyr:v=2>` / `v1` / `v=1`) and (@nidx, text) pairs
+                verse = _parse_lyric_tag_verse(open_tok) or 1
                 k = 0
                 if body:
                     parsed_v = _parse_verse_token(body[0])
@@ -584,7 +604,8 @@ def _extract_layer3_regions(
                         clean_parts: List[str] = []
                         for p in parts:
                             if p in _LYR_AFFIX_MAP:
-                                explicit_affix = _LYR_AFFIX_MAP[p]
+                                if p != "lyr-ext" or explicit_affix is None:
+                                    explicit_affix = _LYR_AFFIX_MAP[p]
                             else:
                                 clean_parts.append(p)
                         draft = " ".join(clean_parts).strip()

@@ -184,8 +184,11 @@ def _sanitize_ocr_text(text: str) -> str:
             continue
         cleaned_chars.append(" " if ch in ("\n", "\r", "\t") else ch)
     out = _WS_RE.sub(" ", "".join(cleaned_chars)).strip()
-    # Never allow raw bekern delimiters inside OCR payload
-    out = out.replace(TEXT_SPAN_CLOSE_TOKEN, "").strip()
+    # Never allow raw bekern delimiters or control tokens inside OCR payload
+    out = out.replace(TEXT_SPAN_CLOSE_TOKEN, " ")
+    out = re.sub(r"<[^>]*>", " ", out)
+    out = re.sub(r"(?<!\S)@\d+(?!\S)", " ", out)
+    out = _WS_RE.sub(" ", out).strip()
     return out
 
 
@@ -991,13 +994,37 @@ class HybridOCRBackend:
     def recognize_crop_with_char_x(
         self,
         crop_rgb: np.ndarray,
+        *,
+        is_handwritten: Optional[bool] = None,
     ) -> Tuple[str, float, List[Tuple[str, float]]]:
-        """Delegate direct CTC frame-x extraction to Tier-1 when supported."""
+        """Delegate direct CTC frame-x extraction to Tier-1, escalating to Tier-2 on HW/low-conf."""
         t1_fn = getattr(self.tier1, "recognize_crop_with_char_x", None)
         if callable(t1_fn):
-            return t1_fn(crop_rgb)
-        txt, conf = self.tier1.recognize_crop(crop_rgb)
-        return txt, conf, []
+            t1_text, t1_conf, t1_chars = t1_fn(crop_rgb)
+        else:
+            t1_text, t1_conf = self.tier1.recognize_crop(crop_rgb)
+            t1_chars = []
+
+        hw_flag = self.is_handwritten if is_handwritten is None else bool(is_handwritten)
+        need_tier2 = (
+            self.enable_tier2
+            and self.tier2 is not None
+            and (hw_flag or t1_conf < self.escalate_thresh or not t1_text.strip())
+            and _has_ink(crop_rgb)
+        )
+        if not need_tier2:
+            return t1_text, t1_conf, t1_chars
+
+        self.tier2_escalations += 1
+        try:
+            t2_text, t2_conf = self.tier2.recognize_crop(crop_rgb)
+            if t2_text.strip() and (t2_conf >= t1_conf or not t1_text.strip()):
+                return t2_text, t2_conf, []
+            return t1_text, t1_conf, t1_chars
+        except Exception as exc:
+            self.tier2_fallbacks += 1
+            logger.debug("Tier-2 HTR unavailable in recognize_crop_with_char_x, falling back to Tier-1: %s", exc)
+            return t1_text, t1_conf, t1_chars
 
     def detect_and_recognize_page(
         self,
@@ -1157,12 +1184,18 @@ def _match_region_for_span(
     canon_tag = _canonical_open_tag(open_tok)
     compat_cls = _TAG_TO_COMPAT_CLASSES.get(canon_tag, frozenset())
 
-    # 1. Exact span_idx match (top-level or inside musical_anchor)
+    # 1. Exact span_index / span_idx match (top-level or inside musical_anchor)
     for r_idx, reg in enumerate(ocr_regions):
         if r_idx in used_indices:
             continue
         anchor = reg.get("musical_anchor") or {}
-        if reg.get("span_idx") == span_idx or anchor.get("span_idx") == span_idx:
+        reg_span_idx = reg.get("span_index")
+        if reg_span_idx is None:
+            reg_span_idx = reg.get("span_idx")
+        anchor_span_idx = anchor.get("span_index")
+        if anchor_span_idx is None:
+            anchor_span_idx = anchor.get("span_idx")
+        if reg_span_idx == span_idx or anchor_span_idx == span_idx:
             return r_idx, reg
 
     # Extract draft text & note indices for disambiguation
@@ -1326,23 +1359,21 @@ def _minmax_normalize_coords(coords: Sequence[float]) -> List[float]:
     return [(float(x) - lo) / span for x in coords]
 
 
-def _extract_slot_x_norms(
+def _extract_slot_x_norms_with_flag(
     text_slot_indices: Sequence[int],
     slots: Sequence[Mapping[str, Any]],
     musical_anchor: Optional[Mapping[str, Any]] = None,
-) -> List[float]:
-    """Resolve per-slot normalized x-positions from ``musical_anchor['syllables']``
-    or uniform fallback ``(j + 0.5) / N``.
-    """
+) -> Tuple[List[float], bool]:
+    """Resolve per-slot normalized x-positions and whether all values are synthetic uniform fallback."""
     n_slots = len(text_slot_indices)
     if n_slots == 0:
-        return []
+        return [], True
     fallback = [(float(j) + 0.5) / float(n_slots) for j in range(n_slots)]
     if not isinstance(musical_anchor, Mapping):
-        return fallback
+        return fallback, True
     anchor_syls = musical_anchor.get("syllables")
     if not isinstance(anchor_syls, Sequence) or isinstance(anchor_syls, (str, bytes)):
-        return fallback
+        return fallback, True
 
     # Try note_index lookup first, then positional index
     by_nidx: Dict[int, float] = {}
@@ -1369,6 +1400,7 @@ def _extract_slot_x_norms(
                 pass
 
     out: List[float] = []
+    any_real = False
     for j, s_idx in enumerate(text_slot_indices):
         anchor_tok = str(slots[s_idx].get("anchor", ""))
         x_found: Optional[float] = None
@@ -1376,13 +1408,32 @@ def _extract_slot_x_norms(
             x_found = by_nidx.get(int(anchor_tok[1:]))
         if x_found is None and j < len(pos_xs) and pos_xs[j] is not None:
             x_found = pos_xs[j]
-        out.append(fallback[j] if x_found is None else float(x_found))
-    return out
+        if x_found is None:
+            out.append(fallback[j])
+        else:
+            any_real = True
+            out.append(float(x_found))
+    return out, (not any_real)
+
+
+def _extract_slot_x_norms(
+    text_slot_indices: Sequence[int],
+    slots: Sequence[Mapping[str, Any]],
+    musical_anchor: Optional[Mapping[str, Any]] = None,
+) -> List[float]:
+    """Resolve per-slot normalized x-positions from ``musical_anchor['syllables']``
+    or uniform fallback ``(j + 0.5) / N``.
+    """
+    xs, _ = _extract_slot_x_norms_with_flag(text_slot_indices, slots, musical_anchor)
+    return xs
 
 
 def _align_syllables_monotonic_dp(
     ocr_syllables: Sequence[Tuple[str, float]],
     omr_slots: Sequence[Tuple[str, float]],
+    *,
+    corridor_x_range: Optional[Tuple[float, float]] = None,
+    x_note_is_synthetic: bool = False,
 ) -> Optional[Dict[int, str]]:
     """Monotonic Needleman-Wunsch DP aligner for ``M != N`` lyric syllable recovery.
 
@@ -1420,7 +1471,16 @@ def _align_syllables_monotonic_dp(
 
     x_ocr = [float(x) for _, x in ocr_items]
     x_note = [float(x) for _, x in omr_slots]
-    if min(m, n) >= 3:
+    if (
+        corridor_x_range is not None
+        and not x_note_is_synthetic
+        and len(corridor_x_range) == 2
+        and float(corridor_x_range[1]) > float(corridor_x_range[0])
+    ):
+        rx0, rx1 = float(corridor_x_range[0]), float(corridor_x_range[1])
+        span_x = rx1 - rx0
+        x_ocr = [rx0 + x * span_x for x in x_ocr]
+    elif x_note_is_synthetic and corridor_x_range is None and min(m, n) >= 3:
         x_ocr = _minmax_normalize_coords(x_ocr)
         x_note = _minmax_normalize_coords(x_note)
 
@@ -1595,6 +1655,7 @@ def _replace_lyric_body_from_recovered(
     recovered_syllables: Sequence[Any],
     *,
     musical_anchor: Optional[Mapping[str, Any]] = None,
+    corridor_bbox: Optional[Sequence[float]] = None,
 ) -> Optional[List[str]]:
     """Replace ``<sys_lyr>`` syllable payloads from ``lyric_ocr_stitch.RecoveredSyllable`` items.
 
@@ -1642,7 +1703,9 @@ def _replace_lyric_body_from_recovered(
             if raw_t:
                 ocr_pairs.append((raw_t, x_val))
 
-        slot_x_norms = _extract_slot_x_norms(text_slot_indices, slots, musical_anchor)
+        slot_x_norms, x_note_is_synthetic = _extract_slot_x_norms_with_flag(
+            text_slot_indices, slots, musical_anchor
+        )
         omr_pairs: List[Tuple[str, float]] = [
             (
                 " ".join(
@@ -1653,7 +1716,19 @@ def _replace_lyric_body_from_recovered(
             )
             for j, s_idx in enumerate(text_slot_indices)
         ]
-        committed = _align_syllables_monotonic_dp(ocr_pairs, omr_pairs)
+        corridor_x_range: Optional[Tuple[float, float]] = None
+        if (
+            corridor_bbox is not None
+            and len(corridor_bbox) >= 4
+            and float(corridor_bbox[2]) > float(corridor_bbox[0])
+        ):
+            corridor_x_range = (float(corridor_bbox[0]), float(corridor_bbox[2]))
+        committed = _align_syllables_monotonic_dp(
+            ocr_pairs,
+            omr_pairs,
+            corridor_x_range=corridor_x_range,
+            x_note_is_synthetic=x_note_is_synthetic,
+        )
         if not committed:
             return None
 
@@ -1708,6 +1783,10 @@ def _resolve_lyric_verse_number(
             pass
     if open_tok.startswith("<sys_lyr:") and open_tok.endswith(">"):
         inner = open_tok[len("<sys_lyr:") : -1].strip()
+        if inner.startswith("v="):
+            inner = inner[2:]
+        elif inner.startswith("v"):
+            inner = inner[1:]
         if inner.isdigit() and int(inner) >= 1:
             return int(inner)
     for tok in body_tokens:
@@ -1800,7 +1879,9 @@ def _replace_lyric_body(
         if slot_replacements is None and ocr_syls:
             if ocr_x_norms is not None and len(ocr_x_norms) == len(ocr_syls):
                 ocr_xs = [float(x) for x in ocr_x_norms]
-                slot_xs = _extract_slot_x_norms(text_slot_indices, slots, musical_anchor)
+                slot_xs, x_note_is_synthetic = _extract_slot_x_norms_with_flag(
+                    text_slot_indices, slots, musical_anchor
+                )
                 omr_pairs = [
                     (
                         " ".join(
@@ -1811,7 +1892,11 @@ def _replace_lyric_body(
                     )
                     for j, s_idx in enumerate(text_slot_indices)
                 ]
-                committed = _align_syllables_monotonic_dp(list(zip(ocr_syls, ocr_xs)), omr_pairs)
+                committed = _align_syllables_monotonic_dp(
+                    list(zip(ocr_syls, ocr_xs)),
+                    omr_pairs,
+                    x_note_is_synthetic=x_note_is_synthetic,
+                )
                 if committed:
                     filtered = {
                         text_slot_indices[j]: txt
@@ -1883,17 +1968,23 @@ def _analyze_token_systems(tokens: Sequence[str]) -> Tuple[Dict[int, int], Dict[
     has_refinable = False
 
     sys_idx = 0
+    seen_non_header = False
     cur_measure_staves = 1
     i = 0
     n = len(tokens)
     while i < n:
         tok = tokens[i]
-        if tok == "<sys>":
-            staves_per_sys[sys_idx] = max(staves_per_sys.get(sys_idx, 1), cur_measure_staves)
-            sys_idx += 1
-            cur_measure_staves = 1
+        if tok.startswith("<schema:"):
             i += 1
             continue
+        if tok == "<sys>":
+            if seen_non_header:
+                staves_per_sys[sys_idx] = max(staves_per_sys.get(sys_idx, 1), cur_measure_staves)
+                sys_idx += 1
+                cur_measure_staves = 1
+            i += 1
+            continue
+        seen_non_header = True
         if tok == "<staff>" or (tok.startswith("<staff:") and tok.endswith(">")):
             cur_measure_staves += 1
             i += 1
@@ -2275,6 +2366,7 @@ def refine_bekern_with_ocr(
 
     out_tokens: List[str] = []
     sys_idx = 0
+    seen_non_header = False
     measure = 1
     span_idx = 0
     part_ordinal_by_sys: Dict[int, int] = {}
@@ -2283,11 +2375,17 @@ def refine_bekern_with_ocr(
 
     while i < n:
         tok = tokens[i]
-        if tok == "<sys>":
-            sys_idx += 1
+        if tok.startswith("<schema:"):
             out_tokens.append(tok)
             i += 1
             continue
+        if tok == "<sys>":
+            if seen_non_header:
+                sys_idx += 1
+            out_tokens.append(tok)
+            i += 1
+            continue
+        seen_non_header = True
         if tok.startswith("bar") and tok != "bar-rest":
             measure += 1
             out_tokens.append(tok)
@@ -2351,11 +2449,14 @@ def refine_bekern_with_ocr(
                                 _rec_fn = lambda c: backend.recognize_crop(
                                     c, is_handwritten=is_handwritten
                                 )
+                                _char_x_fn = lambda c: backend.recognize_crop_with_char_x(
+                                    c, is_handwritten=is_handwritten
+                                )
                             else:
                                 _rec_fn = backend.recognize_crop
-                            _char_x_fn = getattr(backend, "recognize_crop_with_char_x", None)
-                            if not callable(_char_x_fn):
-                                _char_x_fn = None
+                                _char_x_fn = getattr(backend, "recognize_crop_with_char_x", None)
+                                if not callable(_char_x_fn):
+                                    _char_x_fn = None
                             corridor_kwargs: Dict[str, Any] = {
                                 "strip_hyphens": True,
                                 "conf_thresh": float(conf_thresh),
@@ -2387,6 +2488,7 @@ def refine_bekern_with_ocr(
                                         body,
                                         chosen_syls,
                                         musical_anchor=reg.get("musical_anchor"),
+                                        corridor_bbox=reg.get("bbox"),
                                     )
                                     if cand_body is not None:
                                         refined_body = cand_body

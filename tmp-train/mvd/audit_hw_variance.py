@@ -2359,6 +2359,36 @@ def audit_micro_v6(
                 dom = infer_domain(row)
                 if dom in REAL_HW_DOMAINS:
                     _record_p0("micro_v6_phys_real_hw_double_transfer", tag)
+            hollow = phys.get("min_hollow_counter_frac")
+            if hollow is not None and not isinstance(hollow, bool):
+                try:
+                    if float(hollow) < 0.18:
+                        _record_p0(
+                            "micro_v6_phys_hollow_counter_frac",
+                            f"{tag} (min_hollow_counter_frac={hollow})",
+                        )
+                except (TypeError, ValueError):
+                    pass
+            vis_lines = phys.get("visible_staff_lines_ge10pct")
+            if vis_lines is not None and not isinstance(vis_lines, bool):
+                try:
+                    if int(vis_lines) < 3:
+                        _record_p0(
+                            "micro_v6_phys_visible_staff_lines",
+                            f"{tag} (visible_staff_lines_ge10pct={vis_lines})",
+                        )
+                except (TypeError, ValueError):
+                    pass
+            layer_dy = phys.get("layer_dy_rel_sp")
+            if layer_dy is not None and not isinstance(layer_dy, bool):
+                try:
+                    if abs(float(layer_dy)) > 0.14:
+                        _record_p0(
+                            "micro_v6_phys_layer_dy_rel_sp",
+                            f"{tag} (layer_dy_rel_sp={layer_dy})",
+                        )
+                except (TypeError, ValueError):
+                    pass
             pol = phys.get("polarity")
             if pol == -1:
                 phys_polarity_inv_count += 1
@@ -2436,6 +2466,9 @@ def audit_micro_v6(
         "micro_v6_context_non_gt_text_leak": "rows have `context_g5.non_gt_text_leak == True` (G5 text leak).",
         "micro_v6_context_erased_noteheads": "rows have `context_g5.erased_noteheads == True` (G5 erased noteheads).",
         "micro_v6_phys_real_hw_double_transfer": "real_hw_* rows have `phys_v7.double_transfer == True` (G7 zero double-transfer guard).",
+        "micro_v6_phys_hollow_counter_frac": "rows violate `phys_v7.min_hollow_counter_frac < 0.18` (G7 hollow-notehead counter floor).",
+        "micro_v6_phys_visible_staff_lines": "rows violate `phys_v7.visible_staff_lines_ge10pct < 3` (G7 visible staff-line floor).",
+        "micro_v6_phys_layer_dy_rel_sp": "rows violate `|phys_v7.layer_dy_rel_sp| > 0.14` (G7 two-layer vertical registration cap).",
     }
 
     p0_violations: List[Dict[str, Any]] = []

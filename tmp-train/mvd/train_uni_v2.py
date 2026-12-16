@@ -2877,12 +2877,14 @@ def prepare_v2_pre_cooldown_payload(
     include_rng_state: bool = True,
     copy_cpu_tensors: bool = False,
     preset: str = "",
+    online_hpo_state: Optional[Dict[str, Any]] = None,
 ) -> Tuple[Path, Dict[str, Any]]:
     """Build a single self-contained full-state ``pre_cooldown_step{N}.pt`` snapshot.
 
-    Embeds student weights, optimizer states, RNG state, and ``ema_model`` (if ``gpu_ema`` is active)
-    so ``--resume .../pre_cooldown_step{N}.pt`` restores the exact plateau state even after
-    ``uni_omr_v2_ema_latest.pt`` advances into cooldown.
+    Embeds student weights, optimizer states, RNG state, ``online_hpo_state``, and
+    ``ema_model`` (if ``gpu_ema`` is active) so ``--resume .../pre_cooldown_step{N}.pt``
+    restores the exact plateau state even after ``uni_omr_v2_ema_latest.pt`` advances
+    into cooldown.
     """
     _, payload, _, ema_payload = prepare_v2_latest_payloads(
         out_dir=out_dir,
@@ -2896,6 +2898,7 @@ def prepare_v2_pre_cooldown_payload(
         include_rng_state=include_rng_state,
         copy_cpu_tensors=copy_cpu_tensors,
         preset=preset,
+        online_hpo_state=online_hpo_state,
     )
     if ema_payload is not None:
         payload["ema_model"] = ema_payload["model"]
@@ -2916,6 +2919,7 @@ def atomic_save_v2_pre_cooldown(
     opt: Optional[HybridOptimizerV2] = None,
     include_rng_state: bool = True,
     preset: str = "",
+    online_hpo_state: Optional[Dict[str, Any]] = None,
 ) -> Path:
     """Atomically write ``pre_cooldown_step{N}.pt`` full-state snapshot."""
     snap_path, payload = prepare_v2_pre_cooldown_payload(
@@ -2930,6 +2934,7 @@ def atomic_save_v2_pre_cooldown(
         include_rng_state=include_rng_state,
         copy_cpu_tensors=False,
         preset=preset,
+        online_hpo_state=online_hpo_state,
     )
     atomic_save_checkpoint(snap_path, payload)
     return snap_path
@@ -4038,6 +4043,36 @@ class VisualGroupDRO:
         self.group_loss_ema: Dict[str, float] = {}
         self.group_weights: Dict[str, float] = {}
         self.group_counts: Dict[str, int] = {}
+        self._pending_keys: List[str] = []
+        self._pending_loss_tensors: List[torch.Tensor] = []
+
+    def buffer_update(
+        self,
+        group_keys: Sequence[str],
+        per_sample_losses_t: torch.Tensor,
+    ) -> None:
+        """Buffer detached per-sample loss tensor on-device (zero CUDA->CPU sync)."""
+        flat = per_sample_losses_t.detach().float().reshape(-1)
+        keys = [str(g) for g in group_keys]
+        if len(keys) == 0 or flat.numel() == 0:
+            return
+        self._pending_keys.extend(keys)
+        self._pending_loss_tensors.append(flat)
+
+    def clear_buffer(self) -> None:
+        """Discard any pending buffered micro-batch losses (e.g. on OOM skip)."""
+        self._pending_keys.clear()
+        self._pending_loss_tensors.clear()
+
+    def flush(self) -> Dict[str, float]:
+        """Flush all buffered micro-batch losses via a single batched ``.cpu().tolist()``."""
+        if not self._pending_loss_tensors:
+            return dict(self.group_weights)
+        keys = list(self._pending_keys)
+        losses_cpu = torch.cat(self._pending_loss_tensors, dim=0).cpu().tolist()
+        self._pending_keys.clear()
+        self._pending_loss_tensors.clear()
+        return self.update(keys, losses_cpu)
 
     def _recompute_weights(self) -> None:
         if not self.group_loss_ema:
@@ -4128,6 +4163,7 @@ def forward_and_loss_v2(
     g11_dual_view_prob: float = 0.0,
     g11_dual_view_weight: float = 0.20,
     g11_visual_group_dro: Optional[VisualGroupDRO] = None,
+    g11_visual_group_dro_defer_update: bool = False,
     batch_stream_telemetry: Optional[Sequence[Optional[Mapping[str, Any]]]] = None,
     kind: str = "fullpage",
     mtp_loss_weight: float = 0.30,
@@ -4894,7 +4930,10 @@ def forward_and_loss_v2(
                     _dro_keys_bf, device=out["logits"].device, dtype=torch.float32
                 )
                 _per_sample_bf = (per_tok_bf * w_bf).sum(dim=1) / w_bf.sum(dim=1).clamp(min=1e-8)
-                g11_visual_group_dro.update(_dro_keys_bf, _per_sample_bf.detach().cpu().tolist())
+                if g11_visual_group_dro_defer_update:
+                    g11_visual_group_dro.buffer_update(_dro_keys_bf, _per_sample_bf)
+                else:
+                    g11_visual_group_dro.update(_dro_keys_bf, _per_sample_bf.detach().cpu().tolist())
                 ce_bf = (
                     (per_tok_bf * w_bf * _dro_w_bf.unsqueeze(1)).sum() / w_bf.sum().clamp(min=1e-8)
                 ).to(dtype=losses["ce_loss"].dtype)
@@ -4967,6 +5006,7 @@ def forward_and_loss_v2(
                         device=out["logits"].device,
                         dtype=torch.float32,
                         struct_weight=1.0,
+                        eos_weight=eos_w,
                     )
                     p_idx_sw = torch.tensor(pseudo_idx_list, device=out["logits"].device, dtype=torch.long)
                     cls_w_bt = cls_w_bt.clone()
@@ -5072,6 +5112,7 @@ def forward_and_loss_v2(
                 device=out["logits"].device,
                 dtype=out["logits"].dtype,
                 struct_weight=1.0,
+                eos_weight=eos_w,
             )
             dw_v = (ce_token_weights.detach().float() - ce_w_pseudo.detach().float()).clamp(min=0.0)
             eff_tgt_ce = tgt_out.to(dtype=torch.long)
@@ -5661,10 +5702,14 @@ def forward_and_loss_v2(
             _dro_keys, device=out["logits"].device, dtype=torch.float32
         )
         if _dro_b == 1:
-            _w0 = float(_dro_w[0].item())
-            g11_visual_group_dro.update(_dro_keys, [float(losses["ce_loss"].detach().item())])
-            losses["loss"] = losses["loss"] + (_w0 - 1.0) * losses["ce_loss"]
-            losses["ce_loss"] = losses["ce_loss"] * _w0
+            _ce_raw_1 = losses["ce_loss"].detach().float().reshape(1)
+            if g11_visual_group_dro_defer_update:
+                g11_visual_group_dro.buffer_update(_dro_keys, _ce_raw_1)
+            else:
+                g11_visual_group_dro.update(_dro_keys, _ce_raw_1.cpu().tolist())
+            _w0_t = _dro_w[0].to(dtype=losses["ce_loss"].dtype)
+            losses["loss"] = losses["loss"] + (_w0_t - 1.0) * losses["ce_loss"]
+            losses["ce_loss"] = losses["ce_loss"] * _w0_t
         elif _g11_dro_std_per_sample:
             _v_dro = int(out["logits"].shape[-1])
             _ls_dro = float(max(0.0, min(0.5, label_smoothing)))
@@ -5681,7 +5726,10 @@ def forward_and_loss_v2(
             if ce_token_weights is not None:
                 _w_tok_dro = _w_tok_dro * ce_token_weights.detach().float()[_tgt_dro.clamp(0, _v_dro - 1)]
             _per_sample_dro = (_per_tok_dro * _w_tok_dro).sum(dim=1) / _w_tok_dro.sum(dim=1).clamp(min=1e-8)
-            g11_visual_group_dro.update(_dro_keys, _per_sample_dro.detach().cpu().tolist())
+            if g11_visual_group_dro_defer_update:
+                g11_visual_group_dro.buffer_update(_dro_keys, _per_sample_dro)
+            else:
+                g11_visual_group_dro.update(_dro_keys, _per_sample_dro.detach().cpu().tolist())
             _ce_dro = (
                 (_per_tok_dro * _w_tok_dro * _dro_w.unsqueeze(1)).sum()
                 / _w_tok_dro.sum().clamp(min=1e-8)
@@ -5701,10 +5749,13 @@ def forward_and_loss_v2(
                     reduction="none",
                 ).reshape_as(_tgt_dro)
                 _per_sample_ng = (_per_tok_ng * _valid_dro.float()).sum(dim=1) / _valid_dro.float().sum(dim=1).clamp(min=1e-8)
-            g11_visual_group_dro.update(_dro_keys, _per_sample_ng.cpu().tolist())
-            _w_mean = float(_dro_w.mean().item())
-            losses["loss"] = losses["loss"] + (_w_mean - 1.0) * losses["ce_loss"]
-            losses["ce_loss"] = losses["ce_loss"] * _w_mean
+            if g11_visual_group_dro_defer_update:
+                g11_visual_group_dro.buffer_update(_dro_keys, _per_sample_ng)
+            else:
+                g11_visual_group_dro.update(_dro_keys, _per_sample_ng.cpu().tolist())
+            _w_mean_t = _dro_w.mean().to(dtype=losses["ce_loss"].dtype)
+            losses["loss"] = losses["loss"] + (_w_mean_t - 1.0) * losses["ce_loss"]
+            losses["ce_loss"] = losses["ce_loss"] * _w_mean_t
 
     # G11 StyleAdversarialHead (GRL + 2-layer MLP on mean-pooled mem_final; 0 overhead when weight <= 0)
     if float(g11_style_adv_weight) > 0.0 and out.get("style_adv_logits") is not None:
@@ -6076,6 +6127,9 @@ def rlvr_grpo_step(
         "tail_bar_loop_penalty": 0.0,
         "multirest_double_emit_penalty": 0.0,
         "sys_count_alignment_penalty": 0.0,
+        "span_balance_penalty": 0.0,
+        "spine_collapse_penalty": 0.0,
+        "staff_count_consistency_penalty": 0.0,
         "hit_eos": 0.0,
     }
     group_stds: List[float] = []
@@ -6226,6 +6280,9 @@ def rlvr_grpo_step(
         "tail_bar_loop_penalty_mean": float(metric_sums["tail_bar_loop_penalty"] / n_total),
         "multirest_double_emit_penalty_mean": float(metric_sums["multirest_double_emit_penalty"] / n_total),
         "sys_count_alignment_penalty_mean": float(metric_sums["sys_count_alignment_penalty"] / n_total),
+        "span_balance_penalty_mean": float(metric_sums["span_balance_penalty"] / n_total),
+        "spine_collapse_penalty_mean": float(metric_sums["spine_collapse_penalty"] / n_total),
+        "staff_count_consistency_penalty_mean": float(metric_sums["staff_count_consistency_penalty"] / n_total),
         "hit_eos_rate": float(metric_sums["hit_eos"] / n_total),
         "gen_len_mean": float(valid_mask.sum().item() / n_total),
     }
@@ -7240,6 +7297,7 @@ class ArchivalStratifiedFullPageSampler(StratifiedFullPageSampler):
         )
         fold_stitched = split_synth_staves and ("real_hw_stitched" not in raw_weights)
         self.preset = preset_norm
+        self.split_iter30_buckets = bool(split_iter30)
         self.raw_weights: Dict[str, float] = dict(raw_weights)
         self.buckets: Dict[str, List[int]] = {k: [] for k in raw_weights}
         for idx, entry in enumerate(pairs):
@@ -8817,10 +8875,41 @@ def _configure_cuda_sdp_backends(
     }
 
 
+def _resolve_hpo_split_iter30(
+    fp_strat_sampler: Optional[Any],
+    stratified_preset: Optional[str] = None,
+) -> bool:
+    """Derive ``split_iter30_buckets`` from the active stratified sampler or ``--stratified-preset``."""
+    if fp_strat_sampler is not None:
+        if hasattr(fp_strat_sampler, "split_iter30_buckets"):
+            return bool(fp_strat_sampler.split_iter30_buckets)
+        preset_s = str(getattr(fp_strat_sampler, "preset", "") or "").strip().lower()
+        if preset_s:
+            return preset_s == "v14_iter30" or (
+                preset_s.startswith("v")
+                and len(preset_s) >= 3
+                and preset_s[1:3].isdigit()
+                and int(preset_s[1:3]) >= 14
+            )
+        rw = getattr(fp_strat_sampler, "raw_weights", None) or getattr(fp_strat_sampler, "active_weights", None) or {}
+        return "synth_hw_8plus" in rw
+    preset_arg = str(stratified_preset or "").strip().lower()
+    if preset_arg:
+        return preset_arg == "v14_iter30" or (
+            preset_arg.startswith("v")
+            and len(preset_arg) >= 3
+            and preset_arg[1:3].isdigit()
+            and int(preset_arg[1:3]) >= 14
+        )
+    return True
+
+
 def _build_online_hpo_val_slice(
     fullpage_val_ds: Optional[UniFullPageDataset],
     fullpage_hw_val_ds: Optional[UniFullPageDataset] = None,
     max_pages: int = 32,
+    *,
+    split_iter30_buckets: bool = True,
 ) -> List[Tuple[UniFullPageDataset, int, str]]:
     """Build a deterministic fixed stratified quarantined val slice (<= 32 pages, zero NorthStar leakage)."""
     cap = max(1, int(max_pages))
@@ -8854,7 +8943,7 @@ def _build_online_hpo_val_slice(
                 split_iter24_buckets=True,
                 split_iter28_buckets=True,
                 split_iter29_buckets=True,
-                split_iter30_buckets=True,
+                split_iter30_buckets=bool(split_iter30_buckets),
                 engraver=eng,
                 tier=tier,
             )
@@ -10440,8 +10529,15 @@ def run_train_v2(args: argparse.Namespace) -> Dict[str, Any]:
                 f"(step_count={online_hpo.step_count}, knobs={online_hpo.knobs})",
                 flush=True,
             )
+        _hpo_split_iter30 = _resolve_hpo_split_iter30(
+            fp_strat_sampler,
+            getattr(args, "stratified_preset", None),
+        )
         online_hpo_val_slice = _build_online_hpo_val_slice(
-            fullpage_val_ds, fullpage_hw_val_ds, max_pages=32
+            fullpage_val_ds,
+            fullpage_hw_val_ds,
+            max_pages=32,
+            split_iter30_buckets=_hpo_split_iter30,
         )
         print(
             f"[UniOMRv2 online-hpo] enabled every={online_hpo_every} eta={online_hpo.eta:.2f} "
@@ -10623,6 +10719,8 @@ def run_train_v2(args: argparse.Namespace) -> Dict[str, Any]:
             accum_samples = 0
             micro = 0
             step_dual_view_used = False
+            if g11_visual_group_dro is not None:
+                g11_visual_group_dro.clear_buffer()
             step_rlvr_acc: Optional[Dict[str, float]] = None
             step_rlvr_w_sum: float = 0.0
 
@@ -10718,6 +10816,9 @@ def run_train_v2(args: argparse.Namespace) -> Dict[str, Any]:
                             "rlvr_tail_bar_loop_penalty_mean": float(rlvr_stats["tail_bar_loop_penalty_mean"]),
                             "rlvr_multirest_double_emit_penalty_mean": float(rlvr_stats["multirest_double_emit_penalty_mean"]),
                             "rlvr_sys_count_alignment_penalty_mean": float(rlvr_stats["sys_count_alignment_penalty_mean"]),
+                            "rlvr_span_balance_penalty_mean": float(rlvr_stats["span_balance_penalty_mean"]),
+                            "rlvr_spine_collapse_penalty_mean": float(rlvr_stats["spine_collapse_penalty_mean"]),
+                            "rlvr_staff_count_consistency_penalty_mean": float(rlvr_stats["staff_count_consistency_penalty_mean"]),
                             "rlvr_hit_eos_rate": float(rlvr_stats["hit_eos_rate"]),
                             "rlvr_gen_len_mean": float(rlvr_stats["gen_len_mean"]),
                         }
@@ -10758,6 +10859,7 @@ def run_train_v2(args: argparse.Namespace) -> Dict[str, Any]:
                         g11_train_progress=step_frac,
                         g11_dual_view_prob=(0.0 if step_dual_view_used else g11_dual_view_prob),
                         g11_visual_group_dro=g11_visual_group_dro,
+                        g11_visual_group_dro_defer_update=(g11_visual_group_dro is not None),
                         batch_stream_telemetry=batch_stream_telemetry,
                         kind=kind,
                         mtp_loss_weight=float(args.mtp_loss_weight),
@@ -10841,6 +10943,8 @@ def run_train_v2(args: argparse.Namespace) -> Dict[str, Any]:
                                 flush=True,
                             )
                         oom_hit = True
+                        if g11_visual_group_dro is not None:
+                            g11_visual_group_dro.clear_buffer()
                         opt.zero_grad(set_to_none=True)
                         torch.cuda.empty_cache()
                         break
@@ -10868,6 +10972,8 @@ def run_train_v2(args: argparse.Namespace) -> Dict[str, Any]:
             skipped_step = oom_hit
             gn_step_t = zero_gn_pair_t
             if not skipped_step:
+                if g11_visual_group_dro is not None:
+                    g11_visual_group_dro.flush()
                 if prose_grad_scaler is not None and prose_grad_scaler.is_enabled():
                     for _sub_opt, _ in opt._opts:
                         prose_grad_scaler.unscale_(_sub_opt)
@@ -11011,7 +11117,10 @@ def run_train_v2(args: argparse.Namespace) -> Dict[str, Any]:
                         f"eos={last_row['rlvr_hit_eos_rate']:.2f}, "
                         f"loop={last_row['rlvr_tail_bar_loop_penalty_mean']:.3f}, "
                         f"mr={last_row['rlvr_multirest_double_emit_penalty_mean']:.3f}, "
-                        f"sc={last_row['rlvr_sys_count_alignment_penalty_mean']:.3f})"
+                        f"sc={last_row['rlvr_sys_count_alignment_penalty_mean']:.3f}, "
+                        f"span={last_row.get('rlvr_span_balance_penalty_mean', 0.0):.3f}, "
+                        f"spine={last_row.get('rlvr_spine_collapse_penalty_mean', 0.0):.3f}, "
+                        f"stf={last_row.get('rlvr_staff_count_consistency_penalty_mean', 0.0):.3f})"
                         if "rlvr_reward_mean" in last_row
                         else ""
                     )
@@ -11155,6 +11264,7 @@ def run_train_v2(args: argparse.Namespace) -> Dict[str, Any]:
                         opt=opt,
                         copy_cpu_tensors=True,
                         preset=str(getattr(args, "preset", "") or ""),
+                        online_hpo_state=(online_hpo.state_dict() if online_hpo is not None else None),
                     )
                     pending_ckpt_future = ckpt_executor.submit(
                         atomic_save_checkpoint,
@@ -11173,6 +11283,7 @@ def run_train_v2(args: argparse.Namespace) -> Dict[str, Any]:
                         best_ema_ser=best_ema_ser,
                         opt=opt,
                         preset=str(getattr(args, "preset", "") or ""),
+                        online_hpo_state=(online_hpo.state_dict() if online_hpo is not None else None),
                     )
                     print(f"  [pre-cooldown @ step {step}] saved {pc_path.name} (full state + EMA)", flush=True)
 

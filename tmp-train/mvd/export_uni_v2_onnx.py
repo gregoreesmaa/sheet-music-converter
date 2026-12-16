@@ -675,6 +675,12 @@ class UniOMRv2EncoderONNX(nn.Module):
         self.register_tokens = enc.register_tokens
         self.global_layers = enc.global_layers
         self.enc_norm = enc.enc_norm
+        self.scale_id_emb: Optional[nn.Module] = getattr(enc, "scale_id_emb", None) or getattr(
+            model, "scale_id_emb", None
+        )
+        self.scale_id_coord_emb: Optional[nn.Module] = getattr(enc, "scale_id_coord_emb", None) or getattr(
+            model, "scale_id_coord_emb", None
+        )
 
         # DeepStack fusions + pre-projected decoder cross-attention K/V (compact n_kv_heads)
         self.deepstack_fusions = model.deepstack_fusions
@@ -737,7 +743,12 @@ class UniOMRv2EncoderONNX(nn.Module):
         )
         self.register_buffer("pos2d_freqs", pos2d_freqs, persistent=False)
 
-    def _backbone_onnx(self, images: torch.Tensor, return_p3: bool = False) -> Any:
+    def _backbone_onnx(
+        self,
+        images: torch.Tensor,
+        return_p3: bool = False,
+        return_p2: bool = False,
+    ) -> Any:
         h1 = self.stage1(images)
         p2 = self.stage2(h1)  # (1, c2, H/4, W/4)
         p3 = self.stage3(p2)  # (1, c3, H/8, W/8)
@@ -755,8 +766,12 @@ class UniOMRv2EncoderONNX(nn.Module):
         p4 = self.stage4(p3)
         p4 = p4 + F.silu(self.p2_to_p4.norm(self.p2_to_p4.proj(p2_unshuffled)))
         out = self.bb_out_norm(self.bb_proj(p4))
+        if return_p3 and return_p2:
+            return out, p3, p2
         if return_p3:
             return out, p3
+        if return_p2:
+            return out, p2
         return out
 
     def _axial_rope_onnx(self, seq_len: Any, seq_len_t: Optional[torch.Tensor]) -> Tuple[torch.Tensor, torch.Tensor]:
@@ -856,6 +871,9 @@ class UniOMRv2EncoderONNX(nn.Module):
                 + (p2[:, :, :, 2::4] + p2[:, :, :, 3::4])
             )
             p2_packed = torch.cat([p2_h[:, :, 0::2, :], p2_h[:, :, 1::2, :]], dim=1).permute(0, 2, 3, 1)
+            p2_norm = getattr(pm, "p2_norm", None)
+            if p2_norm is not None:
+                p2_packed = _rms_norm_onnx(p2_packed, p2_norm.weight, p2_norm.eps)
             out = out + p2_proj(p2_packed)
         return out
 
@@ -1117,13 +1135,21 @@ class UniOMRv2EncoderONNX(nn.Module):
         return x
 
     def forward(self, image: torch.Tensor) -> Tuple[torch.Tensor, ...]:
+        need_p2 = getattr(self.patch_merger, "p2_proj", None) is not None
+        p2_feat: Optional[torch.Tensor] = None
         if self.prose_layout_head is not None:
-            feat_2d, p3 = self._backbone_onnx(image, return_p3=True)  # (1, D, H/8, W/8), (1, C3, H/8, W/8)
+            if need_p2:
+                feat_2d, p3, p2_feat = self._backbone_onnx(image, return_p3=True, return_p2=True)
+            else:
+                feat_2d, p3 = self._backbone_onnx(image, return_p3=True)  # (1, D, H/8, W/8), (1, C3, H/8, W/8)
             prose_outs: List[torch.Tensor] = list(
                 _prose_layout_head_onnx(self.prose_layout_head, p3, static_hw=self.static_hw, content_hw_px=None)
             )
         else:
-            feat_2d = self._backbone_onnx(image)  # (1, D, H/8, W/8)
+            if need_p2:
+                feat_2d, p2_feat = self._backbone_onnx(image, return_p2=True)
+            else:
+                feat_2d = self._backbone_onnx(image)  # (1, D, H/8, W/8)
             prose_outs = []
 
         if self.static_hw is not None:
@@ -1156,10 +1182,12 @@ class UniOMRv2EncoderONNX(nn.Module):
         for layer in self.axial_layers:
             x = self._axial_layer_onnx(layer, x, h_p, w_p, row_cos, row_sin, col_cos, col_sin)
 
-        merged = self._patch_merger_4d_onnx(x, h_m, w_m)  # (1, H/16, W/16, D)
+        merged = self._patch_merger_4d_onnx(x, h_m, w_m, p2=p2_feat)  # (1, H/16, W/16, D)
         merged_2d = merged.permute(0, 3, 1, 2).contiguous()
 
         routed_tokens, routed_coords, kept_idx = self._route_v2_onnx(merged_2d, image, h_m_t, w_m_t)
+        if self.scale_id_emb is not None:
+            routed_tokens = routed_tokens + self.scale_id_emb.weight[0].to(routed_tokens.dtype).view(1, 1, -1)
         mem_post_merger = routed_tokens
 
         # Shared Fourier coordinate features for CoordKey-CA (kept_idx path of
@@ -1195,6 +1223,8 @@ class UniOMRv2EncoderONNX(nn.Module):
                 dim=-1,
             ).to(mem_post_merger.dtype)
             coord_feat = self.coord_mlp.fc2(F.silu(self.coord_mlp.fc1(feats)))
+            if self.scale_id_coord_emb is not None:
+                coord_feat = coord_feat + self.scale_id_coord_emb.weight[0].to(coord_feat.dtype).view(1, 1, -1)
 
         pos2d = self.pos2d_proj(self._sinusoidal_pos2d_onnx(routed_coords, y_denom, x_denom))
         cos2d, sin2d = self._rope2d_onnx(routed_coords, y_denom, x_denom)
@@ -1409,6 +1439,9 @@ class UniOMRv2DecoderDynamicONNX(nn.Module):
                 v = sa.v_proj(h).reshape(1, t_len, self.self_kv_heads, self.head_dim).transpose(1, 2)
                 if bool(getattr(sa, "use_v_res", False)) and self_v0 is not None:
                     g = torch.sigmoid(sa.v_res_alpha).to(v.dtype)
+                    v_res_scale = float(getattr(sa, "v_res_scale", 1.0))
+                    if v_res_scale != 1.0:
+                        g = g * v_res_scale
                     v = (1.0 - g) * v + g * self_v0
                 if bool(getattr(layer, "use_rope", True)):
                     q, k = _apply_rope(q, k, cos1d, sin1d)
@@ -1566,6 +1599,9 @@ class UniOMRv2DecoderDynamicONNX(nn.Module):
                 and getattr(sa, "v_res_alpha", None) is not None
             ):
                 g = torch.sigmoid(sa.v_res_alpha).to(v.dtype)
+                v_res_scale = float(getattr(sa, "v_res_scale", 1.0))
+                if v_res_scale != 1.0:
+                    g = g * v_res_scale
                 v = (1.0 - g) * v + g * self_v0
             if idx == 0:
                 self_v0 = v
@@ -1664,6 +1700,7 @@ class UniOMRv2DecoderNPUONNX(nn.Module):
         model: uni_omr_v2.UniOMRv2Net,
         kv_max_len: int = 2048,
         static_t: int = 1,
+        cross_k_max: Optional[int] = None,
     ) -> None:
         super().__init__()
         _assert_no_unsupported_iter15_flags(model.cfg, model=model)
@@ -1723,6 +1760,13 @@ class UniOMRv2DecoderNPUONNX(nn.Module):
             torch.arange(self.static_t, dtype=torch.long).view(1, 1, self.static_t, 1),
             persistent=False,
         )
+        self.cross_k_max: Optional[int] = int(cross_k_max) if cross_k_max is not None else None
+        if self.cross_k_max is not None:
+            self.register_buffer(
+                "cross_k_pos_idx",
+                torch.arange(self.cross_k_max, dtype=torch.long).view(1, 1, 1, self.cross_k_max),
+                persistent=False,
+            )
 
     def _forward_yoco_npu(
         self,
@@ -1737,6 +1781,7 @@ class UniOMRv2DecoderNPUONNX(nn.Module):
         past_vs: Sequence[torch.Tensor],
         cross_ks: Sequence[torch.Tensor],
         cross_vs: Sequence[torch.Tensor],
+        cross_pad_bias: Optional[torch.Tensor] = None,
     ) -> Tuple[torch.Tensor, ...]:
         """YOCO-CLA bank-routed decode loop (static ring buffer).
 
@@ -1776,6 +1821,9 @@ class UniOMRv2DecoderNPUONNX(nn.Module):
                 v = sa.v_proj(h).reshape(1, T, self.self_kv_heads, self.head_dim).transpose(1, 2)
                 if bool(getattr(sa, "use_v_res", False)) and self_v0 is not None:
                     g = torch.sigmoid(sa.v_res_alpha).to(v.dtype)
+                    v_res_scale = float(getattr(sa, "v_res_scale", 1.0))
+                    if v_res_scale != 1.0:
+                        g = g * v_res_scale
                     v = (1.0 - g) * v + g * self_v0
                 if bool(getattr(layer, "use_rope", True)):
                     q, k = _apply_rope(q, k, cos1d, sin1d)
@@ -1811,7 +1859,8 @@ class UniOMRv2DecoderNPUONNX(nn.Module):
             ca = layer.cross_attn
             if self.use_xattn_branch:
                 x = x + _cross_attn_layer_onnx(
-                    ca, h2, cross_ks[idx], cross_vs[idx], self.n_heads, self.head_dim
+                    ca, h2, cross_ks[idx], cross_vs[idx], self.n_heads, self.head_dim,
+                    cross_pad_bias=cross_pad_bias,
                 )
             else:
                 cq = _rms_norm_onnx(
@@ -1825,7 +1874,7 @@ class UniOMRv2DecoderNPUONNX(nn.Module):
                 ck = cross_ks[idx]
                 cv = cross_vs[idx]
                 ca_out = (
-                    _gqa_sdpa_qfold(cq, ck, cv, self.cross_kv_heads, self.n_rep_cross, causal_bias=None)
+                    _gqa_sdpa_qfold(cq, ck, cv, self.cross_kv_heads, self.n_rep_cross, causal_bias=cross_pad_bias)
                     .transpose(1, 2)
                     .contiguous()
                     .reshape(1, T, self.d_model)
@@ -1862,10 +1911,16 @@ class UniOMRv2DecoderNPUONNX(nn.Module):
     ) -> Tuple[torch.Tensor, ...]:
         L = self.n_dec_layers
         T = self.static_t
-        past_ks = kv_tensors[0:L]
-        past_vs = kv_tensors[L : 2 * L]
-        cross_ks = kv_tensors[2 * L : 3 * L]
-        cross_vs = kv_tensors[3 * L : 4 * L]
+        if self.cross_k_max is not None:
+            cross_valid_len = kv_tensors[0]
+            kv_list = kv_tensors[1:]
+        else:
+            cross_valid_len = None
+            kv_list = kv_tensors
+        past_ks = kv_list[0:L]
+        past_vs = kv_list[L : 2 * L]
+        cross_ks = kv_list[2 * L : 3 * L]
+        cross_vs = kv_list[3 * L : 4 * L]
 
         x = self.tok_emb(token_ids)  # (1, T, D)
 
@@ -1876,10 +1931,15 @@ class UniOMRv2DecoderNPUONNX(nn.Module):
         cos1d = emb.cos().unsqueeze(1)                                           # (1, 1, T, hd)
         sin1d = emb.sin().unsqueeze(1)                                           # (1, 1, T, hd)
 
-        # Static pure-float32 causal + valid-ring-buffer mask:
+        # Static FP16-safe causal + valid-ring-buffer mask:
         # Allowed iff kv_pos_idx <= step_pos + t (masks future tokens AND unwritten slots >= step_pos + T).
         row_pos = pos.view(1, 1, T, 1)
-        causal_bias = torch.clamp(self.kv_pos_idx - row_pos, min=0.0, max=1.0) * (-1e9)
+        causal_bias = torch.clamp(self.kv_pos_idx - row_pos, min=0.0, max=1.0) * (-1e4)
+        cross_pad_bias: Optional[torch.Tensor] = None
+        if cross_valid_len is not None:
+            cross_pad_bias = (
+                self.cross_k_pos_idx >= cross_valid_len.to(torch.long).view(1, 1, 1, 1)
+            ).to(x.dtype) * (-1e4)
 
         # Static ScatterElements write indices for slots [step_pos .. step_pos + T - 1].
         write_n_kv = self.self_kv_heads if self.use_yoco else self.n_kv_heads
@@ -1890,7 +1950,7 @@ class UniOMRv2DecoderNPUONNX(nn.Module):
         if self.use_yoco:
             return self._forward_yoco_npu(
                 x, T, step_pos, cos1d, sin1d, causal_bias, write_idx,
-                past_ks, past_vs, cross_ks, cross_vs,
+                past_ks, past_vs, cross_ks, cross_vs, cross_pad_bias=cross_pad_bias,
             )
 
         present_ks: List[torch.Tensor] = []
@@ -1917,6 +1977,9 @@ class UniOMRv2DecoderNPUONNX(nn.Module):
                 and getattr(sa, "v_res_alpha", None) is not None
             ):
                 g = torch.sigmoid(sa.v_res_alpha).to(v.dtype)
+                v_res_scale = float(getattr(sa, "v_res_scale", 1.0))
+                if v_res_scale != 1.0:
+                    g = g * v_res_scale
                 v = (1.0 - g) * v + g * self_v0
             if idx == 0:
                 self_v0 = v
@@ -1949,7 +2012,8 @@ class UniOMRv2DecoderNPUONNX(nn.Module):
             ca = layer.cross_attn
             if self.use_xattn_branch:
                 x = x + _cross_attn_layer_onnx(
-                    ca, h2, cross_ks[idx], cross_vs[idx], self.n_heads, self.head_dim
+                    ca, h2, cross_ks[idx], cross_vs[idx], self.n_heads, self.head_dim,
+                    cross_pad_bias=cross_pad_bias,
                 )
             else:
                 cq = _rms_norm_onnx(
@@ -1958,7 +2022,7 @@ class UniOMRv2DecoderNPUONNX(nn.Module):
                     ca.q_norm.eps,
                 ).transpose(1, 2)
                 ca_out = (
-                    _gqa_sdpa_qfold(cq, cross_ks[idx], cross_vs[idx], self.n_kv_heads, self.n_rep, causal_bias=None)
+                    _gqa_sdpa_qfold(cq, cross_ks[idx], cross_vs[idx], self.n_kv_heads, self.n_rep, causal_bias=cross_pad_bias)
                     .transpose(1, 2)
                     .contiguous()
                     .reshape(1, T, self.d_model)
@@ -3753,8 +3817,13 @@ class UniOMRv2NpuStemRouterONNX(nn.Module):
         h_m = h_st // enc.patch_stride_h
         w_m = w_st // enc.patch_stride_w
 
+        need_p2 = getattr(enc.patch_merger, "p2_proj", None) is not None
+        p2_feat: Optional[torch.Tensor] = None
         if enc.prose_layout_head is not None:
-            feat_2d, p3 = enc._backbone_onnx(image, return_p3=True)
+            if need_p2:
+                feat_2d, p3, p2_feat = enc._backbone_onnx(image, return_p3=True, return_p2=True)
+            else:
+                feat_2d, p3 = enc._backbone_onnx(image, return_p3=True)
             prose_outs: Tuple[torch.Tensor, ...] = _prose_layout_head_onnx(
                 enc.prose_layout_head,
                 p3,
@@ -3762,14 +3831,17 @@ class UniOMRv2NpuStemRouterONNX(nn.Module):
                 content_hw_px=content_hw_px,
             )
         else:
-            feat_2d = enc._backbone_onnx(image)
+            if need_p2:
+                feat_2d, p2_feat = enc._backbone_onnx(image, return_p2=True)
+            else:
+                feat_2d = enc._backbone_onnx(image)
             prose_outs = ()
         row_cos, row_sin = enc._axial_rope_onnx(w_p, None)
         col_cos, col_sin = enc._axial_rope_onnx(h_p, None)
         x = feat_2d.permute(0, 2, 3, 1).contiguous()
         for layer in enc.axial_layers:
             x = enc._axial_layer_onnx(layer, x, h_p, w_p, row_cos, row_sin, col_cos, col_sin)
-        merged = enc._patch_merger_4d_onnx(x, h_m, w_m)
+        merged = enc._patch_merger_4d_onnx(x, h_m, w_m, p2=p2_feat)
         merged_2d = merged.permute(0, 3, 1, 2).contiguous()
 
         # Host-supplied p90_luma -> zero TopK/Sort in dark-border detector!
@@ -3870,6 +3942,12 @@ class UniOMRv2NpuGlobalEncoderONNX(nn.Module):
         self.k_bucket = int(k_bucket)
         self.attn_chunk_q = int(attn_chunk_q)
         self.n_bg = int(enc_onnx.router.n_bg_summary)
+        if self.n_bg > 0:
+            self.register_buffer(
+                "bg_arange_i",
+                torch.arange(self.n_bg, dtype=torch.long).view(1, self.n_bg, 1),
+                persistent=False,
+            )
 
     def forward(
         self,
@@ -3885,10 +3963,16 @@ class UniOMRv2NpuGlobalEncoderONNX(nn.Module):
         bg_tokens = _rms_norm_onnx(
             r.bg_val_proj(pooled), r.bg_out_norm.weight, r.bg_out_norm.eps
         )
-        # Blend bg_tokens into routed_tokens via zero-weight anchor so both stay in graph cleanly
-        # (host places bg_tokens slots at [k_actual..k_actual+3]; we also accept pre-assembled tokens).
-        k_fg = max(1, self.k_bucket - self.n_bg)
-        tokens_in = torch.cat([routed_tokens[:, :k_fg, :], bg_tokens], dim=1)
+        # Scatter bg_tokens into routed_tokens at [enc_valid_len - n_bg .. enc_valid_len - 1]
+        # (matching web/v2_runtime.js:npuHostRouteAndPool so bg_tokens sit inside valid_limit).
+        if self.n_bg > 0:
+            bg_start = (enc_valid_len.to(torch.long) - self.n_bg).clamp(
+                min=0, max=max(0, self.k_bucket - self.n_bg)
+            )
+            bg_idx = (bg_start.view(1, 1, 1) + self.bg_arange_i).expand(1, self.n_bg, enc.d_model)
+            tokens_in = routed_tokens.scatter(1, bg_idx, bg_tokens.to(routed_tokens.dtype))
+        else:
+            tokens_in = routed_tokens
         scale_emb = getattr(enc, "scale_id_emb", None)
         if scale_emb is not None:
             tokens_in = tokens_in + scale_emb(scale_id.to(torch.long)).view(1, 1, enc.d_model).to(tokens_in.dtype)
@@ -3914,6 +3998,9 @@ class UniOMRv2NpuGlobalEncoderONNX(nn.Module):
                 dim=-1,
             ).to(mem_post_merger.dtype)
             coord_feat = enc.coord_mlp.fc2(F.silu(enc.coord_mlp.fc1(feats)))
+            scale_coord_emb = getattr(enc, "scale_id_coord_emb", None)
+            if scale_coord_emb is not None:
+                coord_feat = coord_feat + scale_coord_emb(scale_id.to(torch.long)).view(1, 1, -1).to(coord_feat.dtype)
 
         mem = tokens_in + pos2d
         n_reg = enc.n_register_tokens
@@ -4189,6 +4276,7 @@ def export_v2_bundle(
     npu_kv_max_len: int = 4224,
     npu_dec_t: int = 4,
     dummy_hw: Tuple[int, int] = (128, 128),
+    use_chunked_sdpa: bool = False,
     export_sys_count_head: bool = True,
     export_prose_head: bool = True,
 ) -> Dict[str, Any]:
@@ -4245,7 +4333,8 @@ def export_v2_bundle(
             wg_dir.mkdir(parents=True, exist_ok=True)
             enc_wrapper = UniOMRv2EncoderONNX(
                 model,
-                use_chunked_sdpa=False,
+                use_chunked_sdpa=bool(use_chunked_sdpa),
+                attn_chunk_q=256,
                 static_hw=None,
                 static_k_mem=None,
                 export_sys_count_head=export_sys_count_head,
@@ -4351,7 +4440,7 @@ def export_v2_bundle(
                 "quant_format": "fp16_int4",
                 "is_symmetric": bool(is_symmetric),
                 "kv_mode": "dynamic_slice",
-                "chunked_sdpa_q": 256,
+                "chunked_sdpa_q": 256 if enc_wrapper.use_chunked_sdpa else 0,
                 "mtp_k": mtp_k,
                 "n_dec_layers": n_dec,
                 "d_model": int(cfg.d_model),
@@ -4490,6 +4579,7 @@ def export_v2_bundle(
             max_k_dec = max(int(k) for k in npu_k_buckets)
             dec_wrapper = UniOMRv2DecoderNPUONNX(
                 model, kv_max_len=int(npu_kv_max_len), static_t=int(npu_dec_t),
+                cross_k_max=max_k_dec,
             ).eval()
             has_text_mode_gate = dec_wrapper.text_mode_gate is not None
             dec_raw = npu_dir / f"npu_decoder_K{max_k_dec}_T{int(npu_dec_t)}_fp32.onnx"
@@ -4498,12 +4588,13 @@ def export_v2_bundle(
             bos_id = cfg.resolved_bos_id()
             dummy_toks = torch.full((1, int(npu_dec_t)), bos_id, dtype=torch.long)
             dummy_pos = torch.tensor([0], dtype=torch.long)
+            dummy_cross_valid_len = torch.tensor([max_k_dec], dtype=torch.long)
             dummy_past_ks = [torch.zeros(1, self_kv_heads, int(npu_kv_max_len), head_dim, dtype=torch.float32) for _ in range(n_dec)]
             dummy_past_vs = [torch.zeros(1, self_kv_heads, int(npu_kv_max_len), head_dim, dtype=torch.float32) for _ in range(n_dec)]
             dummy_cross_ks = [torch.zeros(1, cross_k_pack_heads, max_k_dec, cross_k_pack_width, dtype=torch.float32) for _ in range(n_dec)]
             dummy_cross_vs = [torch.zeros(1, cross_kv_heads, max_k_dec, head_dim, dtype=torch.float32) for _ in range(n_dec)]
             dec_in_names = (
-                ["token_ids", "step_pos"]
+                ["token_ids", "step_pos", "cross_valid_len"]
                 + [f"past_k_{i}" for i in range(n_dec)] + [f"past_v_{i}" for i in range(n_dec)]
                 + [f"cross_k_{i}" for i in range(n_dec)] + [f"cross_v_{i}" for i in range(n_dec)]
             )
@@ -4517,7 +4608,7 @@ def export_v2_bundle(
                 with torch.no_grad():
                     torch.onnx.export(
                         dec_wrapper,
-                        (dummy_toks, dummy_pos, *dummy_past_ks, *dummy_past_vs, *dummy_cross_ks, *dummy_cross_vs),
+                        (dummy_toks, dummy_pos, dummy_cross_valid_len, *dummy_past_ks, *dummy_past_vs, *dummy_cross_ks, *dummy_cross_vs),
                         str(dec_raw), input_names=dec_in_names, output_names=dec_out_names,
                         dynamic_axes=None, opset_version=int(opset_npu),
                         do_constant_folding=True, dynamo=False,

@@ -316,3 +316,26 @@ def test_sys_y_norms_fallback_bboxes_and_harm_span_index():
     assert f_pn0["bbox"] == pytest.approx([0.01, 0.17, 0.18, 0.27])
     assert f_pn0["omr_draft"] == "Soprano"
     assert f_pn0["is_dummy_bbox"] is False
+
+
+def test_a2_sys_lyr_v_tag_and_lyr_ext_affix():
+    """A2 #3 & #6: <sys_lyr:v=2> preserves span_index & verse=2, and lyr-ext is stripped without clobbering lyr-end."""
+    tokens = [
+        "<schema:full>",
+        "<sys>",
+        "quarter", "C", "4", "quarter", "D", "4", "bar",
+        "<tempo>", "Andante", "</text_span>",
+        "<sys_lyr:v=2>", "@0", "lyr-end", "lyr-ext", "love", "@1", "lyr-ext", "ah", "</text_span>",
+    ]
+    regs = emit_ocr_regions([], tokens=tokens, ca_xy_stats={}, sys_y_norms=[(0.10, 0.25)])
+    lyr_regs = [r for r in regs if r["cls"] == "lyric_block"]
+    assert len(lyr_regs) == 1
+    anchor = lyr_regs[0]["musical_anchor"]
+    assert anchor["span_index"] == 1
+    assert anchor["verse"] == 2
+    syls = anchor["syllables"]
+    assert len(syls) == 2
+    assert syls[0]["omr_draft"] == "love"
+    assert syls[0]["syllable_affix"] == "end"
+    assert syls[1]["omr_draft"] == "ah"
+    assert syls[1]["syllable_affix"] == "single"

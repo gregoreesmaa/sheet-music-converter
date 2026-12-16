@@ -492,6 +492,8 @@ def build_deficits_from_northstar(
             })
 
     # 4. Fine-grained primitive / expressive sub-metrics (tuplets, dynamics, slurs, etc.)
+    # Deduplicate across overlapping sections by keeping max priority_score per primitive:{pk_canon}.
+    primitive_by_id: Dict[str, Dict[str, Any]] = {}
     for sub_key in ("sub_metrics", "primitive_scores", "expressive_axes", "axes_detail"):
         sub = eval_data.get(sub_key)
         if not isinstance(sub, Mapping):
@@ -513,8 +515,9 @@ def build_deficits_from_northstar(
                 route = PRIMITIVE_AND_TAXONOMY_ROUTING.get(
                     pk_canon, {"renderers": {}, "micro_v6": {f"primitive_{pk_canon}": 0.8}, "var10": {}}
                 )
-                deficits.append({
-                    "id": f"primitive:{pk_canon}",
+                did = f"primitive:{pk_canon}"
+                entry = {
+                    "id": did,
                     "kind": "primitive",
                     "name": pk_canon,
                     "metric_value": round(float(raw_val), 4),
@@ -523,7 +526,11 @@ def build_deficits_from_northstar(
                     "target_renderers": dict(route["renderers"]),
                     "target_micro_v6": dict(route["micro_v6"]),
                     "target_var10": dict(route["var10"]),
-                })
+                }
+                prev = primitive_by_id.get(did)
+                if prev is None or float(entry["priority_score"]) > float(prev["priority_score"]):
+                    primitive_by_id[did] = entry
+    deficits.extend(primitive_by_id.values())
 
     # 5. Optional user-bug tag JSON
     parsed_bugs = _parse_user_bugs(user_bugs)

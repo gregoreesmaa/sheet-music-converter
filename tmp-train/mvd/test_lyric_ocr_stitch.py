@@ -1003,4 +1003,30 @@ def test_stitch_compacted_lyric_strip_perspective_scale_normalization() -> None:
     assert max(heights) / max(1, min(heights)) <= 1.15, f"Heights not normalized: heights={heights}"
 
 
+def test_a2_cjk_verse_number_slot_drop_guarded() -> None:
+    """A2 #6: CJK verse-number prefix drops slot 0 ONLY when the verse number occupied a slot."""
+    # Case 1: 3 note slots for 3 CJK syllables, OCR emits leading "1." with no slot of its own
+    slots_3 = [
+        StitchedSyllableSlot(0.20, 10, 40, 10, 40, pixel_width=30, affix="single", has_melisma=False),
+        StitchedSyllableSlot(0.50, 100, 130, 50, 80, pixel_width=30, affix="single", has_melisma=False),
+        StitchedSyllableSlot(0.80, 190, 220, 90, 120, pixel_width=30, affix="single", has_melisma=False),
+    ]
+    wg_3 = [StitchedWordGroup(word_index=i, slots=[s], dst_x0=s.dst_x0, dst_x1=s.dst_x1) for i, s in enumerate(slots_3)]
+    rec_3 = split_ocr_text_to_syllables("1. さくら", wg_3)
+    assert rec_3 is not None
+    assert [r.text for r in rec_3] == ["さ", "く", "ら"]
+
+    # Case 2: 4 slots where slot 0 was the verse number itself
+    slots_4 = [
+        StitchedSyllableSlot(0.05, 0, 8, 0, 8, pixel_width=8, affix="single", has_melisma=False),
+        *slots_3,
+    ]
+    wg_4 = [StitchedWordGroup(word_index=i, slots=[s], dst_x0=s.dst_x0, dst_x1=s.dst_x1) for i, s in enumerate(slots_4)]
+    rec_4 = split_ocr_text_to_syllables("1. さくら", wg_4)
+    assert rec_4 is not None
+    assert [r.text for r in rec_4] == ["さ", "く", "ら"]
+    assert [r.x_center_norm for r in rec_4] == [0.20, 0.50, 0.80]
+
+
+
 

@@ -236,6 +236,16 @@ def _score_single_page(
     engraver = prov.get("engraver_or_publisher") or rec.get("engraver")
     source_type = prov.get("source_type") or rec.get("source_type")
     visual_severity = rec.get("visual_severity")
+    engraving_variance = (
+        dict(rec["engraving_variance"])
+        if isinstance(rec.get("engraving_variance"), Mapping)
+        else None
+    )
+    dpi_bucket = (
+        str(rec["dpi_bucket"]).strip()
+        if isinstance(rec.get("dpi_bucket"), str) and rec["dpi_bucket"].strip()
+        else None
+    )
     era = str(rec["era"]).strip() if isinstance(rec.get("era"), str) and rec["era"].strip() else None
     raw_ca = rec.get("capture_artifacts")
     capture_artifacts = (
@@ -290,6 +300,10 @@ def _score_single_page(
         }
         if hasattr(pm, "is_negative_control"):
             _rep_kwargs["is_negative_control"] = is_neg
+        if hasattr(pm, "engraving_variance"):
+            _rep_kwargs["engraving_variance"] = engraving_variance
+        if hasattr(pm, "dpi_bucket"):
+            _rep_kwargs["dpi_bucket"] = dpi_bucket
         pm = dataclasses.replace(pm, **_rep_kwargs)
     pq = scoring.compute_page_quality(pm)
 

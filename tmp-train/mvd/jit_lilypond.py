@@ -496,7 +496,7 @@ class LilyPondStyle:
     # M6/E7 extended: OttavaBracket, BreathingSign
     ottava_style: str = "#'dashed-line"  # "#'dashed-line" | "#'dotted-line" | "#'line"
     ottava_edge_height: float = 1.0
-    breathing_sign_style: str = "default"  # "default" | "tickmark" | "upbow" | "caesura"
+    breathing_sign_style: str = "default"  # "default" | "tickmark"
     # M7 extended: PianoPedalBracket, Arpeggio
     pedal_bracket_edge_height: float = 1.0
     pedal_bracket_flare: float = 0.0
@@ -768,9 +768,14 @@ def _dir_has_clean_license(font_dir: Path) -> Tuple[bool, str]:
     return False, "unknown"
 
 
+_FONT_DISCOVERY_CACHE: Dict[Tuple[str, bool, int], Tuple[LilyPondFont, ...]] = {}
+
+
 def discover_lilypond_fonts(
     fonts_dir: Optional[Union[str, Path]] = None,
     include_builtin: bool = True,
+    *,
+    use_cache: bool = True,
 ) -> List[LilyPondFont]:
     """Discover commercial-clean LilyPond Feta music fonts.
 
@@ -779,6 +784,32 @@ def discover_lilypond_fonts(
     ``$LILYPOND_FONTS_DIR``) for LilyPond Feta optical-size families with
     verified commercial-clean licenses (SIL-OFL / MIT / Apache / Public Domain).
     """
+    root = Path(
+        fonts_dir
+        if fonts_dir is not None
+        else os.environ.get("LILYPOND_FONTS_DIR", str(DEFAULT_LILYPOND_FONTS_DIR))
+    )
+    root_exists = root.is_dir()
+    if root_exists:
+        try:
+            root_mtime_ns = int(root.stat().st_mtime_ns)
+            reg_p = root / "registry.json"
+            if reg_p.is_file():
+                root_mtime_ns ^= int(reg_p.stat().st_mtime_ns)
+        except OSError:
+            root_mtime_ns = -1
+        try:
+            root_key = str(root.resolve())
+        except OSError:
+            root_key = str(root)
+    else:
+        root_mtime_ns = -2
+        root_key = str(root)
+
+    cache_key = (root_key, bool(include_builtin), root_mtime_ns)
+    if use_cache and cache_key in _FONT_DISCOVERY_CACHE:
+        return list(_FONT_DISCOVERY_CACHE[cache_key])
+
     discovered: List[LilyPondFont] = []
     if include_builtin:
         discovered.append(
@@ -792,13 +823,10 @@ def discover_lilypond_fonts(
             )
         )
 
-    root = Path(
-        fonts_dir
-        if fonts_dir is not None
-        else os.environ.get("LILYPOND_FONTS_DIR", str(DEFAULT_LILYPOND_FONTS_DIR))
-    )
-    if not root.is_dir():
+    if not root_exists:
         logger.info("LilyPond staged font dir not found (%s); using built-in emmentaler only.", root)
+        if use_cache:
+            _FONT_DISCOVERY_CACHE[cache_key] = tuple(discovered)
         return discovered
 
     registry_path = root / "registry.json"
@@ -869,6 +897,8 @@ def discover_lilypond_fonts(
         ", ".join(f.slug for f in discovered),
         ", ".join(skipped) if skipped else "none",
     )
+    if use_cache:
+        _FONT_DISCOVERY_CACHE[cache_key] = tuple(discovered)
     return discovered
 
 
@@ -1190,7 +1220,7 @@ def sample_lilypond_style(
     )
     ottava_edge_height = round(rng.uniform(0.0, 1.6), 2)
     breathing_sign_style = str(
-        rng.choices(("default", "tickmark", "upbow", "caesura"), weights=(0.65, 0.15, 0.10, 0.10), k=1)[0]
+        rng.choices(("default", "tickmark"), weights=(0.75, 0.25), k=1)[0]
     )
     pedal_bracket_edge_height = round(rng.uniform(0.5, 1.5), 2)
     pedal_bracket_flare = round(rng.uniform(0.0, 0.55), 2)
@@ -1448,7 +1478,12 @@ def _escape_ly_string(s: str) -> str:
     return s.replace("\\", "\\\\").replace('"', '\\"')
 
 
-def inject_lilypond_style(ly_text: str, style: LilyPondStyle) -> str:
+def inject_lilypond_style(
+    ly_text: str,
+    style: LilyPondStyle,
+    *,
+    system_breaks_out: Optional[Union[str, Path]] = None,
+) -> str:
     """Inject GT-safe ``\\paper`` / ``\\layout`` / ``\\header`` randomization into a ``.ly`` file.
 
     Guarantees:
@@ -1533,6 +1568,53 @@ def inject_lilypond_style(ly_text: str, style: LilyPondStyle) -> str:
                 '    startRepeatBarType = ".|:"',
                 '    endRepeatBarType = ":|."',
                 '    doubleRepeatBarType = ":..:"',
+            ]
+        )
+    sys_hook_decl = ""
+    if system_breaks_out is not None:
+        sb_path_esc = _escape_ly_string(Path(system_breaks_out).as_posix())
+        sys_hook_decl = (
+            "#(define uniomr-cmd-cols (make-hash-table 64))\n"
+            "#(define (uniomr-track-engraver ctx)\n"
+            "  (make-engraver\n"
+            "    ((stop-translation-timestep engraver)\n"
+            "      (let* ((col (ly:context-property ctx 'currentCommandColumn))\n"
+            "             (bar (ly:context-property ctx 'internalBarNumber))\n"
+            "             (mp  (ly:context-property ctx 'measurePosition)))\n"
+            "        (when (and (ly:grob? col) (integer? bar) (not (hashq-ref uniomr-cmd-cols col #f)))\n"
+            "          (let ((eff-bar (if (and (ly:moment? mp) (< (ly:moment-main mp) 0)) (- bar 1) bar)))\n"
+            "            (hashq-set! uniomr-cmd-cols col eff-bar)))))\n"
+            "    ((finalize engraver)\n"
+            "      (let* ((col (ly:context-property ctx 'currentCommandColumn))\n"
+            "             (bar (ly:context-property ctx 'internalBarNumber)))\n"
+            "        (when (and (ly:grob? col) (integer? bar) (not (hashq-ref uniomr-cmd-cols col #f)))\n"
+            "          (hashq-set! uniomr-cmd-cols col bar))))))\n"
+            "#(define (uniomr-sys-callback sys)\n"
+            "  (let* ((cols (ly:grob-array->list (ly:grob-object sys 'columns)))\n"
+            "         (bars '()))\n"
+            "    (for-each\n"
+            "      (lambda (c)\n"
+            "        (let* ((orig (ly:grob-original c))\n"
+            "               (hit (or (hashq-ref uniomr-cmd-cols c #f)\n"
+            "                        (and (ly:grob? orig) (hashq-ref uniomr-cmd-cols orig #f)))))\n"
+            "          (when hit (set! bars (cons hit bars)))))\n"
+            "      cols)\n"
+            "    (when (pair? bars)\n"
+            "      (let* ((m-start (apply min bars))\n"
+            "             (m-end (- (apply max bars) 1))\n"
+            f'             (port (open-file "{sb_path_esc}" "a")))\n'
+            "        (when (<= m-start m-end)\n"
+            '          (display (format #f "~a ~a~%" m-start m-end) port))\n'
+            "        (close-port port)))))\n"
+        )
+        score_lines.extend(
+            [
+                "    \\consists #uniomr-track-engraver",
+                "    \\override System.after-line-breaking =",
+                "      #(grob-transformer 'after-line-breaking",
+                "        (lambda (grob orig)",
+                "          (uniomr-sys-callback grob)",
+                "          orig))",
             ]
         )
     score_context_body = "\n".join(score_lines)
@@ -1634,14 +1716,9 @@ def inject_lilypond_style(ly_text: str, style: LilyPondStyle) -> str:
     )
     if style.arpeggio_curved:
         voice_lines.append("    \\override Arpeggio.stencil = #ly:arpeggio::brew-chord-slur")
-    if style.breathing_sign_style in ("tickmark", "upbow", "caesura"):
-        glyph_map = {
-            "tickmark": "scripts.tickmark",
-            "upbow": "scripts.upbow",
-            "caesura": "scripts.caesura.straight",
-        }
+    if style.breathing_sign_style == "tickmark":
         voice_lines.append(
-            f'    \\override BreathingSign.text = \\markup {{ \\musicglyph "{glyph_map[style.breathing_sign_style]}" }}'
+            '    \\override BreathingSign.text = \\markup { \\musicglyph "scripts.tickmark" }'
         )
     if style.slur_dashed:
         voice_lines.append("    \\slurDashed")
@@ -1674,6 +1751,7 @@ def inject_lilypond_style(ly_text: str, style: LilyPondStyle) -> str:
     top_inject = (
         f"\n% --- UniOMR JIT LilyPond GT-safe style (seed={style.seed}) ---\n"
         f"\\pointAndClickOff\n"
+        f"{sys_hook_decl}"
         f"#(set-global-staff-size {style.staff_size:.2f})\n"
         f"{paper_alist_decl}"
         f"\\paper {{\n"
@@ -1960,11 +2038,12 @@ def slice_musicxml_measures(
 
         # Accumulate active <attributes> from preceding measures when s_idx > 1
         active_divisions: Optional[ET.Element] = None
-        active_key: Optional[ET.Element] = None
-        active_time: Optional[ET.Element] = None
+        active_keys: Dict[str, ET.Element] = {}
+        active_times: Dict[str, ET.Element] = {}
         active_staves: Optional[ET.Element] = None
-        active_transpose: Optional[ET.Element] = None
         active_clefs: Dict[str, ET.Element] = {}
+        active_staff_details: Dict[str, ET.Element] = {}
+        active_transposes: Dict[str, ET.Element] = {}
 
         if s_idx > 1:
             for prev_m in measures[: s_idx - 1]:
@@ -1976,16 +2055,22 @@ def slice_musicxml_measures(
                         if st == "divisions":
                             active_divisions = copy.deepcopy(sub)
                         elif st == "key":
-                            active_key = copy.deepcopy(sub)
+                            k_num = str(sub.attrib.get("number", ""))
+                            active_keys[k_num] = copy.deepcopy(sub)
                         elif st == "time":
-                            active_time = copy.deepcopy(sub)
+                            t_num = str(sub.attrib.get("number", ""))
+                            active_times[t_num] = copy.deepcopy(sub)
                         elif st == "staves":
                             active_staves = copy.deepcopy(sub)
-                        elif st == "transpose":
-                            active_transpose = copy.deepcopy(sub)
                         elif st == "clef":
                             c_num = str(sub.attrib.get("number", "1"))
                             active_clefs[c_num] = copy.deepcopy(sub)
+                        elif st == "staff-details":
+                            sd_num = str(sub.attrib.get("number", "1"))
+                            active_staff_details[sd_num] = copy.deepcopy(sub)
+                        elif st == "transpose":
+                            tr_num = str(sub.attrib.get("number", ""))
+                            active_transposes[tr_num] = copy.deepcopy(sub)
 
         kept = measures[s_idx - 1 : actual_end]
         if not kept:
@@ -1998,9 +2083,13 @@ def slice_musicxml_measures(
         # Inject inherited attributes into the first kept measure if missing
         if s_idx > 1:
             first_m = kept[0]
+            # Only reuse an <attributes> element if it precedes ALL <note>, <backup>, and <forward> elements
             first_attr: Optional[ET.Element] = None
             for child in first_m:
-                if _xml_local_tag(child.tag) == "attributes":
+                ctag = _xml_local_tag(child.tag)
+                if ctag in ("note", "backup", "forward"):
+                    break
+                if ctag == "attributes":
                     first_attr = child
                     break
             if first_attr is None:
@@ -2008,29 +2097,81 @@ def slice_musicxml_measures(
                 first_m.insert(0, first_attr)
 
             present_tags = {_xml_local_tag(c.tag) for c in first_attr}
+            present_keys = {
+                str(c.attrib.get("number", ""))
+                for c in first_attr
+                if _xml_local_tag(c.tag) == "key"
+            }
+            present_times = {
+                str(c.attrib.get("number", ""))
+                for c in first_attr
+                if _xml_local_tag(c.tag) == "time"
+            }
             present_clefs = {
                 str(c.attrib.get("number", "1"))
                 for c in first_attr
                 if _xml_local_tag(c.tag) == "clef"
             }
+            present_staff_details = {
+                str(c.attrib.get("number", "1"))
+                for c in first_attr
+                if _xml_local_tag(c.tag) == "staff-details"
+            }
+            present_transposes = {
+                str(c.attrib.get("number", ""))
+                for c in first_attr
+                if _xml_local_tag(c.tag) == "transpose"
+            }
+
+            def _num_sort_key(k: str) -> Tuple[int, Any]:
+                return (0, int(k)) if k.isdigit() else (1, k)
 
             to_insert: List[ET.Element] = []
             if active_divisions is not None and "divisions" not in present_tags:
                 to_insert.append(copy.deepcopy(active_divisions))
-            if active_key is not None and "key" not in present_tags:
-                to_insert.append(copy.deepcopy(active_key))
-            if active_time is not None and "time" not in present_tags:
-                to_insert.append(copy.deepcopy(active_time))
+            for k_num in sorted(active_keys.keys(), key=_num_sort_key):
+                if k_num not in present_keys:
+                    to_insert.append(copy.deepcopy(active_keys[k_num]))
+            for t_num in sorted(active_times.keys(), key=_num_sort_key):
+                if t_num not in present_times:
+                    to_insert.append(copy.deepcopy(active_times[t_num]))
             if active_staves is not None and "staves" not in present_tags:
                 to_insert.append(copy.deepcopy(active_staves))
-            for c_num in sorted(active_clefs.keys()):
+            for c_num in sorted(active_clefs.keys(), key=_num_sort_key):
                 if c_num not in present_clefs:
                     to_insert.append(copy.deepcopy(active_clefs[c_num]))
-            if active_transpose is not None and "transpose" not in present_tags:
-                to_insert.append(copy.deepcopy(active_transpose))
+            for sd_num in sorted(active_staff_details.keys(), key=_num_sort_key):
+                if sd_num not in present_staff_details:
+                    to_insert.append(copy.deepcopy(active_staff_details[sd_num]))
+            for tr_num in sorted(active_transposes.keys(), key=_num_sort_key):
+                if tr_num not in present_transposes:
+                    to_insert.append(copy.deepcopy(active_transposes[tr_num]))
 
-            for idx_ins, el_ins in enumerate(to_insert):
-                first_attr.insert(idx_ins, el_ins)
+            for el_ins in to_insert:
+                first_attr.append(el_ins)
+
+            # Enforce MusicXML DTD child order inside <attributes>
+            _attr_dtd_order = {
+                "footnote": 0,
+                "level": 1,
+                "divisions": 2,
+                "key": 3,
+                "time": 4,
+                "staves": 5,
+                "part-symbol": 6,
+                "instruments": 7,
+                "clef": 8,
+                "staff-details": 9,
+                "transpose": 10,
+                "for-part": 11,
+                "directive": 12,
+                "measure-style": 13,
+            }
+            ordered_children = sorted(
+                list(first_attr),
+                key=lambda el: _attr_dtd_order.get(_xml_local_tag(el.tag), 99),
+            )
+            first_attr[:] = ordered_children
 
         # Strip forced new-page attributes inside the sliced window
         for m_el in kept:
@@ -2126,6 +2267,32 @@ def build_musicxml2ly_cmd(
     ]
 
 
+def _parse_lilypond_system_breaks(sidecar_path: Path) -> List[Tuple[int, int]]:
+    """Parse per-system ``m_start m_end`` lines emitted by the LilyPond Scheme hook."""
+    if not sidecar_path.is_file():
+        return []
+    spans: List[Tuple[int, int]] = []
+    try:
+        for ln in sidecar_path.read_text(encoding="utf-8", errors="replace").splitlines():
+            parts = ln.strip().split()
+            if len(parts) != 2:
+                continue
+            sm, em = int(parts[0]), int(parts[1])
+            if sm <= em:
+                spans.append((sm, em))
+    except Exception:
+        return []
+    return spans
+
+
+def _unlink_page_paths(paths: Sequence[Union[str, Path]]) -> None:
+    for p in paths:
+        try:
+            Path(p).unlink()
+        except OSError:
+            pass
+
+
 def render_musicxml_lilypond(
     musicxml_path_or_str: Union[str, Path],
     seed: int,
@@ -2214,7 +2381,12 @@ def render_musicxml_lilypond(
             if (not style.print_key_cancellation and ly_modulates_to_key_zero(raw_ly_text))
             else style
         )
-        styled_ly_text = inject_lilypond_style(raw_ly_text, effective_style)
+        system_breaks_sidecar = tmp_dir / "system_breaks.txt"
+        styled_ly_text = inject_lilypond_style(
+            raw_ly_text,
+            effective_style,
+            system_breaks_out=system_breaks_sidecar,
+        )
         styled_ly = tmp_dir / "styled.ly"
         styled_ly.write_text(styled_ly_text, encoding="utf-8")
 
@@ -2257,6 +2429,11 @@ def render_musicxml_lilypond(
         if (ly_res.returncode != 0 or not pngs) and "cairo" in (ly_res.stderr or "").lower():
             # Fallback for older LilyPond builds without Cairo backend
             use_svg_fallback = True
+            if system_breaks_sidecar.exists():
+                try:
+                    system_breaks_sidecar.unlink()
+                except OSError:
+                    pass
             svg_cmd: List[str] = [resolved_tools.lilypond_bin]
             if style.font_dir:
                 svg_cmd.extend(["-I", style.font_dir])
@@ -2296,22 +2473,23 @@ def render_musicxml_lilypond(
             t_ras0 = time.perf_counter()
             page_paths: List[str] = []
             page_sizes: List[Tuple[int, int]] = []
-            for p_idx, svg_p in enumerate(svgs, start=1):
-                svg_text = svg_p.read_text(encoding="utf-8", errors="replace")
-                out_png = (
-                    out_dir_p / f"{base_stem}.png"
-                    if len(svgs) == 1
-                    else out_dir_p / f"{base_stem}_p{p_idx:02d}.png"
-                )
-                w_out, h_out = _svg_to_rgb_png(svg_text, width_px=width_px, out_png=out_png)
-                if w_out < 256 or h_out < 256:
-                    try:
-                        out_png.unlink()
-                    except OSError:
-                        pass
-                    return None
-                page_paths.append(str(out_png))
-                page_sizes.append((w_out, h_out))
+            try:
+                for p_idx, svg_p in enumerate(svgs, start=1):
+                    svg_text = svg_p.read_text(encoding="utf-8", errors="replace")
+                    out_png = (
+                        out_dir_p / f"{base_stem}.png"
+                        if len(svgs) == 1
+                        else out_dir_p / f"{base_stem}_p{p_idx:02d}.png"
+                    )
+                    w_out, h_out = _svg_to_rgb_png(svg_text, width_px=width_px, out_png=out_png)
+                    if w_out < 256 or h_out < 256:
+                        _unlink_page_paths([*page_paths, out_png])
+                        return None
+                    page_paths.append(str(out_png))
+                    page_sizes.append((w_out, h_out))
+            except BaseException:
+                _unlink_page_paths(page_paths)
+                raise
             ras_ms = (time.perf_counter() - t_ras0) * 1000.0
         else:
             if ly_res.returncode != 0 or not pngs or len(pngs) > int(max_pages):
@@ -2326,22 +2504,25 @@ def render_musicxml_lilypond(
             t_ras0 = time.perf_counter()
             page_paths = []
             page_sizes = []
-            for p_idx, png_p in enumerate(pngs, start=1):
-                out_png = (
-                    out_dir_p / f"{base_stem}.png"
-                    if len(pngs) == 1
-                    else out_dir_p / f"{base_stem}_p{p_idx:02d}.png"
-                )
-                w_out, h_out = _finalize_cairo_png(png_p, width_px=width_px, out_png=out_png)
-                if w_out < 256 or h_out < 256:
-                    try:
-                        out_png.unlink()
-                    except OSError:
-                        pass
-                    return None
-                page_paths.append(str(out_png))
-                page_sizes.append((w_out, h_out))
+            try:
+                for p_idx, png_p in enumerate(pngs, start=1):
+                    out_png = (
+                        out_dir_p / f"{base_stem}.png"
+                        if len(pngs) == 1
+                        else out_dir_p / f"{base_stem}_p{p_idx:02d}.png"
+                    )
+                    w_out, h_out = _finalize_cairo_png(png_p, width_px=width_px, out_png=out_png)
+                    if w_out < 256 or h_out < 256:
+                        _unlink_page_paths([*page_paths, out_png])
+                        return None
+                    page_paths.append(str(out_png))
+                    page_sizes.append((w_out, h_out))
+            except BaseException:
+                _unlink_page_paths(page_paths)
+                raise
             ras_ms = (time.perf_counter() - t_ras0) * 1000.0
+
+        system_measure_spans = _parse_lilypond_system_breaks(system_breaks_sidecar)
 
     finally:
         shutil.rmtree(tmp_dir, ignore_errors=True)
@@ -2352,6 +2533,8 @@ def render_musicxml_lilypond(
         "page_paths": page_paths,
         "page_sizes": page_sizes,
         "n_pages": len(page_paths),
+        "system_measure_spans": system_measure_spans,
+        "n_systems": len(system_measure_spans),
         "renderer": "lilypond",
         "lilypond_version": resolved_tools.version,
         "render_ms": round(total_ms, 2),

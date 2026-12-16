@@ -908,6 +908,7 @@ def render_lilypond_page(
     timeout_sec: float = DEFAULT_LILYPOND_TIMEOUT_SEC,
     tools: Optional[Any] = None,
     raise_on_timeout: bool = False,
+    fonts: Optional[Sequence[Any]] = None,
 ) -> Optional[Dict[str, Any]]:
     """Render one randomized LilyPond 1-page score via ``jit_lilypond.render_musicxml_lilypond``.
 
@@ -944,7 +945,7 @@ def render_lilypond_page(
         if total_xml_measures < 2 or total_staves > 12:
             return None
 
-        style = jit_lilypond.sample_lilypond_style(seed=int(seed))
+        style = jit_lilypond.sample_lilypond_style(seed=int(seed), fonts=fonts)
         start_m, end_m = jit_lilypond.choose_lilypond_measure_window(
             total_measures=total_xml_measures,
             total_staves=total_staves,
@@ -1006,23 +1007,51 @@ def render_lilypond_page(
         if not page_png.is_file():
             return None
 
-        try:
-            raw = _emit_system_bekern_full(
-                xml_path=render_xml,
-                start_m=1,
-                end_m=window_measures,
-                tmp_dir=td_p,
-                stem=f"ly_{seed}",
-                aser_bin=aser_bin,
-                timeout_sec=max(5.0, float(timeout_sec) - (time.perf_counter() - t0)),
-            )
-        except subprocess.TimeoutExpired:
-            if raise_on_timeout:
-                raise
+        raw_spans = res.get("system_measure_spans")
+        if not raw_spans or not isinstance(raw_spans, list):
             return None
-        if not raw or not raw.startswith("<schema:full>"):
+        spans: List[Tuple[int, int]] = []
+        for sp in raw_spans:
+            if not isinstance(sp, (list, tuple)) or len(sp) != 2:
+                return None
+            spans.append((int(sp[0]), int(sp[1])))
+        if spans[0][0] == 0:
+            spans = [(sm + 1, em + 1) for sm, em in spans]
+        if spans[0][0] != 1 or spans[-1][1] != window_measures:
             return None
-        full_page_bekern = unicodedata.normalize("NFC", bc.canonicalize_bekern_text(raw))
+        for i_sp, (sm, em) in enumerate(spans):
+            if sm > em:
+                return None
+            if i_sp > 0 and sm != spans[i_sp - 1][1] + 1:
+                return None
+
+        sys_texts: List[str] = []
+        for s_idx, (sm, em) in enumerate(spans):
+            try:
+                raw = _emit_system_bekern_full(
+                    xml_path=render_xml,
+                    start_m=sm,
+                    end_m=em,
+                    tmp_dir=td_p,
+                    stem=f"ly_{seed}_s{s_idx:02d}",
+                    aser_bin=aser_bin,
+                    timeout_sec=max(5.0, float(timeout_sec) - (time.perf_counter() - t0)),
+                )
+            except subprocess.TimeoutExpired:
+                if raise_on_timeout:
+                    raise
+                return None
+            if not raw or not raw.startswith("<schema:full>"):
+                return None
+            if s_idx > 0:
+                raw = raw[len("<schema:full>") :].lstrip()
+            raw = unicodedata.normalize("NFC", bc.canonicalize_bekern_text(raw))
+            if not raw:
+                return None
+            sys_texts.append(raw)
+        if not sys_texts:
+            return None
+        full_page_bekern = " <sys> ".join(sys_texts)
         n_tokens = len(full_page_bekern.split())
         if n_tokens < 20 or n_tokens > 3900:
             return None
@@ -1050,6 +1079,8 @@ def render_lilypond_page(
             "engraver": "lilypond",
             "page_index": 1,
             "n_pages": 1,
+            "n_systems": len(spans),
+            "system_measure_spans": [[int(sm), int(em)] for sm, em in spans],
             "slice_measures": [int(start_m), int(end_m)],
             "total_xml_measures": int(total_xml_measures),
             "seed": int(seed),
@@ -1365,6 +1396,7 @@ def _dispatch_printed_item(
     timeout_sec: float,
     *,
     lp_tools: Optional[Any] = None,
+    lp_fonts: Optional[Sequence[Any]] = None,
     ms_bin: Optional[Path] = None,
     musescore_batch_size: int = DEFAULT_MUSESCORE_BATCH_SIZE,
     forced_verovio_fallback: bool = False,
@@ -1396,6 +1428,8 @@ def _dispatch_printed_item(
         lp_kwargs: Dict[str, Any] = {}
         if track_timeouts:
             lp_kwargs["raise_on_timeout"] = True
+        if lp_fonts is not None:
+            lp_kwargs["fonts"] = lp_fonts
         lp_timed_out = False
         max_lp_tries = 2 if len(vrv_pool) > 1 else 1
         for lp_try in range(max_lp_tries):
@@ -1560,6 +1594,14 @@ def _worker_loop(
 
     want_hw = ("hw_sim" in renderers) and bool(hw_pool)
     lp_tools = detect_lilypond_tools(probe_version=False) if ("lilypond" in renderers) else None
+    lp_fonts: Optional[List[Any]] = None
+    if lp_tools is not None:
+        try:
+            import jit_lilypond as _jl  # type: ignore
+
+            lp_fonts = _jl.discover_lilypond_fonts()
+        except Exception:
+            lp_fonts = None
     ms_bin = detect_musescore_bin() if ("musescore" in renderers) else None
 
     printed_weights, forced_vrv_fb = resolve_printed_renderer_weights(
@@ -1654,6 +1696,7 @@ def _worker_loop(
                         aser_bin=aser_bin,
                         timeout_sec=timeout_sec,
                         lp_tools=lp_tools,
+                        lp_fonts=lp_fonts,
                         ms_bin=ms_bin,
                         musescore_batch_size=musescore_batch_size,
                         forced_verovio_fallback=forced_vrv_fb,
@@ -2040,7 +2083,22 @@ class AsyncJitRenderPool:
                 pass
             if p.is_alive():
                 try:
-                    p.terminate()
+                    if os.name == "nt" and p.pid is not None:
+                        subprocess.run(
+                            ["taskkill", "/F", "/T", "/PID", str(p.pid)],
+                            stdout=subprocess.DEVNULL,
+                            stderr=subprocess.DEVNULL,
+                            check=False,
+                            timeout=5.0,
+                        )
+                    else:
+                        p.terminate()
+                except Exception:
+                    try:
+                        p.terminate()
+                    except Exception:
+                        pass
+                try:
                     p.join(timeout=1.5)
                 except Exception:
                     pass

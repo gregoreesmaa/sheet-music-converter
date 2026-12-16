@@ -335,7 +335,106 @@ def test_rlvr_stats_persisted_to_train_log_jsonl(tmp_path: Path) -> None:
             "rlvr_tail_bar_loop_penalty_mean",
             "rlvr_multirest_double_emit_penalty_mean",
             "rlvr_sys_count_alignment_penalty_mean",
+            "rlvr_span_balance_penalty_mean",
+            "rlvr_spine_collapse_penalty_mean",
+            "rlvr_staff_count_consistency_penalty_mean",
             "rlvr_hit_eos_rate",
         ):
             assert k in row, f"Missing {k} in train_log.jsonl row: {row.keys()}"
             assert math.isfinite(float(row[k]))
+
+
+def test_visual_group_dro_buffered_flush_matches_immediate() -> None:
+    """Deferred VisualGroupDRO buffering across micro-batches matches immediate update on flush()."""
+    dro_imm = tv2.VisualGroupDRO(ema_decay=0.9, eta=0.3)
+    dro_buf = tv2.VisualGroupDRO(ema_decay=0.9, eta=0.3)
+
+    batches = [
+        (["gA", "gB"], torch.tensor([1.2, 2.4])),
+        (["gA", "gC"], torch.tensor([1.8, 0.7])),
+        (["gB"], torch.tensor([2.1])),
+    ]
+    for keys, loss_t in batches:
+        dro_imm.update(keys, loss_t.tolist())
+        dro_buf.buffer_update(keys, loss_t)
+
+    # Before flush, buffered DRO has not synced or mutated EMA yet
+    assert dro_buf.group_loss_ema == {}
+    dro_buf.flush()
+    assert dro_buf.group_loss_ema.keys() == dro_imm.group_loss_ema.keys()
+    for k in dro_imm.group_loss_ema:
+        assert math.isclose(dro_buf.group_loss_ema[k], dro_imm.group_loss_ema[k], rel_tol=1e-6, abs_tol=1e-6)
+        assert math.isclose(dro_buf.group_weights[k], dro_imm.group_weights[k], rel_tol=1e-6, abs_tol=1e-6)
+
+    # clear_buffer discards pending tensors cleanly
+    dro_buf.buffer_update(["gZ"], torch.tensor([9.9]))
+    dro_buf.clear_buffer()
+    dro_buf.flush()
+    assert "gZ" not in dro_buf.group_loss_ema
+
+
+def test_mixed_pseudo_sw_out_preserves_eos_weight(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Mixed-pseudo build_ce_token_weights in sw_out path must forward eos_weight=eos_w."""
+    seen_eos_weights: list[float] = []
+    orig_build = tv2.build_ce_token_weights
+
+    def _spy_build(*args: object, **kwargs: object) -> torch.Tensor:
+        seen_eos_weights.append(float(kwargs.get("eos_weight", 1.0)))
+        return orig_build(*args, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(tv2, "build_ce_token_weights", _spy_build)
+    cfg = build_v2_config("tiny", bekern_full=True)
+    model = UniOMRv2Net(cfg).eval()
+    images = torch.zeros((2, 3, 64, 64), dtype=torch.float32)
+    eos_id = cfg.resolved_eos_id()
+    seq = torch.tensor(
+        [[cfg.resolved_bos_id(), 10, 11, eos_id], [cfg.resolved_bos_id(), 12, 13, eos_id]],
+        dtype=torch.long,
+    )
+    sw = torch.ones((2, 4), dtype=torch.float32)
+    tv2.forward_and_loss_v2(
+        model,
+        images,
+        seq,
+        domains=["printed", "real_hw_pseudo"],
+        struct_token_loss_weight=2.5,
+        eos_token_loss_weight=3.5,
+        pseudo_struct_rkl_weight=0.25,
+        pseudo_ref_model=model,
+        pseudo_rkl_damp_struct_ce=True,
+        soft_token_weights=sw,
+        device=torch.device("cpu"),
+    )
+    assert len(seen_eos_weights) >= 2
+    assert all(math.isclose(w, 3.5, abs_tol=1e-6) for w in seen_eos_weights)
+
+
+def test_pre_cooldown_checkpoint_persists_online_hpo_state(tmp_path: Path) -> None:
+    """prepare_v2_pre_cooldown_payload & atomic_save_v2_pre_cooldown persist online_hpo_state."""
+    cfg = build_v2_config("tiny")
+    model = UniOMRv2Net(cfg)
+    hpo_state = {"step_count": 7, "knobs": {"aug_prob": 0.42}, "bucket_weights": {"printed": 0.5}}
+    snap_path = tv2.atomic_save_v2_pre_cooldown(
+        tmp_path,
+        model,
+        cfg,
+        step=100,
+        online_hpo_state=hpo_state,
+    )
+    loaded = torch.load(snap_path, map_location="cpu", weights_only=False)
+    assert loaded.get("pre_cooldown_snapshot") is True
+    assert loaded.get("online_hpo_state") == hpo_state
+
+
+def test_online_hpo_val_slice_derives_split_iter30_buckets() -> None:
+    """_resolve_hpo_split_iter30 returns False for v13_iter29 and True for v14_iter30."""
+    pairs = [
+        {"image": "a.png", "domain": "synth_hw", "bekerns": ["clef-G-2"]},
+        {"image": "b.png", "domain": "printed", "bekerns": ["clef-G-2"]},
+    ]
+    s_v13 = tv2.ArchivalStratifiedFullPageSampler(pairs, preset="v13_iter29")
+    s_v14 = tv2.ArchivalStratifiedFullPageSampler(pairs, preset="v14_iter30")
+    assert tv2._resolve_hpo_split_iter30(s_v13, "v13_iter29") is False
+    assert tv2._resolve_hpo_split_iter30(s_v14, "v14_iter30") is True
+    assert tv2._resolve_hpo_split_iter30(None, "v13_iter29") is False
+    assert tv2._resolve_hpo_split_iter30(None, "v14_iter30") is True

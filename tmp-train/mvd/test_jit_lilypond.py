@@ -1187,3 +1187,197 @@ def test_inspect_window_and_slice_musicxml_measures(tmp_path: Path):
             assert 1024 <= im.size[0] <= 2480
             arr = np.asarray(im)
             assert float(arr.mean()) > 200.0, "Expected white-background engraved score"
+
+
+def test_slice_musicxml_preserves_staff_details_per_staff_and_mid_measure_attributes(tmp_path: Path):
+    """A4 #2: Preserve per-staff <staff-details>/<key>/<time>/<transpose>, never reuse mid-measure <attributes>, enforce DTD order."""
+    import xml.etree.ElementTree as ET
+
+    xml_text = """<?xml version="1.0" encoding="UTF-8"?>
+<score-partwise version="3.1">
+  <part-list>
+    <score-part id="P1"><part-name>TAB+Perc</part-name></score-part>
+  </part-list>
+  <part id="P1">
+    <measure number="1">
+      <attributes>
+        <divisions>2</divisions>
+        <key number="1"><fifths>2</fifths></key>
+        <key number="2"><fifths>0</fifths></key>
+        <time number="1"><beats>4</beats><beat-type>4</beat-type></time>
+        <staves>2</staves>
+        <clef number="1"><sign>TAB</sign><line>5</line></clef>
+        <clef number="2"><sign>percussion</sign><line>2</line></clef>
+        <staff-details number="1"><staff-lines>6</staff-lines></staff-details>
+        <staff-details number="2"><staff-lines>1</staff-lines></staff-details>
+        <transpose number="2"><diatonic>-1</diatonic><chromatic>-2</chromatic></transpose>
+      </attributes>
+      <note><pitch><step>C</step><octave>4</octave></pitch><duration>8</duration><type>whole</type><staff>1</staff></note>
+    </measure>
+    <measure number="2">
+      <note><pitch><step>D</step><octave>4</octave></pitch><duration>8</duration><type>whole</type><staff>1</staff></note>
+    </measure>
+    <measure number="3">
+      <note><pitch><step>E</step><octave>4</octave></pitch><duration>4</duration><type>half</type><staff>1</staff></note>
+      <attributes>
+        <clef number="1"><sign>G</sign><line>2</line></clef>
+      </attributes>
+      <note><pitch><step>F</step><octave>4</octave></pitch><duration>4</duration><type>half</type><staff>1</staff></note>
+    </measure>
+    <measure number="4">
+      <note><pitch><step>G</step><octave>4</octave></pitch><duration>8</duration><type>whole</type><staff>1</staff></note>
+    </measure>
+  </part>
+</score-partwise>
+"""
+    src_xml = tmp_path / "tab_perc.musicxml"
+    src_xml.write_text(xml_text, encoding="utf-8")
+
+    sliced = jl.slice_musicxml_measures(src_xml, 3, 4, tmp_path / "sliced_3_4.musicxml")
+    assert sliced is not None and sliced.is_file()
+
+    root = ET.parse(str(sliced)).getroot()
+    measures = [el for el in root.find("part") if el.tag.endswith("measure")]
+    assert len(measures) == 2
+
+    m3 = measures[0]
+    m3_children = [ch.tag for ch in m3]
+    # Fresh <attributes> MUST be at index 0 (before the first <note>), and mid-measure <attributes> stays intact after <note>
+    assert m3_children[0] == "attributes"
+    assert m3_children[1] == "note"
+    assert m3_children[2] == "attributes"
+
+    lead_attr = m3[0]
+    child_tags = [ch.tag for ch in lead_attr]
+    # Verify DTD order: divisions -> key -> time -> staves -> clef -> staff-details -> transpose
+    dtd_order = ["divisions", "key", "time", "staves", "clef", "staff-details", "transpose"]
+    ranks = [dtd_order.index(t) for t in child_tags]
+    assert ranks == sorted(ranks), f"Non-DTD attribute order: {child_tags}"
+
+    # Verify per-staff <staff-details> (6-line TAB & 1-line percussion), <key>, <time>, <transpose> preserved
+    sd_by_num = {el.attrib.get("number"): el.findtext("staff-lines") for el in lead_attr.findall("staff-details")}
+    assert sd_by_num == {"1": "6", "2": "1"}
+    key_by_num = {el.attrib.get("number"): el.findtext("fifths") for el in lead_attr.findall("key")}
+    assert key_by_num == {"1": "2", "2": "0"}
+    assert len(lead_attr.findall("time")) == 1
+    assert len(lead_attr.findall("transpose")) == 1
+    assert lead_attr.find("transpose").attrib.get("number") == "2"
+
+
+def test_breathing_sign_gt_invariance_and_font_discovery_cache(tmp_path: Path):
+    """A4 #3 & #7: breathing_sign_style restricted to default/tickmark; discover_lilypond_fonts caches per worker."""
+    seen = set()
+    for s in range(200):
+        st = jl.sample_lilypond_style(seed=1000 + s, fonts=[])
+        seen.add(st.breathing_sign_style)
+    assert seen <= {"default", "tickmark"}, f"GT-unsafe breathing_sign_style sampled: {seen}"
+    assert seen == {"default", "tickmark"}
+
+    # Even if forced on a LilyPondStyle instance, caesura/upbow must NEVER be injected
+    base_st = jl.sample_lilypond_style(seed=42, fonts=[])
+    for bad in ("caesura", "upbow"):
+        forced = replace(base_st, breathing_sign_style=bad)
+        inj = jl.inject_lilypond_style('\\version "2.24.4"\n\\score { { c\'4 } }\n', forced)
+        assert "scripts.caesura" not in inj
+        assert "scripts.upbow" not in inj
+
+    # Font discovery cache returns equal results without rescanning
+    d = tmp_path / "fcache"
+    d.mkdir()
+    f1 = jl.discover_lilypond_fonts(fonts_dir=d, include_builtin=True)
+    f2 = jl.discover_lilypond_fonts(fonts_dir=d, include_builtin=True)
+    assert f1 == f2 and [f.slug for f in f1] == ["emmentaler"]
+
+
+def test_render_musicxml_lilypond_multisystem_breaks_e2e(tmp_path: Path):
+    """A4 #1: Real LilyPond E2E render emits exact per-system [m_start, m_end] spans matching multi-system PNG."""
+    tools = jl.detect_lilypond_tools(probe_version=False)
+    if tools is None:
+        pytest.skip("LilyPond not installed")
+
+    xml_path = tmp_path / "multi16.musicxml"
+    xml_path.write_text(_build_long_multistaff_musicxml(n_measures=16, n_staves=1), encoding="utf-8")
+
+    base_style = jl.sample_lilypond_style(seed=777, fonts=[], dpi=150)
+    style = replace(
+        base_style,
+        paper_size="a4",
+        width_mm=210.0,
+        height_mm=297.0,
+        is_landscape=False,
+        staff_size=20.0,
+    )
+    res = jl.render_musicxml_lilypond(
+        xml_path,
+        seed=777,
+        out_dir=tmp_path / "out_multi16",
+        max_pages=1,
+        tools=tools,
+        style_override=style,
+    )
+    assert res is not None
+    assert res["n_pages"] == 1
+    spans = res.get("system_measure_spans")
+    assert spans is not None and len(spans) >= 2, f"Expected >=2 systems for 16 measures, got {spans}"
+    assert spans[0][0] == 1
+    assert spans[-1][1] == 16
+    for i in range(1, len(spans)):
+        assert spans[i][0] == spans[i - 1][1] + 1
+
+    # Sanity-check rendered PNG has >= 2 distinct dark horizontal system bands
+    with Image.open(res["page_paths"][0]) as im:
+        gray = np.asarray(im.convert("L"))
+        row_ink = (gray < 200).mean(axis=1) > 0.05
+        # Count contiguous vertical bands separated by >= 30px of whitespace
+        bands = 0
+        in_band = False
+        gap = 0
+        for val in row_ink:
+            if val:
+                if not in_band:
+                    bands += 1
+                    in_band = True
+                gap = 0
+            elif in_band:
+                gap += 1
+                if gap >= 30:
+                    in_band = False
+        assert bands >= 2, f"Expected >=2 visual system bands on PNG, got {bands}"
+
+
+def test_render_musicxml_lilypond_cleans_all_page_paths_on_failure(tmp_path: Path, monkeypatch):
+    """A4 #7: Unlink ALL already-written page_paths when a later page fails size check."""
+    tools = jl.LilyPondTools(lilypond_bin="fake_lp", musicxml2ly_cmd=("fake_m2l",), version="2.24.4")
+    xml_path = tmp_path / "two_page.musicxml"
+    xml_path.write_text(MINIMAL_MUSICXML, encoding="utf-8")
+    out_dir = tmp_path / "out_fail"
+
+    def _fake_run(cmd, timeout_sec, cwd=None, env=None):
+        cwd_p = Path(cwd)
+        if "fake_m2l" in cmd[0]:
+            (cwd_p / "converted.ly").write_text('\\version "2.24.4"\n\\score { { c\'4 } }\n', encoding="utf-8")
+        else:
+            (cwd_p / "page-page1.png").write_bytes(b"PNG1")
+            (cwd_p / "page-page2.png").write_bytes(b"PNG2")
+        return subprocess.CompletedProcess(args=cmd, returncode=0, stdout="", stderr="")
+
+    calls = {"n": 0}
+
+    def _fake_finalize(src_png, width_px, out_png):
+        calls["n"] += 1
+        Path(out_png).write_bytes(b"PNG")
+        return (1200, 1600) if calls["n"] == 1 else (100, 100)
+
+    monkeypatch.setattr(jl, "_run_with_hard_timeout", _fake_run)
+    monkeypatch.setattr(jl, "_finalize_cairo_png", _fake_finalize)
+
+    res = jl.render_musicxml_lilypond(
+        xml_path,
+        seed=55,
+        out_dir=out_dir,
+        max_pages=4,
+        tools=tools,
+        fonts=[],
+    )
+    assert res is None
+    assert list(out_dir.glob("*.png")) == [], f"Orphaned page PNGs left behind: {list(out_dir.glob('*.png'))}"

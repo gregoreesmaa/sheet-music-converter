@@ -821,7 +821,7 @@ def recipe_iter34() -> Recipe:
 
 
 def recipe_iter35() -> Recipe:
-    """Iter 35: Two-Gear UniOMR-144M (v3_rebalanced_140m) 32k WSD + 2026-12-16 root-cause fixes (EOS 5.0, 40s JIT timeout, v6_r2 clean multirest manifest, upgraded RLVR verifier)."""
+    """Iter 35: Two-Gear UniOMR-144M (v3_rebalanced_140m) 32k WSD + 2026-12-16 root-cause fixes (EOS 2.5, 40s JIT timeout, v6_r2 clean multirest manifest, upgraded RLVR verifier)."""
     base = recipe_iter34()
     s2 = copy.deepcopy(base.stage("s2_full"))
     s2.notes = (
@@ -830,7 +830,7 @@ def recipe_iter35() -> Recipe:
         "tail_bar_loop_penalty, multirest_double_emit_penalty, sys_count_alignment_penalty, --no-online-jit-render, T=0.85) "
         "+ full VARIANCE.md v6.4 stack + 2026-12-16 root-cause fixes: "
         "v6_r2 clean multirest manifest (D:\\tmp\\uni_fullpage_v3_140m_v6_r2_jit.jsonl), "
-        "--eos-token-loss-weight 5.0 (eliminates tail-bar EOS suppression), "
+        "--eos-token-loss-weight 2.5 (eliminates tail-bar EOS suppression), "
         "40s JIT render timeouts (--online-jit-render-timeout-sec 40.0 for full LilyPond budget), "
         "closed-loop G10 DeficitJitController from D:\\tmp\\iter34_8k_northstar_deficits.json, "
         "online Rust photo-degrade (variance_v5), G6/G9/G11 invariance, and online HPO (every=1000)."
@@ -849,7 +849,7 @@ def recipe_iter35() -> Recipe:
         preset="v3_rebalanced_140m",
         description=(
             "Iter 35 Two-Gear UniOMR-144M (v3_rebalanced_140m): inherits iter34 32k WSD + VARIANCE.md v6.4 stack "
-            "and adds 2026-12-16 root-cause fixes (--eos-token-loss-weight 5.0, 40s JIT timeouts, "
+            "and adds 2026-12-16 root-cause fixes (--eos-token-loss-weight 2.5, 40s JIT timeouts, "
             "iter34_8k_northstar_deficits.json, v6_r2 clean multirest manifest, and upgraded post-SFT RLVR verifier)."
         ),
         stages=[
@@ -1083,7 +1083,11 @@ def build_train_cmd(
     if teacher_ckpt:
         flags["--teacher-ckpt"] = str(teacher_ckpt)
     else:  # KD flags without a teacher are inert/confusing: drop them
-        for k in [k for k in flags if k.startswith("--kd-") or k == "--teacher-max-dim"]:
+        for k in [
+            k
+            for k in flags
+            if k.startswith("--kd-") or k in ("--teacher-max-dim", "--teacher-drop-step")
+        ]:
             flags.pop(k)
     return [python_exe, "-u", train_script, *flags_to_argv(flags)], warns
 
