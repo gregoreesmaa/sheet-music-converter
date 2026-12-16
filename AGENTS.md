@@ -132,17 +132,25 @@ resolves to the WSL stub and fails. Each crate also runs standalone —
   lean for orchestration, synthesis, and verification. Fan out parallel
   implementation, codebase research, and blind audit tasks across disjoint
   `Model="flash"` subagents (`superpowers:subagent-driven-development`).
-- **Strict Product & OCR Scope Boundary:** This repo builds strictly the
-  on-device OMR + layout/OCR-flagging model (`ProseLayoutHead` 11-class
-  `ocr_regions[]`), automatic multi-part PDF packet splitter
-  (`splitAndStitchPacketPages`), browser/NPU ONNX+WASM runtime, and
+- **Strict Product & OCR Scope Boundary (One-Way OMR → OCR Handoff, Zero Route-Back Heuristics):**
+  This repo builds strictly the on-device OMR + layout/OCR-flagging model
+  (`ProseLayoutHead` 11-class `ocr_regions[]`), automatic multi-part PDF packet
+  splitter (`splitAndStitchPacketPages`), browser/NPU ONNX+WASM runtime, and
   `.mscz`/MusicXML 3.1/`ScoreConversionResponse` outputs (`web/` is the
   testbench; no image-sliced bitmap reflow). External multilingual prose OCR
-  models belong downstream in the customer library app. High-confidence literal
-  printed rhythmic errata MUST be preserved verbatim inside isolated numbered
-  `actual_beats` measures and flagged `"printed_meter_mismatch"` (never
-  shifting downstream measure numbers or injecting visible rests into sibling
-  staves).
+  models belong downstream in the customer library app (with an optional
+  evaluation bridge in `tmp-train/mvd/ocr_bridge.py` for NorthStar grading).
+  **Clean one-way boundary:** closed-set musical symbols (`dyn-*` dynamics like
+  `f`/`mf`/`p`/`sfz`, hairpins, `nav-*` like `D.C.`/`D.S.`/`Fine`/`Coda`/`Segno`)
+  resolve natively inside `bekern` and are **never** offloaded to OCR; conversely,
+  once OMR offloads an open-vocabulary span/region to OCR, **never add
+  deterministic wordlists or post-hoc heuristics to route it back to OMR** —
+  there is no deterministic check better than the OMR/OCR boundary itself, so
+  fix routing errors upstream in the model/boundary rather than layering
+  route-back filters. High-confidence literal printed rhythmic errata MUST be
+  preserved verbatim inside isolated numbered `actual_beats` measures and
+  flagged `"printed_meter_mismatch"` (never shifting downstream measure numbers
+  or injecting visible rests into sibling staves).
 - **Git checkpoint before training:** Always run tests, commit, and push
   (using `Gregor Eesmaa <6941817+gregoreesmaa@users.noreply.github.com>`)
   after every set of code/doc changes **before** launching a new GPU
