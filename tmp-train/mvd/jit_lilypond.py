@@ -1787,6 +1787,267 @@ def _collect_lilypond_svgs(out_dir: Path, prefix_name: str) -> List[Path]:
     return [p for _, p in numbered]
 
 
+def _collect_lilypond_pngs(out_dir: Path, prefix_name: str) -> List[Path]:
+    """Collect single-page (<prefix>.png) or multi-page (<prefix>-page1.png / <prefix>-1.png) PNGs in page order."""
+    single = out_dir / f"{prefix_name}.png"
+    if single.is_file():
+        return [single]
+
+    numbered: List[Tuple[int, Path]] = []
+    pat = re.compile(rf"^{re.escape(prefix_name)}-(?:page)?(\d+)\.png$")
+    for p in out_dir.iterdir():
+        if not p.is_file():
+            continue
+        m = pat.match(p.name)
+        if m:
+            numbered.append((int(m.group(1)), p))
+    numbered.sort(key=lambda kv: kv[0])
+    return [p for _, p in numbered]
+
+
+def _finalize_cairo_png(src_png: Path, width_px: int, out_png: Path) -> Tuple[int, int]:
+    """Composite Cairo PNG onto a white RGB background, normalize width if needed, and save atomically."""
+    with Image.open(src_png) as im:
+        if im.mode == "RGBA":
+            bg = Image.new("RGB", im.size, (255, 255, 255))
+            bg.paste(im, mask=im.split()[3])
+        elif im.mode == "LA":
+            rgba = im.convert("RGBA")
+            bg = Image.new("RGB", rgba.size, (255, 255, 255))
+            bg.paste(rgba, mask=rgba.split()[3])
+        else:
+            bg = im.convert("RGB")
+
+    w, h = bg.size
+    target_w = max(1024, min(2480, int(width_px)))
+    if w > 2480 or w < 1024 or abs(w - target_w) > max(48, int(round(0.10 * target_w))):
+        new_h = max(1, int(round(h * (target_w / max(1, w)))))
+        bg = bg.resize((target_w, new_h), Image.Resampling.LANCZOS)
+
+    out_png.parent.mkdir(parents=True, exist_ok=True)
+    tmp_p = out_png.with_suffix(".tmp.png")
+    bg.save(tmp_p, format="PNG", compress_level=1)
+    os.replace(tmp_p, out_png)
+    return bg.size
+
+
+def _xml_local_tag(tag: str) -> str:
+    if "}" in tag:
+        return tag.rsplit("}", 1)[1]
+    return tag
+
+
+def inspect_musicxml_structure(xml_path: Union[str, Path]) -> Tuple[int, int]:
+    """Return ``(total_measures, total_staves)`` for a MusicXML partwise file, or ``(0, 0)`` on error."""
+    try:
+        root = ET.parse(str(xml_path)).getroot()
+    except Exception:
+        return 0, 0
+    parts = [el for el in root if _xml_local_tag(el.tag) == "part"]
+    if not parts:
+        parts = [
+            el
+            for el in root.iter()
+            if _xml_local_tag(el.tag) == "part" and _xml_local_tag(el.tag) != "score-part"
+        ]
+    if not parts:
+        return 0, 0
+
+    max_measures = 0
+    total_staves = 0
+    for part in parts:
+        measures = [ch for ch in part if _xml_local_tag(ch.tag) == "measure"]
+        if len(measures) > max_measures:
+            max_measures = len(measures)
+        part_staves = 1
+        for m in measures[:8]:
+            for attr in m:
+                if _xml_local_tag(attr.tag) != "attributes":
+                    continue
+                for sub in attr:
+                    if _xml_local_tag(sub.tag) == "staves" and sub.text:
+                        try:
+                            part_staves = max(part_staves, int(sub.text.strip()))
+                        except ValueError:
+                            pass
+        total_staves += part_staves
+    return max_measures, max(1, total_staves)
+
+
+def choose_lilypond_measure_window(
+    total_measures: int,
+    total_staves: int,
+    seed: int,
+    *,
+    staff_size: float = 20.0,
+    height_mm: float = 297.0,
+) -> Tuple[int, int]:
+    """Choose a 1-indexed inclusive ``(start_m, end_m)`` window sized to fit cleanly on 1 LilyPond page."""
+    total_m = max(1, int(total_measures))
+    staves = max(1, int(total_staves))
+    if staves == 1:
+        base_cap = 26.0
+    elif staves == 2:
+        base_cap = 16.0
+    elif staves == 3:
+        base_cap = 12.0
+    elif staves == 4:
+        base_cap = 10.0
+    elif staves <= 6:
+        base_cap = 8.0
+    else:
+        base_cap = 6.0
+
+    height_scale = _clamp(float(height_mm) / 297.0, 0.55, 1.30)
+    size_scale = _clamp(20.0 / max(10.0, float(staff_size)), 0.65, 1.30)
+    window_m = max(4, min(32, int(round(base_cap * height_scale * size_scale))))
+
+    if total_m <= window_m:
+        return 1, total_m
+
+    rng = random.Random(int(seed) ^ 0x51A7E1)
+    # 50% opening page (preserves title/header/indent), 50% random interior/late page
+    if rng.random() < 0.50:
+        return 1, window_m
+    max_start = max(1, total_m - window_m + 1)
+    start_m = rng.randint(1, max_start)
+    return start_m, min(total_m, start_m + window_m - 1)
+
+
+def slice_musicxml_measures(
+    xml_path: Union[str, Path],
+    start_m: int,
+    end_m: int,
+    out_xml: Union[str, Path],
+) -> Optional[Path]:
+    """Slice a partwise MusicXML file to 1-indexed inclusive measures ``[start_m, end_m]``.
+
+    Carries forward active ``<attributes>`` (divisions, key, time, staves, clefs, transpose)
+    from measures ``1..start_m-1`` into the first sliced measure so mid-score windows are
+    self-contained and 100% GT-paired between ``musicxml2ly`` and ``assembly-serialize``.
+    """
+    import copy
+
+    s_idx = max(1, int(start_m))
+    e_idx = max(s_idx, int(end_m))
+    try:
+        tree = ET.parse(str(xml_path))
+        root = tree.getroot()
+    except Exception:
+        return None
+    if _xml_local_tag(root.tag) != "score-partwise":
+        return None
+
+    # Strip <credit> title headers on mid-score slices so they don't eat half the page
+    if s_idx > 1:
+        for ch in list(root):
+            if _xml_local_tag(ch.tag) == "credit":
+                root.remove(ch)
+
+    ns_prefix = ""
+    if "}" in root.tag:
+        ns_prefix = root.tag.rsplit("}", 1)[0] + "}"
+
+    parts = [el for el in root if _xml_local_tag(el.tag) == "part"]
+    if not parts:
+        return None
+
+    for part in parts:
+        measures = [ch for ch in part if _xml_local_tag(ch.tag) == "measure"]
+        if len(measures) < s_idx:
+            return None
+        actual_end = min(len(measures), e_idx)
+
+        # Accumulate active <attributes> from preceding measures when s_idx > 1
+        active_divisions: Optional[ET.Element] = None
+        active_key: Optional[ET.Element] = None
+        active_time: Optional[ET.Element] = None
+        active_staves: Optional[ET.Element] = None
+        active_transpose: Optional[ET.Element] = None
+        active_clefs: Dict[str, ET.Element] = {}
+
+        if s_idx > 1:
+            for prev_m in measures[: s_idx - 1]:
+                for child in prev_m:
+                    if _xml_local_tag(child.tag) != "attributes":
+                        continue
+                    for sub in child:
+                        st = _xml_local_tag(sub.tag)
+                        if st == "divisions":
+                            active_divisions = copy.deepcopy(sub)
+                        elif st == "key":
+                            active_key = copy.deepcopy(sub)
+                        elif st == "time":
+                            active_time = copy.deepcopy(sub)
+                        elif st == "staves":
+                            active_staves = copy.deepcopy(sub)
+                        elif st == "transpose":
+                            active_transpose = copy.deepcopy(sub)
+                        elif st == "clef":
+                            c_num = str(sub.attrib.get("number", "1"))
+                            active_clefs[c_num] = copy.deepcopy(sub)
+
+        kept = measures[s_idx - 1 : actual_end]
+        if not kept:
+            return None
+
+        # Remove all old measures from <part> and re-append only the sliced window
+        for m in measures:
+            part.remove(m)
+
+        # Inject inherited attributes into the first kept measure if missing
+        if s_idx > 1:
+            first_m = kept[0]
+            first_attr: Optional[ET.Element] = None
+            for child in first_m:
+                if _xml_local_tag(child.tag) == "attributes":
+                    first_attr = child
+                    break
+            if first_attr is None:
+                first_attr = ET.Element(f"{ns_prefix}attributes")
+                first_m.insert(0, first_attr)
+
+            present_tags = {_xml_local_tag(c.tag) for c in first_attr}
+            present_clefs = {
+                str(c.attrib.get("number", "1"))
+                for c in first_attr
+                if _xml_local_tag(c.tag) == "clef"
+            }
+
+            to_insert: List[ET.Element] = []
+            if active_divisions is not None and "divisions" not in present_tags:
+                to_insert.append(copy.deepcopy(active_divisions))
+            if active_key is not None and "key" not in present_tags:
+                to_insert.append(copy.deepcopy(active_key))
+            if active_time is not None and "time" not in present_tags:
+                to_insert.append(copy.deepcopy(active_time))
+            if active_staves is not None and "staves" not in present_tags:
+                to_insert.append(copy.deepcopy(active_staves))
+            for c_num in sorted(active_clefs.keys()):
+                if c_num not in present_clefs:
+                    to_insert.append(copy.deepcopy(active_clefs[c_num]))
+            if active_transpose is not None and "transpose" not in present_tags:
+                to_insert.append(copy.deepcopy(active_transpose))
+
+            for idx_ins, el_ins in enumerate(to_insert):
+                first_attr.insert(idx_ins, el_ins)
+
+        # Strip forced new-page attributes inside the sliced window
+        for m_el in kept:
+            for ch in m_el:
+                if _xml_local_tag(ch.tag) == "print" and "new-page" in ch.attrib:
+                    ch.attrib.pop("new-page", None)
+            part.append(m_el)
+
+    out_p = Path(out_xml)
+    out_p.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        tree.write(str(out_p), encoding="utf-8", xml_declaration=True)
+        return out_p
+    except Exception:
+        return None
+
+
 _SVG_OPEN_TAG_RE = re.compile(r"<svg\b[^>]*>", flags=re.IGNORECASE | re.DOTALL)
 _SVG_DIM_RE = re.compile(
     r'\b(width|height)\s*=\s*"([0-9]+(?:\.[0-9]+)?)(mm|cm|in|pt|px)?"',
@@ -1957,18 +2218,23 @@ def render_musicxml_lilypond(
         styled_ly = tmp_dir / "styled.ly"
         styled_ly.write_text(styled_ly_text, encoding="utf-8")
 
-        # 3. Render .ly -> SVG page(s) via LilyPond
-        svg_prefix = tmp_dir / "page"
+        # 3. Render .ly -> PNG page(s) via LilyPond Cairo backend (avoids LilyPond 2.24.4
+        #    -dbackend=svg Guile crash "cannot find SVG font #f" on OpenLilyPondFonts and is
+        #    5-10x faster than SVG + resvg_py), with automatic fallback to SVG if Cairo is absent.
+        page_prefix = tmp_dir / "page"
+        res_dpi = max(72, min(300, int(round(width_px * 25.4 / max(1.0, float(style.width_mm))))))
         ly_cmd: List[str] = [resolved_tools.lilypond_bin]
         if style.font_dir:
             ly_cmd.extend(["-I", style.font_dir])
         ly_cmd.extend(
             [
-                "-dbackend=svg",
+                "-dbackend=cairo",
+                "--png",
+                f"-dresolution={res_dpi}",
                 "-dno-point-and-click",
                 "--loglevel=ERROR",
                 "-o",
-                str(svg_prefix),
+                str(page_prefix),
                 str(styled_ly),
             ]
         )
@@ -1985,37 +2251,97 @@ def render_musicxml_lilypond(
             return None
         ly_ms = (time.perf_counter() - t_ly0) * 1000.0
 
-        svgs = _collect_lilypond_svgs(tmp_dir, "page")
-        if ly_res.returncode != 0 or not svgs or len(svgs) > int(max_pages):
-            logger.debug(
-                "lilypond failed (rc=%s, n_svgs=%d): %s",
-                ly_res.returncode,
-                len(svgs),
-                (ly_res.stderr or "")[:400],
+        pngs = _collect_lilypond_pngs(tmp_dir, "page")
+        use_svg_fallback = False
+        svgs: List[Path] = []
+        if (ly_res.returncode != 0 or not pngs) and "cairo" in (ly_res.stderr or "").lower():
+            # Fallback for older LilyPond builds without Cairo backend
+            use_svg_fallback = True
+            svg_cmd: List[str] = [resolved_tools.lilypond_bin]
+            if style.font_dir:
+                svg_cmd.extend(["-I", style.font_dir])
+            svg_cmd.extend(
+                [
+                    "-dbackend=svg",
+                    "-dno-point-and-click",
+                    "--loglevel=ERROR",
+                    "-o",
+                    str(page_prefix),
+                    str(styled_ly),
+                ]
             )
-            return None
-
-        # 4. Rasterize SVG page(s) -> white-background RGB PNG via resvg_py
-        t_ras0 = time.perf_counter()
-        page_paths: List[str] = []
-        page_sizes: List[Tuple[int, int]] = []
-        for p_idx, svg_p in enumerate(svgs, start=1):
-            svg_text = svg_p.read_text(encoding="utf-8", errors="replace")
-            out_png = (
-                out_dir_p / f"{base_stem}.png"
-                if len(svgs) == 1
-                else out_dir_p / f"{base_stem}_p{p_idx:02d}.png"
-            )
-            w_out, h_out = _svg_to_rgb_png(svg_text, width_px=width_px, out_png=out_png)
-            if w_out < 256 or h_out < 256:
-                try:
-                    out_png.unlink()
-                except OSError:
-                    pass
+            t_ly0 = time.perf_counter()
+            try:
+                ly_res = _run_with_hard_timeout(
+                    svg_cmd, timeout_sec=lilypond_timeout_sec, cwd=tmp_dir
+                )
+            except subprocess.TimeoutExpired:
+                logger.warning("lilypond svg fallback timed out after %.1fs (seed=%s)", lilypond_timeout_sec, seed)
+                if raise_on_timeout:
+                    raise
                 return None
-            page_paths.append(str(out_png))
-            page_sizes.append((w_out, h_out))
-        ras_ms = (time.perf_counter() - t_ras0) * 1000.0
+            ly_ms = (time.perf_counter() - t_ly0) * 1000.0
+            svgs = _collect_lilypond_svgs(tmp_dir, "page")
+
+        if use_svg_fallback:
+            if ly_res.returncode != 0 or not svgs or len(svgs) > int(max_pages):
+                logger.debug(
+                    "lilypond svg failed (rc=%s, n_svgs=%d): %s",
+                    ly_res.returncode,
+                    len(svgs),
+                    (ly_res.stderr or "")[:400],
+                )
+                return None
+            # 4b. Rasterize SVG page(s) -> white-background RGB PNG via resvg_py
+            t_ras0 = time.perf_counter()
+            page_paths: List[str] = []
+            page_sizes: List[Tuple[int, int]] = []
+            for p_idx, svg_p in enumerate(svgs, start=1):
+                svg_text = svg_p.read_text(encoding="utf-8", errors="replace")
+                out_png = (
+                    out_dir_p / f"{base_stem}.png"
+                    if len(svgs) == 1
+                    else out_dir_p / f"{base_stem}_p{p_idx:02d}.png"
+                )
+                w_out, h_out = _svg_to_rgb_png(svg_text, width_px=width_px, out_png=out_png)
+                if w_out < 256 or h_out < 256:
+                    try:
+                        out_png.unlink()
+                    except OSError:
+                        pass
+                    return None
+                page_paths.append(str(out_png))
+                page_sizes.append((w_out, h_out))
+            ras_ms = (time.perf_counter() - t_ras0) * 1000.0
+        else:
+            if ly_res.returncode != 0 or not pngs or len(pngs) > int(max_pages):
+                logger.debug(
+                    "lilypond cairo failed (rc=%s, n_pngs=%d): %s",
+                    ly_res.returncode,
+                    len(pngs),
+                    (ly_res.stderr or "")[:400],
+                )
+                return None
+            # 4a. Composite Cairo PNG page(s) onto white RGB background & normalize width
+            t_ras0 = time.perf_counter()
+            page_paths = []
+            page_sizes = []
+            for p_idx, png_p in enumerate(pngs, start=1):
+                out_png = (
+                    out_dir_p / f"{base_stem}.png"
+                    if len(pngs) == 1
+                    else out_dir_p / f"{base_stem}_p{p_idx:02d}.png"
+                )
+                w_out, h_out = _finalize_cairo_png(png_p, width_px=width_px, out_png=out_png)
+                if w_out < 256 or h_out < 256:
+                    try:
+                        out_png.unlink()
+                    except OSError:
+                        pass
+                    return None
+                page_paths.append(str(out_png))
+                page_sizes.append((w_out, h_out))
+            ras_ms = (time.perf_counter() - t_ras0) * 1000.0
 
     finally:
         shutil.rmtree(tmp_dir, ignore_errors=True)

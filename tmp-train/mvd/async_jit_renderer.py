@@ -850,7 +850,10 @@ def render_hw_sim_page(
         if n_tokens < 20 or n_tokens > 3900:
             return None
 
-        enc = bf.encode_bekern_full_sequence(full_page_bekern, add_bos_eos=True)
+        try:
+            enc = bf.encode_bekern_full_sequence(full_page_bekern, add_bos_eos=True)
+        except Exception:
+            return None
         if len(enc["music_ids"]) > 3950 or len(enc.get("text_ids", [])) > 3950:
             return None
 
@@ -908,9 +911,12 @@ def render_lilypond_page(
 ) -> Optional[Dict[str, Any]]:
     """Render one randomized LilyPond 1-page score via ``jit_lilypond.render_musicxml_lilypond``.
 
-    Enforces strict GT-safe 1-page parity (``max_pages=1`` so all XML measures belong to
-    the single rendered page) and attaches canonical ``micro_v6`` provenance. Returns
-    ``None`` cleanly if LilyPond is absent, the score exceeds 1 page, or rendering fails.
+    Supports arbitrary-length multi-page scores (e.g. PDMX, OpenScore Lieder, SATB vocal,
+    piano sonatas) by slicing a staff-aware 1-page measure window ``[start_m, end_m]`` into a
+    self-contained MusicXML before invoking ``musicxml2ly`` and ``assembly-serialize``.
+    Enforces strict GT-safe 1-page parity (``max_pages=1`` on the exact same XML fed to
+    ``assembly-serialize``) with one fast half-window retry if a dense slice overflows 1 page,
+    and attaches canonical ``micro_v6`` provenance.
     """
     import bekern_canon as bc  # type: ignore
     import bekern_full as bf  # type: ignore
@@ -934,28 +940,66 @@ def render_lilypond_page(
         else:
             xml_path = score_path
 
-        total_xml_measures = _count_xml_measures(xml_path)
-        if total_xml_measures < 2 or total_xml_measures > 48:
+        total_xml_measures, total_staves = jit_lilypond.inspect_musicxml_structure(xml_path)
+        if total_xml_measures < 2 or total_staves > 12:
             return None
 
-        rem = max(4.0, float(timeout_sec) - (time.perf_counter() - t0))
-        m2l_to = max(4.0, min(rem, max(20.0, rem * 0.50)))
-        ly_to = rem
-        ly_out_dir = td_p / "pages"
+        style = jit_lilypond.sample_lilypond_style(seed=int(seed))
+        start_m, end_m = jit_lilypond.choose_lilypond_measure_window(
+            total_measures=total_xml_measures,
+            total_staves=total_staves,
+            seed=int(seed),
+            staff_size=style.staff_size,
+            height_mm=style.height_mm,
+        )
+
         lp_extra_kwargs: Dict[str, Any] = {}
         if raise_on_timeout:
             lp_extra_kwargs["raise_on_timeout"] = True
-        res = jit_lilypond.render_musicxml_lilypond(
-            xml_path,
-            seed=int(seed),
-            out_dir=ly_out_dir,
-            max_pages=1,
-            musicxml2ly_timeout_sec=m2l_to,
-            lilypond_timeout_sec=ly_to,
-            tools=resolved_tools,
-            **lp_extra_kwargs,
-        )
-        if not res or int(res.get("n_pages", 0)) != 1 or not res.get("page_paths"):
+
+        res: Optional[Dict[str, Any]] = None
+        render_xml: Optional[Path] = None
+        window_measures = end_m - start_m + 1
+
+        for attempt in range(2):
+            cur_end = end_m if attempt == 0 else min(end_m, start_m + max(4, window_measures // 2) - 1)
+            cur_win = cur_end - start_m + 1
+            if start_m > 1 or cur_end < total_xml_measures:
+                sliced_p = td_p / f"slice_a{attempt}.musicxml"
+                render_xml = jit_lilypond.slice_musicxml_measures(xml_path, start_m, cur_end, sliced_p)
+                if render_xml is None:
+                    return None
+            else:
+                render_xml = xml_path
+
+            rem = float(timeout_sec) - (time.perf_counter() - t0)
+            if rem < 4.0:
+                break
+            m2l_to = max(4.0, min(rem, max(20.0, rem * 0.50)))
+            ly_to = rem
+            ly_out_dir = td_p / f"pages_a{attempt}"
+            res = jit_lilypond.render_musicxml_lilypond(
+                render_xml,
+                seed=int(seed),
+                out_dir=ly_out_dir,
+                max_pages=1,
+                musicxml2ly_timeout_sec=m2l_to,
+                lilypond_timeout_sec=ly_to,
+                tools=resolved_tools,
+                style_override=style,
+                **lp_extra_kwargs,
+            )
+            if res and int(res.get("n_pages", 0)) == 1 and res.get("page_paths"):
+                end_m = cur_end
+                window_measures = cur_win
+                break
+            # Retry once with half the measures if dense notation overflowed 1 page
+            if cur_win <= 4 or (float(timeout_sec) - (time.perf_counter() - t0)) < 8.0:
+                res = None
+                break
+            res = None
+
+        if not res or render_xml is None or int(res.get("n_pages", 0)) != 1 or not res.get("page_paths"):
             return None
 
         page_png = Path(res["page_paths"][0])
@@ -964,9 +1008,9 @@ def render_lilypond_page(
 
         try:
             raw = _emit_system_bekern_full(
-                xml_path=xml_path,
+                xml_path=render_xml,
                 start_m=1,
-                end_m=total_xml_measures,
+                end_m=window_measures,
                 tmp_dir=td_p,
                 stem=f"ly_{seed}",
                 aser_bin=aser_bin,
@@ -983,7 +1027,10 @@ def render_lilypond_page(
         if n_tokens < 20 or n_tokens > 3900:
             return None
 
-        enc = bf.encode_bekern_full_sequence(full_page_bekern, add_bos_eos=True)
+        try:
+            enc = bf.encode_bekern_full_sequence(full_page_bekern, add_bos_eos=True)
+        except Exception:
+            return None
         if len(enc["music_ids"]) > 3950 or len(enc.get("text_ids", [])) > 3950:
             return None
 
@@ -1003,6 +1050,8 @@ def render_lilypond_page(
             "engraver": "lilypond",
             "page_index": 1,
             "n_pages": 1,
+            "slice_measures": [int(start_m), int(end_m)],
+            "total_xml_measures": int(total_xml_measures),
             "seed": int(seed),
         }
     )
@@ -1347,22 +1396,31 @@ def _dispatch_printed_item(
         lp_kwargs: Dict[str, Any] = {}
         if track_timeouts:
             lp_kwargs["raise_on_timeout"] = True
-        try:
-            item = render_lilypond_page(
-                score_entry=entry,
-                out_png=out_png,
-                seed=draw_seed,
-                aser_bin=aser_bin,
-                timeout_sec=max(35.0, float(timeout_sec)),
-                tools=lp_tools,
-                **lp_kwargs,
-            )
-        except (TimeoutError, subprocess.TimeoutExpired):
-            if timeout_events is not None:
-                timeout_events.append("lilypond")
-            item = None
-        except Exception:
-            item = None
+        lp_timed_out = False
+        max_lp_tries = 2 if len(vrv_pool) > 1 else 1
+        for lp_try in range(max_lp_tries):
+            cur_entry = entry if lp_try == 0 else vrv_pool[rng.randrange(len(vrv_pool))]
+            cur_seed = draw_seed if lp_try == 0 else (draw_seed ^ 0x4C5052)
+            try:
+                item = render_lilypond_page(
+                    score_entry=cur_entry,
+                    out_png=out_png,
+                    seed=cur_seed,
+                    aser_bin=aser_bin,
+                    timeout_sec=max(35.0, float(timeout_sec)),
+                    tools=lp_tools,
+                    **lp_kwargs,
+                )
+            except (TimeoutError, subprocess.TimeoutExpired):
+                if timeout_events is not None:
+                    timeout_events.append("lilypond")
+                lp_timed_out = True
+                item = None
+                break
+            except Exception:
+                item = None
+            if item is not None:
+                break
         if item is None and vrv_pool:
             used_fallback = True
             try:

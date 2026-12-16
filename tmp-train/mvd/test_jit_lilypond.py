@@ -1067,3 +1067,123 @@ def test_lilypond_13_page_sizes_g1_manifold_and_extended_overrides():
         "tagline = ##f",
     ):
         assert needle in inj, f"Expected override missing from injected .ly: {needle}"
+
+
+def _build_long_multistaff_musicxml(n_measures: int = 60, n_staves: int = 2) -> str:
+    """Build a valid multi-measure, multi-staff MusicXML score for slicing & Cairo tests."""
+    attr_m1 = (
+        "<attributes>"
+        "<divisions>2</divisions>"
+        "<key><fifths>2</fifths></key>"
+        "<time><beats>4</beats><beat-type>4</beat-type></time>"
+        + (f"<staves>{n_staves}</staves>" if n_staves > 1 else "")
+        + '<clef number="1"><sign>G</sign><line>2</line></clef>'
+        + ('<clef number="2"><sign>F</sign><line>4</line></clef>' if n_staves >= 2 else "")
+        + "</attributes>"
+    )
+    measures: list[str] = []
+    for m in range(1, n_measures + 1):
+        extra_attr = ""
+        if m == 1:
+            extra_attr = attr_m1
+        elif m == 10:
+            extra_attr = "<attributes><key><fifths>-1</fifths></key></attributes>"
+        pr_tag = '<print new-page="yes"/>' if m in (15, 30, 45) else ""
+        note_s1 = (
+            "<note><pitch><step>G</step><octave>4</octave></pitch><duration>4</duration><type>half</type>"
+            + ("<staff>1</staff>" if n_staves > 1 else "")
+            + "</note>"
+            "<note><pitch><step>A</step><octave>4</octave></pitch><duration>4</duration><type>half</type>"
+            + ("<staff>1</staff>" if n_staves > 1 else "")
+            + "</note>"
+        )
+        note_s2 = ""
+        if n_staves >= 2:
+            note_s2 = (
+                "<backup><duration>8</duration></backup>"
+                "<note><pitch><step>D</step><octave>3</octave></pitch><duration>8</duration>"
+                "<type>whole</type><staff>2</staff></note>"
+            )
+        measures.append(f'<measure number="{m}">{pr_tag}{extra_attr}{note_s1}{note_s2}</measure>')
+    return (
+        '<?xml version="1.0" encoding="UTF-8"?>\n'
+        '<score-partwise version="3.1">\n'
+        '  <credit page="1"><credit-words>Long Test Title</credit-words></credit>\n'
+        '  <part-list><score-part id="P1"><part-name>Piano</part-name></score-part></part-list>\n'
+        '  <part id="P1">\n'
+        + "\n".join(measures)
+        + "\n  </part>\n</score-partwise>\n"
+    )
+
+
+def test_collect_lilypond_pngs_ordering(tmp_path: Path):
+    # Single-page naming
+    d1 = tmp_path / "single"
+    d1.mkdir()
+    (d1 / "page.png").write_bytes(b"PNG")
+    assert [p.name for p in jl._collect_lilypond_pngs(d1, "page")] == ["page.png"]
+
+    # Multi-page Cairo naming (page-page1.png .. page-page10.png)
+    d2 = tmp_path / "multi"
+    d2.mkdir()
+    for i in (10, 2, 1, 3):
+        (d2 / f"page-page{i}.png").write_bytes(b"PNG")
+    assert [p.name for p in jl._collect_lilypond_pngs(d2, "page")] == [
+        "page-page1.png",
+        "page-page2.png",
+        "page-page3.png",
+        "page-page10.png",
+    ]
+
+
+def test_inspect_window_and_slice_musicxml_measures(tmp_path: Path):
+    src_xml = tmp_path / "long60.musicxml"
+    src_xml.write_text(_build_long_multistaff_musicxml(n_measures=60, n_staves=2), encoding="utf-8")
+
+    total_m, total_staves = jl.inspect_musicxml_structure(src_xml)
+    assert total_m == 60
+    assert total_staves == 2
+
+    # Window sizing scales down for more staves and fits within [4, 32]
+    s1, e1 = jl.choose_lilypond_measure_window(60, total_staves=1, seed=11, staff_size=20.0, height_mm=297.0)
+    s4, e4 = jl.choose_lilypond_measure_window(60, total_staves=4, seed=11, staff_size=20.0, height_mm=297.0)
+    assert (e1 - s1 + 1) > (e4 - s4 + 1) >= 4
+    assert jl.choose_lilypond_measure_window(8, total_staves=2, seed=11) == (1, 8)
+
+    # Mid-score slice [12, 20] must carry forward key=-1 (from m10), divisions=2, time=4/4, staves=2, clefs 1&2,
+    # strip <credit> and new-page="yes", and contain exactly 9 measures.
+    sliced = jl.slice_musicxml_measures(src_xml, 12, 20, tmp_path / "mid.musicxml")
+    assert sliced is not None and sliced.is_file()
+    sm, sst = jl.inspect_musicxml_structure(sliced)
+    assert sm == 9
+    assert sst == 2
+    txt = sliced.read_text(encoding="utf-8")
+    assert "<divisions>2</divisions>" in txt
+    assert "<fifths>-1</fifths>" in txt
+    assert "<staves>2</staves>" in txt
+    assert "<credit" not in txt
+    assert 'new-page="yes"' not in txt
+
+    # E2E render of the mid-score slice via Cairo backend must succeed on 1 page with white RGB PNG
+    tools = jl.detect_lilypond_tools(probe_version=False)
+    if tools is not None:
+        fonts = jl.discover_lilypond_fonts()
+        # Specifically test an external OpenLilyPondFont if staged (previously crashed under -dbackend=svg)
+        ext_fonts = [f for f in fonts if f.slug != "emmentaler"]
+        chosen = ext_fonts[0] if ext_fonts else fonts[0]
+        style = jl.sample_lilypond_style(seed=1003, fonts=[chosen], dpi=200)
+        res = jl.render_musicxml_lilypond(
+            sliced,
+            seed=1003,
+            out_dir=tmp_path / "out_mid",
+            max_pages=1,
+            tools=tools,
+            style_override=style,
+        )
+        assert res is not None, f"Cairo E2E render failed for font={chosen.slug}"
+        assert res["n_pages"] == 1
+        with Image.open(res["page_paths"][0]) as im:
+            assert im.mode == "RGB"
+            assert 1024 <= im.size[0] <= 2480
+            arr = np.asarray(im)
+            assert float(arr.mean()) > 200.0, "Expected white-background engraved score"
