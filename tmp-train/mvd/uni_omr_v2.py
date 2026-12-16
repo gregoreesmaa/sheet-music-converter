@@ -6873,29 +6873,60 @@ class UniOMRv2Net(nn.Module):
             return [m[b : b + 1] for m in mem]
         return mem[b : b + 1]
 
+    _UTF8_INVALID_MASK_CACHE: Dict[Tuple[int, int, bool, int, int], torch.Tensor] = {}
+
     def _slice_past_kvs_batch(self, past_kvs: Any, b: int) -> Any:
-        """Clone single-sample ``b`` view of ``past_kvs`` without mutating the live music cache."""
+        """Return zero-copy single-sample ``b`` view of ``past_kvs``.
+
+        Safe because ``_decode_tokens_impl`` is strictly functional: ``cross_banks``
+        are read-only and ``self_banks`` are extended via ``torch.cat`` (never
+        mutated in-place), so the caller's live music KV cache is never modified.
+        """
         if past_kvs is None:
             return None
         if isinstance(past_kvs, dict):
+            self_banks = past_kvs["self_banks"]
+            cross_banks = past_kvs["cross_banks"]
+            if b == 0:
+                ref_kv = next((kv for kv in cross_banks if kv is not None), None)
+                if ref_kv is None:
+                    ref_kv = next((kv for kv in self_banks if kv is not None), None)
+                if ref_kv is not None and int(ref_kv[0].shape[0]) == 1:
+                    return {
+                        "self_banks": list(self_banks),
+                        "cross_banks": cross_banks,
+                    }
             return {
                 "self_banks": [
-                    (kv[0][b : b + 1].clone(), kv[1][b : b + 1].clone()) if kv is not None else None
-                    for kv in past_kvs["self_banks"]
+                    (kv[0][b : b + 1], kv[1][b : b + 1]) if kv is not None else None
+                    for kv in self_banks
                 ],
                 "cross_banks": [
-                    (kv[0][b : b + 1].clone(), kv[1][b : b + 1].clone()) if kv is not None else None
-                    for kv in past_kvs["cross_banks"]
+                    (kv[0][b : b + 1], kv[1][b : b + 1]) if kv is not None else None
+                    for kv in cross_banks
                 ],
             }
+        if b == 0:
+            ref_t: Optional[torch.Tensor] = None
+            for entry in past_kvs:
+                if entry is not None:
+                    skv, ckv = entry
+                    if ckv is not None:
+                        ref_t = ckv[0]
+                        break
+                    if skv is not None:
+                        ref_t = skv[0]
+                        break
+            if ref_t is not None and int(ref_t.shape[0]) == 1:
+                return list(past_kvs)
         sliced: List[Any] = []
         for entry in past_kvs:
             if entry is None:
                 sliced.append(None)
             else:
                 skv, ckv = entry
-                s_out = (skv[0][b : b + 1].clone(), skv[1][b : b + 1].clone()) if skv is not None else None
-                c_out = (ckv[0][b : b + 1].clone(), ckv[1][b : b + 1].clone()) if ckv is not None else None
+                s_out = (skv[0][b : b + 1], skv[1][b : b + 1]) if skv is not None else None
+                c_out = (ckv[0][b : b + 1], ckv[1][b : b + 1]) if ckv is not None else None
                 sliced.append((s_out, c_out))
         return sliced
 
@@ -7147,12 +7178,13 @@ class UniOMRv2Net(nn.Module):
         )
         ref_t = mem_b[-1] if isinstance(mem_b, (tuple, list)) else mem_b
         device = ref_t.device
+        cur = torch.empty((1, 1), dtype=torch.long, device=device)
         if past_kvs_b is not None:
             text_kvs: Any = past_kvs_b
             if open_tok_id is not None:
-                open_t = torch.tensor([[int(open_tok_id)]], dtype=torch.long, device=device)
+                cur.fill_(int(open_tok_id))
                 _, _, _, _, text_kvs = self._decode_tokens_impl(
-                    open_t,
+                    cur,
                     memory=None,
                     return_mtp=False,
                     return_aux=False,
@@ -7163,8 +7195,9 @@ class UniOMRv2Net(nn.Module):
                 )
         else:
             text_kvs = self.precompute_cross_kv(mem_b, coord_feat=coord_b)
-        cur = torch.full((1, 1), bekern_full.TEXT_BOS_ID, dtype=torch.long, device=device)
+        cur.fill_(bekern_full.TEXT_BOS_ID)
         out_bytes: List[int] = [bekern_full.TEXT_BOS_ID]
+        mask_cache = self._UTF8_INVALID_MASK_CACHE
         for _ in range(max(1, eff_max_len)):
             _, _, _, txt_logits, text_kvs = self._decode_tokens_impl(
                 cur,
@@ -7177,24 +7210,41 @@ class UniOMRv2Net(nn.Module):
                 use_text_emb=True,
             )
             assert txt_logits is not None
-            step_logits = txt_logits[0, -1, :].clone()
+            # Move tiny [V_text] (~259 floats = 1 KB) logits to CPU once and apply
+            # the cached UTF-8 validity mask on CPU (0 H2D copies, 0 list rebuilds,
+            # bit-exact argmax tie-breaking).
+            step_logits_cpu = txt_logits[0, -1, :].float().cpu()
+            v_text = int(step_logits_cpu.shape[0])
             # Arch-V3-4: Byte-level UTF-8 automaton mask (also masks BOS/PAD and
             # forbids EOS mid-character, preventing invalid-byte U+FFFD stripping).
             if not eff_disable_utf8_mask:
-                utf8_mask = text_decode_guards.utf8_valid_next_byte_mask(
-                    out_bytes,
-                    vocab_size=int(step_logits.shape[0]),
-                    eos_id=bekern_full.TEXT_EOS_ID,
+                rem_cont, next_lo, next_hi = text_decode_guards._utf8_automaton_state(out_bytes)
+                in_cont = rem_cont > 0
+                cache_key = (
+                    v_text,
+                    bekern_full.TEXT_EOS_ID,
+                    in_cont,
+                    next_lo if in_cont else 0,
+                    next_hi if in_cont else 0,
                 )
-                mask_t = torch.tensor(utf8_mask, dtype=torch.bool, device=step_logits.device)
-                step_logits.masked_fill_(~mask_t, float("-inf"))
+                invalid_mask = mask_cache.get(cache_key)
+                if invalid_mask is None:
+                    utf8_mask = text_decode_guards.utf8_valid_next_byte_mask(
+                        out_bytes,
+                        vocab_size=v_text,
+                        eos_id=bekern_full.TEXT_EOS_ID,
+                    )
+                    invalid_mask = ~torch.tensor(utf8_mask, dtype=torch.bool)
+                    mask_cache[cache_key] = invalid_mask
+                masked_logits = step_logits_cpu.masked_fill(invalid_mask, float("-inf"))
             else:
+                masked_logits = step_logits_cpu.clone()
                 # Never emit TEXT_BOS or TEXT_PAD inside a decoded UTF-8 byte span
-                if bekern_full.TEXT_BOS_ID < step_logits.shape[0]:
-                    step_logits[bekern_full.TEXT_BOS_ID] = float("-inf")
-                if bekern_full.TEXT_PAD_ID < step_logits.shape[0]:
-                    step_logits[bekern_full.TEXT_PAD_ID] = float("-inf")
-            nxt = int(step_logits.argmax(dim=-1).item())
+                if bekern_full.TEXT_BOS_ID < v_text:
+                    masked_logits[bekern_full.TEXT_BOS_ID] = float("-inf")
+                if bekern_full.TEXT_PAD_ID < v_text:
+                    masked_logits[bekern_full.TEXT_PAD_ID] = float("-inf")
+            nxt = int(masked_logits.argmax(dim=-1).item())
             out_bytes.append(nxt)
             if nxt == bekern_full.TEXT_EOS_ID:
                 break
@@ -7205,7 +7255,7 @@ class UniOMRv2Net(nn.Module):
                 if broke:
                     out_bytes = [bekern_full.TEXT_BOS_ID] + trimmed_body
                     break
-            cur = torch.tensor([[nxt]], dtype=torch.long, device=device)
+            cur.fill_(nxt)
         if out_bytes[-1] != bekern_full.TEXT_EOS_ID:
             if not eff_disable_utf8_mask:
                 clean_body = text_decode_guards.strip_incomplete_utf8_tail(out_bytes[1:])

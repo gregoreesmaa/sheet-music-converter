@@ -2042,7 +2042,12 @@ def generate_mtp_spec(
         if (use_grammar or use_measure_beam)
         else None
     )
-    out_tokens: List[torch.Tensor] = [bos]
+    staff_def_id: Optional[int] = tok_to_id.get("<staff-def>")
+    out_ids: List[List[int]] = [[bos_id] * B]
+    total_sys_counts: List[int] = [1 if bos_id == sys_id else 0] * B
+    total_staves_counts: List[int] = [
+        1 if (staff_def_id is not None and bos_id == int(staff_def_id)) else 0
+    ] * B
 
     # Measure-scoped beam tracking state (B == 1 when use_measure_beam is True).
     bar_idx = 0
@@ -2065,7 +2070,7 @@ def generate_mtp_spec(
     def _pick_step(
         step_logits: torch.Tensor,
         gate_probs: Optional[torch.Tensor] = None,
-    ) -> torch.Tensor:
+    ) -> List[int]:
         def _prep_row(b: int) -> torch.Tensor:
             row_l = (
                 _apply_decode_guard_logits(
@@ -2110,23 +2115,21 @@ def generate_mtp_spec(
                         forced.append(_select_constrained_token(row_l, states[b]))
                     else:
                         forced.append(int(torch.argmax(row_l).item()))
-            return torch.tensor(forced, dtype=torch.long, device=device)
+            return forced
         if not use_grammar:
             if guards is None and not (_text_open_ids_list and gate_probs is not None):
-                tok = step_logits.argmax(dim=-1)
+                tok_list: List[int] = step_logits.argmax(dim=-1).tolist()
                 for b in range(B):
                     if finished[b]:
-                        tok[b] = pad_id
-                if tok.device != device:
-                    tok = tok.to(device)
-                return tok
+                        tok_list[b] = pad_id
+                return tok_list
             picked_ug: List[int] = []
             for b in range(B):
                 if finished[b]:
                     picked_ug.append(pad_id)
                 else:
                     picked_ug.append(int(torch.argmax(_prep_row(b)).item()))
-            return torch.tensor(picked_ug, dtype=torch.long, device=device)
+            return picked_ug
         assert states is not None
         picked: List[int] = []
         for b in range(B):
@@ -2134,17 +2137,21 @@ def generate_mtp_spec(
                 picked.append(pad_id)
             else:
                 picked.append(_select_constrained_token(_prep_row(b), states[b]))
-        return torch.tensor(picked, dtype=torch.long, device=device)
+        return picked
 
-    def _commit_token(tok: torch.Tensor) -> bool:
+    def _commit_token(tok: List[int]) -> bool:
         """Append ``tok``, advance grammar state, and return True if measure-beam triggers."""
         nonlocal bar_idx, bar_start_idx, bar_start_state, bar_start_guard, bar_start_n_spans
-        out_tokens.append(tok.unsqueeze(1))
+        out_ids.append(list(tok))
         trigger_repair = False
         for b in range(B):
+            tid = tok[b]
+            if tid == sys_id:
+                total_sys_counts[b] += 1
+            if staff_def_id is not None and tid == int(staff_def_id):
+                total_staves_counts[b] += 1
             if finished[b]:
                 continue
-            tid = int(tok[b].item())
             if tid == eos_id:
                 finished[b] = True
                 continue
@@ -2156,7 +2163,7 @@ def generate_mtp_spec(
                 tok_str = id_to_tok.get(tid)
                 is_bar_close = tok_str in grammar.BAR_LIKES
                 if is_bar_close:
-                    bar_len = len(out_tokens) - bar_start_idx
+                    bar_len = len(out_ids) - bar_start_idx
                     if (
                         bar_idx >= 1
                         and tok_str == "bar"
@@ -2173,7 +2180,7 @@ def generate_mtp_spec(
                     )
                     if not trigger_repair:
                         bar_idx += 1
-                        bar_start_idx = len(out_tokens)
+                        bar_start_idx = len(out_ids)
                         bar_start_state = states[0].copy()
                         bar_start_guard = guards[0].copy() if guards is not None else None
                         bar_start_n_spans = len(text_spans_per_batch[0])
@@ -2182,7 +2189,7 @@ def generate_mtp_spec(
                         states[0], tid, strict=strict_grammar, vocab_size=vocab_size
                     )
                     if tid == sys_id or states[0].header_open:
-                        bar_start_idx = len(out_tokens)
+                        bar_start_idx = len(out_ids)
                         bar_start_state = states[0].copy()
                         bar_start_guard = guards[0].copy() if guards is not None else None
                         bar_start_n_spans = len(text_spans_per_batch[0])
@@ -2192,13 +2199,13 @@ def generate_mtp_spec(
                 )
         return trigger_repair
 
-    def _maybe_decode_text_spans(tok: torch.Tensor, cur_kv: Any) -> None:
+    def _maybe_decode_text_spans(tok: List[int], cur_kv: Any) -> None:
         if not can_decode_text:
             return
         for b in range(B):
             if finished[b]:
                 continue
-            tid = int(tok[b].item())
+            tid = tok[b]
             if pending_close[b] and tid == bekern_full.TEXT_SPAN_CLOSE_TOKEN_ID:
                 pending_close[b] = False
             elif tid in bekern_full.TEXT_SPAN_OPEN_TOKEN_IDS:
@@ -2215,26 +2222,29 @@ def generate_mtp_spec(
                 text_spans_per_batch[b].append(span_bytes)
                 pending_close[b] = True
 
-    def _extract_drafts(mtp_logits_list: List[torch.Tensor], pos_idx: int) -> List[torch.Tensor]:
-        if is_bekern_full and any(pending_close):
+    def _extract_drafts(mtp_logits_list: List[torch.Tensor], pos_idx: int) -> List[List[int]]:
+        if not mtp_logits_list or (is_bekern_full and any(pending_close)):
             return []
-        drafts_out: List[torch.Tensor] = []
-        for m_logits in mtp_logits_list:
-            d = m_logits[:, pos_idx, :].argmax(dim=-1)
+        # Single batched argmax + single tiny (M, B) D2H transfer for all MTP heads.
+        draft_mat: List[List[int]] = torch.stack(
+            [m_logits[:, pos_idx, :].argmax(dim=-1) for m_logits in mtp_logits_list],
+            dim=0,
+        ).cpu().tolist()
+        drafts_out: List[List[int]] = []
+        for row in draft_mat:
             for b in range(B):
                 if finished[b]:
-                    d[b] = pad_id
+                    row[b] = pad_id
             # Mitigation #6: stop MTP-4 speculative drafting at any music<->text mode-switch token.
             if is_bekern_full and any(
-                (not finished[b]) and bekern_full.is_mode_switch_token(int(d[b].item()))
+                (not finished[b]) and bekern_full.is_mode_switch_token(row[b])
                 for b in range(B)
             ):
                 break
-            drafts_out.append(d)
+            drafts_out.append(row)
         return drafts_out
 
     # Step 0 (prefill BOS): get first verified token + initial M drafts.
-    staff_def_id: Optional[int] = tok_to_id.get("<staff-def>")
     gen_extra = _init_decode_out_extra(model, router_info, B, device)
     init_kvs: Optional[Any] = (
         model.precompute_cross_kv(mem, coord_feat=coord_feat)
@@ -2259,12 +2269,14 @@ def generate_mtp_spec(
     )
 
     gate0 = getattr(model, "_last_text_gate_prob", None) if _text_open_ids_list else None
+    if isinstance(gate0, torch.Tensor):
+        gate0 = gate0.float().cpu()
     cur_tok = _pick_step(logits0[:, -1, :].float().cpu(), gate_probs=gate0)
     _commit_token(cur_tok)
     _maybe_decode_text_spans(cur_tok, past_kvs)
     gen_len = 1
     _cur_is_msw = is_bekern_full and any(
-        (not finished[b]) and bekern_full.is_mode_switch_token(int(cur_tok[b].item()))
+        (not finished[b]) and bekern_full.is_mode_switch_token(cur_tok[b])
         for b in range(B)
     )
     drafts = _extract_drafts(mtp0, -1) if (n_mtp > 0 and not _cur_is_msw) else []
@@ -2279,9 +2291,9 @@ def generate_mtp_spec(
         nonlocal measure_beam_triggers, measure_beam_repaired
         assert states is not None and bar_start_state is not None
         measure_beam_triggers += 1
-        orig_bar_toks = [int(t[0, 0].item()) for t in out_tokens[bar_start_idx:]]
+        orig_bar_toks = [row[0] for row in out_ids[bar_start_idx:]]
         kv_prefix = _truncate_past_kvs(cur_kv, bar_start_idx - 1)
-        trigger_id = int(out_tokens[bar_start_idx - 1][0, 0].item())
+        trigger_id = out_ids[bar_start_idx - 1][0]
         rem_steps = min(max_bar_toks, max_len - (bar_start_idx - 1))
 
         best_toks, best_state, kv0, _ = _beam_repair_measure(
@@ -2301,10 +2313,12 @@ def generate_mtp_spec(
         if best_toks is not None and best_state is not None:
             if best_toks != orig_bar_toks:
                 measure_beam_repaired += 1
-            out_tokens[bar_start_idx:] = [
-                torch.tensor([[t]], dtype=torch.long, device=device) for t in best_toks
-            ]
-            gen_len = len(out_tokens) - 1
+            out_ids[bar_start_idx:] = [[t] for t in best_toks]
+            total_sys_counts[0] = sum(1 for row in out_ids if row[0] == sys_id)
+            if staff_def_id is not None:
+                _sdef = int(staff_def_id)
+                total_staves_counts[0] = sum(1 for row in out_ids if row[0] == _sdef)
+            gen_len = len(out_ids) - 1
             states[0] = best_state
             if guards is not None and bar_start_guard is not None:
                 guards[0] = bar_start_guard.copy()
@@ -2332,22 +2346,22 @@ def generate_mtp_spec(
                     )
                 else:
                     past_kvs = kv0
-                cur_tok = torch.tensor([best_toks[-1]], dtype=torch.long, device=device)
+                cur_tok = [best_toks[-1]]
                 drafts = []
         else:
             # Fallback: keep original greedy measure and resume cleanly.
-            past_kvs = _truncate_past_kvs(cur_kv, len(out_tokens) - 1)
-            cur_tok = out_tokens[-1].squeeze(1)
+            past_kvs = _truncate_past_kvs(cur_kv, len(out_ids) - 1)
+            cur_tok = list(out_ids[-1])
             drafts = []
 
         bar_idx += 1
-        bar_start_idx = len(out_tokens)
+        bar_start_idx = len(out_ids)
         bar_start_state = states[0].copy()
         bar_start_guard = guards[0].copy() if guards is not None else None
         bar_start_n_spans = len(text_spans_per_batch[0])
 
     # Invariant at top of loop:
-    #   - out_tokens has [BOS, tok_1, ..., tok_{gen_len}]
+    #   - out_ids has [BOS, tok_1, ..., tok_{gen_len}]
     #   - past_kvs has length gen_len (covers [BOS, tok_1, ..., tok_{gen_len-1}])
     #   - cur_tok == tok_{gen_len} (verified & committed, not yet in past_kvs)
     #   - drafts has M speculative tokens for tok_{gen_len+1} .. tok_{gen_len+M}
@@ -2357,19 +2371,37 @@ def generate_mtp_spec(
         past_len = _past_kv_len(past_kvs)
 
         if m > 0:
-            verify_ids = torch.stack([cur_tok] + drafts[:m], dim=1)  # (B, 1 + m)
+            verify_ids = torch.tensor(
+                [[cur_tok[b]] + [drafts[k][b] for k in range(m)] for b in range(B)],
+                dtype=torch.long,
+                device=device,
+            )  # (B, 1 + m)
         else:
-            verify_ids = cur_tok.unsqueeze(1)  # (B, 1)
+            verify_ids = torch.tensor(
+                [[cur_tok[b]] for b in range(B)],
+                dtype=torch.long,
+                device=device,
+            )  # (B, 1)
 
         if gen_extra is not None:
-            # Compute exact emitted counts strictly before verify_ids (out_tokens[:-1])
-            # so partial draft rejections and measure-beam rewinds stay exact.
-            if len(out_tokens) > 1:
-                prefix_t = torch.cat(out_tokens[:-1], dim=1)  # (B, gen_len)
-                gen_extra["sys_emitted_offset"] = (prefix_t == sys_id).sum(dim=1).to(torch.float32)
+            # Compute exact emitted counts strictly before verify_ids (out_ids[:-1])
+            # in O(B) on CPU without O(T^2) torch.cat allocations.
+            if len(out_ids) > 1:
+                prefix_sys = [
+                    total_sys_counts[b] - (1 if cur_tok[b] == sys_id else 0)
+                    for b in range(B)
+                ]
+                gen_extra["sys_emitted_offset"] = torch.tensor(
+                    prefix_sys, dtype=torch.float32, device=device
+                )
                 if staff_def_id is not None:
-                    gen_extra["staves_emitted_offset"] = (
-                        (prefix_t == int(staff_def_id)).sum(dim=1).to(torch.float32)
+                    _sdef = int(staff_def_id)
+                    prefix_staves = [
+                        total_staves_counts[b] - (1 if cur_tok[b] == _sdef else 0)
+                        for b in range(B)
+                    ]
+                    gen_extra["staves_emitted_offset"] = torch.tensor(
+                        prefix_staves, dtype=torch.float32, device=device
                     )
             else:
                 gen_extra["sys_emitted_offset"] = torch.zeros(B, dtype=torch.float32, device=device)
@@ -2407,12 +2439,9 @@ def generate_mtp_spec(
             draft_j = drafts[j]
             # For already-finished items, force draft_j == pad_id so they match target_j.
             if any(finished):
-                draft_j = draft_j.clone()
-                for b in range(B):
-                    if finished[b]:
-                        draft_j[b] = pad_id
+                draft_j = [pad_id if finished[b] else draft_j[b] for b in range(B)]
 
-            if bool((target_j == draft_j).all()):
+            if target_j == draft_j:
                 trig = _commit_token(draft_j)
                 gen_len += 1
                 n_acc += 1
@@ -2436,7 +2465,7 @@ def generate_mtp_spec(
                     past_kvs = _truncate_past_kvs(new_past_kvs, past_len + 1 + n_acc)
                     _maybe_decode_text_spans(cur_tok, past_kvs)
                     _is_msw = is_bekern_full and any(
-                        (not finished[b]) and bekern_full.is_mode_switch_token(int(cur_tok[b].item()))
+                        (not finished[b]) and bekern_full.is_mode_switch_token(cur_tok[b])
                         for b in range(B)
                     )
                     drafts = _extract_drafts(v_mtp, j) if (n_mtp > 0 and not _is_msw) else []
@@ -2460,17 +2489,17 @@ def generate_mtp_spec(
                 past_kvs = new_past_kvs
                 _maybe_decode_text_spans(cur_tok, past_kvs)
                 _is_msw = is_bekern_full and any(
-                    (not finished[b]) and bekern_full.is_mode_switch_token(int(cur_tok[b].item()))
+                    (not finished[b]) and bekern_full.is_mode_switch_token(cur_tok[b])
                     for b in range(B)
                 )
                 drafts = _extract_drafts(v_mtp, m) if (n_mtp > 0 and not _is_msw) else []
 
     elapsed = max(1e-6, time.perf_counter() - t0)
-    seq = torch.cat(out_tokens, dim=1)
+    seq = torch.tensor(out_ids, dtype=torch.long, device=device).transpose(0, 1).contiguous()
     if can_decode_text:
         router_info["text_spans"] = text_spans_per_batch[0] if B == 1 else text_spans_per_batch
     # Count non-PAD generated tokens (excluding BOS).
-    total_gen_toks = int((seq[:, 1:] != pad_id).sum().item())
+    total_gen_toks = sum(1 for row in out_ids[1:] for tid in row if tid != pad_id)
 
     stats = {
         "mtp_k": 1 + n_mtp,
