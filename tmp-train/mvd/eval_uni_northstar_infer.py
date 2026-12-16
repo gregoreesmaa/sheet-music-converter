@@ -346,178 +346,7 @@ def prepare_eval_pil(
     return pil_im, False
 
 
-def trim_trailing_bar_repetition_loop(
-    hyp_toks: Sequence[str],
-    *,
-    min_repeats: int = 3,
-    max_period_bars: int = 6,
-    min_replay_bars: int = 3,
-    emitted_sys: Optional[int] = None,
-    sys_count_pred: Optional[float] = None,
-    hit_eos: bool = True,
-    full_replay_min_bars: int = 5,
-) -> Tuple[list[str], int]:
-    """Trim verbatim trailing bar-loop or earlier-system replay tails inside the final ``<sys>``.
-
-    Active only when ``not raw_decode``. Handles two post-EOS hallucination modes cleanly:
-      1. **Within-final-system bar/phrase loop:** a trailing 1..``max_period_bars``-bar
-         sequence repeats verbatim ``>= min_repeats`` (default 3) consecutive times at the
-         end of the final ``<sys>``. Keeps the first occurrence and trims the redundant
-         ``(reps - 1) * period`` trailing bars.
-      2. **Earlier-system verbatim suffix replay:** an exact ``>= min_replay_bars`` (default 3)
-         bar suffix of the final ``<sys>`` matches a contiguous slice of an earlier ``<sys>``
-         verbatim. To avoid trimming legitimate 3-bar musical recapitulations on clean-EOS
-         pages at expected system count (e.g. ``airds-air``), short replays (``< 5`` bars)
-         are strictly gated on ``emitted_sys > round(sys_count_pred)`` OR ``not hit_eos``;
-         full-system replays of ``>= full_replay_min_bars`` (default 5) bars remain eligible.
-
-    Safety invariants:
-      - NEVER touches empty/NC abstentions.
-      - NEVER trims legitimate 2x musical repeats (requires ``>= 3`` consecutive repeats
-        within-system) or legitimate 3..4-bar recapitulations on clean-EOS pages without
-        system overrun.
-      - Requires musical notehead content so pure rest runs are untouched.
-
-    Returns ``(trimmed_tokens, n_trimmed_bars)``.
-    """
-    tok_list = list(hyp_toks)
-    if not tok_list or is_empty_abstention(tok_list):
-        return tok_list, 0
-
-    min_rep = max(3, int(min_repeats))
-    max_per = max(1, int(max_period_bars))
-    min_rpl = max(3, int(min_replay_bars))
-
-    # Each entry: (sys_idx, start_tok_idx, end_tok_idx, preceding_sys_sep_idx_or_None, norm_tuple)
-    measures: list[Tuple[int, int, int, Optional[int], Tuple[str, ...]]] = []
-    in_text_span = False
-    sys_idx = 0
-    cur_start = 0
-    pending_sys_sep: Optional[int] = None
-    cur_body: list[str] = []
-
-    for idx, tok in enumerate(tok_list):
-        if in_text_span:
-            cur_body.append(tok)
-            if tok in ("</text_span>", "</txt>"):
-                in_text_span = False
-            continue
-        if (
-            tok.startswith("<")
-            and tok.endswith(">")
-            and tok not in decode_flags._NON_TEXT_STRUCT_TAGS
-            and not tok.startswith("<schema:")
-        ):
-            in_text_span = True
-            cur_body.append(tok)
-            continue
-        if tok == "<sys>":
-            if cur_body:
-                norm_tail = decode_flags._normalize_measure_for_loop(cur_body)
-                if norm_tail:
-                    measures.append((sys_idx, cur_start, idx, pending_sys_sep, norm_tail))
-                    pending_sys_sep = None
-            sys_idx += 1
-            pending_sys_sep = idx
-            cur_start = idx + 1
-            cur_body = []
-            continue
-        if decode_flags.is_barline_token(tok):
-            norm = decode_flags._normalize_measure_for_loop(cur_body)
-            measures.append((sys_idx, cur_start, idx + 1, pending_sys_sep, norm))
-            pending_sys_sep = None
-            cur_start = idx + 1
-            cur_body = []
-        else:
-            cur_body.append(tok)
-
-    if cur_body:
-        norm_tail = decode_flags._normalize_measure_for_loop(cur_body)
-        if norm_tail:
-            measures.append((sys_idx, cur_start, len(tok_list), pending_sys_sep, norm_tail))
-
-    if not measures:
-        return tok_list, 0
-
-    last_sys_idx = measures[-1][0]
-    final_sys_meas = [m for m in measures if m[0] == last_sys_idx]
-    n_final = len(final_sys_meas)
-
-    # Pass 1: within-final-<sys> trailing bar or multi-bar sequence (period 1..6) repeating >= 3x.
-    best_trim_bars = 0
-    best_period = 0
-    for period in range(1, max_per + 1):
-        if n_final < period * min_rep:
-            continue
-        unit = [m[4] for m in final_sys_meas[n_final - period :]]
-        if any(not u for u in unit):
-            continue
-        if not any(decode_flags._measure_note_count(u) > 0 for u in unit):
-            continue
-        reps = 1
-        while (reps + 1) * period <= n_final:
-            prev_slice = [
-                m[4]
-                for m in final_sys_meas[n_final - (reps + 1) * period : n_final - reps * period]
-            ]
-            if prev_slice != unit:
-                break
-            reps += 1
-        if reps >= min_rep:
-            trim_bars = (reps - 1) * period
-            if trim_bars > best_trim_bars or (
-                trim_bars == best_trim_bars and (best_period == 0 or period < best_period)
-            ):
-                best_trim_bars = trim_bars
-                best_period = period
-
-    if best_trim_bars > 0:
-        cut_meas = final_sys_meas[n_final - best_trim_bars]
-        cut_tok_idx = cut_meas[3] if cut_meas[3] is not None else cut_meas[1]
-        return tok_list[:cut_tok_idx], best_trim_bars
-
-    # Pass 2: earlier-system verbatim suffix replay in final <sys>.
-    # Gate short (<5 bar) replays strictly on system overrun (emitted_sys > round(sys_count_pred))
-    # OR truncated decode (not hit_eos) so legitimate 3-bar recapitulations on clean-EOS pages
-    # at expected system count are never trimmed.
-    eff_emitted_sys = int(emitted_sys) if emitted_sys is not None else (last_sys_idx + 1)
-    sys_overrun = False
-    if sys_count_pred is not None:
-        p_sys = float(sys_count_pred)
-        if math.isfinite(p_sys) and eff_emitted_sys > int(round(p_sys)):
-            sys_overrun = True
-    allow_short_replay = sys_overrun or (not bool(hit_eos))
-    eff_min_rpl = min_rpl if allow_short_replay else max(min_rpl, int(full_replay_min_bars))
-    if last_sys_idx > 0 and n_final >= eff_min_rpl:
-        earlier_by_sys: Dict[int, list[Tuple[str, ...]]] = {}
-        for m in measures:
-            if m[0] < last_sys_idx:
-                earlier_by_sys.setdefault(m[0], []).append(m[4])
-        for k in range(n_final, eff_min_rpl - 1, -1):
-            suffix_meas = final_sys_meas[n_final - k :]
-            suffix_norms = [m[4] for m in suffix_meas]
-            if any(not u for u in suffix_norms):
-                continue
-            if sum(decode_flags._measure_note_count(u) for u in suffix_norms) < 2:
-                continue
-            matched_earlier = False
-            for es_norms in earlier_by_sys.values():
-                if len(es_norms) < k:
-                    continue
-                for start_j in range(len(es_norms) - k + 1):
-                    if es_norms[start_j : start_j + k] == suffix_norms:
-                        matched_earlier = True
-                        break
-                if matched_earlier:
-                    break
-            if matched_earlier:
-                cut_meas = suffix_meas[0]
-                cut_tok_idx = cut_meas[3] if cut_meas[3] is not None else cut_meas[1]
-                return tok_list[:cut_tok_idx], k
-
-    return tok_list, 0
-
-
+# TEMPORARY-BAND-AID(root-cause: pre-v6_r2/iter35 early-EOS collapse on multi-system pages, sunset: iter35)
 def prepare_eos_retry_pil(
     pil_im: Image.Image,
     *,
@@ -557,6 +386,7 @@ def prepare_eos_retry_pil(
     return rgb
 
 
+# TEMPORARY-BAND-AID(root-cause: pre-v6_r2/iter35 early-EOS collapse on multi-system pages, sunset: iter35)
 def should_trigger_eos_retry(
     cand: Mapping[str, Any],
     *,
@@ -606,6 +436,7 @@ def should_trigger_eos_retry(
     return False
 
 
+# TEMPORARY-BAND-AID(root-cause: pre-v6_r2/iter35 early-EOS collapse on multi-system pages, sunset: iter35)
 def build_eos_retry_dec_args(
     dec_args: Any,
     *,
@@ -637,6 +468,7 @@ def build_eos_retry_dec_args(
     return cloned
 
 
+# TEMPORARY-BAND-AID(root-cause: pre-v6_r2/iter35 early-EOS collapse on multi-system pages, sunset: iter35)
 def should_adopt_eos_retry(
     orig_cand: Mapping[str, Any],
     retry_cand: Mapping[str, Any],
@@ -1016,12 +848,6 @@ def build_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
         help="In-system 1-bar/2-bar identical measure-loop breaker threshold (default: 3; 0 = disabled).",
     )
     ap.add_argument(
-        "--cross-sys-loop-min-sim",
-        type=float,
-        default=0.85,
-        help="Cross-system near-duplicate measure Dice similarity threshold (default: 0.85).",
-    )
-    ap.add_argument(
         "--struct-mbr",
         action="store_true",
         default=False,
@@ -1282,27 +1108,23 @@ def _decode_view_candidate(
     if all_rest_gate:
         toks, _ = decode_flags.filter_all_rest_systems(toks)
     skip_dup_trunc = bool(getattr(dec_args, "raw_decode", False))
-    toks_clean = list(toks) if skip_dup_trunc else E.truncate_duplicate_trailing_systems(toks)
+    toks_clean = (
+        list(toks)
+        if skip_dup_trunc
+        else E.truncate_duplicate_trailing_systems(
+            toks, expected_sys_count=aux_out.get("sys_count_pred")
+        )
+    )
     tail_loop_trimmed_bars = 0
     if not skip_dup_trunc and not hit_eos:
         toks_clean, tail_loop_trimmed_bars = decode_flags.trim_verbatim_tail_measure_loop(
             toks_clean, truncated=True
         )
-    tail_bar_loop_trimmed_bars = 0
-    if not skip_dup_trunc:
-        toks_clean, tail_bar_loop_trimmed_bars = trim_trailing_bar_repetition_loop(
-            toks_clean,
-            emitted_sys=struct_mbr.count_emitted_systems(toks_clean),
-            sys_count_pred=aux_out.get("sys_count_pred"),
-            hit_eos=hit_eos,
-        )
-    hyp_toks, _ = E.stitch_uni_tokens(toks_clean, skip_dup_sys_trunc=skip_dup_trunc)
+    hyp_toks, _ = E.stitch_uni_tokens(toks_clean, skip_dup_sys_trunc=True)
     # No reference bekern on NorthStar: only no_eos/rest-bar are measurable.
     pf = decode_flags.decode_flags(hit_eos=hit_eos, hyp_toks=hyp_toks)
     if tail_loop_trimmed_bars > 0:
         pf["tail_loop_trimmed_bars"] = int(tail_loop_trimmed_bars)
-    if tail_bar_loop_trimmed_bars > 0:
-        pf["tail_bar_loop_trimmed_bars"] = int(tail_bar_loop_trimmed_bars)
     pf["rest_bar_hyp_unreferenced"] = int(pf.get("rest_bar_hyp", 0) or 0)
     pf["rest_bar_excess_unreferenced"] = True
     mtp_acc = (
@@ -1427,7 +1249,6 @@ def main() -> int:
         max_staves_per_measure=args.max_staves_per_measure,
         header_staff_cap_margin=header_staff_cap_margin,
         max_in_sys_measure_repeat=int(args.max_in_sys_measure_repeat),
-        cross_sys_loop_min_sim=float(getattr(args, "cross_sys_loop_min_sim", 0.85)),
         raw_decode=bool(getattr(args, "raw_decode", False)),
         bar_kv_rewind=bool(getattr(args, "bar_kv_rewind", False)),
         bar_kv_rewind_max_per_page=int(getattr(args, "bar_kv_rewind_max_per_page", 3) or 3),
@@ -1578,27 +1399,23 @@ def main() -> int:
                 if bool(args.all_rest_gate):
                     tg_toks, _ = decode_flags.filter_all_rest_systems(tg_toks)
                 skip_dup_trunc = bool(getattr(page_dec_args, "raw_decode", False))
-                tg_toks_clean = list(tg_toks) if skip_dup_trunc else E.truncate_duplicate_trailing_systems(tg_toks)
+                tg_aux = tg_res.get("aux_out") or {}
+                tg_toks_clean = (
+                    list(tg_toks)
+                    if skip_dup_trunc
+                    else E.truncate_duplicate_trailing_systems(
+                        tg_toks, expected_sys_count=tg_aux.get("sys_count_pred")
+                    )
+                )
                 tg_tail_loop_trimmed_bars = 0
                 if not skip_dup_trunc and not bool(tg_res["hit_eos"]):
                     tg_toks_clean, tg_tail_loop_trimmed_bars = decode_flags.trim_verbatim_tail_measure_loop(
                         tg_toks_clean, truncated=True
                     )
-                tg_aux = tg_res.get("aux_out") or {}
-                tg_tail_bar_loop_trimmed_bars = 0
-                if not skip_dup_trunc:
-                    tg_toks_clean, tg_tail_bar_loop_trimmed_bars = trim_trailing_bar_repetition_loop(
-                        tg_toks_clean,
-                        emitted_sys=struct_mbr.count_emitted_systems(tg_toks_clean),
-                        sys_count_pred=tg_aux.get("sys_count_pred"),
-                        hit_eos=bool(tg_res["hit_eos"]),
-                    )
-                tg_hyp_toks, _ = E.stitch_uni_tokens(tg_toks_clean, skip_dup_sys_trunc=skip_dup_trunc)
+                tg_hyp_toks, _ = E.stitch_uni_tokens(tg_toks_clean, skip_dup_sys_trunc=True)
                 tg_pf = decode_flags.decode_flags(hit_eos=bool(tg_res["hit_eos"]), hyp_toks=tg_hyp_toks)
                 if tg_tail_loop_trimmed_bars > 0:
                     tg_pf["tail_loop_trimmed_bars"] = int(tg_tail_loop_trimmed_bars)
-                if tg_tail_bar_loop_trimmed_bars > 0:
-                    tg_pf["tail_bar_loop_trimmed_bars"] = int(tg_tail_bar_loop_trimmed_bars)
                 tg_pf["rest_bar_hyp_unreferenced"] = int(tg_pf.get("rest_bar_hyp", 0) or 0)
                 tg_pf["rest_bar_excess_unreferenced"] = True
                 tg_mtp = tg_res.get("mtp_stats")
@@ -1814,7 +1631,7 @@ def main() -> int:
                 out_xml,
                 rust_avail=rust_avail,
                 export_info=exp_info,
-                skip_dup_sys_trunc=bool(getattr(args, "raw_decode", False)),
+                skip_dup_sys_trunc=True,
                 allow_py_fallback=allow_py_fallback,
             )
             pf["export_tag"] = tag

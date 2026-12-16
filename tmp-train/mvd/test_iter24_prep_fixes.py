@@ -39,7 +39,6 @@ def test_orchestral_8staff_measure1_does_not_trigger_rest_loop_break():
         st.update("bar-rest")
     st.update("bar")
 
-    assert st.consecutive_rest_bars == 8
     assert st.consecutive_pure_rest_bars == 1
     # CRITICAL: must NOT fire at measure 1!
     assert st.should_break_consec_rest_bar_loop() is False

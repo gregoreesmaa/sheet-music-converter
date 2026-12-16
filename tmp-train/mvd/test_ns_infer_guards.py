@@ -1,14 +1,10 @@
-"""CPU unit tests for the 3 Bucket C NorthStar inference guards in eval_uni_northstar_infer.py.
+"""CPU unit tests for NorthStar inference guards in eval_uni_northstar_infer.py.
 
 Covers:
-  1. Within-system tail-bar verbatim repetition & earlier-system suffix replay guard
-     (`trim_trailing_bar_repetition_loop`) — fixes `palestrina-agnus`, `percussion-01/02`,
-     `melody-chain` without ever trimming legitimate 2x repeats, `airds-air`-style 3-bar
-     recapitulations on clean-EOS pages at expected system count, or empty NC abstentions.
-  2. `--eos-retry` gating (including `--two-gear` compatibility) and real trajectory
+  1. `--eos-retry` gating (including `--two-gear` compatibility) and real trajectory
      diversity (`prepare_eos_retry_pil`, `build_eos_retry_dec_args(..., hard_suppress_eos=True)`)
      with scale jitter + `beam_size=2` while guaranteeing 0/24 NC pages can ever trigger.
-  3. Landscape short-edge upscaling floor with `<= 1.45x` max scale cap
+  2. Landscape short-edge upscaling floor with `<= 1.45x` max scale cap
      (`upscale_landscape_short_edge`, `prepare_eval_pil`, `--landscape-min-short-edge`) —
      keeps Mozart K421/K387/K464 gains without over-blurring tiny `906x668` phone photos
      while keeping portrait pages and `--raw-decode` untouched.
@@ -29,174 +25,8 @@ if str(_MVD_DIR) not in sys.path:
 import eval_uni_northstar_infer as nsi
 
 
-def _bar(pitches: list[str], *, unpitched: bool = False) -> list[str]:
-    toks = ["voice-1"]
-    for p in pitches:
-        if unpitched:
-            toks.extend(["eighth", "unpitched"])
-        else:
-            toks.extend(["quarter", p, "4"])
-    toks.append("bar")
-    return toks
-
-
 # ---------------------------------------------------------------------------
-# 1. Within-system tail-bar repetition & earlier-system suffix replay guard
-# ---------------------------------------------------------------------------
-
-
-def test_trim_trailing_bar_loop_3x_single_bar_in_final_sys():
-    hdr = ["<schema:full>", "<staff-def>", "clef-perc", "time-4-4"]
-    b_intro = _bar(["1", "2"], unpitched=True)
-    b_loop = ["voice-1", "eighth", "unpitched", "quarter", "unpitched", "eighth", "unpitched", "bar"]
-    toks = hdr + b_intro + b_loop + b_loop + b_loop
-
-    trimmed, n_trimmed = nsi.trim_trailing_bar_repetition_loop(toks)
-    assert n_trimmed == 2
-    assert trimmed == hdr + b_intro + b_loop
-
-
-def test_trim_trailing_bar_loop_3x_multibar_phrase_in_final_sys():
-    hdr = ["clef-G-2", "key+0", "time-4-4"]
-    b_a = _bar(["C", "D", "E", "F"])
-    b_b = _bar(["G", "A", "B", "C"])
-    toks = hdr + b_a + b_b + b_a + b_b + b_a + b_b
-
-    trimmed, n_trimmed = nsi.trim_trailing_bar_repetition_loop(toks)
-    assert n_trimmed == 4
-    assert trimmed == hdr + b_a + b_b
-
-
-def test_trim_trailing_bar_loop_5bar_system_replay_palestrina_agnus():
-    hdr0 = ["<schema:full>", "<staff-def>", "clef-G-2", "key+0", "time-4-4"]
-    hdr_next = ["<staff-def>", "clef-G-2", "key+0"]
-    sys0_bars = [
-        _bar(["C", "D"]),
-        _bar(["E", "F"]),
-        _bar(["G", "A"]),
-        _bar(["B", "C"]),
-        _bar(["A", "G"]),
-    ]
-    sys1_bars = [
-        _bar(["F", "E"]),
-        _bar(["D", "C"]),
-        _bar(["E", "G"]),
-        _bar(["F", "A"]),
-        _bar(["G", "C"]),
-    ]
-    sys0 = hdr0 + [t for b in sys0_bars for t in b]
-    sys1 = hdr_next + [t for b in sys1_bars for t in b]
-
-    # Case A: entire final system replays System 0 (5 bars verbatim) -> trims all 5 bars + <sys>.
-    sys2_full_replay = hdr_next + [t for b in sys0_bars for t in b]
-    toks_full = sys0 + ["<sys>"] + sys1 + ["<sys>"] + sys2_full_replay
-    trimmed_full, n_trimmed_full = nsi.trim_trailing_bar_repetition_loop(toks_full)
-    assert n_trimmed_full == 5
-    assert trimmed_full == sys0 + ["<sys>"] + sys1
-
-    # Case B: final system has 2 real bars followed by a 5-bar suffix replaying System 0.
-    real_bars = [_bar(["D", "F"]), _bar(["E", "C"])]
-    sys2_suffix_replay = (
-        hdr_next
-        + [t for b in real_bars for t in b]
-        + [t for b in sys0_bars for t in b]
-    )
-    toks_suffix = sys0 + ["<sys>"] + sys1 + ["<sys>"] + sys2_suffix_replay
-    trimmed_suffix, n_trimmed_suffix = nsi.trim_trailing_bar_repetition_loop(toks_suffix)
-    assert n_trimmed_suffix == 5
-    assert trimmed_suffix == sys0 + ["<sys>"] + sys1 + ["<sys>"] + hdr_next + [
-        t for b in real_bars for t in b
-    ]
-
-
-def test_trim_trailing_bar_loop_preserves_legitimate_2x_repeats():
-    hdr = ["clef-G-2", "key+0", "time-4-4"]
-    b1 = _bar(["C", "E", "G", "C"])
-    b2 = _bar(["D", "F", "A", "B"])
-
-    # 1) Single-bar 2x repeat (m1 == m2 once) -> MUST NOT trim.
-    toks_2x_bar = hdr + b2 + b1 + b1
-    trimmed, n_trimmed = nsi.trim_trailing_bar_repetition_loop(toks_2x_bar)
-    assert n_trimmed == 0
-    assert trimmed == toks_2x_bar
-
-    # 2) Two-bar phrase 2x repeat (A B A B) -> MUST NOT trim.
-    toks_2x_phrase = hdr + b1 + b2 + b1 + b2
-    trimmed2, n_trimmed2 = nsi.trim_trailing_bar_repetition_loop(toks_2x_phrase)
-    assert n_trimmed2 == 0
-    assert trimmed2 == toks_2x_phrase
-
-    # 3) Two-bar cross-system repeat (< 3 bars) -> MUST NOT trim.
-    toks_2x_cross = hdr + b1 + b2 + ["<sys>"] + hdr + b1 + b2
-    trimmed3, n_trimmed3 = nsi.trim_trailing_bar_repetition_loop(toks_2x_cross)
-    assert n_trimmed3 == 0
-    assert trimmed3 == toks_2x_cross
-
-
-def test_trim_trailing_bar_loop_preserves_empty_nc_abstention_and_rest_runs():
-    for empty_seq in ([], ["<bos>", "<eos>"], ["<schema:full>"], ["<sys>"]):
-        out, n_trimmed = nsi.trim_trailing_bar_repetition_loop(empty_seq)
-        assert n_trimmed == 0
-        assert out == list(empty_seq)
-
-    # Pure bar-rest run (no noteheads) -> untouched.
-    rest_seq = ["clef-G-2", "time-4-4"] + ["voice-1", "bar-rest", "bar"] * 4
-    out_r, n_r = nsi.trim_trailing_bar_repetition_loop(rest_seq)
-    assert n_r == 0
-    assert out_r == rest_seq
-
-
-def test_trim_trailing_bar_loop_preserves_airds_air_3bar_recapitulation():
-    hdr0 = ["<schema:full>", "<staff-def>", "clef-G-2", "key+0", "time-4-4"]
-    hdr_next = ["<staff-def>", "clef-G-2", "key+0"]
-    recap_bars = [
-        _bar(["C", "D"]),
-        _bar(["E", "F"]),
-        _bar(["G", "A"]),
-    ]
-    mid_bars = [
-        _bar(["B", "C"]),
-        _bar(["A", "G"]),
-        _bar(["F", "E"]),
-    ]
-    sys0 = hdr0 + [t for b in recap_bars for t in b]
-    sys1 = hdr_next + [t for b in mid_bars for t in b]
-    sys2 = hdr_next + _bar(["D", "F"]) + [t for b in recap_bars for t in b]
-    toks = sys0 + ["<sys>"] + sys1 + ["<sys>"] + sys2
-
-    # Clean EOS at expected system count (emitted_sys=3 == round(3.04)): MUST NOT trim 3-bar recap!
-    out_clean, n_clean = nsi.trim_trailing_bar_repetition_loop(
-        toks,
-        emitted_sys=3,
-        sys_count_pred=3.04,
-        hit_eos=True,
-    )
-    assert n_clean == 0
-    assert out_clean == toks
-
-    # System overrun (emitted_sys=3 > round(2.1)): Mode 2 DOES trim the 3-bar suffix replay.
-    out_over, n_over = nsi.trim_trailing_bar_repetition_loop(
-        toks,
-        emitted_sys=3,
-        sys_count_pred=2.1,
-        hit_eos=True,
-    )
-    assert n_over == 3
-    assert out_over == sys0 + ["<sys>"] + sys1 + ["<sys>"] + hdr_next + _bar(["D", "F"])
-
-    # Truncated decode (hit_eos=False) even at expected system count: Mode 2 DOES trim.
-    out_trunc, n_trunc = nsi.trim_trailing_bar_repetition_loop(
-        toks,
-        emitted_sys=3,
-        sys_count_pred=3.04,
-        hit_eos=False,
-    )
-    assert n_trunc == 3
-    assert out_trunc == sys0 + ["<sys>"] + sys1 + ["<sys>"] + hdr_next + _bar(["D", "F"])
-
-
-# ---------------------------------------------------------------------------
-# 2. --eos-retry gating & trajectory diversity
+# 1. --eos-retry gating & trajectory diversity
 # ---------------------------------------------------------------------------
 
 

@@ -1175,7 +1175,6 @@ def _build_decode_guard_cfg(args: Any) -> Optional[_dflags.DecodeGuardConfig]:
         max_staves_per_measure=max_staves_per_measure,
         header_staff_cap_margin=header_staff_cap_margin,
         max_in_sys_measure_repeat=max_in_sys_repeat,
-        cross_sys_loop_min_sim=float(getattr(args, "cross_sys_loop_min_sim", 0.85)),
         max_lyrics_per_notehead=max_lyrics_per_notehead,
     )
     return cfg if cfg.active else None
@@ -3063,6 +3062,7 @@ def _last_music_token(sys_toks: Sequence[str]) -> Optional[str]:
     return last_tok
 
 
+# TEMPORARY-BAND-AID(root-cause: pre-v6_r2/iter35 trailing-system duplication under weak/missing EOS, sunset: iter35)
 def truncate_duplicate_trailing_systems(
     pred_toks: Sequence[str],
     sim_threshold: float = 0.90,

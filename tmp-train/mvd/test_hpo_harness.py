@@ -136,7 +136,6 @@ def test_stage1_trial_generation_and_dry_run_cli_parity(tmp_path: Path) -> None:
         "eos_retry_penalty",
         "eos_retry_min_frac",
         "max_consec_rest_bars",
-        "cross_sys_loop_min_sim",
         "header_staff_cap_margin",
         "mode_gate_conf_thresh",
         "max_dim",
@@ -193,8 +192,6 @@ def test_stage1_trial_generation_and_dry_run_cli_parity(tmp_path: Path) -> None:
             assert parsed.eos_retry_min_frac == pytest.approx(params["eos_retry_min_frac"])
         if "max_consec_rest_bars" in params:
             assert parsed.max_consec_rest_bars == int(params["max_consec_rest_bars"])
-        if "cross_sys_loop_min_sim" in params:
-            assert parsed.cross_sys_loop_min_sim == pytest.approx(params["cross_sys_loop_min_sim"])
         if "header_staff_cap_margin" in params:
             assert parsed.header_staff_cap_margin == int(params["header_staff_cap_margin"])
         if "mode_gate_conf_thresh" in params:

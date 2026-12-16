@@ -115,14 +115,6 @@ SWEEP_KNOBS: Dict[str, KnobSpec] = {
         sweep_values=(4, 6, 8, 12),
         suite="hpo01",
     ),
-    "cross_sys_loop_min_sim": KnobSpec(
-        name="cross_sys_loop_min_sim",
-        cli_flag="--cross-sys-loop-min-sim",
-        kind="float",
-        default=0.85,
-        sweep_values=(0.75, 0.80, 0.85, 0.90, 0.95),
-        suite="hpo01",
-    ),
     "header_staff_cap_margin": KnobSpec(
         name="header_staff_cap_margin",
         cli_flag="--header-staff-cap-margin",
@@ -315,7 +307,6 @@ HPO01_KNOBS: Tuple[str, ...] = (
     "eos_retry_penalty",
     "eos_retry_min_frac",
     "max_consec_rest_bars",
-    "cross_sys_loop_min_sim",
     "header_staff_cap_margin",
     "mode_gate_conf_thresh",
 )

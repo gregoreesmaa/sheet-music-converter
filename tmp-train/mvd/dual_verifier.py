@@ -308,6 +308,7 @@ def _prepare_bekern_and_breaks(
     raw_toks = rlvr_grpo._as_tokens(bekern)
     if not raw_toks:
         return [], []
+    # TEMPORARY-BAND-AID(root-cause: pre-v6_r2/iter35 trailing-system duplication under weak/missing EOS, sunset: iter35)
     cleaned_toks = (
         list(raw_toks)
         if skip_dup_sys_trunc
@@ -336,9 +337,7 @@ def _prepare_bekern_and_breaks(
                 new_sys_measures.append(cum_m + 1)
             cum_m += _count_chunk_measures(ch)
 
-    stitched, _ = eval_s31.stitch_uni_tokens(
-        cleaned_toks, skip_dup_sys_trunc=skip_dup_sys_trunc
-    )
+    stitched, _ = eval_s31.stitch_uni_tokens(cleaned_toks, skip_dup_sys_trunc=True)
     return stitched, new_sys_measures
 
 

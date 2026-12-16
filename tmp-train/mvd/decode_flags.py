@@ -135,9 +135,8 @@ class DecodeGuardConfig:
       safety token cap (``eos_safety_max_tokens`` or ``max_len - 128``); otherwise
       emitted tokens must also be below ``round(expected_sys_count) * eos_min_tokens_per_sys``.
     * ``all_rest_gate``: penalize ``bar-rest`` / ``rest`` in systems that have
-      emitted >= ``all_rest_max_bars`` rest events with zero pitched notes, penalize
-      ``bar-rest`` whenever ``consecutive_rest_bars >= max_consec_rest_bars`` (even
-      after pitched notes), and drop pure all-rest hallucinated systems post-decode.
+      emitted >= ``all_rest_max_bars`` rest events with zero pitched notes, and
+      drop pure all-rest hallucinated systems post-decode.
     * ``max_sys_overrun``: when set (e.g. ``0`` or ``1``) and ``expected_sys_count``
       is available, suppress ``<sys>`` once ``emitted_systems >= max(1, round(expected_sys_count)) + max_sys_overrun``
       and favor ``<eos>`` at the next barline.
@@ -168,13 +167,6 @@ class DecodeGuardConfig:
     max_in_sys_measure_repeat: int = 0
     in_sys_loop_min_measure_tokens: int = 4
     in_sys_loop_break_boost: float = 30.0
-    max_cross_sys_measure_repeat: Optional[int] = None
-    cross_sys_loop_min_measure_tokens: int = 4
-    cross_sys_loop_min_notes: int = 2
-    cross_sys_loop_min_sim: float = 0.85
-    cross_sys_loop_break_boost: float = 30.0
-    suppress_post_multirest_bar_rest: bool = True
-    post_multirest_bar_rest_penalty: float = 50.0
     suppress_single_sys_orchestral: bool = True
     single_sys_orchestral_max_sys_pred: float = 1.15
     single_sys_orchestral_min_staves: int = 12
@@ -191,10 +183,6 @@ class DecodeGuardConfig:
             or (self.safe_sys_ceil_overrun is not None and int(self.safe_sys_ceil_overrun) >= 0)
             or float(self.soft_sys_overrun_penalty) > 0.0
             or int(self.max_in_sys_measure_repeat) > 0
-            or (
-                self.max_cross_sys_measure_repeat is not None
-                and int(self.max_cross_sys_measure_repeat) > 0
-            )
         )
 
     @property
@@ -209,11 +197,6 @@ class DecodeGuardConfig:
             or (self.max_staves_per_measure is not None and int(self.max_staves_per_measure) > 0)
             or (self.header_staff_cap_margin is not None and int(self.header_staff_cap_margin) >= 0)
             or int(self.max_in_sys_measure_repeat) > 0
-            or (
-                self.max_cross_sys_measure_repeat is not None
-                and int(self.max_cross_sys_measure_repeat) > 0
-            )
-            or self.suppress_post_multirest_bar_rest
             or self.suppress_single_sys_orchestral
             or int(self.max_lyrics_per_notehead) > 0
         )
@@ -240,7 +223,6 @@ class DecodeGuardState:
         self.n_tokens: int = 0
         self.sys_has_note: bool = False
         self.sys_rest_bars: int = 0
-        self.consecutive_rest_bars: int = 0
         self.consecutive_pure_rest_bars: int = 0
         self.last_tok_is_barline: bool = False
         self.cur_measure_staves: int = 1
@@ -263,18 +245,13 @@ class DecodeGuardState:
         self.soft_sys_overrun_penalties: int = 0
         self.staff_overrun_suppressions: int = 0
         self.in_sys_measure_loop_breaks: int = 0
-        self.cross_sys_measure_loop_breaks: int = 0
-        self.cross_sys_consecutive_breaks: int = 0
-        self.post_multirest_bar_rest_suppressions: int = 0
         self.lyric_overrun_suppressions: int = 0
         self.notehead_lyr_spans: int = 0
         self.sys_lyr_spans: int = 0
         self.sys_lyr_onset_counts: Dict[int, int] = {}
         self.sys_measures: List[Tuple[str, ...]] = []
-        self.cross_sys_measures: List[Tuple[str, ...]] = []
         self.cur_measure_toks: List[str] = []
         self.cur_measure_is_multirest: bool = False
-        self.just_closed_multirest: bool = False
         self.cur_measure_multirest_count: int = 1
         self.cur_measure_is_pickup: bool = False
         self.cur_measure_is_partial: bool = False
@@ -291,7 +268,6 @@ class DecodeGuardState:
         clone.n_tokens = self.n_tokens
         clone.sys_has_note = self.sys_has_note
         clone.sys_rest_bars = self.sys_rest_bars
-        clone.consecutive_rest_bars = self.consecutive_rest_bars
         clone.consecutive_pure_rest_bars = self.consecutive_pure_rest_bars
         clone.last_tok_is_barline = self.last_tok_is_barline
         clone.cur_measure_staves = self.cur_measure_staves
@@ -314,18 +290,13 @@ class DecodeGuardState:
         clone.soft_sys_overrun_penalties = self.soft_sys_overrun_penalties
         clone.staff_overrun_suppressions = self.staff_overrun_suppressions
         clone.in_sys_measure_loop_breaks = self.in_sys_measure_loop_breaks
-        clone.cross_sys_measure_loop_breaks = self.cross_sys_measure_loop_breaks
-        clone.cross_sys_consecutive_breaks = self.cross_sys_consecutive_breaks
-        clone.post_multirest_bar_rest_suppressions = self.post_multirest_bar_rest_suppressions
         clone.lyric_overrun_suppressions = self.lyric_overrun_suppressions
         clone.notehead_lyr_spans = self.notehead_lyr_spans
         clone.sys_lyr_spans = self.sys_lyr_spans
         clone.sys_lyr_onset_counts = dict(self.sys_lyr_onset_counts)
         clone.sys_measures = list(self.sys_measures)
-        clone.cross_sys_measures = list(self.cross_sys_measures)
         clone.cur_measure_toks = list(self.cur_measure_toks)
         clone.cur_measure_is_multirest = self.cur_measure_is_multirest
-        clone.just_closed_multirest = self.just_closed_multirest
         clone.cur_measure_multirest_count = self.cur_measure_multirest_count
         clone.cur_measure_is_pickup = self.cur_measure_is_pickup
         clone.cur_measure_is_partial = self.cur_measure_is_partial
@@ -385,14 +356,8 @@ class DecodeGuardState:
             return False
         return (not self.sys_has_note) and (self.sys_rest_bars >= int(self.cfg.all_rest_max_bars))
 
-    def should_suppress_consec_rest_bar(self) -> bool:
-        if not self.cfg.all_rest_gate:
-            return False
-        max_consec = int(self.cfg.max_consec_rest_bars)
-        return max_consec > 0 and self.consecutive_rest_bars >= max_consec
-
     def should_suppress_rest(self) -> bool:
-        return self.should_suppress_all_rest_sys() or self.should_suppress_consec_rest_bar()
+        return self.should_suppress_all_rest_sys()
 
     def should_suppress_sys(self) -> bool:
         if self.expected_sys_count is None or self.expected_sys_count <= 0.0:
@@ -445,6 +410,7 @@ class DecodeGuardState:
         )
         return first_sys_staves >= min_staves
 
+    # TEMPORARY-BAND-AID(root-cause: pre-v6_r2/iter35 consecutive bar-rest hallucination runs, sunset: iter35)
     def should_break_consec_rest_bar_loop(self) -> bool:
         """Learn23-02/04 + Learn23-4k6k-03: break consecutive whole-measure pure-rest runs (`>= max_consec_rest_bars`) at barlines.
 
@@ -486,6 +452,7 @@ class DecodeGuardState:
             return False
         return self.cur_measure_staves >= cap
 
+    # TEMPORARY-BAND-AID(root-cause: pre-v6_r2/iter35 in-system measure repetition loops, sunset: iter35)
     def should_break_in_sys_measure_loop(self) -> bool:
         """Return True iff the last 1-bar or 2-bar cycle repeated identically >= max_in_sys_measure_repeat times."""
         max_rep = int(self.cfg.max_in_sys_measure_repeat)
@@ -516,58 +483,6 @@ class DecodeGuardState:
     def cur_measure_has_substantive_event(self) -> bool:
         """Return True iff the current in-progress measure contains a non-rest musical/structural event."""
         return any(_is_substantive_measure_token(t) for t in self.cur_measure_toks)
-
-    def should_suppress_post_multirest_bar_rest(self) -> bool:
-        """Suppress immediately following ``bar-rest``, explicit ``rest``, and empty ``bar``
-        tokens after ``<multirest> ... <barline>`` on a single-staff part (prevents
-        6 + 8 = 14 rest-bar blowup on single-multirest pages)."""
-        if not self.cfg.suppress_post_multirest_bar_rest:
-            return False
-        if not self.just_closed_multirest or self.in_text_span:
-            return False
-        return self.effective_staves_for_lyrics() <= 1
-
-    def effective_max_cross_sys_measure_repeat(self) -> int:
-        """Resolve cross-system near-identical 1-bar repeat threshold.
-
-        Explicit ``max_cross_sys_measure_repeat`` wins (0 disables). When ``None``,
-        defaults to ``max(4, max_in_sys_measure_repeat + 1)`` whenever
-        ``max_in_sys_measure_repeat > 0``, else 0.
-        """
-        if self.cfg.max_cross_sys_measure_repeat is not None:
-            return max(0, int(self.cfg.max_cross_sys_measure_repeat))
-        if int(self.cfg.max_in_sys_measure_repeat) > 0:
-            return max(4, int(self.cfg.max_in_sys_measure_repeat) + 1)
-        return 0
-
-    def should_break_cross_sys_measure_loop(self) -> bool:
-        """Conservative cross-system near-identical bar repeat guard (NOT reset by ``<sys>``).
-
-        Fires only on ``>= max_cross_sys_measure_repeat`` (default 4) consecutive
-        multi-note bars (``>= cross_sys_loop_min_notes`` pitched/unpitched noteheads
-        and ``>= cross_sys_loop_min_measure_tokens`` normalized tokens) whose
-        multiset Dice similarity to the latest bar is ``>= cross_sys_loop_min_sim``
-        (default 0.85). Pure rest bars, single-note pedal bars, and 2-bar ostinatos
-        (``A B A B``) are exempt.
-        """
-        max_rep = self.effective_max_cross_sys_measure_repeat()
-        if max_rep <= 0 or not self.last_tok_is_barline:
-            return False
-        if len(self.cross_sys_measures) < max_rep:
-            return False
-        min_toks = max(1, int(self.cfg.cross_sys_loop_min_measure_tokens))
-        min_notes = max(1, int(self.cfg.cross_sys_loop_min_notes))
-        min_sim = float(self.cfg.cross_sys_loop_min_sim)
-        window = self.cross_sys_measures[-max_rep:]
-        anchor = window[-1]
-        if len(anchor) < min_toks or _measure_note_count(anchor) < min_notes:
-            return False
-        for m in window[:-1]:
-            if len(m) < min_toks or _measure_note_count(m) < min_notes:
-                return False
-            if not _measures_near_equal(m, anchor, min_dice=min_sim):
-                return False
-        return True
 
     def effective_staves_for_lyrics(self) -> int:
         return max(
@@ -617,42 +532,11 @@ class DecodeGuardState:
         if suppress_eos and self.cfg.eos_penalty > 0.0:
             penalties[int(eos_id)] = float(self.cfg.eos_penalty)
             self.early_eos_suppressions += 1
-        if self.cfg.all_rest_penalty > 0.0:
-            if self.should_suppress_all_rest_sys():
-                for rid in rest_ids:
-                    penalties[int(rid)] = float(self.cfg.all_rest_penalty)
-                if rest_ids:
-                    self.all_rest_suppressions += 1
-            elif self.should_suppress_consec_rest_bar():
-                target_id = (
-                    int(bar_rest_id)
-                    if bar_rest_id is not None
-                    else (int(rest_ids[0]) if rest_ids else None)
-                )
-                if target_id is not None:
-                    penalties[target_id] = float(self.cfg.all_rest_penalty)
-                    self.all_rest_suppressions += 1
-        if (
-            self.should_suppress_post_multirest_bar_rest()
-            and float(self.cfg.post_multirest_bar_rest_penalty) > 0.0
-        ):
-            pm_pen = float(self.cfg.post_multirest_bar_rest_penalty)
-            applied = False
+        if self.cfg.all_rest_penalty > 0.0 and self.should_suppress_all_rest_sys():
             for rid in rest_ids:
-                penalties[int(rid)] = max(penalties.get(int(rid), 0.0), pm_pen)
-                applied = True
-            if bar_rest_id is not None:
-                penalties[int(bar_rest_id)] = max(
-                    penalties.get(int(bar_rest_id), 0.0),
-                    pm_pen,
-                )
-                applied = True
-            if barline_ids and not self.cur_measure_has_substantive_event():
-                for bid in barline_ids:
-                    penalties[int(bid)] = max(penalties.get(int(bid), 0.0), pm_pen)
-                    applied = True
-            if applied:
-                self.post_multirest_bar_rest_suppressions += 1
+                penalties[int(rid)] = float(self.cfg.all_rest_penalty)
+            if rest_ids:
+                self.all_rest_suppressions += 1
         if self.should_suppress_single_sys_orchestral():
             if sys_id is not None and float(self.cfg.single_sys_orchestral_sys_penalty) > 0.0:
                 penalties[int(sys_id)] = max(
@@ -716,7 +600,6 @@ class DecodeGuardState:
                 # bars exceed the cap by >= 2 bars.
                 heavy_pen = max(
                     float(self.cfg.all_rest_penalty),
-                    float(self.cfg.post_multirest_bar_rest_penalty),
                     boost,
                 )
                 for rid in rest_ids:
@@ -744,7 +627,6 @@ class DecodeGuardState:
             # pitched note or substantive event is emitted.
             heavy_pen = max(
                 float(self.cfg.all_rest_penalty),
-                float(self.cfg.post_multirest_bar_rest_penalty),
                 float(self.cfg.consec_rest_loop_break_boost),
             )
             if heavy_pen > 0.0:
@@ -776,30 +658,6 @@ class DecodeGuardState:
                 # Break out to <eos>; override any early-EOS suppression on this loop-break step
                 penalties[int(eos_id)] = -boost
             self.in_sys_measure_loop_breaks += 1
-        elif (
-            self.should_break_cross_sys_measure_loop()
-            and float(self.cfg.cross_sys_loop_break_boost) > 0.0
-        ):
-            boost = float(self.cfg.cross_sys_loop_break_boost)
-            want_sys = (
-                bool(allow_sys)
-                and sys_id is not None
-                and self.cross_sys_consecutive_breaks < 1
-                and not self.should_suppress_sys()
-                and not self.should_suppress_single_sys_orchestral()
-                and (
-                    self.expected_sys_count is None
-                    or self.expected_sys_count <= 0.0
-                    or self.emitted_systems < int(round(self.expected_sys_count))
-                )
-            )
-            if want_sys and sys_id is not None:
-                penalties[int(sys_id)] = penalties.get(int(sys_id), 0.0) - boost
-            else:
-                # Break out to <eos>; override any early-EOS suppression on this loop-break step
-                penalties[int(eos_id)] = -boost
-            self.cross_sys_measure_loop_breaks += 1
-            self.cross_sys_consecutive_breaks += 1
         if self.should_suppress_lyric() and lyric_open_ids and float(self.cfg.lyric_overrun_penalty) > 0.0:
             lpen = float(self.cfg.lyric_overrun_penalty)
             for lid in lyric_open_ids:
@@ -849,8 +707,6 @@ class DecodeGuardState:
                 self.notehead_lyr_spans += 1
                 if tok_str == "<sys_lyr>":
                     self.sys_lyr_spans += 1
-            if tok_str in ("<reh>", "<tempo>"):
-                self.just_closed_multirest = False
             self.last_tok_is_barline = False
             return
         if tok_str == "<sys>":
@@ -860,7 +716,6 @@ class DecodeGuardState:
             self.n_sys_sep += 1
             self.sys_has_note = False
             self.sys_rest_bars = 0
-            self.consecutive_rest_bars = 0
             self.consecutive_pure_rest_bars = 0
             self.notehead_lyr_spans = 0
             self.sys_lyr_spans = 0
@@ -875,7 +730,6 @@ class DecodeGuardState:
             self.cur_sys_header_parts = 0
             self.sys_measures.clear()
             self.cur_measure_toks.clear()
-            self.just_closed_multirest = False
             self.last_tok_is_barline = False
         elif tok_str == "<part>":
             if self.in_header:
@@ -925,7 +779,6 @@ class DecodeGuardState:
         elif tok_str == "<staff>":
             self.in_header = False
             self.cur_measure_staves += 1
-            self.just_closed_multirest = False
             self.cur_measure_toks.append(tok_str)
             self.last_tok_is_barline = False
         elif is_barline_token(tok_str):
@@ -939,27 +792,17 @@ class DecodeGuardState:
                     self.header_staves = self.cur_measure_staves
                     self.header_staves_locked = True
             self.cur_measure_staves = 1
-            was_multirest = self.cur_measure_is_multirest
             if self.cur_measure_toks:
                 if self.cur_measure_is_multirest:
                     self.consecutive_pure_rest_bars = 0
-                    self.just_closed_multirest = True
                 else:
                     has_pitch = any(t in NOTEHEAD_TOKENS for t in self.cur_measure_toks)
                     has_rest = any(t in REST_TOKENS for t in self.cur_measure_toks)
-                    has_substantive = any(_is_substantive_measure_token(t) for t in self.cur_measure_toks)
                     if has_rest and not has_pitch:
                         self.consecutive_pure_rest_bars += 1
                     else:
                         self.consecutive_pure_rest_bars = 0
-                    if self.just_closed_multirest and not has_substantive:
-                        self.just_closed_multirest = True
-                    else:
-                        self.just_closed_multirest = False
                 self.sys_measures.append(tuple(self.cur_measure_toks))
-                self.cross_sys_measures.append(_normalize_measure_for_loop(self.cur_measure_toks))
-                if len(self.cross_sys_measures) > 16:
-                    del self.cross_sys_measures[:-16]
                 self.cur_measure_toks.clear()
                 if self.cur_measure_is_pickup or self.cur_measure_is_partial:
                     pass  # 0 for <pickup>, +0 for <partial_bar>
@@ -967,30 +810,21 @@ class DecodeGuardState:
                     self.doc_measure += max(1, int(self.cur_measure_multirest_count))
                 else:
                     self.doc_measure += 1
-            elif was_multirest:
-                self.just_closed_multirest = True
-            # Note: an empty `bar` (cur_measure_toks == [] and not was_multirest)
-            # MUST NOT disarm `just_closed_multirest`.
             self.cur_measure_is_multirest = False
             self.cur_measure_multirest_count = 1
             self.cur_measure_is_pickup = False
             self.cur_measure_is_partial = False
             self.last_tok_is_barline = True
-            if not self.should_break_cross_sys_measure_loop():
-                self.cross_sys_consecutive_breaks = 0
         elif tok_str in NOTEHEAD_TOKENS:
             self.in_header = False
             self.sys_has_note = True
-            self.consecutive_rest_bars = 0
             self.consecutive_pure_rest_bars = 0
             self.notehead_lyr_spans = 0
-            self.just_closed_multirest = False
             self.cur_measure_toks.append(tok_str)
             self.last_tok_is_barline = False
         elif tok_str == REST_BAR:
             self.in_header = False
             self.notehead_lyr_spans = 0
-            self.consecutive_rest_bars += 1
             if not self.sys_has_note:
                 self.sys_rest_bars += 1
             self.cur_measure_toks.append(tok_str)
@@ -1008,10 +842,8 @@ class DecodeGuardState:
             or tok_str.startswith("mrep-")
         ):
             self.in_header = False
-            self.consecutive_rest_bars = 0
             self.consecutive_pure_rest_bars = 0
             self.sys_rest_bars = 0
-            self.just_closed_multirest = False
             if tok_str in ("<multirest>", "multi-rest") or tok_str.startswith("multirest-"):
                 self.cur_measure_is_multirest = True
                 if tok_str.startswith("multirest-"):
@@ -1028,10 +860,6 @@ class DecodeGuardState:
                 self.cur_measure_is_pickup = True
             elif tok_str == "<partial_bar>":
                 self.cur_measure_is_partial = True
-            elif tok_str in ("<chord>", "nh-slash"):
-                self.just_closed_multirest = False
-            elif not self.in_header and tok_str.startswith(("clef-", "key", "time-")):
-                self.just_closed_multirest = False
             if tok_str.startswith("voice-"):
                 self.in_header = False
             self.cur_measure_toks.append(tok_str)
@@ -1051,6 +879,7 @@ def _is_all_rest_exempt_token(tok: str) -> bool:
     )
 
 
+# TEMPORARY-BAND-AID(root-cause: pre-v6_r2/iter35 pure all-rest hallucinated systems, sunset: iter35)
 def is_pure_all_rest_system(
     sys_tokens: Sequence[str],
     *,
@@ -1071,6 +900,7 @@ def is_pure_all_rest_system(
     return (not has_note) and (n_rests >= int(min_rest_bars))
 
 
+# TEMPORARY-BAND-AID(root-cause: pre-v6_r2/iter35 pure all-rest hallucinated systems, sunset: iter35)
 def filter_all_rest_systems(
     tokens: Sequence[str],
     *,
@@ -1115,6 +945,7 @@ def filter_all_rest_systems(
     return out, dropped
 
 
+# TEMPORARY-BAND-AID(root-cause: pre-v6_r2/iter35 truncated verbatim tail measure repetition loops, sunset: iter35)
 def trim_verbatim_tail_measure_loop(
     tokens: Sequence[str],
     *,

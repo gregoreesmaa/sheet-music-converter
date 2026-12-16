@@ -101,7 +101,6 @@ def test_summarize_slice_surfaces_flags():
 def test_decode_guard_default_off_bit_identical():
     cfg = DF.DecodeGuardConfig(
         max_consec_rest_bars=0,
-        suppress_post_multirest_bar_rest=False,
         suppress_single_sys_orchestral=False,
     )
     assert not cfg.active
@@ -174,40 +173,23 @@ def test_suppress_early_eos_catches_k421_and_k464():
     assert st_nf.should_suppress_eos() is True
 
 
-def test_all_rest_gate_consecutive_rest_bars_vetement_du_blesse():
-    cfg = DF.DecodeGuardConfig(all_rest_gate=True, max_consec_rest_bars=4)
+def test_all_rest_gate_all_rest_system():
+    cfg = DF.DecodeGuardConfig(all_rest_gate=True, max_consec_rest_bars=0)
     st = DF.DecodeGuardState(cfg)
-    # System starts with pitched notes (sys_has_note=True), then 4 consecutive bar-rests
+    # System starts with pitched notes (sys_has_note=True) -> all_rest_sys does not trigger
     st.update("C")
     assert st.sys_has_note is True
-    assert st.consecutive_rest_bars == 0
-    for i in range(3):
-        st.update("bar-rest")
-        st.update("bar")
-        assert st.consecutive_rest_bars == i + 1
-        assert st.should_suppress_rest() is False
-    st.update("bar-rest")
-    assert st.consecutive_rest_bars == 4
-    assert st.should_suppress_rest() is True
-    # Only bar-rest (id=10) is penalized when sys_has_note=True, not intra-bar rest (id=11)
-    pens = st.logit_penalties(eos_id=2, rest_ids=(10, 11), bar_rest_id=10)
-    assert pens == {10: cfg.all_rest_penalty}
-
-    # Pitched note resets consecutive_rest_bars to 0
-    st.update("G")
-    assert st.consecutive_rest_bars == 0
-    assert st.should_suppress_rest() is False
-
-    # <sys> also resets consecutive_rest_bars and sys_has_note
     for _ in range(4):
         st.update("bar-rest")
-    assert st.should_suppress_rest() is True
+        st.update("bar")
+        assert st.should_suppress_rest() is False
+
+    # <sys> resets sys_has_note
     st.update("<sys>")
-    assert st.consecutive_rest_bars == 0
     assert st.sys_has_note is False
     assert st.should_suppress_rest() is False
 
-    # Existing all-rest system check still suppresses both bar-rest and rest when sys_has_note=False
+    # Pure all-rest system check suppresses both bar-rest and rest when sys_has_note=False
     for _ in range(3):
         st.update("bar-rest")
     assert st.should_suppress_rest() is True
@@ -246,7 +228,6 @@ def test_runaway_loop_breakers_default_off_bit_identical():
 
     cfg = DF.DecodeGuardConfig(
         max_consec_rest_bars=0,
-        suppress_post_multirest_bar_rest=False,
         suppress_single_sys_orchestral=False,
     )
     assert cfg.max_sys_overrun is None
@@ -725,106 +706,6 @@ def test_trim_verbatim_tail_measure_loop_preserves_legitimate_repeats():
 # ---------------------------------------------------------------------------
 # Surgical Bucket C Fix (single-multirest autopsy: iter32..iter34_4k)
 # ---------------------------------------------------------------------------
-
-
-def test_post_multirest_penalizes_empty_bar_and_does_not_disarm():
-    """Empty `bar` (or `voice-1 bar`) right after `<multirest> multirest-4 bar`
-    is penalized and must NOT disarm `just_closed_multirest`."""
-    cfg = DF.DecodeGuardConfig(suppress_post_multirest_bar_rest=True)
-    st = DF.DecodeGuardState(cfg)
-    for tok in ("<schema:full>", "<staff-def>", "clef-G-2", "key+0", "time-4-4", "<multirest>", "multirest-4", "bar"):
-        st.update(tok)
-
-    assert st.just_closed_multirest is True
-    assert st.should_suppress_post_multirest_bar_rest() is True
-    pens = st.logit_penalties(eos_id=2, rest_ids=(10, 11), bar_rest_id=10, barline_ids=(20, 21))
-    assert pens[10] == 50.0
-    assert pens[11] == 50.0
-    assert pens[20] == 50.0
-    assert pens[21] == 50.0
-
-    # Even if an empty `bar` slips through, it MUST NOT disarm `just_closed_multirest`.
-    st.update("bar")
-    assert st.just_closed_multirest is True
-    assert st.should_suppress_post_multirest_bar_rest() is True
-    pens_after_empty = st.logit_penalties(eos_id=2, rest_ids=(10, 11), bar_rest_id=10, barline_ids=(20,))
-    assert pens_after_empty[10] == 50.0
-    assert pens_after_empty[11] == 50.0
-    assert pens_after_empty[20] == 50.0
-
-    # `voice-1 bar` (no note/chord/clef/key/time) also does NOT disarm.
-    st.update("voice-1")
-    st.update("bar")
-    assert st.just_closed_multirest is True
-    assert st.should_suppress_post_multirest_bar_rest() is True
-
-
-def test_post_multirest_penalizes_explicit_rest_and_does_not_disarm():
-    """Explicit `rest` after `<multirest> multirest-4 bar` is penalized and must NOT disarm `just_closed_multirest`."""
-    cfg = DF.DecodeGuardConfig(suppress_post_multirest_bar_rest=True)
-    st = DF.DecodeGuardState(cfg)
-    for tok in ("clef-G-2", "key+0", "time-4-4", "<multirest>", "multirest-4", "bar"):
-        st.update(tok)
-
-    assert st.just_closed_multirest is True
-    pens = st.logit_penalties(eos_id=2, rest_ids=(10, 11), bar_rest_id=10, barline_ids=(20,))
-    assert pens[11] == 50.0
-
-    # Even if explicit `rest` tokens slip through, they MUST NOT disarm `just_closed_multirest`.
-    for tok in ("quarter", "rest", "quarter", "rest"):
-        st.update(tok)
-        assert st.just_closed_multirest is True
-        assert st.should_suppress_post_multirest_bar_rest() is True
-    st.update("bar")
-    assert st.just_closed_multirest is True
-    assert st.should_suppress_post_multirest_bar_rest() is True
-    pens2 = st.logit_penalties(eos_id=2, rest_ids=(10, 11), bar_rest_id=10, barline_ids=(20,))
-    assert pens2[10] == 50.0
-    assert pens2[11] == 50.0
-    assert pens2[20] == 50.0
-
-
-def test_post_multirest_disarms_on_pitched_note_chord_multirest_or_sys():
-    """Pitched note, unpitched note, `<chord>`, new `<multirest>`, or `<sys>` DOES disarm `just_closed_multirest`."""
-    cfg = DF.DecodeGuardConfig(suppress_post_multirest_bar_rest=True)
-    base = DF.DecodeGuardState(cfg)
-    for tok in ("clef-G-2", "key+0", "time-4-4", "<multirest>", "multirest-4", "bar"):
-        base.update(tok)
-    assert base.just_closed_multirest is True
-
-    # 1. Pitched note disarms immediately; closing `bar` is no longer penalized.
-    st_pitch = base.copy()
-    st_pitch.update("quarter")
-    assert st_pitch.just_closed_multirest is True
-    st_pitch.update("C")
-    assert st_pitch.just_closed_multirest is False
-    assert st_pitch.should_suppress_post_multirest_bar_rest() is False
-    assert st_pitch.logit_penalties(eos_id=2, rest_ids=(10, 11), bar_rest_id=10, barline_ids=(20,)) == {}
-
-    # 2. Unpitched note disarms.
-    st_unp = base.copy()
-    st_unp.update("unpitched")
-    assert st_unp.just_closed_multirest is False
-
-    # 3. `<chord>` disarms.
-    st_chord = base.copy()
-    st_chord.update("<chord>")
-    assert st_chord.just_closed_multirest is False
-
-    # 4. New `<multirest>` disarms until it closes on `bar`.
-    st_mr = base.copy()
-    st_mr.update("<multirest>")
-    assert st_mr.just_closed_multirest is False
-    st_mr.update("multirest-2")
-    st_mr.update("bar")
-    assert st_mr.just_closed_multirest is True
-
-    # 5. `<sys>` disarms cleanly.
-    st_sys = base.copy()
-    st_sys.update("<sys>")
-    assert st_sys.just_closed_multirest is False
-    assert st_sys.should_suppress_post_multirest_bar_rest() is False
-    assert st_sys.logit_penalties(eos_id=2, rest_ids=(10, 11), bar_rest_id=10, barline_ids=(20,)) == {}
 
 
 def test_final_system_consec_rest_bar_loop_suppresses_rests_without_forcing_eos():
