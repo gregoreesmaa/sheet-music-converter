@@ -16,6 +16,10 @@ from token IDs (zero subprocesses, zero torch dependency):
                 - span_balance_penalty
                 - spine_collapse_penalty
                 - staff_count_consistency_penalty
+                - transpose_mismatch_penalty
+                - header_explosion_penalty
+                - ngram_spam_penalty
+                - cross_system_dup_penalty
 
 For empty/negative-control references (``ref_toks`` has zero non-schema music
 tokens), ``R = +1.0`` for clean abstention and ``R = -1.0`` for any hallucinated
@@ -76,6 +80,10 @@ __all__ = [
     "compute_span_balance_penalty",
     "compute_spine_collapse_penalty",
     "compute_staff_count_consistency_penalty",
+    "compute_transpose_mismatch_penalty",
+    "compute_header_explosion_penalty",
+    "compute_ngram_spam_penalty",
+    "compute_cross_system_dup_penalty",
 ]
 
 Id2Tok = Union[Mapping[int, str], Sequence[str]]
@@ -157,14 +165,58 @@ _CHORD_TOKENS = frozenset(("chord", "<chord>"))
 _STAFF_SEP = "<staff>"
 _DOT_TOKEN = "dot"
 _MULTIREST_TAG = "<multirest>"
-_HEADER_EXACT = frozenset(("<part>", "<staff-def>", "<transpose>"))
+_HEADER_EXACT = frozenset(
+    (
+        "<part>",
+        "<staff-def>",
+        "<transpose>",
+        "<group>",
+        "</group>",
+        "brace",
+        "bracket",
+        "barline",
+        "<part_name>",
+    )
+)
 _EMPTY_COUNTER: Counter = Counter()
 
+_STEP_TO_SEMITONE: Dict[str, int] = {
+    "C": 0,
+    "D": 2,
+    "E": 4,
+    "F": 5,
+    "G": 7,
+    "A": 9,
+    "B": 11,
+}
+_ALTER_TO_SEMITONE: Dict[str, int] = {
+    "": 0,
+    "a-2": -2,
+    "a-1": -1,
+    "a1": 1,
+    "a2": 2,
+}
+_CHROMATIC_PC_TO_STEP_ALTER: Tuple[Tuple[str, str], ...] = (
+    ("C", ""),
+    ("C", "a1"),
+    ("D", ""),
+    ("D", "a1"),
+    ("E", ""),
+    ("F", ""),
+    ("F", "a1"),
+    ("G", ""),
+    ("G", "a1"),
+    ("A", ""),
+    ("A", "a1"),
+    ("B", ""),
+)
+
 # Penalty constants
-_BAR_LOOP_MAX_PERIOD = 6
+_BAR_LOOP_MAX_PERIOD = 12
 _BAR_LOOP_SIM_THRESHOLD = 0.90
 _BAR_LOOP_PER_EXCESS_BAR = 0.15
 _BAR_LOOP_CAP = 0.60
+_BAR_RUN_MIN_LEN = 4
 _NO_EOS_PENALTY = 0.20
 
 _MULTIREST_PER_VIOLATION = 0.25
@@ -180,10 +232,30 @@ _SPAN_BALANCE_CAP = 0.20
 _SPINE_COLLAPSE_MIN_SIBLING_NOTES = 4
 _SPINE_COLLAPSE_MIN_BARS = 2
 _SPINE_COLLAPSE_PER_SPINE = 0.20
+_SPINE_PARTIAL_PER_EXCESS_REST_BAR = 0.08
+_SPINE_PARTIAL_MIN_REF_NOTES = 4
+_SPINE_PARTIAL_NOTE_RATIO = 0.30
+_SPINE_UNREF_BAR_REST_FRAC = 0.65
+_SPINE_UNREF_MEDIAN_NOTE_RATIO = 0.15
 _SPINE_COLLAPSE_CAP = 0.45
 
 _STAFF_CONSISTENCY_PER_DRIFT = 0.12
 _STAFF_CONSISTENCY_CAP = 0.36
+
+_TRANSPOSE_MISMATCH_PER_STAFF = 0.25
+_TRANSPOSE_MISMATCH_CAP = 0.50
+
+_HEADER_EXPLOSION_PER_EXCESS = 0.12
+_HEADER_EXPLOSION_CAP = 0.45
+
+_NGRAM_SPAM_ALLOWANCE = 3
+_NGRAM_SPAM_PER_EXCESS = 0.08
+_NGRAM_SPAM_CAP = 0.60
+
+_CROSS_SYS_DUP_MIN_LEN = 40
+_CROSS_SYS_DUP_SIM_THRESHOLD = 0.90
+_CROSS_SYS_DUP_PER_PAIR = 0.30
+_CROSS_SYS_DUP_CAP = 0.60
 
 _LAYER3_TEXT_OPENS = frozenset(
     ("<part_name>", "<sys_lyr>", "<sys_lyr", "<harm>", "<tempo>", "<dir>", "<reh>", "<fb>")
@@ -315,6 +387,211 @@ def _parse_voice_idx(tok: str) -> int:
     return 0
 
 
+def _is_signed_int(tok: str) -> bool:
+    if not tok:
+        return False
+    if tok[0] in ("+", "-"):
+        return len(tok) > 1 and tok[1:].isdigit()
+    return tok.isdigit()
+
+
+def _parse_transpose_at(
+    toks: Sequence[str], idx: int
+) -> Optional[Tuple[int, int, int]]:
+    """Parse ``<transpose> dia chr [oct]`` at ``idx`` -> ``(dia_tot, chr_tot, tok_len)``."""
+    n = len(toks)
+    if (
+        idx + 2 < n
+        and toks[idx] == "<transpose>"
+        and _is_signed_int(toks[idx + 1])
+        and _is_signed_int(toks[idx + 2])
+    ):
+        dia = int(toks[idx + 1])
+        chrom = int(toks[idx + 2])
+        if idx + 3 < n and _is_signed_int(toks[idx + 3]):
+            oct_chg = int(toks[idx + 3])
+            return dia + 7 * oct_chg, chrom + 12 * oct_chg, 4
+        return dia, chrom, 3
+    return None
+
+
+def _apply_chromatic_shift(
+    step: str, octave: str, alter: str, chr_shift: int
+) -> Tuple[str, str, str]:
+    """Shift a written ``(step, octave, alter)`` by ``chr_shift`` semitones to sounding pitch."""
+    if chr_shift == 0:
+        return step, octave, alter
+    midi = (
+        (int(octave) + 1) * 12
+        + _STEP_TO_SEMITONE[step]
+        + _ALTER_TO_SEMITONE.get(alter, 0)
+        + chr_shift
+    )
+    s_oct = str((midi // 12) - 1)
+    s_step, s_alt = _CHROMATIC_PC_TO_STEP_ALTER[midi % 12]
+    return s_step, s_oct, s_alt
+
+
+def _extract_staff_transposes(toks: Sequence[str]) -> Dict[int, Tuple[int, int]]:
+    """Extract active per-staff ``(dia, chr)`` transpositions (1-indexed staff)."""
+    n_toks = len(toks)
+    if n_toks == 0 or "<transpose>" not in toks:
+        return {}
+    staff_tr: Dict[int, Tuple[int, int]] = {}
+    in_sys_hdr = True
+    hdr_staff_idx = 0
+    saw_part_since_sdef = False
+    cur_staff = 1
+    in_l3 = False
+    i = 0
+    while i < n_toks:
+        tok = toks[i]
+        if in_l3:
+            if tok == "</text_span>":
+                in_l3 = False
+                i += 1
+                continue
+            if tok in _SYS_TOKENS or tok in _LAYER3_BOUNDARY_EXACT or tok.startswith("<schema:"):
+                in_l3 = False
+            else:
+                i += 1
+                continue
+        if _is_l3_text_open(tok):
+            in_l3 = True
+            i += 1
+            continue
+        if tok in _SYS_TOKENS:
+            in_sys_hdr = True
+            hdr_staff_idx = 0
+            saw_part_since_sdef = False
+            cur_staff = 1
+            i += 1
+            continue
+        if _is_barline(tok):
+            in_sys_hdr = False
+            cur_staff = 1
+            i += 1
+            continue
+        if tok == "<part>":
+            if in_sys_hdr:
+                saw_part_since_sdef = True
+            i += 1
+            continue
+        if tok == "<staff-def>":
+            if in_sys_hdr:
+                hdr_staff_idx += 1
+                saw_part_since_sdef = False
+            i += 1
+            continue
+        if tok == "<transpose>":
+            parsed = _parse_transpose_at(toks, i)
+            if parsed is not None:
+                dia, chrom, tlen = parsed
+                if in_sys_hdr:
+                    target_staff = (
+                        hdr_staff_idx + 1
+                        if saw_part_since_sdef
+                        else max(1, hdr_staff_idx)
+                    )
+                else:
+                    target_staff = cur_staff
+                staff_tr[target_staff] = (dia, chrom)
+                i += tlen
+                continue
+            i += 1
+            continue
+        if tok == _STAFF_SEP:
+            in_sys_hdr = False
+            cur_staff += 1
+            i += 1
+            continue
+        if not _is_header_token(tok):
+            in_sys_hdr = False
+        i += 1
+    return staff_tr
+
+
+def compute_transpose_mismatch_penalty(
+    hyp_toks: Sequence[str],
+    ref_toks: Optional[Sequence[str]] = None,
+) -> Tuple[float, int]:
+    """Penalize per-staff spurious, missing, or mismatched ``<transpose> dia chr``.
+
+    Charges ``0.25`` per staff whose active ``(dia, chr)`` differs from ``ref_toks``
+    (defaulting absent staves to ``(0, 0)``), capped at ``0.50``.
+    Returns ``(0.0, 0)`` when ``ref_toks`` is ``None`` or exact-GT matches.
+    """
+    if ref_toks is None:
+        return 0.0, 0
+    hyp_map = _extract_staff_transposes(hyp_toks)
+    ref_map = _extract_staff_transposes(ref_toks)
+    if not hyp_map and not ref_map:
+        return 0.0, 0
+    all_staves = set(hyp_map.keys()) | set(ref_map.keys())
+    mismatched = sum(
+        1 for s in all_staves if hyp_map.get(s, (0, 0)) != ref_map.get(s, (0, 0))
+    )
+    penalty = min(
+        _TRANSPOSE_MISMATCH_CAP,
+        _TRANSPOSE_MISMATCH_PER_STAFF * float(mismatched),
+    )
+    return float(penalty), int(mismatched)
+
+
+def _per_system_header_def_counts(toks: Sequence[str]) -> List[int]:
+    """Return per-system ``max(count(<staff-def>), count(<part>))``."""
+    if not toks:
+        return []
+    out: List[int] = []
+    cur_sdef = 0
+    cur_part = 0
+    for tok in toks:
+        if tok in _SYS_TOKENS:
+            out.append(cur_sdef if cur_sdef >= cur_part else cur_part)
+            cur_sdef = 0
+            cur_part = 0
+            continue
+        if tok == "<staff-def>":
+            cur_sdef += 1
+        elif tok == "<part>":
+            cur_part += 1
+    out.append(cur_sdef if cur_sdef >= cur_part else cur_part)
+    return out
+
+
+def compute_header_explosion_penalty(
+    hyp_toks: Sequence[str],
+    ref_toks: Optional[Sequence[str]] = None,
+) -> Tuple[float, int]:
+    """Penalize excess per-system ``<staff-def>`` / ``<part>`` header counts.
+
+    Charges ``0.12`` per excess definition ``max(0, hyp_defs - ref_defs)`` across
+    systems, capped at ``0.45``. Catches 52-part header explosion (e.g. ``aloha-oe``)
+    while guaranteeing ``0.0`` on exact-GT rollouts.
+    """
+    if ref_toks is None or not hyp_toks:
+        return 0.0, 0
+    hyp_defs = _per_system_header_def_counts(hyp_toks)
+    ref_defs = _per_system_header_def_counts(ref_toks)
+    if not hyp_defs:
+        return 0.0, 0
+    excess_total = 0
+    for idx, h_d in enumerate(hyp_defs):
+        if idx < len(ref_defs):
+            r_d = ref_defs[idx]
+        elif ref_defs:
+            r_d = ref_defs[-1]
+        else:
+            r_d = 0
+        if h_d > r_d:
+            excess_total += h_d - r_d
+    penalty = min(
+        _HEADER_EXPLOSION_CAP,
+        _HEADER_EXPLOSION_PER_EXCESS * float(excess_total),
+    )
+    return float(penalty), int(excess_total)
+
+
 def _parse_bekern_structure(
     toks: Sequence[str],
 ) -> Tuple[int, List[Counter], int, int]:
@@ -322,9 +599,10 @@ def _parse_bekern_structure(
 
     Returns ``(n_sys, measures, rest_count, max_voice)`` where each element of
     ``measures`` is a ``Counter`` of
-    ``(staff, voice, step, octave, alter, dur, n_dots, is_chord)`` tuples,
-    respecting ``<staff>`` separators, augmentation ``dot`` tokens, and
-    ``chord`` / ``<chord>`` markers.
+    ``(staff, voice, step, octave, alter, dur, n_dots, is_chord)`` tuples
+    (with active per-staff ``<transpose> dia chr`` chromatic shift applied so
+    pitches reflect sounding pitch), respecting ``<staff>`` separators,
+    augmentation ``dot`` tokens, and ``chord`` / ``<chord>`` markers.
     """
     n_toks = len(toks)
     if n_toks == 0:
@@ -342,9 +620,27 @@ def _parse_bekern_structure(
     cur_bar: Counter = Counter()
     bar_has_any = False
 
+    in_sys_hdr = True
+    hdr_staff_idx = 0
+    saw_part_since_sdef = False
+    in_l3_hdr = False
+    staff_chr_shift: Dict[int, int] = {}
+
     i = 0
     while i < n_toks:
         tok = toks[i]
+
+        if in_l3_hdr:
+            if tok == "</text_span>":
+                in_l3_hdr = False
+                i += 1
+                continue
+            if tok in _SYS_TOKENS or tok in _LAYER3_BOUNDARY_EXACT or tok.startswith("<schema:"):
+                in_l3_hdr = False
+            else:
+                i += 1
+                continue
+
         if tok in _SYS_TOKENS:
             n_sys += 1
             if bar_has_any:
@@ -356,6 +652,9 @@ def _parse_bekern_structure(
             cur_dur = ""
             pending_dots = 0
             is_chord = False
+            in_sys_hdr = True
+            hdr_staff_idx = 0
+            saw_part_since_sdef = False
             i += 1
             continue
 
@@ -368,10 +667,53 @@ def _parse_bekern_structure(
             cur_dur = ""
             pending_dots = 0
             is_chord = False
+            in_sys_hdr = False
+            i += 1
+            continue
+
+        if tok == "<part>":
+            if in_sys_hdr:
+                saw_part_since_sdef = True
+            bar_has_any = True
+            i += 1
+            continue
+
+        if tok == "<staff-def>":
+            if in_sys_hdr:
+                hdr_staff_idx += 1
+                saw_part_since_sdef = False
+            bar_has_any = True
+            i += 1
+            continue
+
+        if tok == "<transpose>":
+            parsed = _parse_transpose_at(toks, i)
+            if parsed is not None:
+                _, chrom, tlen = parsed
+                if in_sys_hdr:
+                    target_staff = (
+                        hdr_staff_idx + 1
+                        if saw_part_since_sdef
+                        else max(1, hdr_staff_idx)
+                    )
+                else:
+                    target_staff = cur_staff
+                staff_chr_shift[target_staff] = chrom
+                bar_has_any = True
+                i += tlen
+                continue
+            bar_has_any = True
+            i += 1
+            continue
+
+        if in_sys_hdr and _is_l3_text_open(tok):
+            in_l3_hdr = True
+            bar_has_any = True
             i += 1
             continue
 
         if tok == _STAFF_SEP:
+            in_sys_hdr = False
             cur_staff += 1
             cur_voice = 1
             cur_dur = ""
@@ -383,6 +725,7 @@ def _parse_bekern_structure(
 
         v_idx = _parse_voice_idx(tok)
         if v_idx > 0:
+            in_sys_hdr = False
             cur_voice = v_idx
             if v_idx > max_voice:
                 max_voice = v_idx
@@ -394,6 +737,7 @@ def _parse_bekern_structure(
             continue
 
         if tok in _REST_TOKENS:
+            in_sys_hdr = False
             rest_count += 1
             bar_has_any = True
             pending_dots = 0
@@ -407,6 +751,7 @@ def _parse_bekern_structure(
             continue
 
         if tok in _CHORD_TOKENS:
+            in_sys_hdr = False
             is_chord = True
             pending_dots = 0
             bar_has_any = True
@@ -414,6 +759,7 @@ def _parse_bekern_structure(
             continue
 
         if tok in _DURATIONS:
+            in_sys_hdr = False
             cur_dur = tok
             pending_dots = 0
             bar_has_any = True
@@ -421,12 +767,14 @@ def _parse_bekern_structure(
             continue
 
         if tok == _DOT_TOKEN:
+            in_sys_hdr = False
             pending_dots += 1
             bar_has_any = True
             i += 1
             continue
 
         if tok in _STEPS and (i + 1) < n_toks and toks[i + 1] in _OCTAVES:
+            in_sys_hdr = False
             step = tok
             octave = toks[i + 1]
             alter = ""
@@ -438,6 +786,11 @@ def _parse_bekern_structure(
             while j < n_toks and toks[j] == _DOT_TOKEN:
                 n_dots += 1
                 j += 1
+            chr_shift = staff_chr_shift.get(cur_staff, 0)
+            if chr_shift != 0:
+                step, octave, alter = _apply_chromatic_shift(
+                    step, octave, alter, chr_shift
+                )
             cur_bar[(cur_staff, cur_voice, step, octave, alter, cur_dur, n_dots, is_chord)] += 1
             pending_dots = 0
             is_chord = False
@@ -445,6 +798,8 @@ def _parse_bekern_structure(
             i = j
             continue
 
+        if not _is_header_token(tok):
+            in_sys_hdr = False
         bar_has_any = True
         i += 1
 
@@ -563,6 +918,7 @@ def _is_header_token(tok: str) -> bool:
         or tok.startswith("key+")
         or tok.startswith("key-")
         or tok.startswith("time-")
+        or tok.startswith("lines-")
     )
 
 
@@ -590,7 +946,10 @@ def _extract_system_bars(
     cur_bar: List[str] = []
     last_bar_closed = True
 
-    for tok in toks:
+    i = 0
+    n = len(toks)
+    while i < n:
+        tok = toks[i]
         if tok in _SYS_TOKENS:
             if cur_bar:
                 t_bar = tuple(cur_bar)
@@ -598,6 +957,7 @@ def _extract_system_bars(
                 cur_bar = []
             systems.append([])
             last_bar_closed = True
+            i += 1
             continue
         if _is_barline(tok):
             if cur_bar:
@@ -605,11 +965,19 @@ def _extract_system_bars(
                 systems[-1].append((t_bar, Counter(t_bar), len(t_bar)))
                 cur_bar = []
             last_bar_closed = True
+            i += 1
             continue
+        if tok == "<transpose>":
+            parsed = _parse_transpose_at(toks, i)
+            if parsed is not None:
+                i += parsed[2]
+                continue
         if _is_header_token(tok):
+            i += 1
             continue
         cur_bar.append(tok)
         last_bar_closed = False
+        i += 1
 
     if cur_bar:
         t_bar = tuple(cur_bar)
@@ -669,12 +1037,40 @@ def _max_tail_excess_for_bars(
     return best_excess
 
 
+def _count_sliding_window_bar_run_excess(
+    bars: Sequence[Tuple[Tuple[str, ...], Counter, int]],
+    sim_threshold: float = _BAR_LOOP_SIM_THRESHOLD,
+    min_run_len: int = _BAR_RUN_MIN_LEN,
+) -> int:
+    """Detect sliding-window (non-tail-only) runs of ``>= min_run_len`` similar bars.
+
+    Each maximal consecutive run of length ``L >= min_run_len`` contributes
+    ``L - (min_run_len - 1)`` excess bars (e.g. 4 identical bars -> 1 excess,
+    56 identical rest bars -> 53 excess).
+    """
+    n = len(bars)
+    if n < min_run_len:
+        return 0
+    excess = 0
+    run_start = 0
+    while run_start < n:
+        anchor = bars[run_start]
+        run_end = run_start + 1
+        while run_end < n and _bars_similar(anchor, bars[run_end], sim_threshold):
+            run_end += 1
+        run_len = run_end - run_start
+        if run_len >= min_run_len:
+            excess += run_len - (min_run_len - 1)
+        run_start = run_end
+    return excess
+
+
 def _count_tail_loop_excess_bars(
     toks: Sequence[str],
     max_period: int = _BAR_LOOP_MAX_PERIOD,
     sim_threshold: float = _BAR_LOOP_SIM_THRESHOLD,
 ) -> int:
-    """Compute excess tail-looped bars across the page and per-system tails."""
+    """Compute excess looped bars across page/system tails and sliding-window runs."""
     systems, last_bar_closed = _extract_system_bars(toks)
     page_bars = [b for sys_b in systems for b in sys_b]
 
@@ -686,6 +1082,12 @@ def _count_tail_loop_excess_bars(
         )
         if trimmed_excess > page_excess:
             page_excess = trimmed_excess
+
+    sliding_excess = _count_sliding_window_bar_run_excess(
+        page_bars, sim_threshold=sim_threshold
+    )
+    if sliding_excess > page_excess:
+        page_excess = sliding_excess
 
     sys_excess_sum = 0
     last_nonempty_sys = -1
@@ -703,6 +1105,130 @@ def _count_tail_loop_excess_bars(
         sys_excess_sum += se
 
     return page_excess if page_excess >= sys_excess_sum else sys_excess_sum
+
+
+def _is_spam_trigger_tok(tok: str) -> bool:
+    return tok == "<dir>" or tok == "</text_span>" or tok.startswith("@")
+
+
+def _extract_trigger_ngram_counts(
+    toks: Sequence[str], n: int
+) -> Counter:
+    counts: Counter = Counter()
+    m = len(toks)
+    if m < n:
+        return counts
+    for i in range(m - n + 1):
+        gram = tuple(toks[i : i + n])
+        if any(_is_spam_trigger_tok(t) for t in gram):
+            counts[gram] += 1
+    return counts
+
+
+def compute_ngram_spam_penalty(
+    hyp_toks: Sequence[str],
+    ref_toks: Optional[Sequence[str]] = None,
+) -> Tuple[float, int]:
+    """Penalize repeated 3-gram / 4-gram spam containing ``<dir>`` / ``@*`` / ``</text_span>``.
+
+    Catches runaway Layer-3 text-span loops (e.g. ``306x <dir>`` on ``rwp-percussion-01``)
+    while allowing up to 3 natural occurrences (or ``ref_toks`` count, whichever is higher).
+    Penalizes max single n-gram net excess at ``0.08`` per excess occurrence, capped at ``0.60``.
+    """
+    if len(hyp_toks) < 3:
+        return 0.0, 0
+
+    max_excess = 0
+    for n in (3, 4):
+        hyp_cnt = _extract_trigger_ngram_counts(hyp_toks, n)
+        if not hyp_cnt:
+            continue
+        ref_cnt = (
+            _extract_trigger_ngram_counts(ref_toks, n)
+            if ref_toks is not None
+            else _EMPTY_COUNTER
+        )
+        for gram, h_c in hyp_cnt.items():
+            allow = max(_NGRAM_SPAM_ALLOWANCE, ref_cnt.get(gram, 0))
+            ex = h_c - allow
+            if ex > max_excess:
+                max_excess = ex
+
+    penalty = min(_NGRAM_SPAM_CAP, _NGRAM_SPAM_PER_EXCESS * float(max_excess))
+    return float(penalty), int(max_excess)
+
+
+def _split_system_music_tokens(toks: Sequence[str]) -> List[List[str]]:
+    """Split cleaned tokens on ``<sys>`` into per-system non-header token lists."""
+    systems: List[List[str]] = [[]]
+    i = 0
+    n = len(toks)
+    while i < n:
+        tok = toks[i]
+        if tok in _SYS_TOKENS:
+            systems.append([])
+            i += 1
+            continue
+        if tok == "<transpose>":
+            parsed = _parse_transpose_at(toks, i)
+            if parsed is not None:
+                i += parsed[2]
+                continue
+        if _is_header_token(tok):
+            i += 1
+            continue
+        systems[-1].append(tok)
+        i += 1
+    return systems
+
+
+def _count_adjacent_dup_systems(toks: Sequence[str]) -> int:
+    """Count adjacent systems (``len >= 40``) with multiset Dice similarity ``>= 0.90``."""
+    systems = _split_system_music_tokens(toks)
+    if len(systems) < 2:
+        return 0
+    dups = 0
+    for idx in range(1, len(systems)):
+        a = systems[idx - 1]
+        b = systems[idx]
+        la = len(a)
+        lb = len(b)
+        if la < _CROSS_SYS_DUP_MIN_LEN or lb < _CROSS_SYS_DUP_MIN_LEN:
+            continue
+        total = la + lb
+        min_l = la if la < lb else lb
+        if (2.0 * float(min_l)) / float(total) < _CROSS_SYS_DUP_SIM_THRESHOLD:
+            continue
+        ca = Counter(a)
+        cb = Counter(b)
+        if len(ca) > len(cb):
+            ca, cb = cb, ca
+        inter = 0
+        for k, v in ca.items():
+            bv = cb.get(k)
+            if bv:
+                inter += v if v < bv else bv
+        if (2.0 * float(inter)) / float(total) >= _CROSS_SYS_DUP_SIM_THRESHOLD:
+            dups += 1
+    return dups
+
+
+def compute_cross_system_dup_penalty(
+    hyp_toks: Sequence[str],
+    ref_toks: Optional[Sequence[str]] = None,
+) -> Tuple[float, int]:
+    """Penalize duplicated adjacent systems (``len >= 40``, Dice ``>= 0.90``), net of ``ref_toks``.
+
+    Charges ``0.30`` per excess adjacent duplicate system ``max(0, hyp_dup - ref_dup)``,
+    capped at ``0.60``. Strictly preserves legitimate repeated systems in ``ref_toks``.
+    """
+    hyp_dup = _count_adjacent_dup_systems(hyp_toks)
+    if hyp_dup == 0:
+        return 0.0, 0
+    ref_dup = _count_adjacent_dup_systems(ref_toks) if ref_toks is not None else 0
+    net_dup = max(0, hyp_dup - ref_dup)
+    penalty = min(_CROSS_SYS_DUP_CAP, _CROSS_SYS_DUP_PER_PAIR * float(net_dup))
+    return float(penalty), int(net_dup)
 
 
 def compute_tail_bar_loop_penalty(
@@ -1152,30 +1678,34 @@ def compute_span_balance_penalty(
 
 def _parse_staff_spine_stats(
     toks: Sequence[str],
-) -> Tuple[List[int], int, Dict[int, int], Dict[int, int], int]:
+) -> Tuple[List[int], int, Dict[int, int], Dict[int, int], Dict[int, int], int]:
     """Single-pass O(T) parser for per-system staff counts and per-staff note/rest totals.
 
-    Returns ``(sys_staves, max_staves, staff_notes, staff_rests, n_bars_total)`` where:
+    Returns ``(sys_staves, max_staves, staff_notes, staff_rests, staff_bar_rest_bars, n_bars_total)`` where:
       - ``sys_staves`` is the effective staff count for each non-empty system on the page.
       - ``max_staves`` is ``max(sys_staves, default=0)``.
       - ``staff_notes[k]`` counts pitched (``STEP OCTAVE``) and ``unpitched`` noteheads on
         1-indexed staff ``k`` across the entire page.
       - ``staff_rests[k]`` counts ``bar-rest``, ``rest``, and ``<multirest>``/``multirest-*``
         events on 1-indexed staff ``k`` across the entire page.
+      - ``staff_bar_rest_bars[k]`` counts the number of bars where 1-indexed staff ``k``
+        emitted ``bar-rest``.
       - ``n_bars_total`` is the total number of non-empty musical measures across the page.
     """
     n_toks = len(toks)
     if n_toks == 0:
-        return [], 0, {}, {}, 0
+        return [], 0, {}, {}, {}, 0
 
     sys_staves: List[int] = []
     staff_notes: Dict[int, int] = {}
     staff_rests: Dict[int, int] = {}
+    staff_bar_rest_bars: Dict[int, int] = {}
     n_bars_total = 0
 
     cur_staff = 1
     cur_bar_max_staff = 1
     cur_bar_has_music = False
+    cur_bar_rest_staves: set[int] = set()
     sys_bar_staves: List[int] = []
     sys_header_staves = 0
 
@@ -1186,6 +1716,8 @@ def _parse_staff_spine_stats(
             if cur_bar_has_music:
                 sys_bar_staves.append(cur_bar_max_staff)
                 n_bars_total += 1
+                for s_k in cur_bar_rest_staves:
+                    staff_bar_rest_bars[s_k] = staff_bar_rest_bars.get(s_k, 0) + 1
             if sys_bar_staves:
                 sys_staves.append(max(sys_bar_staves))
             elif sys_header_staves > 0:
@@ -1193,6 +1725,7 @@ def _parse_staff_spine_stats(
             cur_staff = 1
             cur_bar_max_staff = 1
             cur_bar_has_music = False
+            cur_bar_rest_staves = set()
             sys_bar_staves = []
             sys_header_staves = 0
             i += 1
@@ -1202,9 +1735,12 @@ def _parse_staff_spine_stats(
             if cur_bar_has_music:
                 sys_bar_staves.append(cur_bar_max_staff)
                 n_bars_total += 1
+                for s_k in cur_bar_rest_staves:
+                    staff_bar_rest_bars[s_k] = staff_bar_rest_bars.get(s_k, 0) + 1
             cur_staff = 1
             cur_bar_max_staff = 1
             cur_bar_has_music = False
+            cur_bar_rest_staves = set()
             i += 1
             continue
 
@@ -1242,6 +1778,8 @@ def _parse_staff_spine_stats(
 
         if tok in _REST_TOKENS:
             staff_rests[cur_staff] = staff_rests.get(cur_staff, 0) + 1
+            if tok == "bar-rest":
+                cur_bar_rest_staves.add(cur_staff)
             cur_bar_has_music = True
             i += 1
             if tok == "rest":
@@ -1271,13 +1809,15 @@ def _parse_staff_spine_stats(
     if cur_bar_has_music:
         sys_bar_staves.append(cur_bar_max_staff)
         n_bars_total += 1
+        for s_k in cur_bar_rest_staves:
+            staff_bar_rest_bars[s_k] = staff_bar_rest_bars.get(s_k, 0) + 1
     if sys_bar_staves:
         sys_staves.append(max(sys_bar_staves))
     elif sys_header_staves > 0:
         sys_staves.append(sys_header_staves)
 
     max_staves = max(sys_staves) if sys_staves else 0
-    return sys_staves, max_staves, staff_notes, staff_rests, n_bars_total
+    return sys_staves, max_staves, staff_notes, staff_rests, staff_bar_rest_bars, n_bars_total
 
 
 def _empty_spine_indices(
@@ -1298,32 +1838,53 @@ def _empty_spine_indices(
     }
 
 
+def _median_float(vals: Sequence[int]) -> float:
+    if not vals:
+        return 0.0
+    s = sorted(vals)
+    m = len(s)
+    mid = m // 2
+    if m % 2 == 1:
+        return float(s[mid])
+    return 0.5 * float(s[mid - 1] + s[mid])
+
+
 def compute_spine_collapse_penalty(
     toks: Sequence[str],
     *,
     ref_toks: Optional[Sequence[str]] = None,
 ) -> Tuple[float, Dict[str, float]]:
-    """Penalize multi-staff empty-spine collapse and whole-staff drops.
+    """Penalize multi-staff empty-spine collapse, partial inner-staff collapse, and whole-staff drops.
 
-    Catches two structural collapse modes on multi-staff (``>= 2`` staves) scores:
+    Catches three structural collapse modes on multi-staff (``>= 2`` staves) scores:
       1. **Empty-spine collapse** (e.g. ``berceuse-heroique`` / ``lindaraja`` where
          ``P1`` emits 0 pitched notes / 100% rests across all systems while sibling
          staves are dense with noteheads). Legitimate tacet parts present in
          ``ref_toks`` are excluded so clean tacet scores incur ``0.0`` penalty.
-      2. **Whole-staff drop** when ``ref_toks`` is provided with ``max_staves_ref >= 2``
+      2. **Partial inner-staff collapse** (e.g. ``beethoven-op135`` Viola emitting
+         mostly ``bar-rest`` with a few surviving notes): when ``ref_toks`` is provided,
+         penalizes non-empty staves with ``ref_notes[k] >= 4`` and
+         ``hyp_notes[k] / ref_notes[k] < 0.30`` or excess ``bar-rest`` bars
+         (``0.08`` per excess rest bar, cap ``0.45``); when unreferenced, flags any
+         staff with ``bar_rest_bars[k] >= 0.65 * n_bars`` AND
+         ``staff_notes[k] <= 0.15 * median_sibling_notes``.
+      3. **Whole-staff drop** when ``ref_toks`` is provided with ``max_staves_ref >= 2``
          and ``max_staves_hyp < max_staves_ref`` (e.g. 3->2 or 7->3 staff collapse
          where every remaining staff uses ``voice-1``).
 
     Single-staff scores always receive ``0.0`` penalty.
-    Returns ``(penalty, metrics)`` with ``penalty = min(0.45, 0.20 * collapsed_spines)``.
+    Returns ``(penalty, metrics)`` capped at ``0.45``.
     """
-    _, max_staves_hyp, staff_notes_hyp, _, n_bars_hyp = _parse_staff_spine_stats(toks)
+    _, max_staves_hyp, staff_notes_hyp, _, hyp_br_bars, n_bars_hyp = _parse_staff_spine_stats(toks)
     hyp_empty = _empty_spine_indices(max_staves_hyp, staff_notes_hyp, n_bars_hyp)
 
     dropped_staves = 0
     max_staves_ref = 0
+    partial_collapsed_spines = 0
+    partial_penalty = 0.0
+
     if ref_toks is not None and len(ref_toks) > 0:
-        _, max_staves_ref, staff_notes_ref, _, n_bars_ref = _parse_staff_spine_stats(ref_toks)
+        _, max_staves_ref, staff_notes_ref, _, ref_br_bars, n_bars_ref = _parse_staff_spine_stats(ref_toks)
         ref_empty = _empty_spine_indices(max_staves_ref, staff_notes_ref, n_bars_ref)
         if max_staves_hyp == max_staves_ref:
             excess_empty = len(hyp_empty - ref_empty)
@@ -1331,17 +1892,68 @@ def compute_spine_collapse_penalty(
             excess_empty = max(0, len(hyp_empty) - len(ref_empty))
         if max_staves_ref >= 2 and max_staves_hyp < max_staves_ref:
             dropped_staves = max_staves_ref - max_staves_hyp
+
+        # Per-staff partial collapse (non-empty staves)
+        if (
+            max_staves_hyp >= 2
+            and max_staves_ref >= 2
+            and n_bars_hyp >= _SPINE_COLLAPSE_MIN_BARS
+        ):
+            common_staves = min(max_staves_hyp, max_staves_ref)
+            for s_idx in range(1, common_staves + 1):
+                if s_idx in hyp_empty:
+                    continue
+                r_n = staff_notes_ref.get(s_idx, 0)
+                h_n = staff_notes_hyp.get(s_idx, 0)
+                excess_br = max(
+                    0, hyp_br_bars.get(s_idx, 0) - ref_br_bars.get(s_idx, 0)
+                )
+                is_note_collapsed = (
+                    r_n >= _SPINE_PARTIAL_MIN_REF_NOTES
+                    and (float(h_n) / float(r_n)) < _SPINE_PARTIAL_NOTE_RATIO
+                )
+                if is_note_collapsed or excess_br > 0:
+                    partial_collapsed_spines += 1
+                    if excess_br > 0:
+                        partial_penalty += (
+                            _SPINE_PARTIAL_PER_EXCESS_REST_BAR * float(excess_br)
+                        )
+                    else:
+                        partial_penalty += _SPINE_COLLAPSE_PER_SPINE
     else:
         excess_empty = len(hyp_empty)
+        if max_staves_hyp >= 2 and n_bars_hyp >= _SPINE_COLLAPSE_MIN_BARS:
+            for s_idx in range(1, max_staves_hyp + 1):
+                if s_idx in hyp_empty:
+                    continue
+                sib_notes = [
+                    staff_notes_hyp.get(other, 0)
+                    for other in range(1, max_staves_hyp + 1)
+                    if other != s_idx
+                ]
+                med_sib = _median_float(sib_notes)
+                if (
+                    med_sib >= float(_SPINE_COLLAPSE_MIN_SIBLING_NOTES)
+                    and float(hyp_br_bars.get(s_idx, 0))
+                    >= _SPINE_UNREF_BAR_REST_FRAC * float(n_bars_hyp)
+                    and float(staff_notes_hyp.get(s_idx, 0))
+                    <= _SPINE_UNREF_MEDIAN_NOTE_RATIO * med_sib
+                ):
+                    partial_collapsed_spines += 1
+                    partial_penalty += (
+                        _SPINE_PARTIAL_PER_EXCESS_REST_BAR
+                        * float(hyp_br_bars.get(s_idx, 0))
+                    )
 
     collapsed_spines = excess_empty + dropped_staves
     penalty = min(
         _SPINE_COLLAPSE_CAP,
-        _SPINE_COLLAPSE_PER_SPINE * float(collapsed_spines),
+        _SPINE_COLLAPSE_PER_SPINE * float(collapsed_spines) + partial_penalty,
     )
     return float(penalty), {
         "spine_collapse_penalty": float(penalty),
         "collapsed_spines": float(collapsed_spines),
+        "partial_collapsed_spines": float(partial_collapsed_spines),
         "empty_spines_hyp": float(len(hyp_empty)),
         "dropped_staves": float(dropped_staves),
         "max_staves_hyp": float(max_staves_hyp),
@@ -1372,14 +1984,14 @@ def compute_staff_count_consistency_penalty(
 
     Returns ``(penalty, net_drift)`` with ``penalty = min(0.36, 0.12 * net_drift)``.
     """
-    hyp_sys_staves, _, _, _, _ = _parse_staff_spine_stats(toks)
+    hyp_sys_staves, _, _, _, _, _ = _parse_staff_spine_stats(toks)
     hyp_drift = _staff_count_drift_steps(hyp_sys_staves)
     if hyp_drift == 0:
         return 0.0, 0
 
     ref_drift = 0
     if ref_toks is not None and len(ref_toks) > 0:
-        ref_sys_staves, _, _, _, _ = _parse_staff_spine_stats(ref_toks)
+        ref_sys_staves, _, _, _, _, _ = _parse_staff_spine_stats(ref_toks)
         ref_drift = _staff_count_drift_steps(ref_sys_staves)
 
     net_drift = max(0, hyp_drift - ref_drift)
@@ -1443,6 +2055,10 @@ def _parse_bars_with_spans_and_meter(
 
     hdr_end = 0
     in_hdr = True
+    in_sys_hdr = True
+    hdr_staff_idx = 0
+    saw_part_since_sdef = False
+    staff_chr_shift: Dict[int, int] = {}
     cur_tsig: Optional[float] = None
     cur_sys = 0
     cur_staff = 1
@@ -1456,6 +2072,7 @@ def _parse_bars_with_spans_and_meter(
 
     voice_beats: Dict[Tuple[int, int], float] = {}
     voice_has_bar_rest: set[Tuple[int, int]] = set()
+    bar_rest_staves: set[int] = set()
     cur_bar_notes: Counter = Counter()
     cur_bar_norm: List[str] = []
     bar_start: Optional[int] = None
@@ -1465,7 +2082,7 @@ def _parse_bars_with_spans_and_meter(
     in_l3 = False
 
     def _flush_bar(end_idx: int) -> None:
-        nonlocal voice_beats, voice_has_bar_rest, cur_bar_notes, cur_bar_norm
+        nonlocal voice_beats, voice_has_bar_rest, bar_rest_staves, cur_bar_notes, cur_bar_norm
         nonlocal bar_start, bar_is_pickup
         if bar_start is not None and (
             voice_beats or voice_has_bar_rest or cur_bar_notes or cur_bar_norm
@@ -1479,6 +2096,7 @@ def _parse_bars_with_spans_and_meter(
                     "tsig": cur_tsig,
                     "voice_beats": voice_beats,
                     "voice_has_bar_rest": voice_has_bar_rest,
+                    "bar_rest_staves": bar_rest_staves,
                     "is_pickup": bar_is_pickup,
                     "notes": cur_bar_notes,
                     "norm_sig": (t_norm, Counter(t_norm), len(t_norm)),
@@ -1486,6 +2104,7 @@ def _parse_bars_with_spans_and_meter(
             )
         voice_beats = {}
         voice_has_bar_rest = set()
+        bar_rest_staves = set()
         cur_bar_notes = Counter()
         cur_bar_norm = []
         bar_start = None
@@ -1557,7 +2176,46 @@ def _parse_bars_with_spans_and_meter(
             i += 1
             continue
 
-        if _is_header_token(tok) or tok in ("<group>", "</group>"):
+        if tok == "<transpose>":
+            parsed = _parse_transpose_at(toks, i)
+            if parsed is not None:
+                _, chrom, tlen = parsed
+                if in_sys_hdr:
+                    target_staff = (
+                        hdr_staff_idx + 1
+                        if saw_part_since_sdef
+                        else max(1, hdr_staff_idx)
+                    )
+                else:
+                    target_staff = cur_staff
+                staff_chr_shift[target_staff] = chrom
+                if in_hdr:
+                    hdr_end = i + tlen
+                i += tlen
+                continue
+            if in_hdr:
+                hdr_end = i + 1
+            i += 1
+            continue
+
+        if tok == "<part>":
+            if in_sys_hdr:
+                saw_part_since_sdef = True
+            if in_hdr:
+                hdr_end = i + 1
+            i += 1
+            continue
+
+        if tok == "<staff-def>":
+            if in_sys_hdr:
+                hdr_staff_idx += 1
+                saw_part_since_sdef = False
+            if in_hdr:
+                hdr_end = i + 1
+            i += 1
+            continue
+
+        if _is_header_token(tok):
             if in_hdr:
                 hdr_end = i + 1
             i += 1
@@ -1565,6 +2223,9 @@ def _parse_bars_with_spans_and_meter(
 
         if tok in _SYS_TOKENS:
             in_hdr = False
+            in_sys_hdr = True
+            hdr_staff_idx = 0
+            saw_part_since_sdef = False
             _flush_bar(i)
             cur_sys += 1
             cur_staff = 1
@@ -1579,6 +2240,7 @@ def _parse_bars_with_spans_and_meter(
 
         if _is_barline(tok):
             in_hdr = False
+            in_sys_hdr = False
             _flush_bar(i + 1)
             cur_staff = 1
             cur_voice = 1
@@ -1591,6 +2253,7 @@ def _parse_bars_with_spans_and_meter(
             continue
 
         in_hdr = False
+        in_sys_hdr = False
         if bar_start is None:
             bar_start = i
         cur_bar_norm.append(tok)
@@ -1664,6 +2327,7 @@ def _parse_bars_with_spans_and_meter(
 
         if tok == "bar-rest":
             voice_has_bar_rest.add((cur_staff, cur_voice))
+            bar_rest_staves.add(cur_staff)
             pending_dots = 0
             is_chord = False
             is_grace = False
@@ -1743,6 +2407,11 @@ def _parse_bars_with_spans_and_meter(
                 n_dots += 1
                 cur_bar_norm.append(toks[j])
                 j += 1
+            chr_shift = staff_chr_shift.get(cur_staff, 0)
+            if chr_shift != 0:
+                step, octave, alter = _apply_chromatic_shift(
+                    step, octave, alter, chr_shift
+                )
             cur_bar_notes[(cur_staff, cur_voice, step, octave, alter, cur_dur, n_dots, is_chord)] += 1
             if (not is_chord) and (not is_grace) and (cur_dur in _DUR_BEATS):
                 beats = _DUR_BEATS[cur_dur] * (2.0 - (0.5 ** n_dots)) * _tup_scale()
@@ -1885,14 +2554,14 @@ def compute_expr_l3_f1(
 def _compute_per_bar_note_f1(
     hyp_bars: Sequence[Counter],
     ref_bars: Sequence[Counter],
-) -> List[float]:
-    """Return per-bar aligned pitched-note multiset F1 for each bar in ``hyp_bars``."""
+) -> Tuple[List[float], List[Optional[int]]]:
+    """Return ``(bar_f1s, matched_ref_idxs)`` for each bar in ``hyp_bars``."""
     m = len(hyp_bars)
     if m == 0:
-        return []
+        return [], []
     n = len(ref_bars)
     if n == 0:
-        return [1.0 if not c else 0.0 for c in hyp_bars]
+        return [1.0 if not c else 0.0 for c in hyp_bars], [None] * m
 
     def _pair_tp(ch: Counter, cr: Counter) -> int:
         if not ch or not cr:
@@ -1926,12 +2595,14 @@ def _compute_per_bar_note_f1(
             bt[i][j] = act
 
     out = [0.0] * m
+    matched_ref: List[Optional[int]] = [None] * m
     i, j = m, n
     while i > 0 and j > 0:
         act = bt[i][j]
         if act == 3:
             ch = hyp_bars[i - 1]
             cr = ref_bars[j - 1]
+            matched_ref[i - 1] = j - 1
             tot = sum(ch.values()) + sum(cr.values())
             if tot == 0:
                 out[i - 1] = 1.0
@@ -1949,6 +2620,29 @@ def _compute_per_bar_note_f1(
         if not hyp_bars[i - 1]:
             out[i - 1] = 1.0
         i -= 1
+    return out, matched_ref
+
+
+def _extract_header_multiset(toks: Sequence[str]) -> Counter:
+    """Extract header token multiset ``Counter``, encoding ``<transpose>`` as ``(tok, dia, chr)``."""
+    out: Counter = Counter()
+    i = 0
+    n = len(toks)
+    while i < n:
+        tok = toks[i]
+        if tok == "<transpose>":
+            parsed = _parse_transpose_at(toks, i)
+            if parsed is not None:
+                dia, chrom, tlen = parsed
+                out[("<transpose>", dia, chrom)] += 1
+                i += tlen
+                continue
+            out[tok] += 1
+            i += 1
+            continue
+        if _is_header_token(tok):
+            out[tok] += 1
+        i += 1
     return out
 
 
@@ -1957,10 +2651,11 @@ def _find_tail_looped_bar_indices(
     max_period: int = _BAR_LOOP_MAX_PERIOD,
     sim_threshold: float = _BAR_LOOP_SIM_THRESHOLD,
 ) -> set[int]:
-    """Return 0-based indices of excess tail-looped bars (beyond natural 2x repeats)."""
+    """Return 0-based indices of excess looped bars (tail cycles + sliding-window runs)."""
     n = len(bar_sigs)
     if n < 3:
         return set()
+    looped: set[int] = set()
     best_excess = 0
     upper_k = min(max_period, (n - 1) // 2)
     for k in range(1, upper_k + 1):
@@ -1972,9 +2667,20 @@ def _find_tail_looped_bar_indices(
         excess = matched_pairs - k
         if excess > best_excess:
             best_excess = excess
-    if best_excess <= 0:
-        return set()
-    return set(range(n - best_excess, n))
+    if best_excess > 0:
+        looped.update(range(n - best_excess, n))
+
+    # Sliding-window consecutive identical bar runs (>= _BAR_RUN_MIN_LEN)
+    run_start = 0
+    while run_start < n:
+        anchor = bar_sigs[run_start]
+        run_end = run_start + 1
+        while run_end < n and _bars_similar(anchor, bar_sigs[run_end], sim_threshold):
+            run_end += 1
+        if (run_end - run_start) >= _BAR_RUN_MIN_LEN:
+            looped.update(range(run_start + (_BAR_RUN_MIN_LEN - 1), run_end))
+        run_start = run_end
+    return looped
 
 
 def compute_dense_prm_token_rewards(
@@ -2023,13 +2729,16 @@ def compute_dense_prm_token_rewards(
     hyp_hdr_end, hyp_bars = _parse_bars_with_spans_and_meter(hyp_toks)
     ref_hdr_end, ref_bars = _parse_bars_with_spans_and_meter(ref_toks)
 
-    # 1. Header span reward
+    # 1. Header span reward (Counter multiset F1, including ("<transpose>", dia, chr))
     if hyp_hdr_end > 0:
-        h_hdr = {t for t in hyp_toks[:hyp_hdr_end] if _is_header_token(t)}
-        r_hdr_set = {t for t in ref_toks[:ref_hdr_end] if _is_header_token(t)}
-        if r_hdr_set:
-            denom_h = len(h_hdr) + len(r_hdr_set)
-            r_hdr = (2.0 * float(len(h_hdr & r_hdr_set))) / float(denom_h) if denom_h > 0 else 1.0
+        h_hdr = _extract_header_multiset(hyp_toks[:hyp_hdr_end])
+        r_hdr_cnt = _extract_header_multiset(ref_toks[:ref_hdr_end])
+        if r_hdr_cnt:
+            denom_h = sum(h_hdr.values()) + sum(r_hdr_cnt.values())
+            inter_h = sum((h_hdr & r_hdr_cnt).values())
+            r_hdr = (2.0 * float(inter_h)) / float(denom_h) if denom_h > 0 else 1.0
+        elif h_hdr:
+            r_hdr = 0.0
         else:
             r_hdr = 1.0
         for idx_t in range(hyp_hdr_end):
@@ -2039,10 +2748,13 @@ def compute_dense_prm_token_rewards(
 
     # 2. Per-bar localized rewards (bar note F1 + bar meter + bar anti-loop + system validity)
     if hyp_bars:
-        bar_f1s = _compute_per_bar_note_f1(
+        bar_f1s, matched_ref_idxs = _compute_per_bar_note_f1(
             [b["notes"] for b in hyp_bars],
             [b["notes"] for b in ref_bars],
         )
+        ref_bar_pitched_staves: List[set[int]] = [
+            {nk[0] for nk in rb["notes"]} for rb in ref_bars
+        ]
         looped_idxs = _find_tail_looped_bar_indices([b["norm_sig"] for b in hyp_bars])
         ref_n_sys = 1 + sum(1 for t in ref_toks if t in _SYS_TOKENS)
         if sys_count_pred is not None and math.isfinite(float(sys_count_pred)) and float(sys_count_pred) >= 0.5:
@@ -2052,6 +2764,16 @@ def compute_dense_prm_token_rewards(
 
         for b_idx, b in enumerate(hyp_bars):
             r_meter_k = 1.0 if b["meter_valid"] else 0.0
+            # Close bar-rest meter hack: do NOT award r_meter_k=1.0 when a staff
+            # emitted bar-rest while ref has pitched notes on that staff.
+            if r_meter_k > 0.0 and b["bar_rest_staves"] and ref_bars:
+                ref_j = matched_ref_idxs[b_idx]
+                if ref_j is None and b_idx < len(ref_bars):
+                    ref_j = b_idx
+                if ref_j is not None and (
+                    b["bar_rest_staves"] & ref_bar_pitched_staves[ref_j]
+                ):
+                    r_meter_k = 0.0
             loop_ok_k = 0.0 if b_idx in looped_idxs else 1.0
             sys_ok_k = 1.0 if int(b["sys_idx"]) < target_n_sys else 0.0
             r_bar = (
@@ -2137,12 +2859,21 @@ def score_bekern_rollout(
             "orphan_closers": 0.0,
             "spine_collapse_penalty": 0.0,
             "collapsed_spines": 0.0,
+            "partial_collapsed_spines": 0.0,
             "empty_spines_hyp": 0.0,
             "dropped_staves": 0.0,
             "max_staves_hyp": 0.0,
             "max_staves_ref": 0.0,
             "staff_count_consistency_penalty": 0.0,
             "staff_count_drift": 0.0,
+            "transpose_mismatch_penalty": 0.0,
+            "transpose_mismatched_staves": 0.0,
+            "header_explosion_penalty": 0.0,
+            "header_excess_defs": 0.0,
+            "ngram_spam_penalty": 0.0,
+            "ngram_spam_excess": 0.0,
+            "cross_system_dup_penalty": 0.0,
+            "cross_system_dup_count": 0.0,
             "n_sys_hyp": 0.0,
             "n_sys_ref": 0.0,
             "m_hyp": 0.0,
@@ -2232,6 +2963,26 @@ def score_bekern_rollout(
         )
     )
 
+    # 13. Per-staff <transpose> mismatch penalty
+    transpose_mismatch_penalty, transpose_mismatched_staves = (
+        compute_transpose_mismatch_penalty(hyp_toks, ref_toks=ref_toks)
+    )
+
+    # 14. Per-system header explosion (<staff-def> / <part>) penalty
+    header_explosion_penalty, header_excess_defs = (
+        compute_header_explosion_penalty(hyp_toks, ref_toks=ref_toks)
+    )
+
+    # 15. Layer-3 n-gram spam penalty (<dir> / @* / </text_span>)
+    ngram_spam_penalty, ngram_spam_excess = compute_ngram_spam_penalty(
+        hyp_toks, ref_toks=ref_toks
+    )
+
+    # 16. Cross-system duplicate copy penalty (net of ref_toks)
+    cross_system_dup_penalty, cross_system_dup_count = (
+        compute_cross_system_dup_penalty(hyp_toks, ref_toks=ref_toks)
+    )
+
     reward = (
         0.45 * tok_lcs
         + 0.30 * bar_note_f1
@@ -2246,6 +2997,10 @@ def score_bekern_rollout(
         - span_balance_penalty
         - spine_collapse_penalty
         - staff_count_consistency_penalty
+        - transpose_mismatch_penalty
+        - header_explosion_penalty
+        - ngram_spam_penalty
+        - cross_system_dup_penalty
     )
 
     metrics: Dict[str, float] = {
@@ -2275,12 +3030,21 @@ def score_bekern_rollout(
         "orphan_closers": float(orphan_closers),
         "spine_collapse_penalty": float(spine_collapse_penalty),
         "collapsed_spines": float(spine_metrics["collapsed_spines"]),
+        "partial_collapsed_spines": float(spine_metrics["partial_collapsed_spines"]),
         "empty_spines_hyp": float(spine_metrics["empty_spines_hyp"]),
         "dropped_staves": float(spine_metrics["dropped_staves"]),
         "max_staves_hyp": float(spine_metrics["max_staves_hyp"]),
         "max_staves_ref": float(spine_metrics["max_staves_ref"]),
         "staff_count_consistency_penalty": float(staff_count_consistency_penalty),
         "staff_count_drift": float(staff_count_drift),
+        "transpose_mismatch_penalty": float(transpose_mismatch_penalty),
+        "transpose_mismatched_staves": float(transpose_mismatched_staves),
+        "header_explosion_penalty": float(header_explosion_penalty),
+        "header_excess_defs": float(header_excess_defs),
+        "ngram_spam_penalty": float(ngram_spam_penalty),
+        "ngram_spam_excess": float(ngram_spam_excess),
+        "cross_system_dup_penalty": float(cross_system_dup_penalty),
+        "cross_system_dup_count": float(cross_system_dup_count),
         "n_sys_hyp": float(n_sys_hyp),
         "n_sys_ref": float(n_sys_ref),
         "m_hyp": float(m_hyp),

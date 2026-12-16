@@ -2111,6 +2111,259 @@ def test_ocr_rec_version_cli_and_backend_forwarding():
     assert len(ocr_bridge._TROCR_MODELS) == 0
 
 
+def test_prose_score_thresh_11_float_csv_json_and_decode_cfg(tmp_path):
+    import hpo_decode_sweep as hpo_sweep
+    import prose_layout_head as plh
+
+    base = ["--ckpt", "m.pt", "--manifest", "man.json", "--pred-dir", "out"]
+
+    # 1. 11-float CSV and JSON list parsing + scalar float backward compatibility
+    thr_11 = [0.25, 0.30, 0.90, 0.35, 0.40, 0.45, 0.50, 0.55, 0.60, 0.65, 0.70]
+    csv_str = ",".join(str(v) for v in thr_11)
+    json_str = json.dumps(thr_11)
+
+    args_csv = nsi.build_args(base + ["--prose-score-thresh", csv_str])
+    assert isinstance(args_csv.prose_score_thresh, list)
+    assert args_csv.prose_score_thresh == pytest.approx(thr_11)
+
+    args_json = nsi.build_args(base + ["--prose-score-thresh", json_str])
+    assert args_json.prose_score_thresh == pytest.approx(thr_11)
+
+    with pytest.raises(ValueError):
+        nsi.parse_prose_score_thresh("0.3,0.4,0.5")
+
+    # 2. Per-class threshold behavior in extract_page_ocr_regions:
+    # title (idx 0): logit 0.0 -> sigmoid 0.50 >= 0.25 (KEPT)
+    # composer (idx 2): logit 1.0 -> sigmoid 0.731 < 0.90 (SUPPRESSED)
+    p_out = _make_prose_layout_out([("title", 1, 2, 0.0), ("composer", 2, 5, 1.0)])
+    regs = nsi.extract_page_ocr_regions(
+        {"prose_layout_out": p_out},
+        tokens=["clef-G2", "4c"],
+        score_thresh=thr_11,
+    )
+    assert [r["cls"] for r in regs] == ["title"]
+
+    # 3. extract_prose_peaks_raw caches raw peaks at 0.05 (even on NC pages, pre-NMS)
+    raw_peaks = nsi.extract_prose_peaks_raw({"prose_layout_out": p_out}, score_thresh=0.05, topk=128)
+    assert raw_peaks is not None
+    assert sorted(p["cls"] for p in raw_peaks) == ["composer", "title"]
+
+    # 4. New Bar-KV-Rewind & VCD CLI flags + hpo_decode_sweep KnobSpec wiring
+    args_rw = nsi.build_args(
+        base
+        + [
+            "--bar-kv-rewind",
+            "--bar-kv-rewind-loop-dice-thr",
+            "0.85",
+            "--bar-kv-rewind-max-lp-drop",
+            "2.2",
+            "--vcd-alpha",
+            "0.4",
+            "--prose-nms-iou",
+            "0.55",
+        ]
+    )
+    assert args_rw.bar_kv_rewind_loop_dice_thr == pytest.approx(0.85)
+    assert args_rw.bar_kv_rewind_max_lp_drop == pytest.approx(2.2)
+    assert args_rw.vcd_alpha == pytest.approx(0.4)
+    assert args_rw.prose_nms_iou == pytest.approx(0.55)
+    assert "loop_dice_thr" in hpo_sweep.SWEEP_KNOBS
+    assert "max_lp_drop" in hpo_sweep.SWEEP_KNOBS
+    assert hpo_sweep.SWEEP_KNOBS["loop_dice_thr"].cli_flag == "--bar-kv-rewind-loop-dice-thr"
+    assert hpo_sweep.SWEEP_KNOBS["max_lp_drop"].cli_flag == "--bar-kv-rewind-max-lp-drop"
+
+    # 5. --decode-cfg loads calibrated knobs while letting explicit CLI flags override
+    cfg_path = tmp_path / "best_decode_cfg.json"
+    cfg_path.write_text(
+        json.dumps(
+            {
+                "prose_score_thresh": thr_11,
+                "prose_nms_iou": 0.50,
+                "ocr_conf_thresh": 0.72,
+                "bar_kv_rewind_loop_dice_thr": 0.88,
+                "bar_kv_rewind_max_lp_drop": 1.5,
+                "vcd_alpha": 0.35,
+            }
+        ),
+        encoding="utf-8",
+    )
+    args_cfg = nsi.build_args(base + ["--decode-cfg", str(cfg_path), "--vcd-alpha", "0.2"])
+    assert args_cfg.prose_score_thresh == pytest.approx(thr_11)
+    assert args_cfg.prose_nms_iou == pytest.approx(0.50)
+    assert args_cfg.ocr_conf_thresh == pytest.approx(0.72)
+    assert args_cfg.bar_kv_rewind_loop_dice_thr == pytest.approx(0.88)
+    assert args_cfg.bar_kv_rewind_max_lp_drop == pytest.approx(1.5)
+    # Explicit CLI flag overrides JSON value
+    assert args_cfg.vcd_alpha == pytest.approx(0.2)
+    assert len(plh.PROSE_CLASSES) == 11
+
+
+def test_post_ckpt_hpo_stage1_and_stage2_dry_run(tmp_path):
+    import post_ckpt_hpo
+    import prose_layout_head as plh
+
+    # Build synthetic manifest (20 music pages across 4 domains + 24 NC pages)
+    pages = []
+    bekern_rows = []
+    for dom in ("CDR", "ALS", "RWP", "HWM"):
+        for idx in range(5):
+            pid = f"{dom.lower()}-{idx:02d}"
+            pages.append(
+                {
+                    "page_id": pid,
+                    "work_id": pid,
+                    "domain": dom,
+                    "complexity_tier": "T1",
+                    "is_negative_control": False,
+                    "image_path": str(tmp_path / f"{pid}.png"),
+                }
+            )
+            bekern_rows.append(
+                {
+                    "page_id": pid,
+                    "domain": dom,
+                    "toks_clean": ["clef-G-2", "key+0", "time-4-4", "whole", "C", "4", "bar"],
+                    "prose_peaks_raw": [
+                        {
+                            "cls": "title",
+                            "cls_idx": plh.PROSE_CLASS_TO_IDX["title"],
+                            "orientation_deg": 0,
+                            "bbox": [0.2, 0.05, 0.8, 0.12],
+                            "conf": 0.88,
+                        },
+                        {
+                            "cls": "title",
+                            "cls_idx": plh.PROSE_CLASS_TO_IDX["title"],
+                            "orientation_deg": 0,
+                            "bbox": [0.21, 0.05, 0.79, 0.12],
+                            "conf": 0.48,
+                        },
+                        {
+                            "cls": "page_number",
+                            "cls_idx": plh.PROSE_CLASS_TO_IDX["page_number"],
+                            "orientation_deg": 0,
+                            "bbox": [0.90, 0.02, 0.96, 0.06],
+                            "conf": 0.82,
+                        },
+                    ],
+                    "gt_prose_boxes": [
+                        {"cls": "title", "bbox": [0.2, 0.05, 0.8, 0.12]},
+                        {"cls": "page_number", "bbox": [0.90, 0.02, 0.96, 0.06]},
+                    ],
+                    "ocr_span_candidates": [
+                        {
+                            "tier1_conf": 0.60,
+                            "tier1_correct": False,
+                            "tier2_conf": 0.90,
+                            "tier2_correct": True,
+                            "omr_correct": False,
+                        }
+                    ],
+                    "pf": {"export_tag": "ok-rust"},
+                }
+            )
+
+    for idx in range(24):
+        pid = f"nc-{idx:02d}"
+        pages.append(
+            {
+                "page_id": pid,
+                "work_id": pid,
+                "domain": "CDR",
+                "complexity_tier": "NC",
+                "is_negative_control": True,
+                "image_path": str(tmp_path / f"{pid}.png"),
+            }
+        )
+        # Inject NC false-positive prose peaks on first two NC pages to verify Stage-1 NC floor
+        nc_peaks = []
+        if idx == 0:
+            nc_peaks.append(
+                {
+                    "cls": "title",
+                    "cls_idx": plh.PROSE_CLASS_TO_IDX["title"],
+                    "orientation_deg": 0,
+                    "bbox": [0.1, 0.1, 0.4, 0.2],
+                    "conf": 0.42,
+                }
+            )
+        if idx == 1:
+            nc_peaks.append(
+                {
+                    "cls": "page_number",
+                    "cls_idx": plh.PROSE_CLASS_TO_IDX["page_number"],
+                    "orientation_deg": 0,
+                    "bbox": [0.85, 0.02, 0.95, 0.06],
+                    "conf": 0.61,
+                }
+            )
+        bekern_rows.append(
+            {
+                "page_id": pid,
+                "domain": "CDR",
+                "toks_clean": [],
+                "prose_peaks_raw": nc_peaks,
+                "pf": {"export_tag": "ok-empty-abstain"},
+            }
+        )
+
+    manifest_path = tmp_path / "manifest.json"
+    manifest_path.write_text(
+        json.dumps({"benchmark_version": "0.3.0", "split": "dev-v1", "pages": pages}),
+        encoding="utf-8",
+    )
+    bekern_path = tmp_path / "decoded_bekern.jsonl"
+    bekern_path.write_text(
+        "\n".join(json.dumps(r) for r in bekern_rows) + "\n",
+        encoding="utf-8",
+    )
+    ckpt_dir = tmp_path / "ckpt"
+
+    rc = post_ckpt_hpo.main(
+        [
+            "--bekern-jsonl",
+            str(bekern_path),
+            "--manifest",
+            str(manifest_path),
+            "--ckpt-dir",
+            str(ckpt_dir),
+            "--dry-run",
+        ]
+    )
+    assert rc == 0
+
+    best_cfg_path = ckpt_dir / "best_decode_cfg.json"
+    assert best_cfg_path.is_file()
+    cfg_data = json.loads(best_cfg_path.read_text(encoding="utf-8"))
+    assert cfg_data["dry_run"] is True
+    assert len(cfg_data["prose_score_thresh"]) == 11
+    assert cfg_data["nc_gate"]["nc_pass"] is True
+    assert cfg_data["nc_gate"]["nc_passed"] == 24
+    assert cfg_data["nc_gate"]["nc_total"] == 24
+    assert cfg_data["nc_gate"]["nc_fp_boxes"] == 0
+    # Calibrated thresholds strictly exceed NC max peaks (0.42 for title, 0.61 for page_number)
+    assert cfg_data["prose_score_thresh"][plh.PROSE_CLASS_TO_IDX["title"]] > 0.42
+    assert cfg_data["prose_score_thresh"][plh.PROSE_CLASS_TO_IDX["page_number"]] > 0.61
+
+    # Verify eval_uni_northstar_infer.py --decode-cfg loads best_decode_cfg.json cleanly
+    ns_loaded = nsi.build_args(
+        [
+            "--ckpt",
+            "m.pt",
+            "--manifest",
+            str(manifest_path),
+            "--pred-dir",
+            str(tmp_path / "out"),
+            "--decode-cfg",
+            str(best_cfg_path),
+        ]
+    )
+    assert ns_loaded.prose_score_thresh == pytest.approx(cfg_data["prose_score_thresh"])
+    assert ns_loaded.prose_nms_iou == pytest.approx(cfg_data["prose_nms_iou"])
+    assert ns_loaded.ocr_conf_thresh == pytest.approx(cfg_data["ocr_conf_thresh"])
+
+
+
 
 
 

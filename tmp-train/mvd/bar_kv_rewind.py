@@ -23,11 +23,13 @@ Zero-training-cost inference decoding algorithm for ``UniOMRv2``:
 
 from __future__ import annotations
 
+import contextlib
+import contextvars
 import copy
 import math
 import time
 from dataclasses import dataclass, field
-from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
+from typing import Any, Dict, Iterator, List, Optional, Sequence, Set, Tuple
 
 import torch
 import torch.nn.functional as F
@@ -90,7 +92,119 @@ class BarRewindConfig:
     loop_dice_thr: float = 0.90
     loop_min_toks: int = 8
     cross_sys_loop_enabled: bool = True
+    sys_visual_cos_thr: float = 0.85
     zero_bar_eos_enabled: bool = True
+    vcd_alpha: float = 0.0
+    vcd_beta: float = 0.1
+
+
+_REWIND_KNOB_OVERRIDES: contextvars.ContextVar[Optional[Dict[str, float]]] = contextvars.ContextVar(
+    "_REWIND_KNOB_OVERRIDES", default=None
+)
+
+
+@contextlib.contextmanager
+def override_rewind_knobs(
+    *,
+    loop_dice_thr: Optional[float] = None,
+    max_lp_drop: Optional[float] = None,
+    vcd_alpha: Optional[float] = None,
+) -> Iterator[None]:
+    """Context-local override for ``BarRewindConfig`` knobs (used by eval runners)."""
+    overrides: Dict[str, float] = {}
+    if loop_dice_thr is not None:
+        overrides["loop_dice_thr"] = float(loop_dice_thr)
+    if max_lp_drop is not None:
+        overrides["max_lp_drop"] = float(max_lp_drop)
+    if vcd_alpha is not None:
+        overrides["vcd_alpha"] = float(vcd_alpha)
+    if not overrides:
+        yield
+        return
+    token = _REWIND_KNOB_OVERRIDES.set(overrides)
+    try:
+        yield
+    finally:
+        _REWIND_KNOB_OVERRIDES.reset(token)
+
+
+def apply_selective_vcd_logits(
+    img_logits: torch.Tensor,
+    blank_logits: torch.Tensor,
+    *,
+    alpha: float = 0.4,
+    beta: float = 0.1,
+    eos_id: Optional[int] = None,
+) -> torch.Tensor:
+    """Apply Selective Visual Contrastive Decoding (VCD) with APC mask and strict ``eos_id`` exemption.
+
+    Computes ``(1 + alpha) * img_logits - alpha * blank_logits`` restricted to the Adaptive
+    Plausibility Constraint (APC) head ``P_img >= beta * max(P_img)``. Tokens outside the
+    APC head are masked to ``-inf`` so contrastive subtraction never boosts implausible tail
+    tokens. ``eos_id`` is strictly exempt (``vcd_logits[..., eos_id] = img_logits[..., eos_id]``)
+    so negative controls and valid ``<eos>`` termination are never suppressed.
+    """
+    alpha_f = float(alpha)
+    if alpha_f <= 0.0:
+        return img_logits
+    img_f = img_logits.float()
+    if not bool(torch.isfinite(img_f).any()):
+        return img_logits
+    blk_f = blank_logits.float()
+    safe_blk = torch.where(torch.isfinite(blk_f), blk_f, img_f)
+
+    probs = F.softmax(img_f, dim=-1)
+    max_p = probs.max(dim=-1, keepdim=True).values
+    apc_mask = torch.isfinite(img_f) & (probs >= (float(beta) * max_p))
+
+    raw_vcd = (1.0 + alpha_f) * img_f - alpha_f * safe_blk
+    vcd_logits = torch.where(apc_mask, raw_vcd, torch.full_like(img_f, float("-inf")))
+
+    if eos_id is not None:
+        eid = int(eos_id)
+        if 0 <= eid < int(img_f.shape[-1]):
+            vcd_logits = vcd_logits.clone()
+            vcd_logits[..., eid] = img_f[..., eid]
+
+    return vcd_logits.to(dtype=img_logits.dtype)
+
+
+def _compute_sys_band_visual_cos(
+    images: torch.Tensor,
+    sys_idx: int,
+    total_sys_est: Optional[float] = None,
+) -> Optional[float]:
+    """Compute lightweight cosine similarity between current and previous system image bands.
+
+    Returns ``None`` if ``sys_idx < 1`` or if the input image has near-zero spatial variance
+    (e.g. synthetic blank/constant test tensors).
+    """
+    if sys_idx < 1 or images.ndim != 4 or int(images.shape[2]) < 16 or int(images.shape[3]) < 8:
+        return None
+    gray = images[0].float().mean(dim=0)  # [H, W]
+    if float(gray.std().item()) < 1e-4:
+        return None
+    h_px = int(gray.shape[0])
+    n_bands = max(
+        int(sys_idx) + 1,
+        int(round(float(total_sys_est))) if (total_sys_est is not None and float(total_sys_est) >= 2.0) else (int(sys_idx) + 1),
+    )
+    band_h = max(4, h_px // n_bands)
+    y0_prev = max(0, min(h_px - 4, (int(sys_idx) - 1) * band_h))
+    y1_prev = max(y0_prev + 4, min(h_px, int(sys_idx) * band_h))
+    y0_cur = max(0, min(h_px - 4, int(sys_idx) * band_h))
+    y1_cur = max(y0_cur + 4, min(h_px, (int(sys_idx) + 1) * band_h))
+
+    b_prev = (1.0 - gray[y0_prev:y1_prev, :]).unsqueeze(0).unsqueeze(0)
+    b_cur = (1.0 - gray[y0_cur:y1_cur, :]).unsqueeze(0).unsqueeze(0)
+    v_prev = F.interpolate(b_prev, size=(16, 64), mode="bilinear", align_corners=False).reshape(-1)
+    v_cur = F.interpolate(b_cur, size=(16, 64), mode="bilinear", align_corners=False).reshape(-1)
+    n_prev = float(v_prev.norm().item())
+    n_cur = float(v_cur.norm().item())
+    if n_prev < 1e-6 or n_cur < 1e-6:
+        return None
+    cos = float(torch.dot(v_prev, v_cur).item()) / (n_prev * n_cur)
+    return max(-1.0, min(1.0, cos))
 
 
 def effective_max_bar_toks(base_max_bar_toks: int, n_staves: int) -> int:
@@ -456,8 +570,18 @@ class BarAnchorMonitor:
             "n_staves": float(n_staves),
         }
 
-    def evaluate_sys_loop(self) -> Tuple[bool, float]:
-        """Check whether current ``<sys>`` block has token-sequence Dice >= ``loop_dice_thr`` with previous ``<sys>``."""
+    def evaluate_sys_loop(
+        self,
+        sys_visual_cos: Optional[float] = None,
+    ) -> Tuple[bool, float]:
+        """Check whether current ``<sys>`` block has token-sequence Dice >= ``loop_dice_thr`` with previous ``<sys>``.
+
+        When ``sys_visual_cos`` is provided, applies the visual-band cosine gate
+        (``cfg.sys_visual_cos_thr``, default ``0.85``): visually identical system bands
+        (``sys_visual_cos >= 0.85``, real musical repeats) are NOT flagged as copy-loops,
+        while visually distinct bands (``sys_visual_cos < 0.85``) emitting identical tokens
+        ARE flagged.
+        """
         if not self.cfg.cross_sys_loop_enabled:
             return False, 0.0
         min_toks = max(1, int(self.cfg.loop_min_toks))
@@ -469,9 +593,17 @@ class BarAnchorMonitor:
         ):
             return False, 0.0
         dice = _token_sequence_dice(self.cur_sys_toks, self.prev_sys_toks)
-        return dice >= float(self.cfg.loop_dice_thr), float(dice)
+        if dice < float(self.cfg.loop_dice_thr):
+            return False, float(dice)
+        if sys_visual_cos is not None and math.isfinite(float(sys_visual_cos)):
+            if float(sys_visual_cos) >= float(self.cfg.sys_visual_cos_thr):
+                return False, float(dice)
+        return True, float(dice)
 
-    def evaluate_loop_trigger(self) -> Tuple[Optional[str], float]:
+    def evaluate_loop_trigger(
+        self,
+        sys_visual_cos: Optional[float] = None,
+    ) -> Tuple[Optional[str], float]:
         """Check 2-bar verbatim loop or cross-system verbatim loop (token-sequence Dice >= ``loop_dice_thr``)."""
         if not self.cfg.cross_sys_loop_enabled:
             return None, 0.0
@@ -490,7 +622,7 @@ class BarAnchorMonitor:
                 if dice_2bar >= thr:
                     return "loop_2bar", float(dice_2bar)
         # (a2) Current <sys> block vs immediately preceding <sys> block
-        sys_flagged, dice_sys = self.evaluate_sys_loop()
+        sys_flagged, dice_sys = self.evaluate_sys_loop(sys_visual_cos=sys_visual_cos)
         if sys_flagged:
             return "cross_sys_loop", float(dice_sys)
         return None, 0.0
@@ -501,7 +633,11 @@ class BarAnchorMonitor:
             return False
         return self.total_bars == 0 and self.header_tok_count > 0
 
-    def evaluate_trigger_a(self, bar_tok: str = "bar") -> Tuple[Optional[str], Dict[str, float]]:
+    def evaluate_trigger_a(
+        self,
+        bar_tok: str = "bar",
+        sys_visual_cos: Optional[float] = None,
+    ) -> Tuple[Optional[str], Dict[str, float]]:
         errs = self.compute_bar_errors(bar_tok=bar_tok)
         if errs["meter_err"] > 1e-3:
             return "meter", errs
@@ -509,7 +645,7 @@ class BarAnchorMonitor:
             return "staff", errs
         if errs["max_reg_jump"] >= float(self.cfg.register_jump_semitones):
             return "register", errs
-        loop_reason, loop_dice = self.evaluate_loop_trigger()
+        loop_reason, loop_dice = self.evaluate_loop_trigger(sys_visual_cos=sys_visual_cos)
         if loop_reason is not None:
             errs["loop_dice"] = float(loop_dice)
             return loop_reason, errs
@@ -538,6 +674,7 @@ class BarAnchorMonitor:
         prob: float = 1.0,
         logprob: float = 0.0,
         step_logits: Optional[torch.Tensor] = None,
+        sys_visual_cos: Optional[float] = None,
     ) -> str:
         """Advance monitor & grammar state on one emitted token.
 
@@ -598,7 +735,9 @@ class BarAnchorMonitor:
             self.cur_sys_toks.append(tok)
             return "bar_close"
         if not in_txt and tok == "<sys>":
-            self.last_sys_loop_flagged, self.last_sys_loop_dice = self.evaluate_sys_loop()
+            self.last_sys_loop_flagged, self.last_sys_loop_dice = self.evaluate_sys_loop(
+                sys_visual_cos=sys_visual_cos
+            )
             if self.cur_sys_toks:
                 self.prev_sys_toks = list(self.cur_sys_toks)
             self.cur_sys_toks = []
@@ -943,6 +1082,8 @@ def _beam_redecode_bar(
     cfg: BarRewindConfig,
     device: torch.device,
     ignore_lp_drop: bool = False,
+    past_ref_anchor: Any = None,
+    vcd_alpha: float = 0.0,
 ) -> Optional[Tuple[List[int], float, Dict[str, float]]]:
     """Run a ``k <= beam_k`` remaining-beat-constrained beam from ``anchor`` for a single bar.
 
@@ -979,6 +1120,26 @@ def _beam_redecode_bar(
         out_extra=None,
     )
     step_lg0 = logits0[0, -1, :].float()
+    use_vcd = float(vcd_alpha) > 0.0 and past_ref_anchor is not None
+    kv_ref0: Any = None
+    if use_vcd:
+        blk_logits0, _, _, _, kv_ref0 = model._decode_tokens_impl(
+            trig_t,
+            memory=None,
+            return_mtp=False,
+            return_aux=False,
+            past_kvs=past_ref_anchor,
+            use_cache=True,
+            apply_tok_dropout=False,
+            out_extra=None,
+        )
+        step_lg0 = apply_selective_vcd_logits(
+            step_lg0,
+            blk_logits0[0, -1, :].float(),
+            alpha=float(vcd_alpha),
+            beta=float(cfg.vcd_beta),
+            eos_id=eos_id,
+        )
 
     # Never allow Layer-3 text-span open/close tokens, EOS, or <sys> inside beam
     # re-decoding: beam rewind replays music tokens for a single bar and must never
@@ -1086,6 +1247,7 @@ def _beam_redecode_bar(
                 "ids": [int(tid_val)],
                 "gs": gs_b,
                 "kv": kv0,
+                "kv_ref": kv_ref0,
                 "has_pickup": hp,
                 "pitches": pm,
                 "clef_chg": cc,
@@ -1119,6 +1281,25 @@ def _beam_redecode_bar(
                 out_extra=None,
             )
             step_lg = lg_b[0, -1, :].float()
+            kv_ref_b: Any = None
+            if use_vcd and b.get("kv_ref") is not None:
+                blk_lg_b, _, _, _, kv_ref_b = model._decode_tokens_impl(
+                    last_t,
+                    memory=None,
+                    return_mtp=False,
+                    return_aux=False,
+                    past_kvs=b["kv_ref"],
+                    use_cache=True,
+                    apply_tok_dropout=False,
+                    out_extra=None,
+                )
+                step_lg = apply_selective_vcd_logits(
+                    step_lg,
+                    blk_lg_b[0, -1, :].float(),
+                    alpha=float(vcd_alpha),
+                    beta=float(cfg.vcd_beta),
+                    eos_id=eos_id,
+                )
             gs_cur = b["gs"]
             allowed = _allowed_id_set(gs_cur, eos_id=eos_id)
             forb = _remaining_beat_forbidden_ids(gs_cur, monitor.tok_to_id) | beam_forb_ids
@@ -1183,6 +1364,7 @@ def _beam_redecode_bar(
                             "ids": new_ids,
                             "gs": gs_nxt,
                             "kv": kv_b,
+                            "kv_ref": kv_ref_b,
                             "has_pickup": hp,
                             "pitches": pm,
                             "clef_chg": cc,
@@ -1247,7 +1429,12 @@ def generate_with_bar_kv_rewind(
         raise ValueError(f"generate_with_bar_kv_rewind requires batch size 1, got {images.shape[0]}")
 
     t_start = time.perf_counter()
-    rw_cfg = cfg or BarRewindConfig(enabled=True)
+    rw_cfg = copy.copy(cfg) if cfg is not None else BarRewindConfig(enabled=True)
+    _knob_ov = _REWIND_KNOB_OVERRIDES.get()
+    if _knob_ov:
+        for _k, _v in _knob_ov.items():
+            if hasattr(rw_cfg, _k):
+                setattr(rw_cfg, _k, _v)
     device = images.device
     vocab_size = int(model.cfg.vocab_size)
     bos_id = model.cfg.resolved_bos_id()
@@ -1321,11 +1508,39 @@ def generate_with_bar_kv_rewind(
         pending_close=False,
     )
 
-    # Lazy blank-memory state for Trigger B
+    # Lazy blank-memory state for Trigger B and Selective VCD re-decode
     cached_mem_blank: Optional[torch.Tensor] = mem_blank[0] if mem_blank is not None else None
     cached_coord_blank: Optional[torch.Tensor] = mem_blank[1] if mem_blank is not None else None
     past_ref: Any = None
     ref_synced_len: int = 0
+
+    def _prepare_past_ref_anchor(anchor_kv_len: int) -> Any:
+        nonlocal cached_mem_blank, cached_coord_blank, past_ref, ref_synced_len
+        if cached_mem_blank is None:
+            blank_img = torch.ones_like(images)
+            cached_mem_blank, _, b_rinfo = model.encode_image(blank_img, return_aux=False)
+            cached_coord_blank = b_rinfo.get("coord_feat")
+        if past_ref is None:
+            past_ref = model.precompute_cross_kv(cached_mem_blank, coord_feat=cached_coord_blank)
+            ref_synced_len = 0
+        if anchor_kv_len > ref_synced_len:
+            sync_ids = torch.tensor(
+                [out_ids[ref_synced_len:anchor_kv_len]], dtype=torch.long, device=device
+            )
+            _, _, _, _, past_ref = model._decode_tokens_impl(
+                sync_ids,
+                memory=None,
+                return_mtp=False,
+                return_aux=False,
+                past_kvs=past_ref,
+                use_cache=True,
+                apply_tok_dropout=False,
+                out_extra=None,
+            )
+            ref_synced_len = anchor_kv_len
+        if ref_synced_len > anchor_kv_len:
+            return model._slice_music_prefix_kvs(past_ref, 0, anchor_kv_len)
+        return past_ref
 
     _mtp_heads = getattr(model, "mtp_heads", None)
     n_mtp = len(_mtp_heads) if (use_mtp_spec and _mtp_heads is not None) else 0
@@ -1498,6 +1713,8 @@ def generate_with_bar_kv_rewind(
                         pending_close=pending_close,
                     )
                     sliced_kv = model._slice_music_prefix_kvs(new_past_kvs, 0, eos_anchor.kv_len)
+                    eos_vcd_alpha = float(rw_cfg.vcd_alpha) if float(rw_cfg.vcd_alpha) > 0.0 else 0.0
+                    eos_past_ref = _prepare_past_ref_anchor(eos_anchor.kv_len) if eos_vcd_alpha > 0.0 else None
                     win = _beam_redecode_bar(
                         model=model,
                         past_kvs_anchor=sliced_kv,
@@ -1509,6 +1726,8 @@ def generate_with_bar_kv_rewind(
                         cfg=rw_cfg,
                         device=device,
                         ignore_lp_drop=True,
+                        past_ref_anchor=eos_past_ref,
+                        vcd_alpha=eos_vcd_alpha,
                     )
                     if win is not None:
                         win_ids, _win_lp, _win_errs = win
@@ -1581,11 +1800,17 @@ def generate_with_bar_kv_rewind(
                 done = True
                 break
 
+            _cur_sys_cos = (
+                _compute_sys_band_visual_cos(images, monitor.sys_idx, _sys_cnt_pred)
+                if monitor.sys_idx >= 1 and monitor.tok_str(next_id) in ("<sys>", *_BAR_CLOSE_TOKENS)
+                else None
+            )
             ev = monitor.observe_token(
                 next_id,
                 prob=tok_prob,
                 logprob=tok_lp,
                 step_logits=step_logits if rw_cfg.visual_kl_enabled else None,
+                sys_visual_cos=_cur_sys_cos,
             )
             if guard_state is not None:
                 guard_state.update(monitor.tok_str(next_id))
@@ -1616,7 +1841,10 @@ def generate_with_bar_kv_rewind(
                 trig_reason: Optional[str] = None
                 failed_errs: Dict[str, float] = {"meter_err": 0.0, "voice_err": 0.0, "staff_err": 0.0, "max_reg_jump": 0.0}
                 if rw_cfg.enabled and n_triggered < int(rw_cfg.max_rewinds_per_page) and anchor is not None:
-                    trig_reason, failed_errs = monitor.evaluate_trigger_a(bar_tok=bar_tok)
+                    trig_reason, failed_errs = monitor.evaluate_trigger_a(
+                        bar_tok=bar_tok,
+                        sys_visual_cos=_cur_sys_cos,
+                    )
                     if trig_reason is None and monitor.should_check_visual_kl():
                         visual_kl_checks += 1
                         if cached_mem_blank is None:
@@ -1646,6 +1874,15 @@ def generate_with_bar_kv_rewind(
                     failed_raw_lp = float(sum(monitor.cur_bar_logprobs))
 
                     sliced_kv = model._slice_music_prefix_kvs(new_past_kvs, 0, anchor.kv_len)
+                    bar_vcd_alpha = (
+                        float(rw_cfg.vcd_alpha)
+                        if (
+                            float(rw_cfg.vcd_alpha) > 0.0
+                            and trig_reason in ("loop_2bar", "cross_sys_loop", "visual_kl", "zero_bar_eos")
+                        )
+                        else 0.0
+                    )
+                    bar_past_ref = _prepare_past_ref_anchor(anchor.kv_len) if bar_vcd_alpha > 0.0 else None
                     win = _beam_redecode_bar(
                         model=model,
                         past_kvs_anchor=sliced_kv,
@@ -1656,6 +1893,8 @@ def generate_with_bar_kv_rewind(
                         eos_id=eos_id,
                         cfg=rw_cfg,
                         device=device,
+                        past_ref_anchor=bar_past_ref,
+                        vcd_alpha=bar_vcd_alpha,
                     )
                     if win is not None:
                         win_ids, _win_lp, _win_errs = win

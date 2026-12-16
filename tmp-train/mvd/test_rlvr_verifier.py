@@ -29,15 +29,19 @@ if str(_MVD_DIR) not in sys.path:
     sys.path.insert(0, str(_MVD_DIR))
 
 from rlvr_verifier import (  # noqa: E402
+    compute_cross_system_dup_penalty,
     compute_dense_prm_token_rewards,
     compute_expr_l3_f1,
+    compute_header_explosion_penalty,
     compute_multirest_double_emit_penalty,
+    compute_ngram_spam_penalty,
     compute_r_meter,
     compute_span_balance_penalty,
     compute_spine_collapse_penalty,
     compute_staff_count_consistency_penalty,
     compute_sys_count_alignment_penalty,
     compute_tail_bar_loop_penalty,
+    compute_transpose_mismatch_penalty,
     score_bekern_rollout,
 )
 
@@ -955,3 +959,292 @@ def test_dense_prm_localizes_bar_meter_and_loop_errors() -> None:
     # Negative control bypass returns all zeros
     r_nc = compute_dense_prm_token_rewards(hyp_m_ids, nc_ref_ids, id2tok, seq_len=len(hyp_m_ids), hit_eos=True)
     assert all(v == 0.0 for v in r_nc)
+
+
+# ---------------------------------------------------------------------------
+# 8. Group C Fixes: <transpose>, Header Explosion, Partial Spine Collapse,
+#    N-gram Spam, Cross-System Dup, and Sliding-Window / k<=12 Bar Loops
+# ---------------------------------------------------------------------------
+
+
+def test_transpose_sounding_pitch_bar_note_f1_penalty_and_prm() -> None:
+    """Spurious <transpose> 14 24 drops bar_note_f1 1.0->0.0, incurs penalty, and lowers PRM r_hdr."""
+    bar = _pitched_bar("C", "D", "E", "F")
+    ref_concert = ["<part>", "<staff-def>", "clef-G-2", "key+0", "time-4-4"] + bar
+    hyp_spurious_tr = [
+        "<part>", "<staff-def>", "clef-G-2", "key+0", "time-4-4",
+        "<transpose>", "14", "24",
+    ] + bar
+
+    # Direct penalty check: 1 mismatched staff -> 0.25; exact-GT -> 0.0
+    assert compute_transpose_mismatch_penalty(ref_concert, ref_toks=ref_concert) == (0.0, 0)
+    assert compute_transpose_mismatch_penalty(hyp_spurious_tr, ref_toks=hyp_spurious_tr) == (0.0, 0)
+    pen1, n1 = compute_transpose_mismatch_penalty(hyp_spurious_tr, ref_toks=ref_concert)
+    assert n1 == 1 and math.isclose(pen1, 0.25, abs_tol=1e-6)
+
+    # 2+ mismatched staves -> capped at 0.50
+    ref_2 = [
+        "<part>", "<staff-def>", "clef-G-2", "<transpose>", "-1", "-2",
+        "<part>", "<staff-def>", "clef-G-2", "<transpose>", "-4", "-7",
+        "<part>", "<staff-def>", "clef-F-4",
+    ] + _multi_staff_bar([_pitched_staff("C", "D", "4")] * 3)
+    hyp_2_missing = [
+        "<part>", "<staff-def>", "clef-G-2",
+        "<part>", "<staff-def>", "clef-G-2",
+        "<part>", "<staff-def>", "clef-F-4", "<transpose>", "0", "-12",
+    ] + _multi_staff_bar([_pitched_staff("C", "D", "4")] * 3)
+    pen3, n3 = compute_transpose_mismatch_penalty(hyp_2_missing, ref_toks=ref_2)
+    assert n3 == 3 and math.isclose(pen3, 0.50, abs_tol=1e-6)
+
+    # End-to-end score_bekern_rollout: spurious <transpose> 14 24 drops bar_note_f1 from 1.0 to 0.0
+    encoded, id2tok = _build_vocab_and_encode(ref_concert, hyp_spurious_tr, ref_2)
+    ref_ids, hyp_bad_ids, ref2_ids = encoded
+
+    r_ok, m_ok = score_bekern_rollout(ref_ids, ref_ids, id2tok)
+    assert math.isclose(m_ok["bar_note_f1"], 1.0, abs_tol=1e-6)
+    assert m_ok["transpose_mismatch_penalty"] == 0.0
+    assert math.isclose(r_ok, 1.0, abs_tol=1e-6)
+
+    r_bad, m_bad = score_bekern_rollout(hyp_bad_ids, ref_ids, id2tok)
+    assert math.isclose(m_bad["bar_note_f1"], 0.0, abs_tol=1e-6)
+    assert math.isclose(m_bad["transpose_mismatch_penalty"], 0.25, abs_tol=1e-6)
+    assert m_bad["transpose_mismatched_staves"] == 1.0
+    assert r_bad < r_ok - 0.50
+
+    # Exact-GT transposing score achieves full 1.0 bar_note_f1 and 0.0 penalty
+    r_tr_ok, m_tr_ok = score_bekern_rollout(ref2_ids, ref2_ids, id2tok)
+    assert math.isclose(m_tr_ok["bar_note_f1"], 1.0, abs_tol=1e-6)
+    assert m_tr_ok["transpose_mismatch_penalty"] == 0.0
+    assert math.isclose(r_tr_ok, 1.0, abs_tol=1e-6)
+
+    # Dense PRM header reward penalizes spurious ("<transpose>", 14, 24) tuple
+    r_prm_ok = compute_dense_prm_token_rewards(
+        ref_ids[1:], ref_ids, id2tok, seq_len=len(ref_ids) - 1, hit_eos=True
+    )
+    r_prm_bad = compute_dense_prm_token_rewards(
+        hyp_bad_ids[1:], ref_ids, id2tok, seq_len=len(hyp_bad_ids) - 1, hit_eos=True
+    )
+    assert math.isclose(r_prm_ok[0], 1.0, abs_tol=1e-6)
+    assert r_prm_bad[0] < 1.0
+    # Bar tokens also drop to 0 bar_note_f1 under sounding-pitch mismatch
+    assert r_prm_bad[-2] < r_prm_ok[-2]
+
+
+def test_header_explosion_aloha_oe_and_prm_multiset() -> None:
+    """52-part header explosion is caught by both compute_header_explosion_penalty and PRM Counter F1."""
+    part_hdr = [
+        "<group>", "bracket", "barline", "<part>", "<part_name>", "Horn", "</text_span>",
+        "<staff-def>", "lines-5", "clef-G-2", "key+0", "time-4-4",
+    ]
+    bar = _pitched_bar("C", "D", "E", "F")
+    ref_7 = part_hdr * 7 + bar
+    hyp_52 = part_hdr * 52 + bar
+    hyp_9 = part_hdr * 9 + bar
+
+    # Exact-GT -> 0.0 penalty
+    assert compute_header_explosion_penalty(ref_7, ref_toks=ref_7) == (0.0, 0)
+    # +2 excess parts -> 0.24
+    pen_9, ex_9 = compute_header_explosion_penalty(hyp_9, ref_toks=ref_7)
+    assert ex_9 == 2 and math.isclose(pen_9, 0.24, abs_tol=1e-6)
+    # +45 excess parts (aloha-oe 52 vs 7) -> capped at 0.45
+    pen_52, ex_52 = compute_header_explosion_penalty(hyp_52, ref_toks=ref_7)
+    assert ex_52 == 45 and math.isclose(pen_52, 0.45, abs_tol=1e-6)
+
+    # End-to-end score_bekern_rollout + Dense PRM Counter multiset F1
+    encoded, id2tok = _build_vocab_and_encode(ref_7, hyp_52)
+    ref_ids, hyp_52_ids = encoded
+
+    r_ok, m_ok = score_bekern_rollout(ref_ids, ref_ids, id2tok)
+    assert m_ok["header_explosion_penalty"] == 0.0
+    assert m_ok["header_excess_defs"] == 0.0
+
+    r_bad, m_bad = score_bekern_rollout(hyp_52_ids, ref_ids, id2tok)
+    assert math.isclose(m_bad["header_explosion_penalty"], 0.45, abs_tol=1e-6)
+    assert m_bad["header_excess_defs"] == 45.0
+    assert r_bad < r_ok - 0.45
+
+    # Dense PRM header reward MUST drop far below 1.0 (Counter multiset F1, not set F1)
+    prm_ok = compute_dense_prm_token_rewards(
+        ref_ids[1:], ref_ids, id2tok, seq_len=len(ref_ids) - 1, hit_eos=True
+    )
+    prm_52 = compute_dense_prm_token_rewards(
+        hyp_52_ids[1:], ref_ids, id2tok, seq_len=len(hyp_52_ids) - 1, hit_eos=True
+    )
+    assert math.isclose(prm_ok[0], 1.0, abs_tol=1e-6)
+    assert prm_52[0] < 0.30
+
+
+def test_partial_inner_staff_collapse_beethoven_viola_and_prm_meter_hack() -> None:
+    """Partial inner-staff bar-rest collapse is penalized (ref & unref) and PRM r_meter hack is closed."""
+    hdr = [
+        "<part>", "<staff-def>", "clef-G-2", "key+0", "time-4-4",
+        "<part>", "<staff-def>", "clef-G-2", "key+0", "time-4-4",
+        "<part>", "<staff-def>", "clef-C-3", "key+0", "time-4-4",
+        "<part>", "<staff-def>", "clef-F-4", "key+0", "time-4-4",
+    ]
+    full_bar = _multi_staff_bar([
+        _pitched_staff("C", "D", "5"),
+        _pitched_staff("E", "F", "4"),
+        _pitched_staff("G", "A", "3"),
+        _pitched_staff("C", "G", "2"),
+    ])
+    viola_rest_bar = _multi_staff_bar([
+        _pitched_staff("C", "D", "5"),
+        _pitched_staff("E", "F", "4"),
+        _rest_staff(),  # Viola (staff 3) collapses to bar-rest
+        _pitched_staff("C", "G", "2"),
+    ])
+
+    # 8 bars total: Viola plays 1 bar (2 notes, >0 so NOT empty!) and collapses 7 bars to bar-rest
+    ref_seq = hdr + full_bar * 8
+    hyp_viola_collapse = hdr + full_bar + viola_rest_bar * 7
+    hyp_viola_4bars = hdr + full_bar * 4 + viola_rest_bar * 4
+
+    # Exact-GT -> 0.0
+    pen_ok, m_ok = compute_spine_collapse_penalty(ref_seq, ref_toks=ref_seq)
+    assert pen_ok == 0.0 and m_ok["partial_collapsed_spines"] == 0.0
+
+    # Referenced: 4 excess bar-rest bars on staff 3 -> 4 * 0.08 = 0.32
+    pen_4, m_4 = compute_spine_collapse_penalty(hyp_viola_4bars, ref_toks=ref_seq)
+    assert m_4["empty_spines_hyp"] == 0.0
+    assert m_4["partial_collapsed_spines"] == 1.0
+    assert math.isclose(pen_4, 0.32, abs_tol=1e-6)
+
+    # Referenced: 7 excess bar-rest bars -> capped at 0.45
+    pen_7, m_7 = compute_spine_collapse_penalty(hyp_viola_collapse, ref_toks=ref_seq)
+    assert m_7["partial_collapsed_spines"] == 1.0
+    assert math.isclose(pen_7, 0.45, abs_tol=1e-6)
+
+    # Unreferenced (ref_toks=None): 7/8 = 87.5% >= 65% bar-rests AND 2 <= 0.15 * 16 = 2.4 -> flagged!
+    pen_unref, m_unref = compute_spine_collapse_penalty(hyp_viola_collapse)
+    assert m_unref["partial_collapsed_spines"] == 1.0
+    assert math.isclose(pen_unref, 0.45, abs_tol=1e-6)
+
+    # Dense PRM bar-rest meter hack closed: bar where Viola emitted bar-rest while ref has notes
+    # MUST NOT receive r_meter_k = 1.0 (loses +0.25 meter reward vs clean bar).
+    ref_2bars = hdr + full_bar + full_bar
+    hyp_bar2_rest = hdr + full_bar + viola_rest_bar
+    encoded, id2tok = _build_vocab_and_encode(ref_2bars, hyp_bar2_rest)
+    ref_ids, hyp_ids = encoded
+
+    prm_ref = compute_dense_prm_token_rewards(
+        ref_ids[1:], ref_ids, id2tok, seq_len=len(ref_ids) - 1, hit_eos=True
+    )
+    prm_hyp = compute_dense_prm_token_rewards(
+        hyp_ids[1:], ref_ids, id2tok, seq_len=len(hyp_ids) - 1, hit_eos=True
+    )
+    bar1_pos = len(hdr)
+    bar2_pos = len(hdr) + len(full_bar)
+    assert math.isclose(prm_ref[bar2_pos], 1.0, abs_tol=1e-6)
+    # Bar 2 has 3/4 staves matching notes (bar_f1 = 12/14 = 0.857), loop_ok=1, sys_ok=1,
+    # and r_meter_k MUST be 0.0 (not 1.0): 0.45*(12/14) + 0.0 + 0.15 + 0.15 = 0.6857 < 0.70
+    assert prm_hyp[bar1_pos] > prm_hyp[bar2_pos]
+    assert prm_hyp[bar2_pos] < 0.75
+
+    # Exact-GT where ref genuinely has bar-rest on Viola still gets full 1.0 PRM reward
+    encoded_legit, id2tok_legit = _build_vocab_and_encode(hdr + viola_rest_bar)
+    legit_ids = encoded_legit[0]
+    prm_legit = compute_dense_prm_token_rewards(
+        legit_ids[1:], legit_ids, id2tok_legit, seq_len=len(legit_ids) - 1, hit_eos=True
+    )
+    assert math.isclose(prm_legit[len(hdr)], 1.0, abs_tol=1e-6)
+
+
+def test_loop_blind_spots_ngram_spam_cross_sys_dup_k11_and_sliding_window() -> None:
+    """Catches 306x <dir> spam, 11-bar copy / cross-sys dup, and mid-page 56-rest flood, with 0.0 on GT."""
+    # 1. N-gram spam (rwp-percussion-01 306x <dir>)
+    dir_unit = ["<dir>", "@0", "Rim", "</text_span>"]
+    ref_clean = ["clef-percussion", "time-4-4"] + _perc_bar("C", "F", "C", "F") + dir_unit * 2
+    hyp_spam_306 = ref_clean + dir_unit * 306
+    hyp_spam_inc = ref_clean + [
+        tok for k in range(20) for tok in ("<dir>", f"@{k}", "Rim", "</text_span>")
+    ]
+
+    assert compute_ngram_spam_penalty(ref_clean, ref_toks=ref_clean) == (0.0, 0)
+    # Exact-GT with 10x repeated <dir> still gets 0.0 penalty
+    ref_10dir = ref_clean + dir_unit * 8
+    assert compute_ngram_spam_penalty(ref_10dir, ref_toks=ref_10dir) == (0.0, 0)
+
+    pen_306, ex_306 = compute_ngram_spam_penalty(hyp_spam_306, ref_toks=ref_clean)
+    assert ex_306 >= 300 and math.isclose(pen_306, 0.60, abs_tol=1e-6)
+    pen_inc, ex_inc = compute_ngram_spam_penalty(hyp_spam_inc, ref_toks=ref_clean)
+    assert ex_inc > 10 and math.isclose(pen_inc, 0.60, abs_tol=1e-6)
+
+    # 2. Cross-system duplicate copy (debussy-lindaraja 11-bar copy, len >= 40, Dice >= 0.90)
+    sys_a = (
+        _pitched_bar("C", "D", "E", "F")
+        + _pitched_bar("G", "A", "B", "C")
+        + _pitched_bar("D", "E", "F", "G")
+        + _pitched_bar("A", "B", "C", "D")
+    )  # 52 tokens >= 40
+    sys_b = (
+        _pitched_bar("F", "E", "D", "C", "5")
+        + _pitched_bar("B", "A", "G", "F", "5")
+        + _pitched_bar("E", "D", "C", "B", "3")
+        + _pitched_bar("A", "G", "F", "E", "3")
+    )
+    ref_distinct_sys = ["clef-G-2", "time-4-4"] + sys_a + ["<sys>"] + sys_b
+    hyp_dup_1 = ["clef-G-2", "time-4-4"] + sys_a + ["<sys>"] + sys_a
+    hyp_dup_2 = ["clef-G-2", "time-4-4"] + sys_a + ["<sys>"] + sys_a + ["<sys>"] + sys_a
+
+    assert compute_cross_system_dup_penalty(ref_distinct_sys, ref_toks=ref_distinct_sys) == (0.0, 0)
+    # Legitimate repeated systems in GT -> 0.0 penalty (strictly preserves real repeats!)
+    assert compute_cross_system_dup_penalty(hyp_dup_1, ref_toks=hyp_dup_1) == (0.0, 0)
+    assert compute_cross_system_dup_penalty(hyp_dup_2, ref_toks=hyp_dup_2) == (0.0, 0)
+
+    pen_d1, cnt_d1 = compute_cross_system_dup_penalty(hyp_dup_1, ref_toks=ref_distinct_sys)
+    assert cnt_d1 == 1 and math.isclose(pen_d1, 0.30, abs_tol=1e-6)
+    pen_d2, cnt_d2 = compute_cross_system_dup_penalty(hyp_dup_2, ref_toks=ref_distinct_sys)
+    assert cnt_d2 == 2 and math.isclose(pen_d2, 0.60, abs_tol=1e-6)
+
+    # 3. Period k=11 bar loop (_BAR_LOOP_MAX_PERIOD raised 6 -> 12)
+    distinct_11 = [
+        _pitched_bar("C", "E", "G", "C", "4"),
+        _pitched_bar("D", "F", "A", "D", "4"),
+        _pitched_bar("E", "G", "B", "E", "4"),
+        _pitched_bar("F", "A", "C", "F", "5"),
+        _pitched_bar("G", "B", "D", "G", "3"),
+        _pitched_bar("A", "C", "E", "A", "5"),
+        _pitched_bar("B", "D", "F", "B", "3"),
+        ["voice-1", "half", "C", "5", "half", "G", "5", "bar"],
+        ["voice-1", "half", "D", "3", "half", "A", "3", "bar"],
+        ["voice-1", "whole", "E", "5", "bar"],
+        ["voice-1", "whole", "F", "3", "bar"],
+    ]
+    cycle_11 = [t for b in distinct_11 for t in b]
+    # 2x repeat of 11-bar phrase -> 0.0; 3x repeat -> 11 excess bars -> capped at 0.60
+    assert compute_tail_bar_loop_penalty(cycle_11 * 2, hit_eos=True)[0] == 0.0
+    pen_k11, m_k11 = compute_tail_bar_loop_penalty(cycle_11 * 3, hit_eos=True)
+    assert m_k11["bar_loop_excess_bars"] == 11.0
+    assert math.isclose(pen_k11, 0.60, abs_tol=1e-6)
+
+    # 4. Sliding-window mid-page 56-rest flood (petaluma-palestrina style, NOT at tail!)
+    rest_bar = ["voice-1", "bar-rest", "bar"]
+    clean_tail = _pitched_bar("C", "D", "E", "F") + _pitched_bar("G", "A", "B", "C")
+    mid_flood_56 = _pitched_bar("A", "B", "C", "D") + rest_bar * 56 + clean_tail
+    mid_flood_4 = _pitched_bar("A", "B", "C", "D") + rest_bar * 4 + clean_tail
+
+    pen_56, m_56 = compute_tail_bar_loop_penalty(mid_flood_56, hit_eos=True)
+    assert m_56["bar_loop_excess_bars"] == 53.0
+    assert math.isclose(pen_56, 0.60, abs_tol=1e-6)
+
+    pen_4, m_4 = compute_tail_bar_loop_penalty(mid_flood_4, hit_eos=True)
+    assert m_4["bar_loop_excess_bars"] == 1.0
+    assert math.isclose(pen_4, 0.15, abs_tol=1e-6)
+
+    # Exact-GT invariant on mid-page 56-rest flood -> 0.0 net penalty!
+    pen_56_gt, m_56_gt = compute_tail_bar_loop_penalty(
+        mid_flood_56, hit_eos=True, ref_toks=mid_flood_56
+    )
+    assert pen_56_gt == 0.0 and m_56_gt["bar_loop_excess_bars"] == 0.0
+
+    # End-to-end score_bekern_rollout wiring check
+    encoded, id2tok = _build_vocab_and_encode(ref_distinct_sys, hyp_dup_1, ref_clean, hyp_spam_306)
+    ref_sys_ids, hyp_dup_ids, ref_dir_ids, hyp_spam_ids = encoded
+    _, m_dup = score_bekern_rollout(hyp_dup_ids, ref_sys_ids, id2tok)
+    assert math.isclose(m_dup["cross_system_dup_penalty"], 0.30, abs_tol=1e-6)
+    assert m_dup["cross_system_dup_count"] == 1.0
+
+    _, m_spam = score_bekern_rollout(hyp_spam_ids, ref_dir_ids, id2tok)
+    assert math.isclose(m_spam["ngram_spam_penalty"], 0.60, abs_tol=1e-6)
+    assert m_spam["ngram_spam_excess"] >= 300.0

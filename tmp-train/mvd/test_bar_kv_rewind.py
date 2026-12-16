@@ -841,4 +841,86 @@ def test_zero_bar_eos_trigger_and_rewind_recovery():
     assert stats["rewind_telemetry"]["n_accepted"] == 1
 
 
+def test_apply_selective_vcd_logits_eos_exempt_and_apc():
+    # Vocab of 6 tokens: 0=eos, 1=dominant, 2=plausible_runner_up, 3=implausible_tail, 4=masked(-inf), 5=plausible_halluc
+    eos_id = 0
+    img_logits = torch.tensor([1.0, 5.0, 3.8, -4.0, float("-inf"), 4.2], dtype=torch.float32)
+    # Blank image strongly prefers eos (20.0) and hallucinated token 5 (8.0), dislikes token 2 (-2.0)
+    blank_logits = torch.tensor([20.0, 4.0, -2.0, -10.0, 0.0, 8.0], dtype=torch.float32)
+
+    # alpha == 0.0 is an exact no-op
+    out_zero = bar_kv_rewind.apply_selective_vcd_logits(img_logits, blank_logits, alpha=0.0, beta=0.1, eos_id=eos_id)
+    assert torch.equal(out_zero, img_logits)
+
+    # Selective VCD with alpha=0.4, beta=0.1, eos_id=0
+    out = bar_kv_rewind.apply_selective_vcd_logits(img_logits, blank_logits, alpha=0.4, beta=0.1, eos_id=eos_id)
+    # 1. eos_id is strictly exempt even though it is outside APC head AND blank_logits[0] == 20.0!
+    assert float(out[eos_id].item()) == pytest.approx(float(img_logits[eos_id].item()))
+    # 2. Implausible tail token 3 (P << 0.1 * max_P) is masked to -inf by APC
+    assert out[3].item() == float("-inf")
+    # 3. Grammar-masked token 4 stays -inf
+    assert out[4].item() == float("-inf")
+    # 4. Plausible tokens (1, 2, 5) follow exact (1 + alpha) * img - alpha * blank
+    for idx in (1, 2, 5):
+        expected = 1.4 * float(img_logits[idx].item()) - 0.4 * float(blank_logits[idx].item())
+        assert float(out[idx].item()) == pytest.approx(expected, abs=1e-5)
+    # 5. Visually grounded runner-up token 2 is boosted relative to blank-preferred token 5
+    assert float(out[2].item()) > float(out[5].item())
+
+    # Also verify eos_id exemption when eos_id IS the argmax (e.g. negative control abstention)
+    nc_img = torch.tensor([8.0, 2.0, 1.0, -5.0], dtype=torch.float32)
+    nc_blank = torch.tensor([15.0, 1.0, 1.0, -5.0], dtype=torch.float32)
+    nc_out = bar_kv_rewind.apply_selective_vcd_logits(nc_img, nc_blank, alpha=0.5, beta=0.1, eos_id=0)
+    assert float(nc_out[0].item()) == pytest.approx(8.0)
+    assert int(nc_out.argmax().item()) == 0
+
+
+def test_evaluate_sys_loop_visual_band_cosine_gate():
+    cfg = bar_kv_rewind.BarRewindConfig(
+        enabled=True,
+        loop_dice_thr=0.90,
+        loop_min_toks=8,
+        sys_visual_cos_thr=0.85,
+    )
+    mon = bar_kv_rewind.BarKvRewindController(vocab_size=bekern_full.FULL_VOCAB_SIZE, cfg=cfg)
+    t2i = bekern_full.FULL_TOKEN_TO_ID
+    sys_toks = ["clef-G-2", "key+0", "time-4-4", "quarter", "C", "4", "quarter", "E", "4", "half", "G", "4", "bar"]
+
+    # System 0
+    for t in sys_toks[:-1]:
+        mon.observe_token(t2i[t])
+    assert mon.observe_token(t2i["bar"]) == "bar_close"
+    mon.commit_bar_close("bar")
+    assert mon.observe_token(t2i["<sys>"]) == "sys"
+
+    # System 1 repeats identical tokens
+    for t in sys_toks[:-1]:
+        mon.observe_token(t2i[t])
+    assert mon.observe_token(t2i["bar"]) == "bar_close"
+
+    # Real musical repeat (clara-polonaise-op1n1): sys_visual_cos >= 0.85 -> NOT flagged!
+    flagged_hi, dice_hi = mon.evaluate_sys_loop(sys_visual_cos=0.92)
+    assert flagged_hi is False
+    assert dice_hi >= 0.90
+    r_hi, _ = mon.evaluate_trigger_a("bar", sys_visual_cos=0.92)
+    assert r_hi is None
+
+    # Exact threshold boundary 0.85 -> preserved (not flagged)
+    flagged_eq, _ = mon.evaluate_sys_loop(sys_visual_cos=0.85)
+    assert flagged_eq is False
+
+    # Visually distinct copy-loop (debussy-lindaraja): sys_visual_cos < 0.85 -> FLAGGED!
+    flagged_lo, dice_lo = mon.evaluate_sys_loop(sys_visual_cos=0.40)
+    assert flagged_lo is True
+    assert dice_lo >= 0.90
+    r_lo, errs_lo = mon.evaluate_trigger_a("bar", sys_visual_cos=0.40)
+    assert r_lo == "cross_sys_loop"
+    assert errs_lo["loop_dice"] >= 0.90
+
+    # Backward compatibility when sys_visual_cos is None -> still flags
+    flagged_none, _ = mon.evaluate_sys_loop(sys_visual_cos=None)
+    assert flagged_none is True
+
+
+
 

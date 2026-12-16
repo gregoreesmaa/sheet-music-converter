@@ -609,3 +609,98 @@ def test_rlvr_dense_prm_cli_and_step_wiring() -> None:
     assert len(prm_calls) == 0
     assert stats_off["dense_prm_active"] == 0.0
     assert torch.isfinite(losses_off["loss"])
+
+
+def test_adaptive_rlvr_controller_kl_dual_ascent_and_temp_guard() -> None:
+    """AdaptiveRLVRController adjusts kl_beta every 10 steps in [0.005, 0.25] and guards reward_std floor."""
+    ctrl = tv2.AdaptiveRLVRController(init_kl_beta=0.04, init_temp=0.85, target_kl=0.03, adjust_every=10)
+    # 9 steps: no adjustment yet
+    for _ in range(9):
+        ctrl.update(kl_loss=0.10, reward_std=0.01)
+    assert math.isclose(ctrl.kl_beta, 0.04, abs_tol=1e-9)
+    assert math.isclose(ctrl.temp, 0.85, abs_tol=1e-9)
+    # 10th step: high KL -> kl_beta increases; low reward_std -> temp increases by +0.05
+    ctrl.update(kl_loss=0.10, reward_std=0.01)
+    assert ctrl.kl_beta > 0.04
+    assert math.isclose(ctrl.temp, 0.90, abs_tol=1e-9)
+
+    # Clamp upper bounds
+    for _ in range(200):
+        ctrl.update(kl_loss=0.50, reward_std=0.005)
+    assert ctrl.kl_beta <= 0.25 + 1e-9
+    assert ctrl.temp <= 1.05 + 1e-9
+
+    # Low KL decreases kl_beta down to >= 0.005
+    for _ in range(200):
+        ctrl.update(kl_loss=0.001, reward_std=0.20)
+    assert ctrl.kl_beta >= 0.005 - 1e-9
+    assert ctrl.kl_beta < 0.04
+
+
+def test_prefix_corrupt_and_unlikelihood_cli_and_forward_loss() -> None:
+    """Verify CLI defaults, vectorized unlikelihood loss, prefix-corrupt wiring, and sw_out LearnableTaskWeights."""
+    parser = tv2.build_arg_parser()
+    defaults = parser.parse_args([])
+    assert defaults.prefix_corrupt_prob == 0.0
+    assert defaults.prefix_corrupt_start_frac == pytest.approx(0.15)
+    assert defaults.prefix_corrupt_end_frac == pytest.approx(0.90)
+    assert defaults.unlikelihood_weight == 0.0
+
+    # Vectorized unlikelihood loss: repeated 4-gram & multi-staff false bar-rest
+    v_sz = 300
+    pad_id = 299
+    # Sequence with repeated 3-gram (10, 11, 12) followed first by 13, then by target 14
+    tgt_in = torch.tensor([[250, 10, 11, 12, 13, 10, 11, 12]], dtype=torch.long)
+    tgt_out = torch.tensor([[10, 11, 12, 13, 10, 11, 12, 2]], dtype=torch.long)  # 2 = pitch 'C' on multi-staff
+    logits = torch.zeros((1, 8, v_sz), dtype=torch.float32)
+    # Assign high prob to repeated continuation 13 and false bar-rest 95 at final step
+    logits[0, 7, 13] = 5.0
+    logits[0, 7, 95] = 5.0
+    ul_high = tv2._compute_unlikelihood_loss(logits, tgt_in, tgt_out, pad_id=pad_id, bar_rest_id=95, staff_id=250)
+    logits_low = torch.zeros((1, 8, v_sz), dtype=torch.float32)
+    logits_low[0, 7, 2] = 5.0
+    ul_low = tv2._compute_unlikelihood_loss(logits_low, tgt_in, tgt_out, pad_id=pad_id, bar_rest_id=95, staff_id=250)
+    assert torch.isfinite(ul_high) and torch.isfinite(ul_low)
+    assert float(ul_high.item()) > float(ul_low.item())
+
+    # End-to-end forward_and_loss_v2 with unlikelihood_weight=0.0 vs >0.0, prefix_corrupt_prob=1.0, and sw_out + LearnableTaskWeights
+    torch.manual_seed(42)
+    cfg = build_v2_config("tiny", bekern_full=True, learnable_task_weights=True)
+    model = UniOMRv2Net(cfg).train()
+    images = torch.zeros((1, 3, 64, 64), dtype=torch.float32)
+    bos_id = cfg.resolved_bos_id()
+    eos_id = cfg.resolved_eos_id()
+    # Multi-staff sequence with bar & pitched notes so both prefix_corrupt and unlikelihood activate
+    seq = torch.tensor([[bos_id, 33, 54, 62, 250, 2, 18, 31, 3, 18, 31, 4, 18, eos_id]], dtype=torch.long)
+    losses_zero, _ = tv2.forward_and_loss_v2(
+        model, images, seq, unlikelihood_weight=0.0, prefix_corrupt_prob=0.0, device=torch.device("cpu")
+    )
+    assert "unlikelihood_loss" not in losses_zero
+
+    sw = torch.ones_like(seq, dtype=torch.float32)
+    losses_on, _ = tv2.forward_and_loss_v2(
+        model,
+        images,
+        seq,
+        soft_token_weights=sw,
+        unlikelihood_weight=0.5,
+        prefix_corrupt_prob=1.0,
+        device=torch.device("cpu"),
+    )
+    assert "unlikelihood_loss" in losses_on
+    assert torch.isfinite(losses_on["unlikelihood_loss"])
+    assert torch.isfinite(losses_on["loss"])
+    losses_on["loss"].backward()
+    assert model.task_weights is not None
+    # MTP parameter receives gradient through sw_out tw.weight_loss("mtp", ...)
+    tw_grads = [p.grad for p in model.task_weights.parameters() if p.grad is not None]
+    assert len(tw_grads) > 0
+    assert any(float(g.abs().sum().item()) > 0.0 for g in tw_grads)
+
+
+def test_online_hpo_val_slice_default_64() -> None:
+    """_build_online_hpo_val_slice defaults to max_pages=64."""
+    import inspect
+
+    sig = inspect.signature(tv2._build_online_hpo_val_slice)
+    assert sig.parameters["max_pages"].default == 64

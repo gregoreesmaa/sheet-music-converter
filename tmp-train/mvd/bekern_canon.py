@@ -531,6 +531,190 @@ def strip_redundant_octave_clef_transpose(toks: list[str]) -> list[str]:
     return out
 
 
+_TRANSPOSING_PART_NAME_RE = re.compile(
+    r"(?:"
+    r"\bin\s+[A-G](?:[#b\u266d\u266f]|-?(?:flat|sharp))?(?=\s|$|[,;.)\]])"
+    r"|\b(?:trumpet|clarinet)\s+in\b"
+    r"|\bpiccolo\b"
+    r"|\bcontrabass\b"
+    r"|\bdouble\s+bass\b"
+    r"|\b(?:alto|tenor|baritone|soprano)\s+sax(?:ophone)?\b"
+    r"|\benglish\s+horn\b"
+    r"|\bcor\s+anglais\b"
+    r"|\bhorn\b"
+    r")",
+    re.IGNORECASE,
+)
+
+
+def _part_name_implies_transposition(part_name: str) -> bool:
+    """Return True iff `part_name` explicitly specifies a transposing key or instrument."""
+    return bool(part_name) and _TRANSPOSING_PART_NAME_RE.search(part_name) is not None
+
+
+def strip_unobservable_transpose_tokens(tokens: Sequence[str]) -> list[str]:
+    """Strip unobservable `<transpose> dia chr [oct]` from staff headers (Visual-Only Contract).
+
+    Strips `<transpose>` from a staff header UNLESS:
+      (a) that part's `<part_name>` explicitly specifies a transposing key/instrument
+          (`in Bb`, `in B-flat`, `in F`, `in Eb`, `in A`, `in D`, `in G`, `in C`,
+          `Piccolo`, `Contrabass`, `Double Bass`, `Alto Sax`, `Tenor Sax`,
+          `Baritone Sax`, `English Horn`, `Cor Anglais`, `Horn`, `Trumpet in`,
+          `Clarinet in`), OR
+      (b) sibling staves in the same system visibly display differing `key*`
+          signatures (proving visible transposition).
+
+    Concert-pitch and ambiguous part names (`Clarinet`, `Basso Continuo`, `Piano`)
+    without differing sibling key signatures are left free of unobservable `<transpose>`.
+    """
+    toks = list(tokens)
+    if not toks or "<transpose>" not in toks:
+        return toks
+
+    prefix, rest, _ = _split_leading_stream_wrappers(toks)
+    if not rest:
+        return toks
+
+    systems: list[list[str]] = []
+    cur: list[str] = []
+    for tok in rest:
+        if tok == "<sys>":
+            systems.append(cur)
+            cur = []
+        else:
+            cur.append(tok)
+    systems.append(cur)
+
+    out: list[str] = list(prefix)
+    prev_sys_part_names: list[str] = []
+
+    for s_idx, sys_toks in enumerate(systems):
+        if s_idx > 0:
+            out.append("<sys>")
+        hdr_toks, body_toks = _split_leading_headers(sys_toks)
+        if not hdr_toks or "<transpose>" not in hdr_toks:
+            out.extend(sys_toks)
+            continue
+
+        # Partition leading headers into per-staff spans while tracking each part's <part_name>
+        # and collecting distinct key* signatures across sibling staves in this system.
+        distinct_keys: set[str] = set()
+        staff_chunks: list[tuple[list[str], str]] = []
+        cur_chunk: list[str] = []
+        cur_has_core = False
+        cur_has_clef = False
+        active_part_name = ""
+
+        def _flush_chunk() -> None:
+            nonlocal cur_chunk, cur_has_core, cur_has_clef
+            if cur_chunk:
+                staff_chunks.append((cur_chunk, active_part_name))
+                cur_chunk = []
+                cur_has_core = False
+                cur_has_clef = False
+
+        n_h = len(hdr_toks)
+        i = 0
+        while i < n_h:
+            tok = hdr_toks[i]
+            if tok == "<group>":
+                if cur_has_core:
+                    _flush_chunk()
+                cur_chunk.append(tok)
+                i += 1
+                if i < n_h and hdr_toks[i] in _GROUP_ARGS:
+                    cur_chunk.append(hdr_toks[i])
+                    i += 1
+                continue
+            if tok == "<part>":
+                if cur_has_core:
+                    _flush_chunk()
+                active_part_name = ""
+                cur_chunk.append(tok)
+                i += 1
+                continue
+            if tok == "<part_name>":
+                if cur_has_core:
+                    _flush_chunk()
+                cur_chunk.append(tok)
+                i += 1
+                name_parts: list[str] = []
+                while i < n_h:
+                    t = hdr_toks[i]
+                    cur_chunk.append(t)
+                    i += 1
+                    if t == _TEXT_SPAN_CLOSE:
+                        break
+                    name_parts.append(t)
+                active_part_name = " ".join(name_parts)
+                continue
+            if tok == "<staff-def>":
+                if cur_has_core:
+                    _flush_chunk()
+                cur_chunk.append(tok)
+                i += 1
+                if i < n_h and hdr_toks[i].startswith("lines-"):
+                    cur_chunk.append(hdr_toks[i])
+                    i += 1
+                continue
+            if tok.startswith("clef-"):
+                if cur_has_clef:
+                    _flush_chunk()
+                cur_has_core = True
+                cur_has_clef = True
+                cur_chunk.append(tok)
+                i += 1
+                continue
+            if tok.startswith("key"):
+                distinct_keys.add(tok)
+                cur_has_core = True
+                cur_chunk.append(tok)
+                i += 1
+                continue
+            if tok.startswith("time-"):
+                cur_has_core = True
+                cur_chunk.append(tok)
+                i += 1
+                continue
+            tlen = _transpose_unit_len(hdr_toks, i)
+            if tlen > 0:
+                cur_has_core = True
+                cur_chunk.extend(hdr_toks[i : i + tlen])
+                i += tlen
+                continue
+            cur_chunk.append(tok)
+            i += 1
+        _flush_chunk()
+
+        has_diff_sibling_keys = len(distinct_keys) >= 2
+        cur_sys_part_names: list[str] = []
+
+        for blk_idx, (chunk, p_name) in enumerate(staff_chunks):
+            eff_name = p_name
+            if not eff_name and blk_idx < len(prev_sys_part_names):
+                eff_name = prev_sys_part_names[blk_idx]
+            cur_sys_part_names.append(eff_name)
+            keep_transpose = has_diff_sibling_keys or _part_name_implies_transposition(eff_name)
+            if keep_transpose:
+                out.extend(chunk)
+            else:
+                j = 0
+                nc = len(chunk)
+                while j < nc:
+                    tlen = _transpose_unit_len(chunk, j)
+                    if tlen > 0:
+                        j += tlen
+                        continue
+                    out.append(chunk[j])
+                    j += 1
+
+        if any(cur_sys_part_names):
+            prev_sys_part_names = cur_sys_part_names
+        out.extend(body_toks)
+
+    return out
+
+
 def _split_leading_headers(tokens: list[str]) -> tuple[list[str], list[str]]:
     """Split leading Layer-0 per-staff headers from the system musical body."""
     n = len(tokens)

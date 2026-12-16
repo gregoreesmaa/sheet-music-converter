@@ -279,6 +279,8 @@ class DeficitJitController:
         return {
             "printed_weights": dict(self.printed_weights),
             "hw_sim_prob": float(self.hw_sim_prob),
+            "micro_v6_weights": dict(self.micro_v6_weights),
+            "var10_weights": dict(self.var10_weights),
         }
 
     def state_dict(self) -> Dict[str, Any]:

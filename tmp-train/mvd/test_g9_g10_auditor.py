@@ -518,7 +518,7 @@ def test_deficit_jit_controller_box_simplex_invariants_and_fallback_parity(tmp_p
 
     # pool_kwargs matches AsyncJitRenderPool signature
     pk = ctrl.get_pool_kwargs()
-    assert set(pk.keys()) == {"printed_weights", "hw_sim_prob"}
+    assert set(pk.keys()) == {"printed_weights", "hw_sim_prob", "micro_v6_weights", "var10_weights"}
     assert set(pk["printed_weights"].keys()) == {"verovio", "lilypond", "musescore"}
 
     # File update & state_dict round-trip

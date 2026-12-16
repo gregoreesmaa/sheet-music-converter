@@ -330,3 +330,58 @@ def test_dry_run_2_steps_tiny_cpu_with_g11_enabled(tmp_path: Path) -> None:
         assert row["loss"] == row["loss"]  # not NaN
         assert row["style_adv_loss"] >= 0.0
         assert row["g11_dual_view_loss"] >= 0.0
+
+
+def test_visual_group_dro_state_dict_roundtrip_and_checkpoint_persistence(tmp_path: Path) -> None:
+    """VisualGroupDRO.state_dict()/load_state_dict() round-trips and persists in latest & pre-cooldown ckpts."""
+    dro = tr.VisualGroupDRO(w_min=0.5, w_max=2.5, ema_decay=0.92, eta=0.30, max_groups=64)
+    dro.update(["engraver:vrv|cap:photo", "engraver:ms|cap:clean"], [2.8, 0.4])
+    dro.update(["engraver:vrv|cap:photo", "engraver:lp|cap:scan"], [2.6, 1.5])
+    sd = dro.state_dict()
+    assert set(sd["group_loss_ema"].keys()) == {
+        "engraver:vrv|cap:photo",
+        "engraver:ms|cap:clean",
+        "engraver:lp|cap:scan",
+    }
+
+    dro_restored = tr.VisualGroupDRO()
+    dro_restored.load_state_dict(sd)
+    assert dro_restored.group_loss_ema == dro.group_loss_ema
+    assert dro_restored.group_weights == dro.group_weights
+    assert dro_restored.group_counts == dro.group_counts
+    assert dro_restored.ema_decay == pytest.approx(dro.ema_decay)
+    assert dro_restored.eta == pytest.approx(dro.eta)
+
+    cfg = tr.build_v2_config("tiny")
+    model = tr.UniOMRv2Net(cfg)
+    latest_p, _ = tr.atomic_save_v2_latest(
+        tmp_path, model, cfg, step=12, visual_group_dro_state=sd
+    )
+    loaded_latest = torch.load(latest_p, map_location="cpu", weights_only=False)
+    assert loaded_latest.get("visual_group_dro_state") == sd
+
+    pc_p = tr.atomic_save_v2_pre_cooldown(
+        tmp_path, model, cfg, step=12, visual_group_dro_state=sd
+    )
+    loaded_pc = torch.load(pc_p, map_location="cpu", weights_only=False)
+    assert loaded_pc.get("visual_group_dro_state") == sd
+
+
+def test_deficit_jit_controller_get_pool_kwargs_includes_aux_weights() -> None:
+    """DeficitJitController.get_pool_kwargs() exposes micro_v6_weights and var10_weights for AsyncJitRenderPool."""
+    import deficit_jit_controller as djc
+
+    ctrl = djc.DeficitJitController()
+    ctrl.update_from_deficits(
+        {
+            "renderer_signals": {"verovio": 0.6, "lilypond": 0.4, "musescore": 0.2, "hw_sim": 0.8},
+            "micro_v6_signals": {"m0_bracket": 0.7, "m3_dyn_style": 0.3},
+            "var10_signals": {"domain:hw_sim": 0.8, "tier:T5_vocal_ensemble": 0.2},
+        }
+    )
+    pk = ctrl.get_pool_kwargs()
+    assert set(pk.keys()) == {"printed_weights", "hw_sim_prob", "micro_v6_weights", "var10_weights"}
+    assert pk["micro_v6_weights"] == ctrl.micro_v6_weights
+    assert pk["var10_weights"] == ctrl.var10_weights
+    assert "m0_bracket" in pk["micro_v6_weights"]
+    assert "domain:hw_sim" in pk["var10_weights"]

@@ -56,7 +56,7 @@ import warnings
 from collections import OrderedDict
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
 
 import torch
 import torch.nn as nn
@@ -664,11 +664,13 @@ class UniOMRv2Config:
     p2_lateral_drop_prob: float = 0.10
     sa_attn_dropout: float = 0.10
     detach_text_aux_kvs: bool = True
+    part_name_drop_prob: float = 0.0
 
     # EXP-DIFF-01..03: Live differentiable hyperparameters (ALL default False for 100% backward parity)
     learnable_task_weights: bool = False
     learnable_coordkey_scale: bool = False
     learnable_router_temp: bool = False
+    learnable_router_blend: bool = False
 
     # G11 GPU Model Visual Invariance (ALL default 0.0 / False for 100% checkpoint & eval parity)
     g11_batch_fda_prob: float = 0.0
@@ -787,9 +789,11 @@ class UniOMRv2Config:
         self.p2_lateral_drop_prob = float(max(0.0, min(1.0, self.p2_lateral_drop_prob)))
         self.sa_attn_dropout = float(max(0.0, min(1.0, self.sa_attn_dropout)))
         self.detach_text_aux_kvs = bool(self.detach_text_aux_kvs)
+        self.part_name_drop_prob = float(max(0.0, min(1.0, self.part_name_drop_prob)))
         self.learnable_task_weights = bool(self.learnable_task_weights)
         self.learnable_coordkey_scale = bool(self.learnable_coordkey_scale)
         self.learnable_router_temp = bool(self.learnable_router_temp)
+        self.learnable_router_blend = bool(self.learnable_router_blend)
         self.g11_batch_fda_prob = float(max(0.0, min(1.0, self.g11_batch_fda_prob)))
         self.g11_batch_fda_beta_min = float(max(0.005, min(0.12, self.g11_batch_fda_beta_min)))
         self.g11_batch_fda_beta_max = float(max(self.g11_batch_fda_beta_min, min(0.12, self.g11_batch_fda_beta_max)))
@@ -2014,6 +2018,7 @@ class InkTokenRouterV2(nn.Module):
         adaptive_k_train: bool = False,
         adaptive_k_train_jitter: Tuple[float, float] = (0.85, 1.25),
         learnable_router_temp: bool = False,
+        learnable_router_blend: bool = False,
     ) -> None:
         super().__init__()
         if not (0.0 < keep_ratio <= 1.0):
@@ -2034,11 +2039,11 @@ class InkTokenRouterV2(nn.Module):
         self.n_bg_summary = int(n_bg_summary)
         self.use_ink_prior = bool(use_ink_prior)
         self.max_mem_tokens = int(max_mem_tokens)
-        self.vrfm_band_alpha = float(max(0.0, vrfm_band_alpha))
+        self._vrfm_band_alpha: float = float(max(0.0, vrfm_band_alpha))
         self.adaptive_ink_target = bool(adaptive_ink_target)
         self.patch_stride_hw: Tuple[int, int] = (int(patch_stride_hw[0]), int(patch_stride_hw[1]))
         self.percentile_border_thr: bool = bool(percentile_border_thr)
-        self.ink_max_weight: float = float(max(0.0, min(1.0, ink_max_weight)))
+        self._ink_max_weight: float = float(max(0.0, min(1.0, ink_max_weight)))
         self.bg_percentile: float = float(max(0.0, min(0.5, bg_percentile)))
         self.adaptive_k_train: bool = bool(adaptive_k_train)
         self.adaptive_k_train_jitter: Tuple[float, float] = (
@@ -2063,6 +2068,21 @@ class InkTokenRouterV2(nn.Module):
         else:
             self.router_log_tau = None
             self.router_thresh_bias = None
+
+        # Optional learnable router blend knobs (vrfm_band_alpha & ink_max_weight via bounded sigmoid; default None -> 0 legacy params)
+        self.learnable_router_blend: bool = bool(learnable_router_blend)
+        if self.learnable_router_blend:
+            _a0 = min(max(self._vrfm_band_alpha, 1e-4), 1.0 - 1e-4)
+            _w0 = min(max(self._ink_max_weight, 1e-4), 1.0 - 1e-4)
+            self.vrfm_band_alpha_logit: Optional[nn.Parameter] = nn.Parameter(
+                torch.tensor(math.log(_a0 / (1.0 - _a0)), dtype=torch.float32)
+            )
+            self.ink_max_weight_logit: Optional[nn.Parameter] = nn.Parameter(
+                torch.tensor(math.log(_w0 / (1.0 - _w0)), dtype=torch.float32)
+            )
+        else:
+            self.vrfm_band_alpha_logit = None
+            self.ink_max_weight_logit = None
 
         self.bg_queries = nn.Parameter(torch.randn(1, n_bg_summary, d_model) * 0.02)
         self.bg_key_proj = nn.Linear(d_model, d_model, bias=False)
@@ -2093,6 +2113,52 @@ class InkTokenRouterV2(nn.Module):
         with torch.no_grad():
             return float(self.router_thresh_bias.clamp(-0.5, 0.5).item())
 
+    @property
+    def vrfm_band_alpha(self) -> Union[float, torch.Tensor]:
+        """Differentiable bounded ``sigmoid`` tensor when ``learnable_router_blend=True``, else float."""
+        if self.vrfm_band_alpha_logit is not None:
+            return torch.sigmoid(self.vrfm_band_alpha_logit)
+        return self._vrfm_band_alpha
+
+    @vrfm_band_alpha.setter
+    def vrfm_band_alpha(self, value: float) -> None:
+        v = float(max(0.0, value))
+        self._vrfm_band_alpha = v
+        if self.vrfm_band_alpha_logit is not None:
+            a = min(max(v, 1e-4), 1.0 - 1e-4)
+            with torch.no_grad():
+                self.vrfm_band_alpha_logit.fill_(math.log(a / (1.0 - a)))
+
+    def effective_vrfm_band_alpha(self) -> float:
+        """Return Python float value of ``vrfm_band_alpha``."""
+        if self.vrfm_band_alpha_logit is None:
+            return float(self._vrfm_band_alpha)
+        with torch.no_grad():
+            return float(torch.sigmoid(self.vrfm_band_alpha_logit).item())
+
+    @property
+    def ink_max_weight(self) -> Union[float, torch.Tensor]:
+        """Differentiable bounded ``sigmoid`` tensor when ``learnable_router_blend=True``, else float."""
+        if self.ink_max_weight_logit is not None:
+            return torch.sigmoid(self.ink_max_weight_logit)
+        return self._ink_max_weight
+
+    @ink_max_weight.setter
+    def ink_max_weight(self, value: float) -> None:
+        v = float(max(0.0, min(1.0, value)))
+        self._ink_max_weight = v
+        if self.ink_max_weight_logit is not None:
+            w = min(max(v, 1e-4), 1.0 - 1e-4)
+            with torch.no_grad():
+                self.ink_max_weight_logit.fill_(math.log(w / (1.0 - w)))
+
+    def effective_ink_max_weight(self) -> float:
+        """Return Python float value of ``ink_max_weight``."""
+        if self.ink_max_weight_logit is None:
+            return float(self._ink_max_weight)
+        with torch.no_grad():
+            return float(torch.sigmoid(self.ink_max_weight_logit).item())
+
     @staticmethod
     @torch.no_grad()
     def _compute_ink_and_paper_gate(
@@ -2103,7 +2169,8 @@ class InkTokenRouterV2(nn.Module):
         percentile_border_thr: bool = False,
         content_hw_px: Optional[torch.Tensor] = None,
         ink_max_weight: float = 0.5,
-    ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        return_components: bool = False,
+    ) -> Tuple[torch.Tensor, ...]:
         """Compute edge-connected dark-border-masked high-pass ink map and soft paper_gate.
 
         Uses a fast vectorized 4-edge inward scan stopping at the first bright
@@ -2273,9 +2340,6 @@ class InkTokenRouterV2(nn.Module):
             ink_max = F.adaptive_max_pool2d(local_ink, (h_p, w_p))
             ink_avg = F.adaptive_avg_pool2d(local_ink, (h_p, w_p))
             paper_grid_f = F.adaptive_avg_pool2d(paper_px, (h_p, w_p))
-        w_max = float(max(0.0, min(1.0, ink_max_weight)))
-        local_ink_grid = ink_max.mul_(w_max).add_(ink_avg, alpha=(1.0 - w_max))
-
         effective_paper = (paper_grid_f > 0.5).detach()
         if has_px_pad and hc_t is not None and wc_t is not None:
             hp_t = ((hc_t + stride_h - 1) // stride_h).clamp(min=1, max=h_p)
@@ -2285,8 +2349,14 @@ class InkTokenRouterV2(nn.Module):
             valid_g = (gy < hp_t.view(B_img, 1, 1, 1)) & (gx < wp_t.view(B_img, 1, 1, 1))
             effective_paper = (effective_paper & valid_g).detach()
 
-        local_ink_grid = local_ink_grid.mul_(effective_paper.to(local_ink_grid.dtype))
         paper_gate = torch.where(effective_paper, 1.0, 0.05).to(paper_grid_f.dtype).detach()
+        if return_components:
+            ep_f = effective_paper.to(ink_max.dtype)
+            return ink_max.mul(ep_f), ink_avg.mul(ep_f), paper_gate, effective_paper
+
+        w_max = float(max(0.0, min(1.0, ink_max_weight)))
+        local_ink_grid = ink_max.mul_(w_max).add_(ink_avg, alpha=(1.0 - w_max))
+        local_ink_grid = local_ink_grid.mul_(effective_paper.to(local_ink_grid.dtype))
         return local_ink_grid, paper_gate, effective_paper
 
     def forward(
@@ -2330,6 +2400,7 @@ class InkTokenRouterV2(nn.Module):
                 gx = torch.arange(W_p, device=feat_2d.device, dtype=torch.long).view(1, 1, 1, W_p)
                 valid_grid = (gy < hp_t.view(B, 1, 1, 1)) & (gx < wp_t.view(B, 1, 1, 1))
 
+        _vrfm_alpha_active = (self.vrfm_band_alpha_logit is not None) or (self._vrfm_band_alpha > 0.0)
         if has_grid_pad and hp_list is not None and wp_list is not None and valid_grid is not None:
             # Per-sample saliency_net over unpadded [0:hp_b, 0:wp_b] so GroupNorm stats are bit-exact.
             saliency_logits = feat_2d.new_zeros((B, 1, H_p, W_p))
@@ -2338,7 +2409,7 @@ class InkTokenRouterV2(nn.Module):
                 saliency_logits[b : b + 1, :, :hp_b, :wp_b] = self.saliency_net(
                     feat_2d[b : b + 1, :, :hp_b, :wp_b]
                 )
-            if self.vrfm_band_alpha > 0.0 and H_p >= 3:
+            if _vrfm_alpha_active and H_p >= 3:
                 vf = valid_grid.to(saliency_logits.dtype)
                 row_mean = (saliency_logits * vf).sum(dim=3, keepdim=True) / vf.sum(dim=3, keepdim=True).clamp(min=1.0)
                 row_valid = (vf.sum(dim=3, keepdim=True) > 0).to(saliency_logits.dtype)
@@ -2355,10 +2426,13 @@ class InkTokenRouterV2(nn.Module):
                     padding=(1, 0),
                     count_include_pad=False,
                 ).clamp(min=1e-6)
-                saliency_logits = (saliency_logits + self.vrfm_band_alpha * row_smooth) * vf
+                _alpha = self.vrfm_band_alpha
+                if isinstance(_alpha, torch.Tensor):
+                    _alpha = _alpha.to(saliency_logits.dtype)
+                saliency_logits = (saliency_logits + _alpha * row_smooth) * vf
         else:
             saliency_logits = self.saliency_net(feat_2d)
-            if self.vrfm_band_alpha > 0.0 and H_p >= 3:
+            if _vrfm_alpha_active and H_p >= 3:
                 row_mean = saliency_logits.mean(dim=3, keepdim=True)
                 row_smooth = F.avg_pool2d(
                     row_mean,
@@ -2367,7 +2441,10 @@ class InkTokenRouterV2(nn.Module):
                     padding=(1, 0),
                     count_include_pad=False,
                 )
-                saliency_logits = saliency_logits + self.vrfm_band_alpha * row_smooth
+                _alpha = self.vrfm_band_alpha
+                if isinstance(_alpha, torch.Tensor):
+                    _alpha = _alpha.to(saliency_logits.dtype)
+                saliency_logits = saliency_logits + _alpha * row_smooth
         if self.router_log_tau is not None and self.router_thresh_bias is not None:
             _r_tau = torch.exp(self.router_log_tau.clamp(-1.386, 1.386)).to(saliency_logits.dtype)
             _r_bias = self.router_thresh_bias.clamp(-0.5, 0.5).to(saliency_logits.dtype)
@@ -2377,15 +2454,28 @@ class InkTokenRouterV2(nn.Module):
         ink_target: Optional[torch.Tensor] = None
         paper_mask_grid: Optional[torch.Tensor] = None
         if images is not None:
-            local_ink_grid_f32, paper_gate, paper_mask_grid = self._compute_ink_and_paper_gate(
-                images,
-                H_p,
-                W_p,
-                patch_stride_hw=self.patch_stride_hw,
-                percentile_border_thr=bool(getattr(self, "percentile_border_thr", False)),
-                content_hw_px=content_hw_px,
-                ink_max_weight=float(getattr(self, "ink_max_weight", 0.5)),
-            )
+            if self.ink_max_weight_logit is not None:
+                ink_max_f32, ink_avg_f32, paper_gate, paper_mask_grid = self._compute_ink_and_paper_gate(
+                    images,
+                    H_p,
+                    W_p,
+                    patch_stride_hw=self.patch_stride_hw,
+                    percentile_border_thr=bool(getattr(self, "percentile_border_thr", False)),
+                    content_hw_px=content_hw_px,
+                    return_components=True,
+                )
+                w_max_t = torch.sigmoid(self.ink_max_weight_logit).to(ink_max_f32.dtype)
+                local_ink_grid_f32 = w_max_t * ink_max_f32 + (1.0 - w_max_t) * ink_avg_f32
+            else:
+                local_ink_grid_f32, paper_gate, paper_mask_grid = self._compute_ink_and_paper_gate(
+                    images,
+                    H_p,
+                    W_p,
+                    patch_stride_hw=self.patch_stride_hw,
+                    percentile_border_thr=bool(getattr(self, "percentile_border_thr", False)),
+                    content_hw_px=content_hw_px,
+                    ink_max_weight=self.effective_ink_max_weight(),
+                )
             local_ink_grid = local_ink_grid_f32.to(saliency_logits.dtype)
             paper_gate = paper_gate.to(saliency_logits.dtype)
             saliency_prob = saliency_prob * paper_gate
@@ -2914,6 +3004,7 @@ class HybridAxialMergerEncoder(nn.Module):
             adaptive_k_train=bool(getattr(cfg, "adaptive_k_train", False)),
             adaptive_k_train_jitter=tuple(getattr(cfg, "adaptive_k_train_jitter", (0.85, 1.25))),
             learnable_router_temp=bool(getattr(cfg, "learnable_router_temp", False)),
+            learnable_router_blend=bool(getattr(cfg, "learnable_router_blend", False)),
         )
 
         self.rope2d = AspectNormalizedRoPE2D(
@@ -5611,12 +5702,12 @@ class LearnableTaskWeights(nn.Module):
     """EXP-DIFF-01: Clamped Kendall homoscedastic task-loss weights.
 
     Stores a 1D ``task_log_vars`` parameter vector (initialized to ``0.0``) over
-    all auxiliary loss terms. Each ``s_i = clamp(task_log_vars[i], min=-1.0, max=3.0)``
-    guarantees ``exp(-s_i) <= e^1 ≈ 2.718`` so no aux head can ever blow up and
-    hijack the primary CE objective.
+    all auxiliary loss terms. Each ``s_i = clamp(task_log_vars[i], min=-0.5, max=1.5)``
+    guarantees ``exp(-s_i) in [0.223, 1.649]`` so no aux head can blow up or
+    scale-collapse, plus a mild L2 prior ``prior_weight * (s_i ** 2)`` (default ``1e-3``).
 
     Contribution for an active aux loss ``L_i`` with fixed ``base_weight_i``:
-        ``exp(-s_i) * base_weight_i * L_i + 0.5 * base_weight_i * s_i``
+        ``exp(-s_i) * base_weight_i * L_i + 0.5 * base_weight_i * s_i + prior_weight * s_i^2``
     At step 0 (``task_log_vars == 0.0``), ``s_i == 0.0`` and ``exp(-s_i) == 1.0``,
     so this is bit-identical to fixed ``base_weight_i * L_i``.
     """
@@ -5646,9 +5737,10 @@ class LearnableTaskWeights(nn.Module):
     def __init__(
         self,
         task_names: Sequence[str] = TASK_NAMES,
-        log_var_min: float = -1.0,
-        log_var_max: float = 3.0,
+        log_var_min: float = -0.5,
+        log_var_max: float = 1.5,
         fixed_unit_tasks: Sequence[str] = FIXED_UNIT_TASKS,
+        prior_weight: float = 1e-3,
     ) -> None:
         super().__init__()
         self.task_names: Tuple[str, ...] = tuple(str(n) for n in task_names)
@@ -5656,6 +5748,7 @@ class LearnableTaskWeights(nn.Module):
         self.fixed_unit_tasks: frozenset[str] = frozenset(str(n) for n in fixed_unit_tasks)
         self.log_var_min: float = float(log_var_min)
         self.log_var_max: float = float(log_var_max)
+        self.prior_weight: float = float(max(0.0, prior_weight))
         self.task_log_vars = nn.Parameter(torch.zeros(len(self.task_names), dtype=torch.float32))
 
     def clamped_log_vars(self) -> torch.Tensor:
@@ -5693,7 +5786,10 @@ class LearnableTaskWeights(nn.Module):
             return bw * loss
         idx = self._name_to_idx[name]
         s_i = self.task_log_vars[idx].clamp(min=self.log_var_min, max=self.log_var_max).to(dtype=loss.dtype)
-        return torch.exp(-s_i) * (bw * loss) + (0.5 * bw) * s_i
+        weighted = torch.exp(-s_i) * (bw * loss) + (0.5 * bw) * s_i
+        if self.prior_weight > 0.0:
+            weighted = weighted + self.prior_weight * (s_i * s_i)
+        return weighted
 
 
 class UniOMRv2Net(nn.Module):
@@ -6318,7 +6414,14 @@ class UniOMRv2Net(nn.Module):
     ]:
         _, T = tgt_ids.shape
         inp_ids = tgt_ids
-        if self.training and apply_tok_dropout and self.cfg.tok_dropout > 0.0 and not use_cache and not use_text_emb:
+        p_pn_drop = float(getattr(self.cfg, "part_name_drop_prob", 0.0))
+        if (
+            self.training
+            and apply_tok_dropout
+            and (self.cfg.tok_dropout > 0.0 or p_pn_drop > 0.0)
+            and not use_cache
+            and not use_text_emb
+        ):
             pad_id = self.cfg.resolved_pad_id()
             bos_id = self.cfg.resolved_bos_id()
             eos_id = self.cfg.resolved_eos_id()
@@ -6326,48 +6429,70 @@ class UniOMRv2Net(nn.Module):
             if self.cfg.bekern_full:
                 B_td, T_td = inp_ids.shape
                 dev_td = inp_ids.device
-                p_td = float(self.cfg.tok_dropout)
-                body_mask = bekern_full.compute_is_music_body_mask(inp_ids).to(
-                    device=dev_td, dtype=torch.bool
-                )
-                is_pitch_lut, pitch_prev_lut, pitch_next_lut, is_dur_lut, dur_prev_lut, dur_next_lut = (
-                    _get_plausible_tok_luts(int(self.cfg.vocab_size), dev_td)
-                )
-                clamped_ids = inp_ids.clamp(0, int(self.cfg.vocab_size) - 1)
-                is_pitch = is_pitch_lut[clamped_ids]
-                is_dur = is_dur_lut[clamped_ids]
-                coin_dir = torch.rand((B_td, T_td), device=dev_td) < 0.5
-                pitch_repl = torch.where(coin_dir, pitch_next_lut[clamped_ids], pitch_prev_lut[clamped_ids])
-                dur_repl = torch.where(coin_dir, dur_next_lut[clamped_ids], dur_prev_lut[clamped_ids])
-                u_tok = torch.rand((B_td, T_td), device=dev_td)
-                pitch_drop = (u_tok < p_td) & body_mask & is_pitch
-                dur_drop = (u_tok < p_td) & body_mask & is_dur
-                perturbed = torch.where(pitch_drop, pitch_repl, inp_ids)
-                perturbed = torch.where(dur_drop, dur_repl, perturbed)
-                # 25% budget: vectorized 2..6 token contiguous span copy from earlier in same sequence (0 CPU sync)
-                if T_td >= 4:
-                    min_shift = min(6, max(2, T_td // 2))
-                    max_shift = max(min_shift + 1, min(T_td, 49))
-                    span_len = torch.randint(2, min(7, min_shift + 1), (B_td, 1), device=dev_td)
-                    span_shift = torch.randint(min_shift, max_shift, (B_td, 1), device=dev_td)
-                    pos = torch.arange(T_td, device=dev_td).unsqueeze(0)
-                    p_start = min(0.5, (0.25 * p_td) / 4.0)
-                    starts = (torch.rand((B_td, T_td), device=dev_td) < p_start) & (pos >= span_shift) & body_mask
-                    span_mask = torch.zeros((B_td, T_td), device=dev_td, dtype=torch.bool)
-                    for off in range(min(6, T_td)):
-                        active_off = span_len > off
-                        if off == 0:
-                            span_mask = span_mask | (starts & active_off)
-                        else:
-                            shifted = F.pad(starts[:, :-off], (off, 0), value=False)
-                            span_mask = span_mask | (shifted & active_off)
-                    src_pos = (pos - span_shift).clamp(min=0)
-                    src_toks = inp_ids.gather(1, src_pos)
-                    src_body = body_mask.gather(1, src_pos)
-                    span_mask = span_mask & body_mask & src_body
-                    perturbed = torch.where(span_mask, src_toks, perturbed)
+                perturbed = inp_ids
+                if self.cfg.tok_dropout > 0.0:
+                    p_td = float(self.cfg.tok_dropout)
+                    body_mask = bekern_full.compute_is_music_body_mask(inp_ids).to(
+                        device=dev_td, dtype=torch.bool
+                    )
+                    is_pitch_lut, pitch_prev_lut, pitch_next_lut, is_dur_lut, dur_prev_lut, dur_next_lut = (
+                        _get_plausible_tok_luts(int(self.cfg.vocab_size), dev_td)
+                    )
+                    clamped_ids = inp_ids.clamp(0, int(self.cfg.vocab_size) - 1)
+                    is_pitch = is_pitch_lut[clamped_ids]
+                    is_dur = is_dur_lut[clamped_ids]
+                    coin_dir = torch.rand((B_td, T_td), device=dev_td) < 0.5
+                    pitch_repl = torch.where(coin_dir, pitch_next_lut[clamped_ids], pitch_prev_lut[clamped_ids])
+                    dur_repl = torch.where(coin_dir, dur_next_lut[clamped_ids], dur_prev_lut[clamped_ids])
+                    u_tok = torch.rand((B_td, T_td), device=dev_td)
+                    pitch_drop = (u_tok < p_td) & body_mask & is_pitch
+                    dur_drop = (u_tok < p_td) & body_mask & is_dur
+                    perturbed = torch.where(pitch_drop, pitch_repl, perturbed)
+                    perturbed = torch.where(dur_drop, dur_repl, perturbed)
+                    # 25% budget: vectorized 2..6 token contiguous span copy from earlier in same sequence (0 CPU sync)
+                    if T_td >= 4:
+                        min_shift = min(6, max(2, T_td // 2))
+                        max_shift = max(min_shift + 1, min(T_td, 49))
+                        span_len = torch.randint(2, min(7, min_shift + 1), (B_td, 1), device=dev_td)
+                        span_shift = torch.randint(min_shift, max_shift, (B_td, 1), device=dev_td)
+                        pos = torch.arange(T_td, device=dev_td).unsqueeze(0)
+                        p_start = min(0.5, (0.25 * p_td) / 4.0)
+                        starts = (torch.rand((B_td, T_td), device=dev_td) < p_start) & (pos >= span_shift) & body_mask
+                        span_mask = torch.zeros((B_td, T_td), device=dev_td, dtype=torch.bool)
+                        for off in range(min(6, T_td)):
+                            active_off = span_len > off
+                            if off == 0:
+                                span_mask = span_mask | (starts & active_off)
+                            else:
+                                shifted = F.pad(starts[:, :-off], (off, 0), value=False)
+                                span_mask = span_mask | (shifted & active_off)
+                        src_pos = (pos - span_shift).clamp(min=0)
+                        src_toks = inp_ids.gather(1, src_pos)
+                        src_body = body_mask.gather(1, src_pos)
+                        span_mask = span_mask & body_mask & src_body
+                        perturbed = torch.where(span_mask, src_toks, perturbed)
+                # Optional <part_name> ... </text_span> payload masking (breaks "Clarinet" -> <transpose> shortcut; 0 CPU sync)
+                if p_pn_drop > 0.0 and T_td >= 2:
+                    pn_id = bekern_full.FULL_TOKEN_TO_ID.get("<part_name>", -1)
+                    ts_close_id = int(bekern_full.TEXT_SPAN_CLOSE_TOKEN_ID)
+                    if pn_id >= 0:
+                        _, open_lut = bekern_full._get_body_luts(dev_td)
+                        in_range = (inp_ids >= 0) & (inp_ids < int(bekern_full.FULL_VOCAB_SIZE))
+                        safe_ids = inp_ids.clamp(0, int(bekern_full.FULL_VOCAB_SIZE) - 1)
+                        pn_open = inp_ids == pn_id
+                        any_open = in_range & open_lut[safe_ids]
+                        ts_close = inp_ids == ts_close_id
+                        ev = any_open | ts_close
+                        pos_pn = torch.arange(T_td, device=dev_td, dtype=torch.long).unsqueeze(0).expand(B_td, T_td)
+                        ev_pos = torch.where(ev, pos_pn, torch.full_like(pos_pn, -1)).cummax(dim=1).values
+                        has_ev = ev_pos >= 0
+                        ev_idx = ev_pos.clamp(min=0)
+                        last_ev_is_pn = has_ev & pn_open.gather(1, ev_idx)
+                        pn_payload = last_ev_is_pn & (~pn_open) & (~ts_close)
+                        span_drop = (torch.rand((B_td, T_td), device=dev_td) < p_pn_drop).gather(1, ev_idx)
+                        perturbed = torch.where(pn_payload & span_drop, torch.full_like(perturbed, pad_id), perturbed)
                 inp_ids = perturbed
-            else:
+            elif self.cfg.tok_dropout > 0.0:
                 music_end = self.cfg.resolved_music_vocab_end()
                 rand_toks = torch.randint(0, music_end, inp_ids.shape, device=inp_ids.device, dtype=inp_ids.dtype)
                 drop_mask = (

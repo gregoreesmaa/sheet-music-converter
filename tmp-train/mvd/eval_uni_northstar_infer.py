@@ -22,7 +22,7 @@ import tempfile
 import time
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any, Callable, Dict, Iterator, Mapping, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, Iterator, Mapping, Optional, Sequence, Tuple, Union
 
 import numpy as np
 import torch
@@ -35,6 +35,7 @@ from PIL import Image
 
 import amp_utils
 import band_tiler
+import bar_kv_rewind
 import bekern_canon
 import bekern_full
 import decode_flags
@@ -59,6 +60,7 @@ DEFAULT_EOS_RETRY_SCALE_FACTOR = 1.06
 DEFAULT_EOS_RETRY_BEAM_SIZE = 2
 EOS_RETRY_HARD_PENALTY = 1e9
 DEFAULT_PROSE_SCORE_THRESH = 0.35
+DEFAULT_PROSE_NMS_IOU = 0.45
 AUTO_SAVE_BEKERN_SENTINEL = "__AUTO__"
 
 _ABSTENTION_SPECIAL_TOKENS = frozenset(
@@ -357,12 +359,107 @@ def _estimate_sys_y_norms_from_image(
     return bands if bands else None
 
 
+def parse_prose_score_thresh(raw: Any) -> Union[float, list[float]]:
+    """Parse ``--prose-score-thresh`` as a scalar float, 11-float CSV, or 11-float JSON list."""
+    n_cls = len(prose_layout_head.PROSE_CLASSES)
+    if raw is None:
+        return float(DEFAULT_PROSE_SCORE_THRESH)
+    if isinstance(raw, bool):
+        raise ValueError(f"Invalid --prose-score-thresh boolean value: {raw!r}")
+    if isinstance(raw, (int, float)):
+        val = float(raw)
+        if not math.isfinite(val):
+            raise ValueError(f"Non-finite --prose-score-thresh: {raw!r}")
+        return val
+    if isinstance(raw, (list, tuple)):
+        vals = [float(v) for v in raw]
+        if len(vals) != n_cls:
+            raise ValueError(
+                f"--prose-score-thresh sequence must have length {n_cls} (PROSE_CLASSES), got {len(vals)}"
+            )
+        if any(not math.isfinite(v) for v in vals):
+            raise ValueError(f"Non-finite value in --prose-score-thresh: {vals!r}")
+        return vals
+    if isinstance(raw, str):
+        s = raw.strip()
+        if not s:
+            return float(DEFAULT_PROSE_SCORE_THRESH)
+        if s.startswith("["):
+            parsed = json.loads(s)
+            if not isinstance(parsed, list):
+                raise ValueError(f"Expected JSON list for --prose-score-thresh, got {type(parsed).__name__}")
+            return parse_prose_score_thresh(parsed)
+        if "," in s:
+            parts = [p.strip() for p in s.split(",") if p.strip()]
+            return parse_prose_score_thresh([float(p) for p in parts])
+        val = float(s)
+        if not math.isfinite(val):
+            raise ValueError(f"Non-finite --prose-score-thresh: {raw!r}")
+        return val
+    raise ValueError(f"Unsupported --prose-score-thresh type {type(raw).__name__}: {raw!r}")
+
+
+def extract_prose_peaks_raw(
+    cand: Mapping[str, Any],
+    *,
+    score_thresh: float = 0.05,
+    topk: int = 128,
+) -> Optional[list[Dict[str, Any]]]:
+    """Extract top-``topk`` raw ``ProseLayoutHead`` peaks (pre-NMS, ``score_thresh=0.05``) for CPU HPO replay.
+
+    Returns ``None`` when neither ``prose_layout_out`` nor ``prose_bands`` is present in ``cand``.
+    Does NOT suppress peaks on empty-abstention / NC pages so Stage-1 threshold calibration can
+    enforce ``nc_fp_boxes == 0``.
+    """
+    prose_bands = cand.get("prose_bands")
+    if isinstance(prose_bands, list) and prose_bands:
+        all_peaks: list[Dict[str, Any]] = []
+        for entry in prose_bands:
+            p_out = entry.get("prose_layout_out")
+            y_rng = entry.get("y_range_norm")
+            if not isinstance(p_out, Mapping) or y_rng is None:
+                continue
+            by0, by1 = float(y_rng[0]), float(y_rng[1])
+            span_y = by1 - by0
+            dets = prose_layout_head.decode_prose_boxes(
+                p_out["heatmap"],
+                p_out["boxes_norm"],
+                p_out["orient_logits"],
+                score_thresh=float(score_thresh),
+                topk=int(topk),
+                nms_iou=0.0,
+            )[0]
+            for d in dets:
+                bx0, ly0, bx1, ly1 = [float(v) for v in d["bbox"]]
+                py0 = max(0.0, min(1.0, by0 + ly0 * span_y))
+                py1 = max(0.0, min(1.0, by0 + ly1 * span_y))
+                item = dict(d)
+                item["bbox"] = [max(0.0, min(1.0, bx0)), py0, max(0.0, min(1.0, bx1)), py1]
+                all_peaks.append(item)
+        all_peaks.sort(key=lambda x: -float(x.get("conf", 0.0)))
+        return all_peaks[: int(topk)]
+
+    prose_out = cand.get("prose_layout_out")
+    if isinstance(prose_out, Mapping):
+        dets = prose_layout_head.decode_prose_boxes(
+            prose_out["heatmap"],
+            prose_out["boxes_norm"],
+            prose_out["orient_logits"],
+            score_thresh=float(score_thresh),
+            topk=int(topk),
+            nms_iou=0.0,
+        )[0]
+        return [dict(d) for d in dets]
+    return None
+
+
 def extract_page_ocr_regions(
     cand: Mapping[str, Any],
     *,
     tokens: Sequence[str],
-    score_thresh: float = DEFAULT_PROSE_SCORE_THRESH,
+    score_thresh: Union[float, Sequence[float]] = DEFAULT_PROSE_SCORE_THRESH,
     topk: int = 64,
+    nms_iou: float = DEFAULT_PROSE_NMS_IOU,
     suppress_on_empty_abstain: bool = True,
     sys_y_norms: Optional[Sequence[Any]] = None,
 ) -> list[Dict[str, Any]]:
@@ -397,8 +494,9 @@ def extract_page_ocr_regions(
                 p_out["heatmap"],
                 p_out["boxes_norm"],
                 p_out["orient_logits"],
-                score_thresh=float(score_thresh),
+                score_thresh=score_thresh,
                 topk=int(topk),
+                nms_iou=float(nms_iou),
             )[0]
             band_entries.append({"y_range_norm": list(y_rng), "boxes": dets})
         return ocr_regions.emit_ocr_regions(
@@ -413,8 +511,9 @@ def extract_page_ocr_regions(
             prose_out["heatmap"],
             prose_out["boxes_norm"],
             prose_out["orient_logits"],
-            score_thresh=float(score_thresh),
+            score_thresh=score_thresh,
             topk=int(topk),
+            nms_iou=float(nms_iou),
         )[0]
         return ocr_regions.emit_ocr_regions(
             dets,
@@ -1296,6 +1395,34 @@ def build_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
         help="Explicit Visual-KL threshold in nats for EXP-V3-06 (0.0 disables Trigger B; >0 enables Trigger B).",
     )
     ap.add_argument(
+        "--bar-kv-rewind-loop-dice-thr",
+        dest="bar_kv_rewind_loop_dice_thr",
+        type=float,
+        default=0.90,
+        help="Token-sequence Dice threshold for 2-bar / cross-system loop triggers in Bar-KV-Rewind (default: 0.90).",
+    )
+    ap.add_argument(
+        "--bar-kv-rewind-max-lp-drop",
+        dest="bar_kv_rewind_max_lp_drop",
+        type=float,
+        default=1.8,
+        help="Max log-prob drop allowed when accepting a rewound bar candidate in Bar-KV-Rewind (default: 1.8).",
+    )
+    ap.add_argument(
+        "--vcd-alpha",
+        dest="vcd_alpha",
+        type=float,
+        default=0.0,
+        help="Selective Visual Contrastive Decoding alpha for header/repeat-flagged Bar-KV-Rewind re-decode steps (default: 0.0 = off).",
+    )
+    ap.add_argument(
+        "--decode-cfg",
+        dest="decode_cfg",
+        type=str,
+        default=None,
+        help="Optional path to calibrated decode_cfg JSON (e.g. best_decode_cfg.json) loading calibrated thresholds and decode knobs.",
+    )
+    ap.add_argument(
         "--raw-decode",
         action="store_true",
         default=False,
@@ -1332,9 +1459,18 @@ def build_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
     )
     ap.add_argument(
         "--prose-score-thresh",
-        type=float,
+        type=parse_prose_score_thresh,
         default=DEFAULT_PROSE_SCORE_THRESH,
-        help=f"Heatmap peak score threshold for decode_prose_boxes (default: {DEFAULT_PROSE_SCORE_THRESH}).",
+        help=(
+            "Heatmap peak score threshold for decode_prose_boxes: scalar float, 11-float CSV, "
+            f"or 11-float JSON list (default: {DEFAULT_PROSE_SCORE_THRESH})."
+        ),
+    )
+    ap.add_argument(
+        "--prose-nms-iou",
+        type=float,
+        default=DEFAULT_PROSE_NMS_IOU,
+        help=f"Class-wise NMS IoU threshold for decode_prose_boxes (default: {DEFAULT_PROSE_NMS_IOU}).",
     )
     ap.add_argument(
         "--prose-topk",
@@ -1400,7 +1536,100 @@ def build_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
         default=10,
         help="Flush ns_infer_flags.json & ocr_regions_summary.json every N newly exported pages and at completion (default: 10; 1 = every page).",
     )
-    return ap.parse_args(argv)
+    parsed = ap.parse_args(argv)
+    if getattr(parsed, "decode_cfg", None):
+        raw_argv = list(argv) if argv is not None else list(sys.argv[1:])
+        apply_decode_cfg(parsed, parsed.decode_cfg, explicit_cli_argv=raw_argv)
+    return parsed
+
+
+_DECODE_CFG_KEY_TO_FLAG: Dict[str, Tuple[str, ...]] = {
+    "prose_score_thresh": ("--prose-score-thresh",),
+    "prose_nms_iou": ("--prose-nms-iou",),
+    "prose_topk": ("--prose-topk",),
+    "ocr_conf_thresh": ("--ocr-conf-thresh",),
+    "escalate_thresh": ("--ocr-escalate-thresh",),
+    "bar_kv_rewind_loop_dice_thr": ("--bar-kv-rewind-loop-dice-thr",),
+    "loop_dice_thr": ("--bar-kv-rewind-loop-dice-thr",),
+    "bar_kv_rewind_max_lp_drop": ("--bar-kv-rewind-max-lp-drop",),
+    "max_lp_drop": ("--bar-kv-rewind-max-lp-drop",),
+    "vcd_alpha": ("--vcd-alpha",),
+    "eos_penalty": ("--eos-penalty",),
+    "eos_retry_penalty": ("--eos-retry-penalty",),
+    "eos_retry_min_frac": ("--eos-retry-min-frac",),
+    "max_consec_rest_bars": ("--max-consec-rest-bars",),
+    "header_staff_cap_margin": ("--header-staff-cap-margin",),
+    "mode_gate_thresh": ("--mode-gate-thresh",),
+    "router_eval_thr": ("--router-eval-thr",),
+}
+
+_DECODE_CFG_KEY_ALIASES: Dict[str, str] = {
+    "loop_dice_thr": "bar_kv_rewind_loop_dice_thr",
+    "max_lp_drop": "bar_kv_rewind_max_lp_drop",
+    "mode_gate_conf_thresh": "mode_gate_thresh",
+}
+
+
+def apply_decode_cfg(
+    args: argparse.Namespace,
+    decode_cfg_path: Optional[str | Path] = None,
+    *,
+    explicit_cli_argv: Optional[Sequence[str]] = None,
+) -> Optional[Dict[str, Any]]:
+    """Load calibrated thresholds/decode knobs from ``--decode-cfg <json>`` onto ``args``.
+
+    Explicit CLI flags in ``explicit_cli_argv`` take precedence over values from the JSON file.
+    """
+    cfg_path_raw = decode_cfg_path if decode_cfg_path is not None else getattr(args, "decode_cfg", None)
+    if not cfg_path_raw:
+        return None
+    cfg_path = Path(str(cfg_path_raw))
+    payload = json.loads(cfg_path.read_text(encoding="utf-8"))
+    if not isinstance(payload, dict):
+        raise ValueError(f"--decode-cfg JSON must be an object, got {type(payload).__name__}")
+
+    explicit_flags: set[str] = set()
+    for tok in explicit_cli_argv or ():
+        s = str(tok)
+        if s.startswith("--"):
+            explicit_flags.add(s.split("=", 1)[0])
+
+    # Flatten optional nested dicts ("decode_knobs", "ocr") while keeping top-level precedence.
+    merged: Dict[str, Any] = {}
+    for subkey in ("decode_knobs", "ocr"):
+        sub = payload.get(subkey)
+        if isinstance(sub, Mapping):
+            merged.update(sub)
+    for k, v in payload.items():
+        if k not in ("decode_knobs", "ocr"):
+            merged[k] = v
+
+    for raw_k, val in merged.items():
+        if val is None:
+            continue
+        dest = _DECODE_CFG_KEY_ALIASES.get(raw_k, raw_k)
+        cli_flags = _DECODE_CFG_KEY_TO_FLAG.get(raw_k) or _DECODE_CFG_KEY_TO_FLAG.get(dest) or ()
+        if any(f in explicit_flags for f in cli_flags):
+            continue
+        if dest == "prose_score_thresh":
+            setattr(args, dest, parse_prose_score_thresh(val))
+        elif dest in (
+            "prose_nms_iou",
+            "ocr_conf_thresh",
+            "escalate_thresh",
+            "bar_kv_rewind_loop_dice_thr",
+            "bar_kv_rewind_max_lp_drop",
+            "vcd_alpha",
+            "eos_penalty",
+            "eos_retry_penalty",
+            "eos_retry_min_frac",
+            "mode_gate_thresh",
+            "router_eval_thr",
+        ):
+            setattr(args, dest, float(val))
+        elif dest in ("prose_topk", "max_consec_rest_bars", "header_staff_cap_margin"):
+            setattr(args, dest, int(val))
+    return payload
 
 
 def _preprocess_page_image(
@@ -1574,7 +1803,16 @@ def _decode_view_candidate(
         if (device.type == "cuda" and resolved_amp is not None and not use_bf16)
         else contextlib.nullcontext()
     )
-    with torch.inference_mode(), ext_amp_ctx:
+    _rw_override_ctx = (
+        bar_kv_rewind.override_rewind_knobs(
+            loop_dice_thr=getattr(dec_args, "bar_kv_rewind_loop_dice_thr", None),
+            max_lp_drop=getattr(dec_args, "bar_kv_rewind_max_lp_drop", None),
+            vcd_alpha=getattr(dec_args, "vcd_alpha", None),
+        )
+        if bool(getattr(dec_args, "bar_kv_rewind", False))
+        else contextlib.nullcontext()
+    )
+    with torch.inference_mode(), ext_amp_ctx, _rw_override_ctx:
         seq, mtp_stats, _, mean_lp = E._decode_single_view(
             model=model,
             cfg=cfg,
@@ -1942,10 +2180,9 @@ def _run_replay_ocr_from(
                         _bridge_regions = extract_page_ocr_regions(
                             {},
                             tokens=toks_clean,
-                            score_thresh=float(
-                                getattr(args, "prose_score_thresh", DEFAULT_PROSE_SCORE_THRESH)
-                            ),
+                            score_thresh=getattr(args, "prose_score_thresh", DEFAULT_PROSE_SCORE_THRESH),
                             topk=int(getattr(args, "prose_topk", 64)),
+                            nms_iou=float(getattr(args, "prose_nms_iou", DEFAULT_PROSE_NMS_IOU)),
                             sys_y_norms=_row_sys_y,
                         )
                     # Inference must NEVER peek at benchmark manifest GT domain labels;
@@ -2184,6 +2421,9 @@ def main() -> int:
         bar_kv_rewind_max_bar_toks=int(getattr(args, "bar_kv_rewind_max_bar_toks", 64) or 64),
         bar_kv_rewind_visual_kl=bool(getattr(args, "bar_kv_rewind_visual_kl", False)),
         rewind_visual_kl_thr=getattr(args, "rewind_visual_kl_thr", None),
+        bar_kv_rewind_loop_dice_thr=float(getattr(args, "bar_kv_rewind_loop_dice_thr", 0.90)),
+        bar_kv_rewind_max_lp_drop=float(getattr(args, "bar_kv_rewind_max_lp_drop", 1.8)),
+        vcd_alpha=float(getattr(args, "vcd_alpha", 0.0)),
     )
     _, _, eos_id, _, _, _ = E._vocab_spec(int(cfg.vocab_size))
     manifest = json.loads(Path(args.manifest).read_text(encoding="utf-8"))
@@ -2228,6 +2468,9 @@ def main() -> int:
         if _rw_vkl_thr_arg is not None
         else bool(getattr(args, "bar_kv_rewind_visual_kl", False))
     )
+    _rw_vcd_active = bool(getattr(args, "bar_kv_rewind", False)) and (
+        float(getattr(args, "vcd_alpha", 0.0) or 0.0) > 0.0
+    )
     with (
         override_eval_max_mem_tokens(model, cfg, max_mem_tokens_override),
         override_eval_mode_gate_thresh(model, cfg, mode_gate_thresh_override),
@@ -2235,7 +2478,7 @@ def main() -> int:
         E.override_router_percentile_border_thr(model, use_router_pbt),
     ):
         mem_blank_cached: Optional[Any] = None
-        if _rw_vkl_active:
+        if _rw_vkl_active or _rw_vcd_active:
             blank_pil = E.build_canonical_blank_pil(int(args.max_dim))
             blank_t = uni_omr._pil_to_chw_tensor(blank_pil).unsqueeze(0).to(device)
             with torch.inference_mode():
@@ -2673,10 +2916,9 @@ def main() -> int:
                         _extracted_regions = extract_page_ocr_regions(
                             selected_cand,
                             tokens=toks_clean,
-                            score_thresh=float(
-                                getattr(args, "prose_score_thresh", DEFAULT_PROSE_SCORE_THRESH)
-                            ),
+                            score_thresh=getattr(args, "prose_score_thresh", DEFAULT_PROSE_SCORE_THRESH),
                             topk=int(getattr(args, "prose_topk", 64)),
+                            nms_iou=float(getattr(args, "prose_nms_iou", DEFAULT_PROSE_NMS_IOU)),
                             sys_y_norms=_page_sys_y,
                         )
                         if emit_ocr_active:
@@ -2684,11 +2926,17 @@ def main() -> int:
                         _bridge_regions = _extracted_regions
 
                     if save_bekern_fh is not None:
+                        _prose_peaks_raw = (
+                            extract_prose_peaks_raw(selected_cand, score_thresh=0.05, topk=128)
+                            if has_prose_layout_head(model)
+                            else None
+                        )
                         _bekern_row = {
                             "page_id": str(pid),
                             "domain": str(rec.get("domain", "")),
                             "toks_clean": list(toks_clean),
                             "ocr_regions": list(_extracted_regions or []) if emit_ocr_active else None,
+                            "prose_peaks_raw": _prose_peaks_raw,
                             "sys_y_norms": _page_sys_y,
                             "preprocess_cfg": dict(_preprocess_cfg_snapshot),
                             "pf": dict(pf),

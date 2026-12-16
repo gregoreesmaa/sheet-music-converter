@@ -425,6 +425,11 @@ def _cross_attn_layer_onnx(
             q_s_4d = ca.q_coord_proj(q_mod).reshape(1, -1, 2 * n_heads, hcd)  # type: ignore[attr-defined]
             q_s1 = ca.q_s1_norm(q_s_4d[:, :, 0::2, :]).transpose(1, 2)  # type: ignore[attr-defined]
             q_s2 = ca.q_s2_norm(q_s_4d[:, :, 1::2, :]).transpose(1, 2)  # type: ignore[attr-defined]
+            get_ck = getattr(ca, "_get_coordkey_scale", None)
+            ck_scale = get_ck(q_s1.dtype) if callable(get_ck) else None
+            if ck_scale is not None:
+                q_s1 = q_s1 * ck_scale
+                q_s2 = q_s2 * ck_scale
             q1 = torch.cat([q1, q_s1], dim=-1)
             q2 = torch.cat([q2, q_s2], dim=-1)
         ht = getattr(ca, "head_temp", None)
@@ -459,6 +464,10 @@ def _cross_attn_layer_onnx(
         q_s = ca.q_coord_norm(  # type: ignore[attr-defined]
             ca.q_coord_proj(q_mod).reshape(1, -1, n_heads, int(ca.coord_dim))  # type: ignore[attr-defined]
         ).transpose(1, 2)
+        get_ck = getattr(ca, "_get_coordkey_scale", None)
+        ck_scale = get_ck(q_s.dtype) if callable(get_ck) else None
+        if ck_scale is not None:
+            q_s = q_s * ck_scale
         q = torch.cat([q, q_s], dim=-1)
     ht = getattr(ca, "head_temp", None)
     if ht is not None:
@@ -946,7 +955,12 @@ class UniOMRv2EncoderONNX(nn.Module):
         ks = (self.patch_stride_h, self.patch_stride_w)
         ink_max = F.max_pool2d(local_ink, kernel_size=ks, stride=ks)
         ink_avg = F.avg_pool2d(local_ink, kernel_size=ks, stride=ks)
-        local_ink_grid = 0.5 * ink_max + 0.5 * ink_avg
+        w_max = getattr(self.router, "ink_max_weight", 0.5)
+        if isinstance(w_max, torch.Tensor):
+            w_max = w_max.to(ink_max.dtype)
+        else:
+            w_max = float(max(0.0, min(1.0, w_max)))
+        local_ink_grid = w_max * ink_max + (1.0 - w_max) * ink_avg
 
         paper_grid_f = F.avg_pool2d(paper_px, kernel_size=ks, stride=ks)
         effective_paper_f = (paper_grid_f > 0.5).to(torch.float32)
@@ -965,7 +979,12 @@ class UniOMRv2EncoderONNX(nn.Module):
         """Pure float32 InkTokenRouterV2 forward (dynamic or static k_mem)."""
         r = self.router
         saliency_logits = r.saliency_net(merged_2d)
-        if r.vrfm_band_alpha > 0.0 and merged_2d.shape[2] >= 3:
+        vrfm_alpha_val = (
+            float(r.effective_vrfm_band_alpha())
+            if hasattr(r, "effective_vrfm_band_alpha")
+            else float(r.vrfm_band_alpha)
+        )
+        if vrfm_alpha_val > 0.0 and merged_2d.shape[2] >= 3:
             row_mean = saliency_logits.mean(dim=3, keepdim=True)
             row_smooth = F.avg_pool2d(
                 row_mean,
@@ -974,7 +993,16 @@ class UniOMRv2EncoderONNX(nn.Module):
                 padding=(1, 0),
                 count_include_pad=False,
             )
-            saliency_logits = saliency_logits + r.vrfm_band_alpha * row_smooth
+            alpha_t = r.vrfm_band_alpha
+            if isinstance(alpha_t, torch.Tensor):
+                alpha_t = alpha_t.to(saliency_logits.dtype)
+            saliency_logits = saliency_logits + alpha_t * row_smooth
+        r_log_tau = getattr(r, "router_log_tau", None)
+        r_thresh_bias = getattr(r, "router_thresh_bias", None)
+        if r_log_tau is not None and r_thresh_bias is not None:
+            _r_tau = torch.exp(r_log_tau.clamp(-1.386, 1.386)).to(saliency_logits.dtype)
+            _r_bias = r_thresh_bias.clamp(-0.5, 0.5).to(saliency_logits.dtype)
+            saliency_logits = (saliency_logits + _r_bias) / _r_tau
         saliency_prob = torch.sigmoid(saliency_logits)
 
         local_ink_grid, paper_gate, effective_paper_f = self._compute_ink_and_paper_gate_f32(images)
@@ -3822,10 +3850,17 @@ class UniOMRv2NpuStemRouterONNX(nn.Module):
       - ``effective_paper``: float32/float16 ``(1, N)``
     """
 
-    def __init__(self, enc_onnx: UniOMRv2EncoderONNX, static_hw: Tuple[int, int]) -> None:
+    def __init__(
+        self,
+        enc_onnx: UniOMRv2EncoderONNX,
+        static_hw: Tuple[int, int],
+        *,
+        tokens_4d: bool = False,
+    ) -> None:
         super().__init__()
         self.enc = enc_onnx
         self.static_hw = (int(static_hw[0]), int(static_hw[1]))
+        self.tokens_4d = bool(tokens_4d)
 
     def forward(
         self,
@@ -3906,44 +3941,72 @@ class UniOMRv2NpuStemRouterONNX(nn.Module):
         )
         local_ink = ((local_bg - luma) / local_bg.clamp(min=0.15)).clamp(0.0, 1.0) * paper_px
 
+        r = enc.router
         ks = (enc.patch_stride_h, enc.patch_stride_w)
         ink_max = F.max_pool2d(local_ink, kernel_size=ks, stride=ks)
         ink_avg = F.avg_pool2d(local_ink, kernel_size=ks, stride=ks)
-        local_ink_grid = 0.5 * ink_max + 0.5 * ink_avg
+        w_max = getattr(r, "ink_max_weight", 0.5)
+        if isinstance(w_max, torch.Tensor):
+            w_max = w_max.to(ink_max.dtype)
+        else:
+            w_max = float(max(0.0, min(1.0, w_max)))
+        local_ink_grid = w_max * ink_max + (1.0 - w_max) * ink_avg
         paper_grid_f = F.avg_pool2d(paper_px, kernel_size=ks, stride=ks)
         effective_paper_f = (paper_grid_f > 0.5).to(torch.float32)
         local_ink_grid = local_ink_grid * effective_paper_f
         paper_gate = 0.05 + 0.95 * effective_paper_f
 
-        r = enc.router
         saliency_logits = r.saliency_net(merged_2d)
-        if r.vrfm_band_alpha > 0.0 and h_m >= 3:
+        vrfm_alpha_val = (
+            float(r.effective_vrfm_band_alpha())
+            if hasattr(r, "effective_vrfm_band_alpha")
+            else float(r.vrfm_band_alpha)
+        )
+        if vrfm_alpha_val > 0.0 and h_m >= 3:
             row_mean = saliency_logits.mean(dim=3, keepdim=True)
             row_smooth = F.avg_pool2d(
                 row_mean, kernel_size=(3, 1), stride=1, padding=(1, 0), count_include_pad=False
             )
-            saliency_logits = saliency_logits + r.vrfm_band_alpha * row_smooth
+            alpha_t = r.vrfm_band_alpha
+            if isinstance(alpha_t, torch.Tensor):
+                alpha_t = alpha_t.to(saliency_logits.dtype)
+            saliency_logits = saliency_logits + alpha_t * row_smooth
+        r_log_tau = getattr(r, "router_log_tau", None)
+        r_thresh_bias = getattr(r, "router_thresh_bias", None)
+        if r_log_tau is not None and r_thresh_bias is not None:
+            _r_tau = torch.exp(r_log_tau.clamp(-1.386, 1.386)).to(saliency_logits.dtype)
+            _r_bias = r_thresh_bias.clamp(-0.5, 0.5).to(saliency_logits.dtype)
+            saliency_logits = (saliency_logits + _r_bias) / _r_tau
         saliency_prob = torch.sigmoid(saliency_logits) * paper_gate
 
         if r.use_ink_prior:
-            flat_f = local_ink_grid.flatten(1)
-            mean_f = flat_f.mean(dim=-1, keepdim=True)
-            var_f = ((flat_f - mean_f) * (flat_f - mean_f)).mean(dim=-1, keepdim=True)
+            # 2D spatial mean/std avoids creating any (1, H_m*W_m) tensor (ANE <= 16,384 single-axis safe for B4p/B4l).
+            mean_f = local_ink_grid.mean(dim=(2, 3), keepdim=True)
+            var_f = ((local_ink_grid - mean_f) * (local_ink_grid - mean_f)).mean(dim=(2, 3), keepdim=True)
             std_f = torch.sqrt(var_f.clamp(min=0.0))
-            denom = (mean_f + 2.5 * std_f).clamp(min=1e-4).view(1, 1, 1, 1)
+            denom = (mean_f + 2.5 * std_f).clamp(min=1e-4)
             local_ink_norm = (local_ink_grid / denom).clamp(0.0, 1.0)
             score = saliency_prob + torch.sigmoid(r.ink_prior_scale) * local_ink_norm
         else:
             score = saliency_prob
 
-        score_flat = score.flatten(1)  # (1, N)
-        tokens_flat = merged_2d.permute(0, 2, 3, 1).reshape(1, h_m * w_m, enc.d_model)
         bg_q_proj = F.linear(r.bg_queries, r.bg_key_proj.weight.t())  # (1, M, D)
-        bg_logits_all = torch.bmm(bg_q_proj, tokens_flat.transpose(1, 2)) / math.sqrt(enc.d_model)
-        bg_logits_all = bg_logits_all - score_flat.unsqueeze(1)
+        if self.tokens_4d:
+            # 4D outputs keep every axis <= max(H_m, W_m, D) << 16,384 (ANE-safe on B4p/B4l).
+            tokens_out = merged  # (1, h_m, w_m, D)
+            score_out = score.squeeze(1)  # (1, h_m, w_m)
+            bg_w = bg_q_proj.squeeze(0).unsqueeze(-1).unsqueeze(-1)  # (M, D, 1, 1)
+            bg_logits_all = F.conv2d(merged_2d, bg_w) / math.sqrt(enc.d_model) - score  # (1, M, h_m, w_m)
+            eff_paper_out = effective_paper_f.squeeze(1)  # (1, h_m, w_m)
+        else:
+            score_out = score.flatten(1)  # (1, N)
+            tokens_out = merged_2d.permute(0, 2, 3, 1).reshape(1, h_m * w_m, enc.d_model)
+            bg_logits_all = torch.bmm(bg_q_proj, tokens_out.transpose(1, 2)) / math.sqrt(enc.d_model)
+            bg_logits_all = bg_logits_all - score_out.unsqueeze(1)
+            eff_paper_out = effective_paper_f.flatten(1)
         if prose_outs:
-            return (tokens_flat, score_flat, bg_logits_all, effective_paper_f.flatten(1), *prose_outs)
-        return tokens_flat, score_flat, bg_logits_all, effective_paper_f.flatten(1)
+            return (tokens_out, score_out, bg_logits_all, eff_paper_out, *prose_outs)
+        return tokens_out, score_out, bg_logits_all, eff_paper_out
 
 
 class UniOMRv2NpuGlobalEncoderONNX(nn.Module):
@@ -4295,9 +4358,13 @@ def export_v2_bundle(
     block_size: int = 64,
     is_symmetric: bool = True,
     npu_buckets: Optional[Dict[str, Tuple[int, int]]] = None,
-    npu_k_buckets: Sequence[int] = (512, 3072, 4096),
+    npu_k_buckets: Sequence[int] = (512, 1024, 3072, 4096),
     npu_kv_max_len: int = 4224,
     npu_dec_t: int = 4,
+    npu_attn_chunk_q: int = 64,
+    npu_dec_buckets: Optional[Dict[str, Tuple[int, int]]] = None,
+    npu_export_dec_s: bool = False,
+    npu_tokens_4d: bool = False,
     dummy_hw: Tuple[int, int] = (128, 128),
     use_chunked_sdpa: bool = False,
     export_sys_count_head: bool = True,
@@ -4487,6 +4554,7 @@ def export_v2_bundle(
             npu_dir = out_dir / "npu"
             npu_dir.mkdir(parents=True, exist_ok=True)
             buckets = npu_buckets or {
+                "S_1024x768": (1024, 768),
                 "B1": (1408, 1024),
                 "B2": (1664, 1152),
                 "B3": (1152, 1664),
@@ -4504,7 +4572,9 @@ def export_v2_bundle(
                     export_prose_head=export_prose_head,
                 ).eval()
                 has_prose_layout_head_npu = enc_base.prose_layout_head is not None
-                stem_mod = UniOMRv2NpuStemRouterONNX(enc_base, static_hw=(bh, bw)).eval()
+                stem_mod = UniOMRv2NpuStemRouterONNX(
+                    enc_base, static_hw=(bh, bw), tokens_4d=bool(npu_tokens_4d)
+                ).eval()
                 stem_out_names = (
                     ["tokens_flat", "score_flat", "bg_logits_all", "effective_paper"]
                     + (list(PROSE_LAYOUT_OUTPUT_NAMES) if has_prose_layout_head_npu else [])
@@ -4558,7 +4628,9 @@ def export_v2_bundle(
                     static_k_mem=kb_int, export_sys_count_head=export_sys_count_head,
                 ).eval()
                 has_sys_count_head = enc_base.sys_count_head is not None
-                genc_mod = UniOMRv2NpuGlobalEncoderONNX(enc_base, k_bucket=kb_int, attn_chunk_q=256).eval()
+                genc_mod = UniOMRv2NpuGlobalEncoderONNX(
+                    enc_base, k_bucket=kb_int, attn_chunk_q=int(npu_attn_chunk_q)
+                ).eval()
                 raw_p = npu_dir / f"npu_global_enc_K{kb_int}_fp32.onnx"
                 q_p = npu_dir / f"npu_global_enc_K{kb_int}_q.onnx"
                 out_p = npu_dir / f"npu_global_enc_K{kb_int}.onnx"
@@ -4605,58 +4677,85 @@ def export_v2_bundle(
             _pack_deduplicated_external_data(enc_paths, npu_dir / "enc_weights.bin", ir_version=9)
 
             max_k_dec = max(int(k) for k in npu_k_buckets)
-            dec_wrapper = UniOMRv2DecoderNPUONNX(
-                model, kv_max_len=int(npu_kv_max_len), static_t=int(npu_dec_t),
-                cross_k_max=max_k_dec,
-            ).eval()
-            has_text_mode_gate = dec_wrapper.text_mode_gate is not None
-            dec_raw = npu_dir / f"npu_decoder_K{max_k_dec}_T{int(npu_dec_t)}_fp32.onnx"
-            dec_q = npu_dir / f"npu_decoder_K{max_k_dec}_T{int(npu_dec_t)}_q.onnx"
-            dec_final = npu_dir / f"npu_decoder_K{max_k_dec}_T{int(npu_dec_t)}.onnx"
             bos_id = cfg.resolved_bos_id()
-            dummy_toks = torch.full((1, int(npu_dec_t)), bos_id, dtype=torch.long)
-            dummy_pos = torch.tensor([0], dtype=torch.long)
-            dummy_cross_valid_len = torch.tensor([max_k_dec], dtype=torch.long)
-            dummy_past_ks = [torch.zeros(1, self_kv_heads, int(npu_kv_max_len), head_dim, dtype=torch.float32) for _ in range(n_dec)]
-            dummy_past_vs = [torch.zeros(1, self_kv_heads, int(npu_kv_max_len), head_dim, dtype=torch.float32) for _ in range(n_dec)]
-            dummy_cross_ks = [torch.zeros(1, cross_k_pack_heads, max_k_dec, cross_k_pack_width, dtype=torch.float32) for _ in range(n_dec)]
-            dummy_cross_vs = [torch.zeros(1, cross_kv_heads, max_k_dec, head_dim, dtype=torch.float32) for _ in range(n_dec)]
             dec_in_names = (
                 ["token_ids", "step_pos", "cross_valid_len"]
                 + [f"past_k_{i}" for i in range(n_dec)] + [f"past_v_{i}" for i in range(n_dec)]
                 + [f"cross_k_{i}" for i in range(n_dec)] + [f"cross_v_{i}" for i in range(n_dec)]
             )
             mtp_out_names = [f"mtp_logits_{i}" for i in range(n_mtp_heads)]
-            dec_out_names = (
-                ["logits"] + mtp_out_names
-                + [f"present_k_{i}" for i in range(n_dec)] + [f"present_v_{i}" for i in range(n_dec)]
-                + (["text_gate_prob"] if has_text_mode_gate else [])
+            has_text_mode_gate = False
+
+            def _export_npu_decoder_bucket(
+                out_path: Path,
+                cross_k_cap: int,
+                kv_len_cap: int,
+            ) -> bool:
+                dec_wrapper = UniOMRv2DecoderNPUONNX(
+                    model, kv_max_len=int(kv_len_cap), static_t=int(npu_dec_t),
+                    cross_k_max=int(cross_k_cap),
+                ).eval()
+                has_tmg = dec_wrapper.text_mode_gate is not None
+                dec_raw = out_path.with_name(out_path.stem + "_fp32.onnx")
+                dec_q = out_path.with_name(out_path.stem + "_q.onnx")
+                dummy_toks = torch.full((1, int(npu_dec_t)), bos_id, dtype=torch.long)
+                dummy_pos = torch.tensor([0], dtype=torch.long)
+                dummy_cross_valid_len = torch.tensor([int(cross_k_cap)], dtype=torch.long)
+                dummy_past_ks = [torch.zeros(1, self_kv_heads, int(kv_len_cap), head_dim, dtype=torch.float32) for _ in range(n_dec)]
+                dummy_past_vs = [torch.zeros(1, self_kv_heads, int(kv_len_cap), head_dim, dtype=torch.float32) for _ in range(n_dec)]
+                dummy_cross_ks = [torch.zeros(1, cross_k_pack_heads, int(cross_k_cap), cross_k_pack_width, dtype=torch.float32) for _ in range(n_dec)]
+                dummy_cross_vs = [torch.zeros(1, cross_kv_heads, int(cross_k_cap), head_dim, dtype=torch.float32) for _ in range(n_dec)]
+                dec_out_names = (
+                    ["logits"] + mtp_out_names
+                    + [f"present_k_{i}" for i in range(n_dec)] + [f"present_v_{i}" for i in range(n_dec)]
+                    + (["text_gate_prob"] if has_tmg else [])
+                )
+                try:
+                    with torch.no_grad():
+                        torch.onnx.export(
+                            dec_wrapper,
+                            (dummy_toks, dummy_pos, dummy_cross_valid_len, *dummy_past_ks, *dummy_past_vs, *dummy_cross_ks, *dummy_cross_vs),
+                            str(dec_raw), input_names=dec_in_names, output_names=dec_out_names,
+                            dynamic_axes=None, opset_version=int(opset_npu),
+                            do_constant_folding=True, dynamo=False,
+                        )
+                    _quantize_npu_int8_dequant(dec_raw, dec_q)
+                    ok = _convert_fp16_mixed(dec_q, out_path, fp16_io_names=kv_io_names, ir_version=9)
+                    dec_proto = onnx.load(str(out_path if ok else dec_q))
+                    _narrow_npu_int64_to_int32(dec_proto)
+                    dec_proto.ir_version = 9
+                    onnx.save(dec_proto, str(out_path))
+                finally:
+                    dec_raw.unlink(missing_ok=True)
+                    dec_q.unlink(missing_ok=True)
+                return has_tmg
+
+            dec_final = npu_dir / f"npu_decoder_K{max_k_dec}_T{int(npu_dec_t)}.onnx"
+            has_text_mode_gate = _export_npu_decoder_bucket(dec_final, max_k_dec, int(npu_kv_max_len))
+
+            extra_dec_buckets: Optional[Dict[str, Tuple[int, int]]] = (
+                dict(npu_dec_buckets)
+                if npu_dec_buckets is not None
+                else ({"dec_S": (1024, 1024)} if npu_export_dec_s else None)
             )
-            try:
-                with torch.no_grad():
-                    torch.onnx.export(
-                        dec_wrapper,
-                        (dummy_toks, dummy_pos, dummy_cross_valid_len, *dummy_past_ks, *dummy_past_vs, *dummy_cross_ks, *dummy_cross_vs),
-                        str(dec_raw), input_names=dec_in_names, output_names=dec_out_names,
-                        dynamic_axes=None, opset_version=int(opset_npu),
-                        do_constant_folding=True, dynamo=False,
-                    )
-                _quantize_npu_int8_dequant(dec_raw, dec_q)
-                ok = _convert_fp16_mixed(dec_q, dec_final, fp16_io_names=kv_io_names, ir_version=9)
-                dec_proto = onnx.load(str(dec_final if ok else dec_q))
-                _narrow_npu_int64_to_int32(dec_proto)
-                dec_proto.ir_version = 9
-                onnx.save(dec_proto, str(dec_final))
-            finally:
-                dec_raw.unlink(missing_ok=True)
-                dec_q.unlink(missing_ok=True)
+            dec_buckets_map: Dict[str, str] = {}
+            npu_external_data: List[str] = ["stem_weights.bin", "enc_weights.bin"]
+            if extra_dec_buckets:
+                dec_paths: List[Path] = [dec_final]
+                for dname, (dk, dkv) in extra_dec_buckets.items():
+                    dp = npu_dir / f"npu_decoder_{dname}_K{int(dk)}_KV{int(dkv)}_T{int(npu_dec_t)}.onnx"
+                    _export_npu_decoder_bucket(dp, int(dk), int(dkv))
+                    dec_buckets_map[dname] = f"npu/{dp.name}"
+                    dec_paths.append(dp)
+                _pack_deduplicated_external_data(dec_paths, npu_dir / "dec_weights.bin", ir_version=9)
+                npu_external_data.append("dec_weights.bin")
 
             target_entries["npu"] = {
                 "target": "npu",
                 "stem_routers": stem_routers_map,
                 "global_encoders": global_encoders_map,
                 "decoder_file": f"npu/{dec_final.name}",
-                "external_data": ["stem_weights.bin", "enc_weights.bin"],
+                "external_data": npu_external_data,
                 "opset": int(opset_npu),
                 "ir_version": 9,
                 "int_dtype": "int32",
@@ -4666,6 +4765,8 @@ def export_v2_bundle(
                 "static_k_mem": max_k_dec,
                 "static_dec_t": int(npu_dec_t),
                 "kv_max_len": int(npu_kv_max_len),
+                "attn_chunk_q": int(npu_attn_chunk_q),
+                "tokens_4d": bool(npu_tokens_4d),
                 "mtp_k": mtp_k,
                 "n_dec_layers": n_dec,
                 "d_model": int(cfg.d_model),
@@ -4679,6 +4780,8 @@ def export_v2_bundle(
                 "has_prose_layout_head": has_prose_layout_head_npu,
                 "prose_layout_outputs": list(PROSE_LAYOUT_OUTPUT_NAMES) if has_prose_layout_head_npu else [],
             }
+            if dec_buckets_map:
+                target_entries["npu"]["decoders"] = dec_buckets_map
 
     vocab_meta = build_vocab_json_v2(cfg, ckpt_vocab=meta.get("vocab"), text_decoder_exported=False)
     _write_json_atomic(out_dir / "vocab.json", vocab_meta)

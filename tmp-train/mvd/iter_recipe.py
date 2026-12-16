@@ -504,7 +504,7 @@ def _make_rlvr_stage(
             "--require-bekern-full-gt": True,
             "--rlvr-grpo": True,
             "--rlvr-group-size": 4,
-            "--rlvr-temp": 0.70,
+            "--rlvr-temp": 0.85,
             "--rlvr-top-p": 0.92,
             "--rlvr-kl-beta": 0.04,
             "--rlvr-clip-eps": 0.20,
@@ -516,8 +516,8 @@ def _make_rlvr_stage(
             "--fixed-hw-buckets": True,
             "--max-seq-len": 4096,
             "--optimizer": "muon",
-            "--lr": 5.0e-5,
-            "--muon-lr": 5.0e-5,
+            "--lr": 1.5e-5,
+            "--muon-lr": 1.5e-5,
             "--weight-decay": 0.01,
             "--no-decay-1d": True,
             "--grad-clip": 1.0,
@@ -872,7 +872,9 @@ def recipe_iter36() -> Recipe:
         "synth_hw_8plus split), --max-run-epochs-per-bucket "
         "real_hw_archival:12,pre_engraved:12,orchestral_8plus:10,printed_tails_perc_tab:10,real_hw_pseudo:4,neg_control:6, "
         "--online-jit-render-prob 0.50 (with tail-bucket non-dilution, DeficitJitController var10/micro_v6 wiring, "
-        "hw_sim 16-part cap lift, and pinned LilyPond worker), and --post-sft-rlvr-steps 600."
+        "hw_sim 16-part cap lift, and pinned LilyPond worker), --post-sft-rlvr-steps 600, "
+        "--prefix-corrupt-prob 0.20, --unlikelihood-weight 0.15, --reg-cooldown-decay, "
+        "--learnable-task-weights, and expanded --online-hpo-arms."
     )
     s2.flags.update(
         {
@@ -883,6 +885,11 @@ def recipe_iter36() -> Recipe:
             ),
             "--online-jit-render-prob": 0.50,
             "--post-sft-rlvr-steps": 600,
+            "--prefix-corrupt-prob": 0.20,
+            "--unlikelihood-weight": 0.15,
+            "--reg-cooldown-decay": True,
+            "--learnable-task-weights": True,
+            "--online-hpo-arms": "buckets,kd_alpha,kd_prob,tok_dropout,lr_mult,online_rust_degrade_prob",
         }
     )
     return Recipe(
@@ -891,7 +898,8 @@ def recipe_iter36() -> Recipe:
         description=(
             "Iter 36 (NS >= 90 Phase 1) Two-Gear UniOMR-144M (v3_rebalanced_140m): inherits iter35 and adds "
             "v14_iter30 stratified preset (neg_control=3%, synth_hw_8plus), per-bucket run epoch caps, "
-            "--online-jit-render-prob 0.50, and --post-sft-rlvr-steps 600."
+            "--online-jit-render-prob 0.50, --post-sft-rlvr-steps 600, --prefix-corrupt-prob 0.20, "
+            "--unlikelihood-weight 0.15, --reg-cooldown-decay, --learnable-task-weights, and expanded --online-hpo-arms."
         ),
         stages=[
             s2,

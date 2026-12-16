@@ -2738,6 +2738,7 @@ def prepare_v2_latest_payloads(
     copy_cpu_tensors: bool = False,
     preset: str = "",
     online_hpo_state: Optional[Dict[str, Any]] = None,
+    visual_group_dro_state: Optional[Dict[str, Any]] = None,
 ) -> Tuple[Path, Dict[str, Any], Optional[Path], Optional[Dict[str, Any]]]:
     """Build CPU-resident payloads for ``uni_omr_v2_latest.pt`` and optional ``uni_omr_v2_ema_latest.pt``.
 
@@ -2776,6 +2777,8 @@ def prepare_v2_latest_payloads(
         latest_payload["rng_state"] = _snapshot_to_cpu(raw_rng) if copy_cpu_tensors else raw_rng
     if online_hpo_state is not None:
         latest_payload["online_hpo_state"] = dict(online_hpo_state)
+    if visual_group_dro_state is not None:
+        latest_payload["visual_group_dro_state"] = dict(visual_group_dro_state)
 
     ema_path: Optional[Path] = None
     ema_payload: Optional[Dict[str, Any]] = None
@@ -2827,6 +2830,7 @@ def atomic_save_v2_latest(
     include_rng_state: bool = True,
     preset: str = "",
     online_hpo_state: Optional[Dict[str, Any]] = None,
+    visual_group_dro_state: Optional[Dict[str, Any]] = None,
 ) -> Tuple[Path, Optional[Path]]:
     """Atomically save BOTH ``uni_omr_v2_latest.pt`` (with resume state) and ``uni_omr_v2_ema_latest.pt``."""
     latest_path, latest_payload, ema_path, ema_payload = prepare_v2_latest_payloads(
@@ -2842,6 +2846,7 @@ def atomic_save_v2_latest(
         copy_cpu_tensors=False,
         preset=preset,
         online_hpo_state=online_hpo_state,
+        visual_group_dro_state=visual_group_dro_state,
     )
     return _write_v2_latest_payloads(latest_path, latest_payload, ema_path, ema_payload)
 
@@ -2880,13 +2885,14 @@ def prepare_v2_pre_cooldown_payload(
     copy_cpu_tensors: bool = False,
     preset: str = "",
     online_hpo_state: Optional[Dict[str, Any]] = None,
+    visual_group_dro_state: Optional[Dict[str, Any]] = None,
 ) -> Tuple[Path, Dict[str, Any]]:
     """Build a single self-contained full-state ``pre_cooldown_step{N}.pt`` snapshot.
 
-    Embeds student weights, optimizer states, RNG state, ``online_hpo_state``, and
-    ``ema_model`` (if ``gpu_ema`` is active) so ``--resume .../pre_cooldown_step{N}.pt``
-    restores the exact plateau state even after ``uni_omr_v2_ema_latest.pt`` advances
-    into cooldown.
+    Embeds student weights, optimizer states, RNG state, ``online_hpo_state``,
+    ``visual_group_dro_state``, and ``ema_model`` (if ``gpu_ema`` is active) so
+    ``--resume .../pre_cooldown_step{N}.pt`` restores the exact plateau state even
+    after ``uni_omr_v2_ema_latest.pt`` advances into cooldown.
     """
     _, payload, _, ema_payload = prepare_v2_latest_payloads(
         out_dir=out_dir,
@@ -2901,6 +2907,7 @@ def prepare_v2_pre_cooldown_payload(
         copy_cpu_tensors=copy_cpu_tensors,
         preset=preset,
         online_hpo_state=online_hpo_state,
+        visual_group_dro_state=visual_group_dro_state,
     )
     if ema_payload is not None:
         payload["ema_model"] = ema_payload["model"]
@@ -2922,6 +2929,7 @@ def atomic_save_v2_pre_cooldown(
     include_rng_state: bool = True,
     preset: str = "",
     online_hpo_state: Optional[Dict[str, Any]] = None,
+    visual_group_dro_state: Optional[Dict[str, Any]] = None,
 ) -> Path:
     """Atomically write ``pre_cooldown_step{N}.pt`` full-state snapshot."""
     snap_path, payload = prepare_v2_pre_cooldown_payload(
@@ -2937,6 +2945,7 @@ def atomic_save_v2_pre_cooldown(
         copy_cpu_tensors=False,
         preset=preset,
         online_hpo_state=online_hpo_state,
+        visual_group_dro_state=visual_group_dro_state,
     )
     atomic_save_checkpoint(snap_path, payload)
     return snap_path
@@ -4135,6 +4144,201 @@ class VisualGroupDRO:
         self._recompute_weights()
         return dict(self.group_weights)
 
+    def state_dict(self) -> Dict[str, Any]:
+        """Serialize EMA loss / weight / count tables for checkpoint persistence."""
+        return {
+            "w_min": float(self.w_min),
+            "w_max": float(self.w_max),
+            "ema_decay": float(self.ema_decay),
+            "eta": float(self.eta),
+            "max_groups": int(self.max_groups),
+            "group_loss_ema": {str(k): float(v) for k, v in self.group_loss_ema.items()},
+            "group_weights": {str(k): float(v) for k, v in self.group_weights.items()},
+            "group_counts": {str(k): int(v) for k, v in self.group_counts.items()},
+        }
+
+    def load_state_dict(self, state: Mapping[str, Any]) -> None:
+        """Restore EMA loss / weight / count tables from a checkpoint dict."""
+        if not isinstance(state, Mapping):
+            return
+        if "w_min" in state:
+            self.w_min = float(state["w_min"])
+        if "w_max" in state:
+            self.w_max = float(max(self.w_min, float(state["w_max"])))
+        if "ema_decay" in state:
+            self.ema_decay = float(max(0.0, min(0.9999, float(state["ema_decay"]))))
+        if "eta" in state:
+            self.eta = float(max(0.0, float(state["eta"])))
+        if "max_groups" in state:
+            self.max_groups = max(16, int(state["max_groups"]))
+        raw_ema = state.get("group_loss_ema")
+        if isinstance(raw_ema, Mapping):
+            self.group_loss_ema = {
+                str(k): float(v)
+                for k, v in raw_ema.items()
+                if math.isfinite(float(v))
+            }
+        raw_counts = state.get("group_counts")
+        if isinstance(raw_counts, Mapping):
+            self.group_counts = {str(k): int(v) for k, v in raw_counts.items()}
+        raw_weights = state.get("group_weights")
+        if isinstance(raw_weights, Mapping) and raw_weights:
+            self.group_weights = {
+                str(k): float(max(self.w_min, min(self.w_max, float(v))))
+                for k, v in raw_weights.items()
+                if math.isfinite(float(v))
+            }
+        else:
+            self.group_weights = {}
+            self._recompute_weights()
+        self.clear_buffer()
+
+
+class AdaptiveRLVRController:
+    """Lightweight target-KL dual-ascent controller + reward-std collapse guard for GRPO RLVR."""
+
+    def __init__(
+        self,
+        *,
+        init_kl_beta: float = 0.04,
+        init_temp: float = 0.85,
+        target_kl: float = 0.03,
+        adjust_every: int = 10,
+        kl_beta_min: float = 0.005,
+        kl_beta_max: float = 0.25,
+        reward_std_floor: float = 0.03,
+        temp_step: float = 0.05,
+        temp_max: float = 1.05,
+        ema_decay: float = 0.8,
+    ) -> None:
+        self.kl_beta_min = float(kl_beta_min)
+        self.kl_beta_max = float(max(kl_beta_min, kl_beta_max))
+        self.kl_beta = float(max(self.kl_beta_min, min(self.kl_beta_max, init_kl_beta)))
+        self.temp_max = float(temp_max)
+        self.temp = float(max(0.1, min(self.temp_max, init_temp)))
+        self.target_kl = float(max(1e-4, target_kl))
+        self.adjust_every = max(1, int(adjust_every))
+        self.reward_std_floor = float(reward_std_floor)
+        self.temp_step = float(temp_step)
+        self.ema_decay = float(max(0.0, min(0.999, ema_decay)))
+        self.rlvr_steps: int = 0
+        self.ema_kl: Optional[float] = None
+        self.ema_reward_std: Optional[float] = None
+
+    def update(self, *, kl_loss: float, reward_std: float) -> Dict[str, float]:
+        """Record one RLVR step's KL and reward_std, updating kl_beta & temp when due."""
+        self.rlvr_steps += 1
+        if math.isfinite(kl_loss):
+            if self.ema_kl is None:
+                self.ema_kl = float(kl_loss)
+            else:
+                self.ema_kl = self.ema_decay * self.ema_kl + (1.0 - self.ema_decay) * float(kl_loss)
+        if math.isfinite(reward_std):
+            if self.ema_reward_std is None:
+                self.ema_reward_std = float(reward_std)
+            else:
+                self.ema_reward_std = (
+                    self.ema_decay * self.ema_reward_std + (1.0 - self.ema_decay) * float(reward_std)
+                )
+        if self.rlvr_steps % self.adjust_every == 0:
+            if self.ema_kl is not None:
+                if self.ema_kl > 1.5 * self.target_kl:
+                    self.kl_beta = min(self.kl_beta_max, self.kl_beta * 1.25)
+                elif self.ema_kl < 0.5 * self.target_kl:
+                    self.kl_beta = max(self.kl_beta_min, self.kl_beta * 0.80)
+                self.kl_beta = float(max(self.kl_beta_min, min(self.kl_beta_max, self.kl_beta)))
+            if self.ema_reward_std is not None and self.ema_reward_std < self.reward_std_floor:
+                self.temp = float(min(self.temp_max, self.temp + self.temp_step))
+        return {
+            "kl_beta": self.kl_beta,
+            "temp": self.temp,
+            "ema_kl": float(self.ema_kl) if self.ema_kl is not None else 0.0,
+            "ema_reward_std": float(self.ema_reward_std) if self.ema_reward_std is not None else 0.0,
+            "rlvr_steps": float(self.rlvr_steps),
+        }
+
+
+def _compute_unlikelihood_loss(
+    logits: torch.Tensor,
+    tgt_in: torch.Tensor,
+    tgt_out: torch.Tensor,
+    *,
+    pad_id: int,
+    bar_rest_id: int = 95,
+    staff_id: int = 250,
+    pitch_id_max: int = 6,
+    window: int = 256,
+) -> torch.Tensor:
+    """Vectorized token-level unlikelihood loss ``-log(1 - p(c))`` on:
+      1. Repeated 4-gram continuations ``c != target`` within a causal sliding window.
+      2. False ``bar-rest`` predictions when the ground-truth target is a pitched note
+         (``0 <= tgt_out <= pitch_id_max``, i.e. ``A..G``) on multi-staff pages.
+    """
+    bsz, t_len, vocab_sz = int(logits.shape[0]), int(logits.shape[1]), int(logits.shape[2])
+    if bsz == 0 or t_len == 0 or vocab_sz == 0:
+        return logits.new_zeros((), dtype=torch.float32)
+
+    valid_bt = (tgt_out != pad_id) & (tgt_out >= 0) & (tgt_out < vocab_sz)
+    if not bool(valid_bt.any()):
+        return logits.new_zeros((), dtype=torch.float32)
+
+    safe_tgt = tgt_out.clamp(min=0, max=vocab_sz - 1)
+    neg_cnt = torch.zeros((bsz, t_len, vocab_sz), device=logits.device, dtype=torch.int32)
+
+    # (A) Repeated 4-grams within causal sliding window W:
+    # At position t >= 2, preceding 3-gram is (tgt_in[t-2], tgt_in[t-1], tgt_in[t]);
+    # any earlier occurrence s < t had continuation tgt_out[s].
+    if t_len >= 4:
+        w_eff = min(int(window), t_len - 2)
+        v_stride = int(vocab_sz) + 1
+        g3 = (
+            tgt_in[:, :-2].to(torch.int64) * (v_stride * v_stride)
+            + tgt_in[:, 1:-1].to(torch.int64) * v_stride
+            + tgt_in[:, 2:].to(torch.int64)
+        )  # (B, T - 2)
+        pad_g3 = F.pad(g3, (w_eff, 0), value=-1)
+        win_g3 = pad_g3.unfold(1, w_eff, 1)[:, : t_len - 2, :]  # (B, T - 2, W)
+        match = (win_g3 == g3.unsqueeze(-1)) & (win_g3 >= 0)
+
+        t_out_tail = tgt_out[:, 2:]
+        pad_cand = F.pad(t_out_tail, (w_eff, 0), value=pad_id)
+        cand_tok = pad_cand.unfold(1, w_eff, 1)[:, : t_len - 2, :]  # (B, T - 2, W)
+        cand_valid = (
+            match
+            & valid_bt[:, 2:].unsqueeze(-1)
+            & (cand_tok != pad_id)
+            & (cand_tok >= 0)
+            & (cand_tok < vocab_sz)
+            & (cand_tok != t_out_tail.unsqueeze(-1))
+        )
+        neg_cnt[:, 2:, :].scatter_add_(
+            -1,
+            cand_tok.clamp(min=0, max=vocab_sz - 1),
+            cand_valid.to(torch.int32),
+        )
+
+    # (B) False bar-rest when target is a pitched note onset (A..G) on multi-staff pages.
+    if 0 <= bar_rest_id < vocab_sz and 0 <= staff_id < vocab_sz:
+        is_multistaff = (tgt_in == staff_id).any(dim=1) | (tgt_out == staff_id).any(dim=1)  # (B,)
+        is_pitched_tgt = valid_bt & (tgt_out >= 0) & (tgt_out <= int(pitch_id_max))
+        false_br = is_multistaff.unsqueeze(1) & is_pitched_tgt & (tgt_out != bar_rest_id)
+        if bool(false_br.any()):
+            neg_cnt[:, :, bar_rest_id] = neg_cnt[:, :, bar_rest_id] + false_br.to(torch.int32)
+
+    neg_mask = neg_cnt > 0
+    neg_mask.scatter_(-1, safe_tgt.unsqueeze(-1), False)
+    if 0 <= pad_id < vocab_sz:
+        neg_mask[:, :, pad_id] = False
+    neg_mask = neg_mask & valid_bt.unsqueeze(-1)
+
+    n_neg = neg_mask.sum()
+    if int(n_neg.item()) <= 0:
+        return logits.new_zeros((), dtype=torch.float32)
+
+    probs = F.softmax(logits.float(), dim=-1)
+    ul_terms = -torch.log((1.0 - probs).clamp(min=1e-6)) * neg_mask.to(dtype=probs.dtype)
+    return ul_terms.sum() / n_neg.to(dtype=probs.dtype)
+
 
 def forward_and_loss_v2(
     model: UniOMRv2Net,
@@ -4212,6 +4416,8 @@ def forward_and_loss_v2(
     prose_class_weights: Optional[torch.Tensor] = None,
     train_prose_head_only: bool = False,
     prose_photometric_aug: bool = False,
+    prefix_corrupt_prob: float = 0.0,
+    unlikelihood_weight: float = 0.0,
     amp_dtype: Optional[torch.dtype] = None,
     use_bf16: bool = False,
     device: Optional[torch.device] = None,
@@ -4369,6 +4575,60 @@ def forward_and_loss_v2(
         if isinstance(me_cand, torch.Tensor):
             eff_mask_expr = me_cand
     pad_tok_eff = bekern_full.PAD_ID if bool(getattr(model.cfg, "bekern_full", False)) else PAD_ID
+    orig_tgt_out_raw = tgt_out_raw
+    orig_post_ps_out = post_ps_out
+
+    # Structured corrupted-prefix self-correction (--prefix-corrupt-prob > 0, training only).
+    # Keeps orig_tgt_out_raw intact for sys_count_target and ANDs loss_valid_mask into eff_trust_masks.
+    if float(prefix_corrupt_prob) > 0.0 and model.training and int(seq.shape[1]) >= 2:
+        from prefix_corrupt import corrupt_bekern_prefix  # type: ignore
+
+        bsz_pc, t_seq_pc = int(seq.shape[0]), int(seq.shape[1])
+        must_keep_len_pc = (
+            (eff_soft_w is not None)
+            or (text_byte_targets is not None)
+            or (isinstance(l3_packed, dict) and bool(l3_packed.get("has_spans", False)))
+        )
+        new_rows_pc: List[List[int]] = []
+        new_masks_pc: List[List[bool]] = []
+        any_corrupted_pc = False
+        seq_cpu_list = seq.detach().cpu().tolist()
+        for bi_pc in range(bsz_pc):
+            row_raw = seq_cpu_list[bi_pc]
+            # Strip trailing pad tokens while preserving internal structure
+            end_pc = len(row_raw)
+            while end_pc > 0 and int(row_raw[end_pc - 1]) == pad_tok_eff:
+                end_pc -= 1
+            if end_pc >= 6 and random.random() < float(prefix_corrupt_prob):
+                c_toks, c_mask = corrupt_bekern_prefix(
+                    row_raw[:end_pc],
+                    rng=random,
+                    max_seq_len=t_seq_pc,
+                    has_l3_spans=must_keep_len_pc,
+                )
+                if len(c_toks) < t_seq_pc:
+                    pad_n_pc = t_seq_pc - len(c_toks)
+                    c_toks = c_toks + [pad_tok_eff] * pad_n_pc
+                    c_mask = c_mask + [True] * pad_n_pc
+                elif len(c_toks) > t_seq_pc:
+                    c_toks = c_toks[:t_seq_pc]
+                    c_mask = c_mask[:t_seq_pc]
+                new_rows_pc.append(c_toks)
+                new_masks_pc.append(c_mask)
+                any_corrupted_pc = True
+            else:
+                new_rows_pc.append(row_raw)
+                new_masks_pc.append([True] * t_seq_pc)
+        if any_corrupted_pc:
+            seq_pc_t = torch.tensor(new_rows_pc, device=seq.device, dtype=seq.dtype)
+            pc_valid_t = torch.tensor(new_masks_pc, device=seq.device, dtype=torch.bool)
+            tgt_in = seq_pc_t[:, :-1]
+            tgt_out_raw = seq_pc_t[:, 1:]
+            if eff_trust_masks is None:
+                eff_trust_masks = pc_valid_t
+            else:
+                eff_trust_masks = eff_trust_masks.to(device=seq.device, dtype=torch.bool) & pc_valid_t
+
     tm_out: Optional[torch.Tensor] = None
     if eff_trust_masks is not None:
         tm_out = eff_trust_masks[:, 1:].to(device=tgt_out_raw.device, dtype=torch.bool)
@@ -4385,16 +4645,16 @@ def forward_and_loss_v2(
             torch.full_like(tgt_out, pad_tok_eff),
         )
 
-    # Derive exact system count target from <sys> separator occurrences after </prev_state> (0 syncs).
+    # Derive exact system count target from uncorrupted <sys> separator occurrences after </prev_state> (0 syncs).
     # Empty targets (<bos> [<schema:*>] <eos> only, e.g. neg_control) get sys_count_target = 0.0.
-    non_content_sc = (tgt_out_raw == PAD_ID) | (tgt_out_raw == EOS_ID)
-    if post_ps_out is not None:
-        non_content_sc = non_content_sc | (~post_ps_out)
+    non_content_sc = (orig_tgt_out_raw == PAD_ID) | (orig_tgt_out_raw == EOS_ID)
+    if orig_post_ps_out is not None:
+        non_content_sc = non_content_sc | (~orig_post_ps_out)
     if bool(getattr(model.cfg, "bekern_full", False)):
         for _sid in bekern_full.SCHEMA_TOKEN_IDS:
-            non_content_sc = non_content_sc | (tgt_out_raw == int(_sid))
+            non_content_sc = non_content_sc | (orig_tgt_out_raw == int(_sid))
     has_content = (~non_content_sc).any(dim=1).to(torch.float32)
-    is_sys_post = (tgt_out_raw == SYS_ID) & (post_ps_out if post_ps_out is not None else True)
+    is_sys_post = (orig_tgt_out_raw == SYS_ID) & (orig_post_ps_out if orig_post_ps_out is not None else True)
     sys_count_target = has_content * (is_sys_post.sum(dim=1).to(torch.float32) + 1.0)
     if page_valid_sw is not None:
         sys_count_target = torch.where(
@@ -5102,7 +5362,13 @@ def forward_and_loss_v2(
                     mtp_soft = (sum(mtp_head_losses) / float(len(mtp_head_losses))).to(
                         dtype=losses["mtp_loss"].dtype
                     )
-                    losses["loss"] = losses["loss"] + float(mtp_loss_weight) * mtp_soft
+                    _tw_sw = getattr(getattr(model, "_orig_mod", model), "task_weights", None)
+                    if _tw_sw is not None:
+                        losses["loss"] = losses["loss"] + _tw_sw.weight_loss(
+                            "mtp", mtp_soft, float(mtp_loss_weight), active=True
+                        )
+                    else:
+                        losses["loss"] = losses["loss"] + float(mtp_loss_weight) * mtp_soft
                     losses["mtp_loss"] = mtp_soft
         if (sw_out is None) and _damp_pseudo_struct_mixed and ce_token_weights is not None and "ce_loss" in losses:
             pad_id_ce = model.cfg.resolved_pad_id()
@@ -5683,6 +5949,20 @@ def forward_and_loss_v2(
         )
         losses["cross_style_kl_loss"] = cs_kl
         losses["loss"] = losses["loss"] + float(cross_style_kl_weight) * cs_kl
+
+    # Vectorized token-level unlikelihood loss (--unlikelihood-weight > 0; 0% overhead when 0.0).
+    if float(unlikelihood_weight) > 0.0 and "ce_loss" in losses and out.get("logits") is not None:
+        _tok2id_ul = bekern_full.FULL_TOKEN_TO_ID if bool(getattr(model.cfg, "bekern_full", False)) else data.TOKEN_TO_ID
+        _ul_loss = _compute_unlikelihood_loss(
+            out["logits"],
+            tgt_in,
+            tgt_out_for_loss,
+            pad_id=pad_tok_eff,
+            bar_rest_id=int(_tok2id_ul.get("bar-rest", 95)),
+            staff_id=int(_tok2id_ul.get("<staff>", 250)),
+        ).to(dtype=losses["loss"].dtype)
+        losses["unlikelihood_loss"] = _ul_loss
+        losses["loss"] = losses["loss"] + float(unlikelihood_weight) * _ul_loss
 
     # G11 Visual-Group-DRO per-sample CE re-weighting for non-bekern_full-dead-ce paths (0 extra forward pass)
     if (
@@ -8977,11 +9257,11 @@ def _resolve_hpo_split_iter30(
 def _build_online_hpo_val_slice(
     fullpage_val_ds: Optional[UniFullPageDataset],
     fullpage_hw_val_ds: Optional[UniFullPageDataset] = None,
-    max_pages: int = 32,
+    max_pages: int = 64,
     *,
     split_iter30_buckets: bool = True,
 ) -> List[Tuple[UniFullPageDataset, int, str]]:
-    """Build a deterministic fixed stratified quarantined val slice (<= 32 pages, zero NorthStar leakage)."""
+    """Build a deterministic fixed stratified quarantined val slice (<= 64 pages, zero NorthStar leakage)."""
     cap = max(1, int(max_pages))
     by_bucket: Dict[str, List[Tuple[UniFullPageDataset, int, str]]] = {}
     for ds in (fullpage_val_ds, fullpage_hw_val_ds):
@@ -9044,16 +9324,22 @@ def _eval_online_hpo_val_losses(
     *,
     device: torch.device,
     use_bf16: bool = False,
-) -> Tuple[float, Dict[str, float]]:
-    """Compute fast teacher-forced CE val loss overall and per bucket on a fixed <=32p val slice."""
+    return_photo_split: bool = False,
+) -> Any:
+    """Compute fast teacher-forced CE val loss overall and per bucket on a fixed <=64p val slice."""
     if not val_slice:
-        return float("nan"), {}
+        return (float("nan"), {}, None, None) if return_photo_split else (float("nan"), {})
     was_training = model.training
     pad_id = int(model.cfg.resolved_pad_id())
     bucket_sums: Dict[str, float] = {}
     bucket_counts: Dict[str, int] = {}
+    clean_sum = 0.0
+    clean_n = 0
+    photo_sum = 0.0
+    photo_n = 0
     total_loss = 0.0
     total_n = 0
+    _photo_markers = ("photo", "degrad", "camera", "phone", "rwp", "als", "hwm", "archival", "scan", "cam_")
     amp_ctx = (
         torch.autocast(device_type="cuda", dtype=torch.bfloat16)
         if (use_bf16 and device.type == "cuda")
@@ -9088,15 +9374,46 @@ def _eval_online_hpo_val_losses(
                     total_n += 1
                     bucket_sums[bname] = bucket_sums.get(bname, 0.0) + ce_val
                     bucket_counts[bname] = bucket_counts.get(bname, 0) + 1
+                    if return_photo_split:
+                        pairs = getattr(ds, "pairs", None) or []
+                        ent = pairs[idx] if 0 <= idx < len(pairs) else None
+                        is_photo = False
+                        if isinstance(ent, dict):
+                            cap_s = str(ent.get("capture", "")).lower()
+                            if (
+                                cap_s in ("photo", "camera", "phone", "degraded", "scan", "mobile")
+                                or bool(ent.get("degraded", False))
+                                or bool(ent.get("photo", False))
+                            ):
+                                is_photo = True
+                            else:
+                                meta_s = f"{ent.get('image', '')} {ent.get('domain', '')} {bname}".lower()
+                                is_photo = any(m in meta_s for m in _photo_markers)
+                        else:
+                            img_s = str(ent[0]) if (isinstance(ent, (list, tuple)) and len(ent) > 0) else ""
+                            dom_s = str(ent[2]) if (isinstance(ent, (list, tuple)) and len(ent) > 2) else ""
+                            meta_s = f"{img_s} {dom_s} {bname}".lower()
+                            is_photo = any(m in meta_s for m in _photo_markers)
+                        if is_photo:
+                            photo_sum += ce_val
+                            photo_n += 1
+                        else:
+                            clean_sum += ce_val
+                            clean_n += 1
     finally:
         model.train(was_training)
     if total_n <= 0:
-        return float("nan"), {}
+        return (float("nan"), {}, None, None) if return_photo_split else (float("nan"), {})
     per_bucket = {
         b: float(bucket_sums[b] / max(1, bucket_counts[b]))
         for b in bucket_sums
     }
-    return float(total_loss / total_n), per_bucket
+    overall = float(total_loss / total_n)
+    if return_photo_split:
+        clean_vl = float(clean_sum / clean_n) if clean_n > 0 else None
+        photo_vl = float(photo_sum / photo_n) if photo_n > 0 else None
+        return overall, per_bucket, clean_vl, photo_vl
+    return overall, per_bucket
 
 
 def resolve_stream_telemetry_path(
@@ -9531,7 +9848,12 @@ def run_train_v2(args: argparse.Namespace) -> Dict[str, Any]:
     rlvr_enabled = bool(getattr(args, "rlvr_grpo", False))
     rlvr_ref_model: Optional[UniOMRv2Net] = None
     rlvr_id2tok: Optional[Dict[int, str]] = None
+    rlvr_adaptive_ctrl: Optional[AdaptiveRLVRController] = None
     if rlvr_enabled:
+        rlvr_adaptive_ctrl = AdaptiveRLVRController(
+            init_kl_beta=float(getattr(args, "rlvr_kl_beta", 0.04)),
+            init_temp=float(getattr(args, "rlvr_temp", 0.85)),
+        )
         rlvr_ref_ckpt = getattr(args, "rlvr_ref_ckpt", None) or getattr(args, "init_from", None)
         if getattr(args, "resume", None) and not rlvr_ref_ckpt:
             raise ValueError(
@@ -9673,6 +9995,7 @@ def run_train_v2(args: argparse.Namespace) -> Dict[str, Any]:
     had_resume = resume_ckpt is not None
     saved_rng_state: Any = None
     saved_online_hpo_state: Optional[Dict[str, Any]] = None
+    saved_visual_group_dro_state: Optional[Dict[str, Any]] = None
     if resume_ckpt is not None and resume_path is not None:
         start_step = int(resume_ckpt.get("step", 0))
         resumed_best_val_ser = float(resume_ckpt.get("best_val_ser", float("inf")))
@@ -9735,6 +10058,9 @@ def run_train_v2(args: argparse.Namespace) -> Dict[str, Any]:
         _raw_hpo_st = resume_ckpt.get("online_hpo_state")
         if isinstance(_raw_hpo_st, Mapping):
             saved_online_hpo_state = dict(_raw_hpo_st)
+        _raw_dro_st = resume_ckpt.get("visual_group_dro_state")
+        if isinstance(_raw_dro_st, Mapping):
+            saved_visual_group_dro_state = dict(_raw_dro_st)
         print(
             f"[UniOMRv2 resume] resuming from global step {start_step}/{steps} "
             f"(best_val_ser={resumed_best_val_ser:.4f}, best_ema_ser={resumed_best_ema_ser:.4f})",
@@ -10405,6 +10731,13 @@ def run_train_v2(args: argparse.Namespace) -> Dict[str, Any]:
     g11_visual_group_dro: Optional[VisualGroupDRO] = (
         VisualGroupDRO() if bool(getattr(args, "g11_visual_group_dro", False)) else None
     )
+    if g11_visual_group_dro is not None and saved_visual_group_dro_state is not None:
+        g11_visual_group_dro.load_state_dict(saved_visual_group_dro_state)
+        print(
+            f"[UniOMRv2 g11-dro] restored VisualGroupDRO state from resume ckpt "
+            f"(groups={len(g11_visual_group_dro.group_weights)})",
+            flush=True,
+        )
     g11_stage = 1 if bekern_stage == 1 else 2
     aux_cooldown_decay = bool(getattr(args, "aux_cooldown_decay", True))
     ce_inv_freq_gamma = float(getattr(args, "ce_inv_freq_gamma", 0.0) or 0.0)
@@ -10567,6 +10900,13 @@ def run_train_v2(args: argparse.Namespace) -> Dict[str, Any]:
                         _ds_a._base_aug_prob = new_ap
         if "tok_dropout" in ctrl.continuous_arms and hasattr(_raw_m_reg, "cfg"):
             _raw_m_reg.cfg.tok_dropout = float(ctrl.knobs["tok_dropout"])
+        if "online_rust_degrade_prob" in ctrl.continuous_arms and "online_rust_degrade_prob" in ctrl.knobs:
+            new_dp = float(ctrl.knobs["online_rust_degrade_prob"])
+            for _ds_d in (fp_train_ds, st_train_ds, hw_train_ds):
+                if _ds_d is not None and hasattr(_ds_d, "online_rust_degrade_prob"):
+                    _ds_d.online_rust_degrade_prob = new_dp
+                    if hasattr(_ds_d, "_base_online_rust_degrade_prob"):
+                        _ds_d._base_online_rust_degrade_prob = new_dp
 
     if online_hpo_every > 0:
         _init_hpo_weights = (
@@ -10586,6 +10926,7 @@ def run_train_v2(args: argparse.Namespace) -> Dict[str, Any]:
                 "aug_prob": float(args.aug_prob),
                 "tok_dropout": float(args.tok_dropout),
                 "lr_mult": 1.0,
+                "online_rust_degrade_prob": float(getattr(args, "online_rust_degrade_prob", 0.65)),
             },
             arms=str(getattr(args, "online_hpo_arms", "buckets,kd_alpha,aug_prob,tok_dropout,lr_mult")),
             eta=float(getattr(args, "online_hpo_eta", 0.35)),
@@ -10606,7 +10947,7 @@ def run_train_v2(args: argparse.Namespace) -> Dict[str, Any]:
         online_hpo_val_slice = _build_online_hpo_val_slice(
             fullpage_val_ds,
             fullpage_hw_val_ds,
-            max_pages=32,
+            max_pages=64,
             split_iter30_buckets=_hpo_split_iter30,
         )
         print(
@@ -10838,6 +11179,16 @@ def run_train_v2(args: argparse.Namespace) -> Dict[str, Any]:
                         and (step % max(1, int(getattr(args, "rlvr_every", 2))) == 0)
                     )
                     if use_rlvr_step:
+                        _cur_rlvr_temp = (
+                            rlvr_adaptive_ctrl.temp
+                            if rlvr_adaptive_ctrl is not None
+                            else float(getattr(args, "rlvr_temp", 0.85))
+                        )
+                        _cur_rlvr_kl_beta = (
+                            rlvr_adaptive_ctrl.kl_beta
+                            if rlvr_adaptive_ctrl is not None
+                            else float(getattr(args, "rlvr_kl_beta", 0.04))
+                        )
                         rlvr_losses, rlvr_stats = rlvr_grpo_step(
                             model,
                             rlvr_ref_model,
@@ -10845,9 +11196,9 @@ def run_train_v2(args: argparse.Namespace) -> Dict[str, Any]:
                             seq,
                             id2tok=rlvr_id2tok,
                             group_size=int(getattr(args, "rlvr_group_size", 4)),
-                            temperature=float(getattr(args, "rlvr_temp", 0.85)),
+                            temperature=_cur_rlvr_temp,
                             top_p=float(getattr(args, "rlvr_top_p", 0.92)),
-                            kl_beta=float(getattr(args, "rlvr_kl_beta", 0.04)),
+                            kl_beta=_cur_rlvr_kl_beta,
                             clip_eps=float(getattr(args, "rlvr_clip_eps", 0.20)),
                             max_len=(
                                 min(int(args.seq_len), 32)
@@ -10896,7 +11247,14 @@ def run_train_v2(args: argparse.Namespace) -> Dict[str, Any]:
                             "rlvr_staff_count_consistency_penalty_mean": float(rlvr_stats["staff_count_consistency_penalty_mean"]),
                             "rlvr_hit_eos_rate": float(rlvr_stats["hit_eos_rate"]),
                             "rlvr_gen_len_mean": float(rlvr_stats["gen_len_mean"]),
+                            "rlvr_kl_beta": float(_cur_rlvr_kl_beta),
+                            "rlvr_temp": float(_cur_rlvr_temp),
                         }
+                        if rlvr_adaptive_ctrl is not None:
+                            rlvr_adaptive_ctrl.update(
+                                kl_loss=_rlvr_log_fields["rlvr_kl_loss"],
+                                reward_std=_rlvr_log_fields["rlvr_reward_std"],
+                            )
                         for _rk, _rv in _rlvr_log_fields.items():
                             step_rlvr_acc[_rk] = step_rlvr_acc.get(_rk, 0.0) + _rv * float(micro_w)
                         step_rlvr_w_sum += float(micro_w)
@@ -10908,6 +11266,14 @@ def run_train_v2(args: argparse.Namespace) -> Dict[str, Any]:
                         micro += 1
                         del rlvr_losses, rlvr_stats, images, seq
                         continue
+                    _pc_prob_base = float(getattr(args, "prefix_corrupt_prob", 0.0) or 0.0)
+                    _pc_start = float(getattr(args, "prefix_corrupt_start_frac", 0.15))
+                    _pc_end = float(getattr(args, "prefix_corrupt_end_frac", 0.90))
+                    _cur_pc_prob = (
+                        _pc_prob_base
+                        if (_pc_prob_base > 0.0 and _pc_start <= step_frac <= _pc_end)
+                        else 0.0
+                    )
                     losses, out = forward_and_loss_v2(
                         model,
                         images,
@@ -10951,6 +11317,8 @@ def run_train_v2(args: argparse.Namespace) -> Dict[str, Any]:
                         struct_token_loss_weight=struct_token_loss_weight,
                         eos_token_loss_weight=eos_token_loss_weight,
                         logit_z_loss_weight=float(getattr(args, "logit_z_loss_weight", 0.0)),
+                        prefix_corrupt_prob=_cur_pc_prob,
+                        unlikelihood_weight=float(getattr(args, "unlikelihood_weight", 0.0) or 0.0),
                         text_aux_loss_weight=(
                             float(text_aux_loss_weight) * cur_text_aux_scale
                             if text_aux_loss_weight is not None
@@ -11230,16 +11598,55 @@ def run_train_v2(args: argparse.Namespace) -> Dict[str, Any]:
                 and online_hpo_every > 0
                 and (step % online_hpo_every == 0)
             ):
+                _flush_pending_history()
                 if online_hpo_val_slice:
-                    hpo_val_loss, hpo_bucket_losses = _eval_online_hpo_val_losses(
+                    (
+                        hpo_val_loss,
+                        hpo_bucket_losses,
+                        hpo_clean_val_loss,
+                        hpo_photo_val_loss,
+                    ) = _eval_online_hpo_val_losses(
                         model,
                         online_hpo_val_slice,
                         device=device,
                         use_bf16=use_bf16,
+                        return_photo_split=True,
                     )
                 else:
                     hpo_val_loss = float(acc_t[0].item())
                     hpo_bucket_losses = {}
+                    hpo_clean_val_loss = None
+                    hpo_photo_val_loss = None
+                _hpo_win = history[-max(1, min(len(history), online_hpo_every)) :] if history else []
+                _hpo_losses = [
+                    float(r["loss"])
+                    for r in _hpo_win
+                    if "loss" in r and math.isfinite(float(r["loss"]))
+                ]
+                if _hpo_losses:
+                    hpo_train_loss: Optional[float] = float(sum(_hpo_losses) / len(_hpo_losses))
+                    if len(_hpo_losses) >= 2:
+                        _m_l = hpo_train_loss
+                        hpo_loss_std: Optional[float] = float(
+                            math.sqrt(sum((x - _m_l) ** 2 for x in _hpo_losses) / len(_hpo_losses))
+                        )
+                    else:
+                        hpo_loss_std = 0.0
+                else:
+                    hpo_train_loss = float(acc_t[0].item())
+                    hpo_loss_std = 0.0
+                _hpo_gns = [
+                    float(r.get("grad_norm_muon", 0.0)) + float(r.get("grad_norm_adamw", 0.0))
+                    for r in _hpo_win
+                    if math.isfinite(
+                        float(r.get("grad_norm_muon", 0.0)) + float(r.get("grad_norm_adamw", 0.0))
+                    )
+                ]
+                hpo_grad_norm: Optional[float] = (
+                    float(sum(_hpo_gns) / len(_hpo_gns))
+                    if _hpo_gns
+                    else float(gn_step_t.sum().item())
+                )
                 if math.isfinite(hpo_val_loss):
                     _hpo_in_cooldown = bool(wsd_decay_steps > 0 and step >= wsd_decay_start)
                     _hpo_kd_active = bool(teacher_v1 is not None or teacher_cache is not None)
@@ -11247,6 +11654,11 @@ def run_train_v2(args: argparse.Namespace) -> Dict[str, Any]:
                         step=step,
                         val_loss=hpo_val_loss,
                         bucket_val_losses=hpo_bucket_losses,
+                        train_loss=hpo_train_loss,
+                        clean_val_loss=hpo_clean_val_loss,
+                        photo_val_loss=hpo_photo_val_loss,
+                        loss_std=hpo_loss_std,
+                        grad_norm=hpo_grad_norm,
                         in_cooldown=_hpo_in_cooldown,
                         kd_active=_hpo_kd_active,
                     )
@@ -11287,6 +11699,11 @@ def run_train_v2(args: argparse.Namespace) -> Dict[str, Any]:
                         copy_cpu_tensors=True,
                         preset=str(getattr(args, "preset", "") or ""),
                         online_hpo_state=(online_hpo.state_dict() if online_hpo is not None else None),
+                        visual_group_dro_state=(
+                            g11_visual_group_dro.state_dict()
+                            if g11_visual_group_dro is not None
+                            else None
+                        ),
                     )
                     pending_ckpt_future = ckpt_executor.submit(
                         _write_v2_latest_payloads,
@@ -11311,6 +11728,11 @@ def run_train_v2(args: argparse.Namespace) -> Dict[str, Any]:
                         opt=opt,
                         preset=str(getattr(args, "preset", "") or ""),
                         online_hpo_state=(online_hpo.state_dict() if online_hpo is not None else None),
+                        visual_group_dro_state=(
+                            g11_visual_group_dro.state_dict()
+                            if g11_visual_group_dro is not None
+                            else None
+                        ),
                     )
                     ema_note = f" + {ep.name}" if ep is not None else ""
                     print(f"  [autosave @ step {step}] saved {lp.name}{ema_note} (train_log.jsonl)", flush=True)
@@ -11340,6 +11762,11 @@ def run_train_v2(args: argparse.Namespace) -> Dict[str, Any]:
                         copy_cpu_tensors=True,
                         preset=str(getattr(args, "preset", "") or ""),
                         online_hpo_state=(online_hpo.state_dict() if online_hpo is not None else None),
+                        visual_group_dro_state=(
+                            g11_visual_group_dro.state_dict()
+                            if g11_visual_group_dro is not None
+                            else None
+                        ),
                     )
                     pending_ckpt_future = ckpt_executor.submit(
                         atomic_save_checkpoint,
@@ -11359,6 +11786,11 @@ def run_train_v2(args: argparse.Namespace) -> Dict[str, Any]:
                         opt=opt,
                         preset=str(getattr(args, "preset", "") or ""),
                         online_hpo_state=(online_hpo.state_dict() if online_hpo is not None else None),
+                        visual_group_dro_state=(
+                            g11_visual_group_dro.state_dict()
+                            if g11_visual_group_dro is not None
+                            else None
+                        ),
                     )
                     print(f"  [pre-cooldown @ step {step}] saved {pc_path.name} (full state + EMA)", flush=True)
 
@@ -11633,6 +12065,11 @@ def run_train_v2(args: argparse.Namespace) -> Dict[str, Any]:
             opt=opt,
             preset=str(getattr(args, "preset", "") or ""),
             online_hpo_state=(online_hpo.state_dict() if online_hpo is not None else None),
+            visual_group_dro_state=(
+                g11_visual_group_dro.state_dict()
+                if g11_visual_group_dro is not None
+                else None
+            ),
         )
         ensure_v2_best_checkpoints(
             out_dir,
@@ -12794,6 +13231,31 @@ def build_arg_parser() -> argparse.ArgumentParser:
         type=str,
         default=None,
         help="Frozen reference checkpoint path for RLVR-GRPO KL anchor (defaults to --init-from; required with --rlvr-grpo --resume)",
+    )
+    # Corrupted-prefix self-correction & token-level unlikelihood loss (100% opt-in, default 0.0)
+    p.add_argument(
+        "--prefix-corrupt-prob",
+        type=float,
+        default=0.0,
+        help="Probability of applying structured bekern prefix corruption per training row (default 0.0 = off)",
+    )
+    p.add_argument(
+        "--prefix-corrupt-start-frac",
+        type=float,
+        default=0.15,
+        help="Training step fraction at which prefix corruption activates (default 0.15)",
+    )
+    p.add_argument(
+        "--prefix-corrupt-end-frac",
+        type=float,
+        default=0.90,
+        help="Training step fraction at which prefix corruption stops (default 0.90)",
+    )
+    p.add_argument(
+        "--unlikelihood-weight",
+        type=float,
+        default=0.0,
+        help="Weight for vectorized token-level unlikelihood loss on repeated 4-grams and false multi-staff bar-rest (default 0.0 = off)",
     )
     # Hardcoded automatic in-process post-SFT RLVR (iter33+; tri-state default=None)
     p.add_argument(

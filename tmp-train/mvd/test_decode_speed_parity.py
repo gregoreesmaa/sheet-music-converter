@@ -872,3 +872,127 @@ def test_compute_loss_skips_mtp_ce_when_weight_zero():
     assert torch.isfinite(losses["loss"])
     assert float(losses["mtp_loss"].item()) == 0.0
 
+
+def test_learnable_task_weights_tight_clamp_and_l2_prior():
+    """LearnableTaskWeights clamps s_i to [-0.5, 1.5] and adds 1e-3 * s_i**2 prior."""
+    import math
+    import uni_omr_v2
+
+    ltw = uni_omr_v2.LearnableTaskWeights()
+    assert ltw.log_var_min == pytest.approx(-0.5)
+    assert ltw.log_var_max == pytest.approx(1.5)
+    assert ltw.prior_weight == pytest.approx(1e-3)
+
+    # Step-0 parity: s_i == 0 -> exact bw * loss
+    base_loss = torch.tensor(2.0)
+    assert float(ltw.weight_loss("mtp", base_loss, base_weight=0.25).item()) == pytest.approx(0.5)
+
+    # Extreme values clamp tightly to [-0.5, 1.5]
+    with torch.no_grad():
+        ltw.task_log_vars[ltw._name_to_idx["mtp"]] = -10.0
+        ltw.task_log_vars[ltw._name_to_idx["sys_y"]] = 10.0
+    assert ltw.weight_for("mtp") == pytest.approx(math.exp(0.5), rel=1e-5)
+    assert ltw.weight_for("sys_y") == pytest.approx(math.exp(-1.5), rel=1e-5)
+    # Fixed unit tasks stay 1.0
+    assert ltw.weight_for("text_aux") == pytest.approx(1.0)
+    assert ltw.weight_for("mode_gate") == pytest.approx(1.0)
+
+    # L2 prior 1e-3 * s_i^2 is included
+    s_hi = 1.5
+    bw = 0.2
+    expected = math.exp(-s_hi) * (bw * 2.0) + 0.5 * bw * s_hi + 1e-3 * (s_hi ** 2)
+    actual = float(ltw.weight_loss("sys_y", base_loss, base_weight=bw).item())
+    assert actual == pytest.approx(expected, rel=1e-5)
+
+
+def test_learnable_router_blend_gradients_and_parity():
+    """InkTokenRouterV2 learnable_router_blend=True is opt-in, init-exact, and flows gradients."""
+    import uni_omr_v2
+
+    torch.manual_seed(17)
+    r_fixed = uni_omr_v2.InkTokenRouterV2(
+        d_model=32, vrfm_band_alpha=0.30, ink_max_weight=0.60, learnable_router_blend=False
+    )
+    r_learn = uni_omr_v2.InkTokenRouterV2(
+        d_model=32, vrfm_band_alpha=0.30, ink_max_weight=0.60, learnable_router_blend=True
+    )
+    assert "vrfm_band_alpha_logit" not in r_fixed.state_dict()
+    assert "ink_max_weight_logit" not in r_fixed.state_dict()
+    assert "vrfm_band_alpha_logit" in r_learn.state_dict()
+    assert "ink_max_weight_logit" in r_learn.state_dict()
+
+    # Copy shared weights from r_fixed into r_learn
+    missing, unexpected = r_learn.load_state_dict(r_fixed.state_dict(), strict=False)
+    assert set(missing) == {"vrfm_band_alpha_logit", "ink_max_weight_logit"}
+    assert unexpected == []
+    assert r_learn.effective_vrfm_band_alpha() == pytest.approx(0.30, abs=1e-5)
+    assert r_learn.effective_ink_max_weight() == pytest.approx(0.60, abs=1e-5)
+
+    feat = torch.randn(1, 32, 4, 4)
+    img = torch.rand(1, 3, 64, 64)
+    r_fixed.eval()
+    r_learn.eval()
+    with torch.no_grad():
+        tok_f, _, info_f = r_fixed(feat, images=img)
+        tok_l, _, info_l = r_learn(feat, images=img)
+    assert torch.allclose(tok_f, tok_l, atol=1e-5)
+    assert torch.allclose(info_f["saliency_logits"], info_l["saliency_logits"], atol=1e-5)
+
+    # Training backward flows non-zero finite gradients to both blend parameters
+    r_learn.train()
+    tok_tr, _, info_tr = r_learn(feat, images=img)
+    loss = tok_tr.pow(2).mean() + info_tr["saliency_logits"].pow(2).mean()
+    loss.backward()
+    assert r_learn.vrfm_band_alpha_logit is not None and r_learn.vrfm_band_alpha_logit.grad is not None
+    assert r_learn.ink_max_weight_logit is not None and r_learn.ink_max_weight_logit.grad is not None
+    assert torch.isfinite(r_learn.vrfm_band_alpha_logit.grad)
+    assert torch.isfinite(r_learn.ink_max_weight_logit.grad)
+    assert float(r_learn.vrfm_band_alpha_logit.grad.abs().item()) > 0.0
+    assert float(r_learn.ink_max_weight_logit.grad.abs().item()) > 0.0
+
+
+def test_part_name_drop_prob_masks_only_part_name_payload():
+    """part_name_drop_prob masks only <part_name> ... </text_span> payload tokens during training."""
+    import bekern_full
+
+    model = _make_tiny_model(use_yoco_cla=False, bekern_full_mode=True, mtp_k=1, seed=23)
+    model.cfg.tok_dropout = 0.0
+    model.cfg.part_name_drop_prob = 1.0
+    model.train()
+
+    pad_id = model.cfg.resolved_pad_id()
+    bos_id = model.cfg.resolved_bos_id()
+    pn_id = bekern_full.FULL_TOKEN_TO_ID["<part_name>"]
+    tempo_id = bekern_full.FULL_TOKEN_TO_ID["<tempo>"]
+    close_id = int(bekern_full.TEXT_SPAN_CLOSE_TOKEN_ID)
+    clef_id = bekern_full.FULL_TOKEN_TO_ID["clef-G-2"]
+    b_c = 100
+    b_l = 101
+    b_a = 102
+
+    seq = torch.tensor([[bos_id, pn_id, b_c, b_l, close_id, clef_id, tempo_id, b_a, close_id]], dtype=torch.long)
+
+    captured: list[torch.Tensor] = []
+    orig_emb = model.tok_emb.forward
+
+    def _spy_emb(ids: torch.Tensor) -> torch.Tensor:
+        captured.append(ids.detach().clone())
+        return orig_emb(ids)
+
+    model.tok_emb.forward = _spy_emb  # type: ignore[method-assign]
+    mem = torch.randn(1, 8, model.cfg.d_model)
+    cf = torch.randn(1, 8, int(model.cfg.coord_mlp_hidden)) if getattr(model.cfg, "use_coordkey_ca", False) else None
+    with torch.no_grad():
+        model.decode_tokens(seq, mem, apply_tok_dropout=True, coord_feat=cf)
+    assert len(captured) == 1
+    seen = captured[0][0].tolist()
+    assert seen == [bos_id, pn_id, pad_id, pad_id, close_id, clef_id, tempo_id, b_a, close_id]
+
+    # Eval mode must not mask
+    captured.clear()
+    model.eval()
+    with torch.no_grad():
+        model.decode_tokens(seq, mem, apply_tok_dropout=True, coord_feat=cf)
+    assert captured[0][0].tolist() == seq[0].tolist()
+
+

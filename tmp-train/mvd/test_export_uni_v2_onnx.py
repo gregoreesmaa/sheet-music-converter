@@ -2457,5 +2457,179 @@ def test_scale_id_onnx_opset17_and_opset19_parity(tmp_path):
     assert wg_diff_01 > 1e-2, f"webgpu opset-19: scale_id=0 vs scale_id=1 diff too small ({wg_diff_01})"
 
 
+def test_exp_diff_02_03_and_router_blend_onnx_parity(tmp_path):
+    """Verify EXP-DIFF-02 (coordkey_log_scale), EXP-DIFF-03 (router_log_tau/thresh_bias), and learnable_router_blend ONNX parity."""
+    for use_diff in (True, False):
+        _, cfg = exp.build_tiny_test_model(seed=101 if use_diff else 102)
+        cfg.use_coordkey_ca = True
+        cfg.coord_feat_dim = 16
+        cfg.use_diff_cross_attn = use_diff
+        cfg.learnable_coordkey_scale = True
+        cfg.learnable_router_temp = True
+        cfg.learnable_router_blend = True
+        cfg.vrfm_band_alpha = 0.30
+        cfg.router_ink_max_weight = 0.50
+        model = uni_omr_v2.UniOMRv2Net(cfg).eval()
+
+        # Set strongly non-default learnable parameters so any omission fails parity immediately.
+        with torch.no_grad():
+            model.encoder.router.router_log_tau.fill_(0.75)
+            model.encoder.router.router_thresh_bias.fill_(-0.35)
+            model.encoder.router.vrfm_band_alpha_logit.fill_(1.2)
+            model.encoder.router.ink_max_weight_logit.fill_(-1.1)
+            for layer in model.dec_layers:
+                if getattr(layer.cross_attn, "coordkey_log_scale", None) is not None:
+                    layer.cross_attn.coordkey_log_scale.fill_(0.95)
+
+        img = torch.rand(1, 3, 64, 64, dtype=torch.float32)
+
+        # 1. Encoder ONNX (opset-17 FP32) parity with PyTorch encode()
+        out_dir = tmp_path / f"diff_parity_{'diff' if use_diff else 'std'}"
+        exp.export_all_targets(
+            model,
+            cfg,
+            out_dir,
+            targets=("cpu",),
+            quantize=False,
+            opset=17,
+            dummy_hw=(64, 64),
+        )
+        enc_path = out_dir / "cpu" / "uni_omr_v2_encoder.onnx"
+        dec_path = out_dir / "cpu" / "uni_omr_v2_decoder.onnx"
+        enc_sess = ort.InferenceSession(str(enc_path), providers=["CPUExecutionProvider"])
+        dec_sess = ort.InferenceSession(str(dec_path), providers=["CPUExecutionProvider"])
+
+        with torch.no_grad():
+            enc_wrap = exp.UniOMRv2EncoderONNX(model, use_chunked_sdpa=False).eval()
+            pt_enc = enc_wrap(img)
+            # Also verify NPU stem router reacts to EXP-DIFF-03 / learnable_router_blend knobs
+            npu_stem = exp.UniOMRv2NpuStemRouterONNX(
+                exp.UniOMRv2EncoderONNX(model, use_chunked_sdpa=True, static_hw=(64, 64), static_k_mem=16).eval(),
+                static_hw=(64, 64),
+            ).eval()
+            _, npu_score_nondef, _, _ = npu_stem(
+                img, torch.tensor([0.9], dtype=torch.float32), torch.tensor([[64, 64]], dtype=torch.int32)
+            )
+            # Compare against PyTorch router logits directly (after backbone + axial + merger)
+            feat_2d = model.backbone(img)
+            _, pt_router_info = model.encoder(feat_2d, images=img)
+            assert torch.isfinite(npu_score_nondef).all()
+            assert "saliency_logits" in pt_router_info
+            # Verify router_log_tau / thresh_bias / vrfm_band_alpha actually change NPU stem score
+            saved_tau = model.encoder.router.router_log_tau.detach().clone()
+            model.encoder.router.router_log_tau.zero_()
+            _, npu_score_zero_tau, _, _ = npu_stem(
+                img, torch.tensor([0.9], dtype=torch.float32), torch.tensor([[64, 64]], dtype=torch.int32)
+            )
+            model.encoder.router.router_log_tau.copy_(saved_tau)
+            assert float((npu_score_nondef - npu_score_zero_tau).abs().max()) > 1e-3
+
+        ort_enc = enc_sess.run(None, {"image": img.numpy()})
+        for a, b in zip(pt_enc, ort_enc):
+            assert np.allclose(a.numpy(), b, atol=1e-4), (
+                f"Encoder EXP-DIFF-03/blend ONNX mismatch: max_diff={np.max(np.abs(a.numpy() - b))}"
+            )
+
+        # 2. Decoder ONNX parity with PyTorch decode_step() under non-zero coordkey_log_scale
+        n_dec = int(cfg.n_dec_layers)
+        cross_ks = [torch.from_numpy(ort_enc[i]) for i in range(n_dec)]
+        cross_vs = [torch.from_numpy(ort_enc[n_dec + i]) for i in range(n_dec)]
+        bos_id = cfg.resolved_bos_id()
+        toks = torch.tensor([[bos_id]], dtype=torch.long)
+        n_kv = int(cfg.n_kv_heads)
+        hd = int(cfg.d_model) // int(cfg.n_heads)
+        empty_k = [torch.zeros(1, n_kv, 0, hd, dtype=torch.float32) for _ in range(n_dec)]
+        empty_v = [torch.zeros(1, n_kv, 0, hd, dtype=torch.float32) for _ in range(n_dec)]
+
+        dec_feed = {"token_ids": toks.numpy(), "step_pos": np.array([0], dtype=np.int64)}
+        for i in range(n_dec):
+            dec_feed[f"past_k_{i}"] = empty_k[i].numpy()
+            dec_feed[f"past_v_{i}"] = empty_v[i].numpy()
+            dec_feed[f"cross_k_{i}"] = cross_ks[i].numpy()
+            dec_feed[f"cross_v_{i}"] = cross_vs[i].numpy()
+        ort_logits = dec_sess.run(["logits"], dec_feed)[0]
+
+        with torch.no_grad():
+            pt_logits = model(img, toks)["logits"]
+        assert np.allclose(pt_logits.numpy(), ort_logits, atol=1e-4), (
+            f"Decoder EXP-DIFF-02 (use_diff={use_diff}) ONNX mismatch: "
+            f"max_diff={np.max(np.abs(pt_logits.numpy() - ort_logits))}"
+        )
+
+
+def test_npu_s_tier_bucket_dedup_chunk64_and_4d_ane_guard(tmp_path):
+    """Verify S-tier NPU bucket (0 extra weight bytes), attn_chunk_q=64 parity, optional dec_S, and 4D ANE guard."""
+    import onnx
+
+    _, cfg = exp.build_tiny_test_model(seed=303)
+    model = uni_omr_v2.UniOMRv2Net(cfg).eval()
+    ckpt_path = tmp_path / "tiny_s_tier.pt"
+    torch.save({"model": model.state_dict(), "config": cfg}, ckpt_path)
+
+    # 1. Verify attn_chunk_q=64 matches attn_chunk_q=256 bit-for-bit in UniOMRv2NpuGlobalEncoderONNX
+    enc_base = exp.UniOMRv2EncoderONNX(model, use_chunked_sdpa=True, static_hw=(64, 64), static_k_mem=96).eval()
+    g64 = exp.UniOMRv2NpuGlobalEncoderONNX(enc_base, k_bucket=96, attn_chunk_q=64).eval()
+    g256 = exp.UniOMRv2NpuGlobalEncoderONNX(enc_base, k_bucket=96, attn_chunk_q=256).eval()
+    n_bg = int(model.encoder.router.n_bg_summary)
+    rt = torch.randn(1, 96, int(cfg.d_model))
+    rc = torch.rand(1, 96, 2)
+    pl = torch.randn(1, n_bg, int(cfg.d_model))
+    vl = torch.tensor([80], dtype=torch.int32)
+    sid = torch.tensor([0], dtype=torch.int32)
+    with torch.no_grad():
+        o64 = g64(rt, rc, pl, vl, sid)
+        o256 = g256(rt, rc, pl, vl, sid)
+    for a, b in zip(o64, o256):
+        assert torch.allclose(a, b, atol=1e-5)
+
+    # 2. Verify 4D stem router output matches 3D output numerically and keeps all axes <= 16,384
+    stem_3d = exp.UniOMRv2NpuStemRouterONNX(enc_base, static_hw=(64, 64), tokens_4d=False).eval()
+    stem_4d = exp.UniOMRv2NpuStemRouterONNX(enc_base, static_hw=(64, 64), tokens_4d=True).eval()
+    img = torch.rand(1, 3, 64, 64)
+    p90 = torch.tensor([0.9], dtype=torch.float32)
+    chw = torch.tensor([[64, 64]], dtype=torch.int32)
+    with torch.no_grad():
+        t3, s3, b3, e3 = stem_3d(img, p90, chw)
+        t4, s4, b4, e4 = stem_4d(img, p90, chw)
+    assert t4.ndim == 4 and t4.shape[0] == 1 and t4.shape[-1] == int(cfg.d_model)
+    assert torch.allclose(t4.reshape_as(t3), t3, atol=1e-5)
+    assert torch.allclose(s4.reshape_as(s3), s3, atol=1e-5)
+    assert torch.allclose(b4.reshape_as(b3), b3, atol=1e-5)
+    assert torch.allclose(e4.reshape_as(e3), e3, atol=1e-5)
+
+    # 3. Export bundle with S-tier stem + K1024-style bucket + optional dec_S sharing deduplicated weights
+    out_dir = tmp_path / "npu_s_tier_bundle"
+    manifest = exp.export_v2_bundle(
+        ckpt_path,
+        out_dir,
+        targets=("npu",),
+        opset_npu=17,
+        npu_buckets={"S_1024x768": (64, 64), "B1": (96, 64)},
+        npu_k_buckets=(16, 32),
+        npu_kv_max_len=32,
+        npu_dec_t=4,
+        npu_attn_chunk_q=64,
+        npu_dec_buckets={"dec_S": (16, 16)},
+        npu_tokens_4d=True,
+    )
+    npu_m = manifest["targets"]["npu"]
+    assert "S_1024x768" in npu_m["stem_routers"]
+    assert "K16" in npu_m["global_encoders"] and "K32" in npu_m["global_encoders"]
+    assert "dec_S" in npu_m["decoders"]
+    assert npu_m["attn_chunk_q"] == 64
+    assert npu_m["tokens_4d"] is True
+    assert set(npu_m["external_data"]) == {"stem_weights.bin", "enc_weights.bin", "dec_weights.bin"}
+
+    # Verify 4D output contract in exported ONNX graph and zero >16,384 axes
+    s_stem_proto = onnx.load(str(out_dir / npu_m["stem_routers"]["S_1024x768"]), load_external_data=False)
+    tok_out = [o for o in s_stem_proto.graph.output if o.name == "tokens_flat"][0]
+    tok_dims = [d.dim_value for d in tok_out.type.tensor_type.shape.dim]
+    assert len(tok_dims) == 4 and max(tok_dims) <= 16384
+
+    # Verify deduplicated external data: all .onnx graphs reference the shared .bin files
+    for bin_name in ("stem_weights.bin", "enc_weights.bin", "dec_weights.bin"):
+        assert (out_dir / "npu" / bin_name).stat().st_size > 0
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

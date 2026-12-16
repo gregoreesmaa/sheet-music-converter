@@ -382,7 +382,7 @@ def test_deficit_jit_controller_passes_weights_to_pool(tmp_path: Path) -> None:
     summary = ctrl.update_from_file(deficits_path)
     pool_kwargs = ctrl.get_pool_kwargs()
 
-    assert set(pool_kwargs.keys()) == {"printed_weights", "hw_sim_prob"}
+    assert set(pool_kwargs.keys()) == {"printed_weights", "hw_sim_prob", "micro_v6_weights", "var10_weights"}
     assert set(pool_kwargs["printed_weights"].keys()) == {"verovio", "lilypond", "musescore"}
     assert sum(pool_kwargs["printed_weights"].values()) == pytest.approx(1.0, abs=1e-5)
     assert 0.0 < pool_kwargs["hw_sim_prob"] < 1.0
@@ -695,7 +695,39 @@ EXPECTED_ITER36_FLAGS: Dict[str, Any] = {
     ),
     "--online-jit-render-prob": 0.50,
     "--post-sft-rlvr-steps": 600,
+    "--prefix-corrupt-prob": 0.20,
+    "--unlikelihood-weight": 0.15,
+    "--reg-cooldown-decay": True,
+    "--learnable-task-weights": True,
+    "--online-hpo-arms": "buckets,kd_alpha,kd_prob,tok_dropout,lr_mult,online_rust_degrade_prob",
 }
+
+
+def test_rlvr_stage_defaults_reconciled(tmp_path: Path) -> None:
+    """Standalone _make_rlvr_stage defaults agree with automatic post-SFT RLVR (temp=0.85, lr=1.5e-5)."""
+    parser = train_uni_v2.build_arg_parser()
+    for tag, expected_steps in (("iter31_rlvr", 400), ("iter35", 400), ("iter36", 600)):
+        rec = iter_recipe.get_recipe(tag)
+        rlvr_st = rec.stage("rlvr")
+        assert rlvr_st.steps == expected_steps
+        assert float(rlvr_st.flags["--rlvr-temp"]) == pytest.approx(0.85)
+        assert float(rlvr_st.flags["--lr"]) == pytest.approx(1.5e-5)
+        assert float(rlvr_st.flags["--muon-lr"]) == pytest.approx(1.5e-5)
+
+        cmd, _warns = iter_recipe.build_train_cmd(
+            recipe=rec,
+            stage="rlvr",
+            platform="local",
+            python_exe=sys.executable,
+            train_script=str(MVD_DIR / "train_uni_v2.py"),
+            out_dir=str(tmp_path / f"out_{tag}_rlvr"),
+        )
+        parsed = parser.parse_args(cmd[3:])
+        assert parsed.rlvr_grpo is True
+        assert parsed.rlvr_temp == pytest.approx(0.85)
+        assert parsed.lr == pytest.approx(1.5e-5)
+        assert parsed.muon_lr == pytest.approx(1.5e-5)
+        assert parsed.steps == expected_steps
 
 
 def test_iter36_recipe_resolves_and_all_flags_parse(
@@ -719,6 +751,12 @@ def test_iter36_recipe_resolves_and_all_flags_parse(
             assert st.flags[k] == expected, f"mismatch for {k}: {st.flags[k]!r} != {expected!r}"
 
     parser = train_uni_v2.build_arg_parser()
+    pending_cli_flags = {
+        fl
+        for fl in ("--prefix-corrupt-prob", "--unlikelihood-weight")
+        if fl not in parser._option_string_actions
+    }
+
     for plat in ("local", "colab_a100_80"):
         cmd, _warns = iter_recipe.build_train_cmd(
             recipe=rec,
@@ -728,7 +766,23 @@ def test_iter36_recipe_resolves_and_all_flags_parse(
             train_script=str(MVD_DIR / "train_uni_v2.py"),
             out_dir=str(tmp_path / f"out_iter36_{plat}"),
         )
-        parsed = parser.parse_args(cmd[3:])
+        cli_args = list(cmd[3:])
+        assert "--prefix-corrupt-prob" in cli_args
+        assert "--unlikelihood-weight" in cli_args
+        assert "--reg-cooldown-decay" in cli_args
+        assert "--learnable-task-weights" in cli_args
+        assert "--online-hpo-arms" in cli_args
+
+        parse_args: List[str] = []
+        i = 0
+        while i < len(cli_args):
+            if cli_args[i] in pending_cli_flags:
+                i += 2
+                continue
+            parse_args.append(cli_args[i])
+            i += 1
+
+        parsed = parser.parse_args(parse_args)
         assert parsed.stratified_preset == "v14_iter30"
         assert parsed.max_run_epochs_per_bucket == (
             "real_hw_archival:12,pre_engraved:12,orchestral_8plus:10,"
@@ -738,6 +792,13 @@ def test_iter36_recipe_resolves_and_all_flags_parse(
         assert parsed.post_sft_rlvr_steps == 600
         assert parsed.eos_token_loss_weight == pytest.approx(2.5)
         assert parsed.auto_post_sft_rlvr is True
+        assert parsed.reg_cooldown_decay is True
+        assert parsed.learnable_task_weights is True
+        assert parsed.online_hpo_arms == "buckets,kd_alpha,kd_prob,tok_dropout,lr_mult,online_rust_degrade_prob"
+        if "--prefix-corrupt-prob" not in pending_cli_flags:
+            assert parsed.prefix_corrupt_prob == pytest.approx(0.20)
+        if "--unlikelihood-weight" not in pending_cli_flags:
+            assert parsed.unlikelihood_weight == pytest.approx(0.15)
 
     rc = iter_recipe.main(["--recipe", "iter36", "--stage", "s2_full", "--print-cmd"])
     assert rc == 0
@@ -745,4 +806,9 @@ def test_iter36_recipe_resolves_and_all_flags_parse(
     assert "--stratified-preset v14_iter30" in out
     assert "--online-jit-render-prob 0.5" in out
     assert "--post-sft-rlvr-steps 600" in out
+    assert "--prefix-corrupt-prob 0.2" in out
+    assert "--unlikelihood-weight 0.15" in out
+    assert "--reg-cooldown-decay" in out
+    assert "--learnable-task-weights" in out
+    assert "--online-hpo-arms buckets,kd_alpha,kd_prob,tok_dropout,lr_mult,online_rust_degrade_prob" in out
     assert "real_hw_archival:12,pre_engraved:12,orchestral_8plus:10,printed_tails_perc_tab:10,real_hw_pseudo:4,neg_control:6" in out
