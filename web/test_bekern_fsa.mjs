@@ -995,9 +995,10 @@ WebAssembly.instantiateStreaming = origInstantiateStreaming;
   const badCompClean = sanitizeBekernForMscz(badComp);
   assert.equal(badCompClean, 'clef-G-2 key+0 bar quarter C 4 bar bar bar');
 
-  // bekernFull bypass preserves tokens 265..746 without stripping
-  const fullSrc = '<schema:full> <part> clef-G-2 key+0 time-4-4 quarter C 4 stem-up <sys_lyr> hello </text_span> bar';
-  assert.equal(sanitizeBekernForMscz(fullSrc, { bekernFull: true }), fullSrc);
+  // bekernFull preserves tokens 265..746 while stripping lyric words inside <sys_lyr> (Lyrics-Free Always-OCR)
+  const fullSrc = '<schema:full> <part> clef-G-2 key+0 time-4-4 quarter C 4 stem-up <sys_lyr> v=1 @0 hello lyr-beg </text_span> bar';
+  const fullExpected = '<schema:full> <part> clef-G-2 key+0 time-4-4 quarter C 4 stem-up <sys_lyr> v=1 @0 lyr-beg </text_span> bar';
+  assert.equal(sanitizeBekernForMscz(fullSrc, { bekernFull: true }), fullExpected);
 
   // compileBekernWithFallback forwards { bekernFull } to sanitizeBekernForMscz
   let seenByCompiler = null;
@@ -1011,8 +1012,8 @@ WebAssembly.instantiateStreaming = origInstantiateStreaming;
       };
     },
   });
-  assert.equal(seenByCompiler, fullSrc, 'compileBekernWithFallback({ bekernFull: true }) must preserve bekern-full tokens');
-  assert.equal(fullCompRes.bekern, fullSrc);
+  assert.equal(seenByCompiler, fullExpected, 'compileBekernWithFallback({ bekernFull: true }) must preserve bekern-full tokens & strip lyric words');
+  assert.equal(fullCompRes.bekern, fullExpected);
   assertValidZip(fullCompRes.msczBytes, 'bekern-full compileBekernWithFallback');
   assert.ok(fullCompRes.musicXml.includes('<score-partwise'));
   console.log('[PASS] (v2-comp + bekern-full) compositional sanitizer handlers + bekern_full bypass + compileBekernWithFallback');

@@ -339,8 +339,8 @@ describe('Anti-loop & @onset dedup guards', () => {
 });
 
 describe('runTextSpanDecodeLoop (browser runtime integration)', () => {
-  it('decodes Unicode UTF-8 <sys_lyr> with zero KV leaks and preserves caller GPU-resident KVs', async () => {
-    const text = 'v=1 @0 Über @4 Õhtu';
+  it('decodes Unicode UTF-8 <dir> with zero KV leaks and preserves caller GPU-resident KVs', async () => {
+    const text = 'Über Õhtu espressivo';
     const script = [...new TextEncoder().encode(text), TEXT_EOS_ID];
     const { ort, created } = makeMockOrt();
     const { session, producedTensors, seenFeeds } = makeScriptedTextSession(script, { nLayers: 2 });
@@ -349,19 +349,18 @@ describe('runTextSpanDecodeLoop (browser runtime integration)', () => {
     const res = await runTextSpanDecodeLoop({
       ort,
       textDecoderSession: session,
-      openToken: '<sys_lyr>',
+      openToken: '<dir>',
       pastK,
       pastV,
       crossK,
       crossV,
       stepPos: 7,
-      lyricsFreeSysLyr: false,
     });
 
     assert.equal(res.hitEos, true);
     assert.equal(res.stoppedByLoopGuard, false);
     assert.equal(res.text, text);
-    assert.equal(res.formatted, `<sys_lyr> ${text} </text_span>`);
+    assert.equal(res.formatted, `<dir> ${text} </text_span>`);
     assert.equal(seenFeeds[0].tokVal, TEXT_BOS_ID);
     assert.equal(seenFeeds[0].posVal, 7);
     assert.equal(seenFeeds[1].posVal, 8);
@@ -507,7 +506,7 @@ describe('runTextSpanDecodeLoop (browser runtime integration)', () => {
       '<dir> Come allegro ä </text_span>',
     );
 
-    // runTextSpanDecodeLoop with default lyricsFreeSysLyr=true blocks 'C'/'o'/'ä' even with logit +100
+    // runTextSpanDecodeLoop unconditionally enforces SysLyrStructuralFsm and blocks 'C'/'o'/'ä' even with logit +100
     const targetBytes = [...new TextEncoder().encode(valid)];
     const script = targetBytes.map((b) => {
       const logits = new Float32Array(TEXT_VOCAB_SIZE).fill(-10.0);
@@ -531,6 +530,38 @@ describe('runTextSpanDecodeLoop (browser runtime integration)', () => {
       openToken: '<sys_lyr>',
       ...kvs,
       stepPos: 4,
+    });
+    assert.equal(res.hitEos, true);
+    assert.equal(res.text, valid);
+    assert.equal(res.formatted, `<sys_lyr> ${valid} </text_span>`);
+  });
+
+  it('enforces SysLyrStructuralFsm on <sys_lyr> even when enableUtf8Mask is false', async () => {
+    const valid = 'v=1 @0 lyr-beg @1 lyr-end';
+    const targetBytes = [...new TextEncoder().encode(valid)];
+    const script = targetBytes.map((b) => {
+      const logits = new Float32Array(TEXT_VOCAB_SIZE).fill(-10.0);
+      logits[0x43] = 100.0; // 'C' — must be blocked even with enableUtf8Mask: false
+      logits[0x6f] = 95.0;  // 'o'
+      logits[0xc3] = 90.0;  // 'ä' UTF-8 lead
+      logits[b] = 5.0;
+      return logits;
+    });
+    const eosLogits = new Float32Array(TEXT_VOCAB_SIZE).fill(-10.0);
+    eosLogits[0x43] = 100.0;
+    eosLogits[TEXT_EOS_ID] = 5.0;
+    script.push(eosLogits);
+
+    const { ort } = makeMockOrt();
+    const { session } = makeScriptedTextSession(script, { nLayers: 2 });
+    const kvs = makeCallerKvs(2, 4);
+    const res = await runTextSpanDecodeLoop({
+      ort,
+      textDecoderSession: session,
+      openToken: '<sys_lyr>',
+      ...kvs,
+      stepPos: 4,
+      enableUtf8Mask: false,
     });
     assert.equal(res.hitEos, true);
     assert.equal(res.text, valid);

@@ -387,6 +387,7 @@ test('Lyrics-Free Always-OCR: stripSysLyrTextTokens keeps structural markers and
     '<schema:full>', '<part>', 'clef-G-2',
     '<dir>', 'Allegro', 'ma', 'non', 'troppo', '</text_span>',
     '<sys_lyr>', 'v=1', '@0', 'Come', 'lyr-beg', '@1', 'all', 'lyr-end', '@2', 'ä', 'lyr-ext', '</text_span>',
+    '<sys_lyr:v2>', '@0', 'Glo-', 'lyr-beg', '@1', 'ria', 'lyr-end', '</text_span>',
     '<harm>', '@0', 'Cmaj7', '</text_span>',
     'bar',
   ];
@@ -394,6 +395,7 @@ test('Lyrics-Free Always-OCR: stripSysLyrTextTokens keeps structural markers and
     '<schema:full>', '<part>', 'clef-G-2',
     '<dir>', 'Allegro', 'ma', 'non', 'troppo', '</text_span>',
     '<sys_lyr>', 'v=1', '@0', 'lyr-beg', '@1', 'lyr-end', '@2', 'lyr-ext', '</text_span>',
+    '<sys_lyr:v2>', '@0', 'lyr-beg', '@1', 'lyr-end', '</text_span>',
     '<harm>', '@0', 'Cmaj7', '</text_span>',
     'bar',
   ]);

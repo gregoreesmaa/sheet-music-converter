@@ -8578,7 +8578,6 @@ def _build_datasets_and_iters(
             enable_g6_visual_aug=bool(getattr(args, "enable_g6_visual_aug", False)),
             enable_g9_loader_parity=bool(getattr(args, "enable_g9_loader_parity", False)),
             load_paired_images=bool(getattr(args, "load_paired_images", False)),
-            strip_sys_lyr_text=bool(getattr(args, "lyrics_free_omr", True)),
         )
         if fp_train_ds.online_rust_degrade:
             print(
@@ -8614,7 +8613,6 @@ def _build_datasets_and_iters(
                     augment=False,
                     return_uint8=True,
                     bekern_full=use_bekern_full_ds,
-                    strip_sys_lyr_text=bool(getattr(args, "lyrics_free_omr", True)),
                 ),
             ))
         fullpage_val_ds = UniFullPageDataset(
@@ -8624,7 +8622,6 @@ def _build_datasets_and_iters(
             augment=False,
             return_uint8=True,
             bekern_full=use_bekern_full_ds,
-            strip_sys_lyr_text=bool(getattr(args, "lyrics_free_omr", True)),
         ) if fp_va else None
         fullpage_hw_val_ds = UniFullPageDataset(
             fp_hw_va,
@@ -8633,7 +8630,6 @@ def _build_datasets_and_iters(
             augment=False,
             return_uint8=True,
             bekern_full=use_bekern_full_ds,
-            strip_sys_lyr_text=bool(getattr(args, "lyrics_free_omr", True)),
         ) if fp_hw_va else None
         fp_collate_fn: Any = bucketed_collate_fn
         dyn_bs_max = int(getattr(args, "dynamic_bs_max", 0) or 0)
@@ -12841,12 +12837,6 @@ def build_arg_parser() -> argparse.ArgumentParser:
         action="store_true",
         default=False,
         help="Opt-in G11 capped Visual-Group-DRO (w_g in [0.5, 2.5]) EMA per-sample CE re-weighting over (engraver_style, capture, contrast, sp@1024) (default: False)",
-    )
-    p.add_argument(
-        "--lyrics-free-omr",
-        action=argparse.BooleanOptionalAction,
-        default=True,
-        help="Strip open-vocabulary lyric words inside <sys_lyr> spans during bekern-full training/val encoding, retaining only structural verse/anchor/affix tokens (Always-OCR architecture; default: True)",
     )
     return p
 

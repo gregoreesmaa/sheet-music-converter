@@ -6648,7 +6648,6 @@ class UniFullPageDataset(Dataset):
         g6_aug_prob: float = 0.50,
         g9_parity_prob: float = 0.50,
         load_paired_images: bool = False,
-        strip_sys_lyr_text: bool = False,
     ) -> None:
         self.require_bekern_full_gt = bool(require_bekern_full_gt)
         self.dropped_non_bekern_full_counts: Dict[str, int] = {}
@@ -6730,7 +6729,6 @@ class UniFullPageDataset(Dataset):
         self.g6_aug_prob: float = float(max(0.0, min(1.0, g6_aug_prob)))
         self.g9_parity_prob: float = float(max(0.0, min(1.0, g9_parity_prob)))
         self.load_paired_images: bool = bool(load_paired_images)
-        self.strip_sys_lyr_text: bool = bool(strip_sys_lyr_text)
         # Measure offline pre-degraded (*_photo.jpg) share globally and per domain so online
         # augmentation preserves VARIANCE.md v5 65/35 parity instead of starving clean rows (91/9 bug).
         _dom_tot: Dict[str, int] = {}
@@ -7253,7 +7251,6 @@ class UniFullPageDataset(Dataset):
                 enc = _bf.encode_bekern_full_sequence(
                     _jit_txt,
                     add_bos_eos=True,
-                    strip_sys_lyr_text=self.strip_sys_lyr_text,
                 )
                 raw_ids = enc["music_ids"]
                 ids = _cap_token_ids(raw_ids, self.max_seq_len)
@@ -7361,7 +7358,6 @@ class UniFullPageDataset(Dataset):
                 enc = _bf.encode_bekern_full_sequence(
                     text_to_enc,
                     add_bos_eos=True,
-                    strip_sys_lyr_text=self.strip_sys_lyr_text,
                 )
                 raw_ids = enc["music_ids"]
                 ids = _cap_token_ids(raw_ids, self.max_seq_len)

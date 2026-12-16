@@ -30,6 +30,7 @@ import {
 import {
   filterAllRestSystems,
   isBarlineToken,
+  stripSysLyrTextTokens,
   truncateDuplicateTrailingSystems,
 } from './decode_guards.js';
 import {
@@ -1924,7 +1925,7 @@ function sanitizeBekernFullTokens(raw) {
   while (out.length > 0 && BF_DANGLING_PREFIX_SET.has(out[out.length - 1])) {
     out.pop();
   }
-  return out.join(' ');
+  return stripSysLyrTextTokens(out).join(' ');
 }
 
 export function sanitizeBekernForMscz(rawText, { bekernFull = false } = {}) {
@@ -4426,11 +4427,12 @@ async function handleRecognizePage(msg, queuedCancelEpoch = state.cancelEpoch) {
       expectedSysCount: typeof expectedSysCount === 'number' ? expectedSysCount : null,
     });
     const restFilterRes = filterAllRestSystems(dedupRes.tokens, { entropies: dedupRes.entropies });
-    const guardedFinalTokens = restFilterRes.tokens;
+    const rawGuardedTokens = restFilterRes.tokens;
     const alignedEntropies = Array.isArray(restFilterRes.entropies) ? restFilterRes.entropies : [];
-    const confidence = alignedEntropies.length === guardedFinalTokens.length && alignedEntropies.length > 0
-      ? aggregateMeasureConfidence(guardedFinalTokens, alignedEntropies, { pageIndex })
+    const confidence = alignedEntropies.length === rawGuardedTokens.length && alignedEntropies.length > 0
+      ? aggregateMeasureConfidence(rawGuardedTokens, alignedEntropies, { pageIndex })
       : null;
+    const guardedFinalTokens = stripSysLyrTextTokens(rawGuardedTokens);
     const sanitizedRaw = sanitizeBekernForMscz(guardedFinalTokens.join(' '), { bekernFull: isBekernFull });
     const sanitizedBekern = prevTailState
       ? applyCrossPageHeaderCarryover(sanitizedRaw, prevTailState)

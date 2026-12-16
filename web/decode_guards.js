@@ -1138,7 +1138,7 @@ export function stripSysLyrTextTokens(tokens) {
   let inSysLyr = false;
   for (let i = 0; i < tokens.length; i++) {
     const tok = tokens[i];
-    if (tok === '<sys_lyr>') {
+    if (tok === '<sys_lyr>' || tok.startsWith('<sys_lyr:')) {
       inSysLyr = true;
       out.push(tok);
       continue;

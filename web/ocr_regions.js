@@ -274,6 +274,27 @@ const L3_TAG_TO_CLS = {
   '<part_name>': 'part_label',
 };
 
+const LYR_AFFIX_MAP = {
+  'lyr-beg': 'begin',
+  'lyr-mid': 'middle',
+  'lyr-end': 'end',
+  'lyr-ext': 'single',
+};
+
+function isLyricOpenTag(tok) {
+  return tok === '<sys_lyr>' || (tok.startsWith('<sys_lyr:') && tok.endsWith('>'));
+}
+
+function parseLyricTagVerse(openTok) {
+  if (openTok.startsWith('<sys_lyr:') && openTok.endsWith('>')) {
+    let inner = openTok.slice('<sys_lyr:'.length, -1).trim();
+    if (inner.startsWith('v=')) inner = inner.slice(2);
+    else if (inner.startsWith('v')) inner = inner.slice(1);
+    if (/^\d+$/.test(inner) && Number(inner) >= 1) return Number(inner);
+  }
+  return null;
+}
+
 const L3_COMPAT_CLASSES = {
   tempo_prose: new Set(['tempo_prose', 'verbal_directive_comment']),
   verbal_directive_comment: new Set(['verbal_directive_comment', 'tempo_prose', 'section_header']),
@@ -362,7 +383,7 @@ function flattenBandBoxes(bands) {
         is_boilerplate: BOILERPLATE_CLASSES.has(clsName),
         _band_idx: item._band_idx ?? null,
       };
-      if (item.omr_draft !== undefined) entry.omr_draft = item.omr_draft;
+      if (item.omr_draft !== undefined && clsName !== 'lyric_block') entry.omr_draft = item.omr_draft;
       if (item.musical_anchor !== undefined) entry.musical_anchor = item.musical_anchor;
       flat.push(entry);
     }
@@ -461,7 +482,7 @@ function extractLayer3Regions(tokens, caXyStats) {
       continue;
     }
 
-    if (Object.prototype.hasOwnProperty.call(L3_TAG_TO_CLS, tok) || tok === '<sys_lyr>') {
+    if (Object.prototype.hasOwnProperty.call(L3_TAG_TO_CLS, tok) || isLyricOpenTag(tok)) {
       const openTok = tok;
       let j = i + 1;
       const body = [];
@@ -473,39 +494,38 @@ function extractLayer3Regions(tokens, caXyStats) {
       spanIdx += 1;
       i = j < tokens.length ? j + 1 : tokens.length;
 
-      if (openTok === '<sys_lyr>') {
-        let verse = 1;
+      if (isLyricOpenTag(openTok)) {
+        let verse = parseLyricTagVerse(openTok) ?? 1;
         let k = 0;
-        if (body.length > 0 && /^v\d+$/.test(body[0])) {
-          verse = Number(body[0].slice(1));
+        if (body.length > 0 && /^v=?\d+$/.test(body[0])) {
+          verse = Number(body[0].replace(/^v=?/, ''));
           k = 1;
         }
         const partitions = new Map();
-        const prevEndedHyphen = new Map();
 
         while (k < body.length) {
+          if (/^v=?\d+$/.test(body[k])) {
+            verse = Number(body[k].replace(/^v=?/, ''));
+            k += 1;
+            continue;
+          }
           if (/^@\d+$/.test(body[k])) {
             const nidx = Number(body[k].slice(1));
             k += 1;
-            const parts = [];
-            while (k < body.length && !/^@\d+$/.test(body[k])) {
-              parts.push(body[k]);
+            let affix = null;
+            while (k < body.length && !/^@\d+$/.test(body[k]) && !/^v=?\d+$/.test(body[k])) {
+              const pt = body[k];
+              if (Object.prototype.hasOwnProperty.call(LYR_AFFIX_MAP, pt)) {
+                if (pt !== 'lyr-ext' || affix === null) {
+                  affix = LYR_AFFIX_MAP[pt];
+                }
+              }
               k += 1;
             }
-            const draft = parts.join(' ').trim();
             const nstat = lookupStat(notesMap, nidx) || {};
             const sSys = Number(nstat.system_index ?? sysIdx);
             const sStaff = Number(nstat.staff_index ?? 0);
             const pkey = `${sSys}:${sStaff}:${verse}`;
-
-            const prevHyph = prevEndedHyphen.get(pkey) ?? false;
-            const startsHyph = draft.startsWith('-');
-            const endsHyph = draft.endsWith('-');
-            let affix = 'single';
-            if ((prevHyph || startsHyph) && endsHyph) affix = 'middle';
-            else if (endsHyph) affix = 'begin';
-            else if (prevHyph || startsHyph) affix = 'end';
-            prevEndedHyphen.set(pkey, endsHyph);
 
             if (!partitions.has(pkey)) {
               partitions.set(pkey, { sSys, sStaff, verse, syls: [] });
@@ -516,8 +536,7 @@ function extractLayer3Regions(tokens, caXyStats) {
               beat_num: Number(nstat.beat_num ?? 0),
               beat_den: Number(nstat.beat_den ?? 1),
               x_norm: Number(nstat.E_x ?? 0.0),
-              syllable_affix: affix,
-              omr_draft: draft,
+              syllable_affix: affix ?? 'single',
             });
           } else {
             k += 1;
@@ -543,7 +562,6 @@ function extractLayer3Regions(tokens, caXyStats) {
             bbox,
             conf: Number(spanStat?.conf ?? 0.9),
             is_boilerplate: false,
-            omr_draft: syls.map((s) => s.omr_draft).join(' '),
             musical_anchor: {
               system_index: sSys,
               staff_index: sStaff,
@@ -625,13 +643,13 @@ function dedupAgainstLayer3(headBoxes, l3Regions, l3Iou = 0.35, l3Containment = 
       conf: hb.conf,
       is_boilerplate: hb.is_boilerplate,
     };
-    if (hb.omr_draft !== undefined) clean.omr_draft = hb.omr_draft;
+    if (hb.omr_draft !== undefined && hb.cls !== 'lyric_block') clean.omr_draft = hb.omr_draft;
     if (hb.musical_anchor !== undefined) clean.musical_anchor = hb.musical_anchor;
     if (bestJ >= 0) {
       matchedL3[bestJ] = true;
       const l3 = l3Regions[bestJ];
       clean.musical_anchor = l3.musical_anchor;
-      if (l3.omr_draft !== undefined) clean.omr_draft = l3.omr_draft;
+      if (l3.omr_draft !== undefined && clean.cls !== 'lyric_block') clean.omr_draft = l3.omr_draft;
       clean.conf = Math.max(clean.conf, l3.conf);
     }
     out.push(clean);

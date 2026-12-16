@@ -169,7 +169,7 @@ def _flatten_band_boxes(bands: Sequence[Dict[str, Any]]) -> List[Dict[str, Any]]
                 "is_boilerplate": cls_name in BOILERPLATE_CLASSES,
                 "_band_idx": item.get("_band_idx", None),
             }
-            if "omr_draft" in item:
+            if "omr_draft" in item and cls_name != "lyric_block":
                 entry["omr_draft"] = item["omr_draft"]
             if "musical_anchor" in item:
                 entry["musical_anchor"] = item["musical_anchor"]
@@ -664,7 +664,6 @@ def _extract_layer3_regions(
                         k = 1
                 # Partition by (system_index, staff_index, verse)
                 partitions: Dict[Tuple[int, int, int], List[Dict[str, Any]]] = {}
-                prev_ended_hyphen: Dict[Tuple[int, int, int], bool] = {}
 
                 while k < len(body):
                     if body[k].startswith("@") and body[k][1:].isdigit():
@@ -676,36 +675,17 @@ def _extract_layer3_regions(
                             k += 1
 
                         explicit_affix: Optional[str] = None
-                        clean_parts: List[str] = []
                         for p in parts:
                             if p in _LYR_AFFIX_MAP:
                                 if p != "lyr-ext" or explicit_affix is None:
                                     explicit_affix = _LYR_AFFIX_MAP[p]
-                            else:
-                                clean_parts.append(p)
-                        draft = " ".join(clean_parts).strip()
 
                         nstat = _lookup(notes_map, nidx) or {}
                         s_sys = int(nstat.get("system_index", sys_idx))
                         s_staff = int(nstat.get("staff_index", 0))
                         pkey = (s_sys, s_staff, verse)
 
-                        if explicit_affix is not None:
-                            affix = explicit_affix
-                            prev_ended_hyphen[pkey] = explicit_affix in ("begin", "middle")
-                        else:
-                            prev_hyph = prev_ended_hyphen.get(pkey, False)
-                            starts_hyph = draft.startswith("-")
-                            ends_hyph = draft.endswith("-")
-                            if (prev_hyph or starts_hyph) and ends_hyph:
-                                affix = "middle"
-                            elif ends_hyph:
-                                affix = "begin"
-                            elif prev_hyph or starts_hyph:
-                                affix = "end"
-                            else:
-                                affix = "single"
-                            prev_ended_hyphen[pkey] = ends_hyph
+                        affix = explicit_affix or "single"
 
                         if "E_x" in nstat:
                             x_norm = float(nstat["E_x"])
@@ -722,7 +702,6 @@ def _extract_layer3_regions(
                                 "beat_den": int(nstat.get("beat_den", 1)),
                                 "x_norm": x_norm,
                                 "syllable_affix": affix,
-                                "omr_draft": draft,
                             }
                         )
                     else:
@@ -761,7 +740,6 @@ def _extract_layer3_regions(
                             "conf": float((span_stat or {}).get("conf", 0.90)),
                             "is_boilerplate": False,
                             "is_dummy_bbox": is_dummy,
-                            "omr_draft": " ".join(s["omr_draft"] for s in syls),
                             "musical_anchor": {
                                 "span_index": cur_span_idx,
                                 "system_index": s_sys,
@@ -853,12 +831,14 @@ def _dedup_against_layer3(
                     best_score = score
                     best_j = j
         clean_hb = {k: v for k, v in hb.items() if not k.startswith("_")}
+        if clean_hb.get("cls") == "lyric_block":
+            clean_hb.pop("omr_draft", None)
         clean_hb["is_dummy_bbox"] = False
         if best_j >= 0:
             matched_l3[best_j] = True
             l3 = l3_regions[best_j]
             clean_hb["musical_anchor"] = l3["musical_anchor"]
-            if "omr_draft" in l3:
+            if "omr_draft" in l3 and clean_hb.get("cls") != "lyric_block" and l3.get("cls") != "lyric_block":
                 clean_hb["omr_draft"] = l3["omr_draft"]
             clean_hb["conf"] = max(float(clean_hb["conf"]), float(l3["conf"]))
         out.append(clean_hb)

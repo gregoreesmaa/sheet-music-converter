@@ -126,8 +126,8 @@ def test_layer3_dedup_and_lyric_partitioning():
         "bar",
         "<tempo>", "Allegro", "</text_span>",
         "<dir>", "@0", "con sord.", "</text_span>",
-        "<sys_lyr>", "v1", "@0", "Al-", "@1", "le-", "@2", "lu", "</text_span>",
-        "<sys_lyr>", "v2", "@0", "Glo-", "@1", "ri-", "@2", "a", "</text_span>",
+        "<sys_lyr>", "v1", "@0", "lyr-beg", "@1", "lyr-mid", "@2", "lyr-end", "</text_span>",
+        "<sys_lyr>", "v2", "@0", "lyr-beg", "@1", "lyr-mid", "@2", "lyr-end", "</text_span>",
     ]
     ca_xy_stats = {
         "notes": {
@@ -162,7 +162,8 @@ def test_layer3_dedup_and_lyric_partitioning():
     assert verses == [1, 2]
     v1 = next(r for r in lyrics if r["musical_anchor"]["verse"] == 1)
     assert len(v1["musical_anchor"]["syllables"]) == 3
-    assert [s["omr_draft"] for s in v1["musical_anchor"]["syllables"]] == ["Al-", "le-", "lu"]
+    assert "omr_draft" not in v1
+    assert all("omr_draft" not in s for s in v1["musical_anchor"]["syllables"])
     assert [s["syllable_affix"] for s in v1["musical_anchor"]["syllables"]] == ["begin", "middle", "end"]
 
     page_nums = [r for r in regions if r["cls"] == "page_number"]
@@ -199,17 +200,14 @@ def test_lyric_affix_bekern_control_tokens_and_verse_equals_syntax():
 
     v1 = by_verse[1]
     assert v1["musical_anchor"]["span_index"] == 0
-    assert v1["omr_draft"] == "Al le lu ja"
-    assert "lyr-beg" not in v1["omr_draft"]
-    assert "lyr-mid" not in v1["omr_draft"]
-    assert "lyr-end" not in v1["omr_draft"]
-    assert [s["omr_draft"] for s in v1["musical_anchor"]["syllables"]] == ["Al", "le", "lu", "ja"]
+    assert "omr_draft" not in v1
+    assert all("omr_draft" not in s for s in v1["musical_anchor"]["syllables"])
     assert [s["syllable_affix"] for s in v1["musical_anchor"]["syllables"]] == ["begin", "middle", "end", "single"]
 
     v2 = by_verse[2]
     assert v2["musical_anchor"]["span_index"] == 1
-    assert v2["omr_draft"] == "Glo ry"
-    assert [s["omr_draft"] for s in v2["musical_anchor"]["syllables"]] == ["Glo", "ry"]
+    assert "omr_draft" not in v2
+    assert all("omr_draft" not in s for s in v2["musical_anchor"]["syllables"])
     assert [s["syllable_affix"] for s in v2["musical_anchor"]["syllables"]] == ["begin", "end"]
     # Verse 2 strip sits below verse 1 strip
     assert v2["bbox"][1] > v1["bbox"][1]
@@ -335,10 +333,19 @@ def test_a2_sys_lyr_v_tag_and_lyr_ext_affix():
     assert anchor["verse"] == 2
     syls = anchor["syllables"]
     assert len(syls) == 2
-    assert syls[0]["omr_draft"] == "love"
+    assert "omr_draft" not in lyr_regs[0]
+    assert all("omr_draft" not in s for s in syls)
     assert syls[0]["syllable_affix"] == "end"
-    assert syls[1]["omr_draft"] == "ah"
     assert syls[1]["syllable_affix"] == "single"
+
+    # Even if a head_box carries stale omr_draft on lyric_block, emit_ocr_regions strips it.
+    stale_head = [
+        {"cls": "lyric_block", "orientation_deg": 0, "bbox": [0.05, 0.25, 0.96, 0.30], "conf": 0.95, "omr_draft": "stale"}
+    ]
+    regs_with_head = emit_ocr_regions(stale_head, tokens=tokens, ca_xy_stats={}, sys_y_norms=[(0.10, 0.25)])
+    for r in regs_with_head:
+        if r["cls"] == "lyric_block":
+            assert "omr_draft" not in r
 
 
 def test_multistaff_voice_piano_lyric_corridor_and_tempo_anchor():

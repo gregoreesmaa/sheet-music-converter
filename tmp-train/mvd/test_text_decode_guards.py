@@ -396,13 +396,13 @@ def test_sys_lyr_structural_next_byte_mask_onset_gate_and_eos_rules() -> None:
         assert allowed == expected_next, f"mismatch for prefix {prefix!r}: {allowed} != {expected_next}"
 
 
-def test_uni_omr_v2_decode_utf8_span_sys_lyr_structural_mask_and_override() -> None:
+def test_uni_omr_v2_decode_utf8_span_sys_lyr_structural_mask_unconditional() -> None:
     sys_lyr_id = bekern_full.FULL_TOKEN_TO_ID["<sys_lyr>"]
     dir_id = bekern_full.FULL_TOKEN_TO_ID["<dir>"]
     dummy_mem = torch.zeros((1, 1, 4))
 
     # Model strongly prefers lyric letters 'C','o','m','e' (+100) over structural bytes (+5),
-    # yet default lyrics_free_sys_lyr=True MUST mask them out and emit "v=1 @0 lyr-beg".
+    # yet <sys_lyr> MUST unconditionally mask them out and emit "v=1 @0 lyr-beg".
     target = b"v=1 @0 lyr-beg"
     scripted = [
         _make_logits([(ord("C"), 100.0), (ord("o"), 90.0), (0xC3, 80.0), (b, 5.0)])
@@ -414,16 +414,15 @@ def test_uni_omr_v2_decode_utf8_span_sys_lyr_structural_mask_and_override() -> N
     )
     assert bekern_full.decode_text_span_utf8(out_ids) == "v=1 @0 lyr-beg"
 
-    # Overriding via self._lyrics_free_sys_lyr = False restores normal UTF-8 decoding.
-    scripted_utf8 = [_make_logits([(b, 10.0)]) for b in "Come".encode("utf-8")] + [
-        _make_logits([(DEFAULT_TEXT_EOS_ID, 10.0)])
-    ]
-    host_override = _ScriptedTextDecoderHost(scripted_utf8)
-    host_override._lyrics_free_sys_lyr = False
-    out_override = uni_omr_v2.UniOMRv2Net._decode_utf8_text_span(
-        host_override, dummy_mem, None, max_len=32, open_tok_id=sys_lyr_id
+    # Even with _raw_decode_bypass_utf8_mask=True (and stale _lyrics_free_sys_lyr=False),
+    # <sys_lyr> MUST NEVER bypass sys_lyr_structural_next_byte_mask!
+    host_bypass = _ScriptedTextDecoderHost(scripted)
+    host_bypass._raw_decode_bypass_utf8_mask = True
+    host_bypass._lyrics_free_sys_lyr = False
+    out_bypass = uni_omr_v2.UniOMRv2Net._decode_utf8_text_span(
+        host_bypass, dummy_mem, None, max_len=32, open_tok_id=sys_lyr_id
     )
-    assert bekern_full.decode_text_span_utf8(out_override) == "Come"
+    assert bekern_full.decode_text_span_utf8(out_bypass) == "v=1 @0 lyr-beg"
 
     # Non-<sys_lyr> spans (e.g. <dir>) MUST keep normal UTF-8 mask by default.
     scripted_dir = [_make_logits([(b, 10.0)]) for b in "Über".encode("utf-8")] + [
@@ -436,33 +435,30 @@ def test_uni_omr_v2_decode_utf8_span_sys_lyr_structural_mask_and_override() -> N
     assert bekern_full.decode_text_span_utf8(out_dir) == "Über"
 
 
-def test_eval_uni_suite31_strip_sys_lyr_tokens_inline() -> None:
-    toks = [
-        "<schema:full>",
-        "<part>",
-        "clef-G-2",
-        "<dir>",
-        "Allegro",
-        "</text_span>",
-        "<sys_lyr>",
-        "v=1",
-        "@0",
-        "Come",
-        "lyr-beg",
-        "@1",
-        "all",
-        "lyr-end",
-        "@2",
-        "ä",
-        "lyr-ext",
-        "</text_span>",
-        "<harm>",
-        "@0",
-        "Cmaj7",
-        "</text_span>",
-        "bar",
+def test_eval_uni_suite31_decode_uni_compat_strips_sys_lyr_text() -> None:
+    ids = [
+        bekern_full.BOS_ID,
+        bekern_full.FULL_TOKEN_TO_ID["<schema:full>"],
+        bekern_full.FULL_TOKEN_TO_ID["<part>"],
+        bekern_full.FULL_TOKEN_TO_ID["clef-G-2"],
+        bekern_full.FULL_TOKEN_TO_ID["<dir>"],
+        bekern_full.TEXT_SPAN_CLOSE_TOKEN_ID,
+        bekern_full.FULL_TOKEN_TO_ID["<sys_lyr>"],
+        bekern_full.TEXT_SPAN_CLOSE_TOKEN_ID,
+        bekern_full.FULL_TOKEN_TO_ID["<harm>"],
+        bekern_full.TEXT_SPAN_CLOSE_TOKEN_ID,
+        bekern_full.FULL_TOKEN_TO_ID["bar"],
+        bekern_full.EOS_ID,
     ]
-    stripped = eval_uni_suite31._strip_sys_lyr_tokens_inline(toks)
+    text_spans = [
+        bekern_full.encode_text_span_utf8("Allegro", add_bos_eos=True),
+        bekern_full.encode_text_span_utf8("v=1 @0 Come lyr-beg @1 all lyr-end @2 ä lyr-ext", add_bos_eos=True),
+        bekern_full.encode_text_span_utf8("@0 Cmaj7", add_bos_eos=True),
+    ]
+    assert not hasattr(eval_uni_suite31, "_strip_sys_lyr_tokens_inline")
+    stripped = eval_uni_suite31.decode_uni_compat(
+        ids, vocab_size=bekern_full.FULL_VOCAB_SIZE, text_spans=text_spans
+    )
     assert stripped == [
         "<schema:full>",
         "<part>",

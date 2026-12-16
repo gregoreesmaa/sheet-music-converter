@@ -756,9 +756,9 @@ function _disposeTensorSafe(t) {
 /**
  * Format a decoded Layer-3 text span for splicing into a `bekern-full` stream.
  */
-export function formatTextSpanForBekern(openToken, text, { lyricsFreeSysLyr = true } = {}) {
+export function formatTextSpanForBekern(openToken, text) {
   let clean = sanitizeDecodedTextSpan(text);
-  if (openToken === '<sys_lyr>' && lyricsFreeSysLyr) {
+  if (openToken === '<sys_lyr>') {
     clean = stripSysLyrText(clean);
   }
   return clean.length > 0 ? `${openToken} ${clean} ${TEXT_SPAN_CLOSE_TOKEN}` : `${openToken} ${TEXT_SPAN_CLOSE_TOKEN}`;
@@ -783,7 +783,6 @@ export async function runTextSpanDecodeLoop({
   stepPos,
   maxLen = null,
   enableUtf8Mask = true,
-  lyricsFreeSysLyr = true,
   enableLoopGuard = true,
   maxOnsetRepeats = 2,
   dedupOnsetsOnFinalize = true,
@@ -795,8 +794,8 @@ export async function runTextSpanDecodeLoop({
     maxLen != null ? Number(maxLen) : resolveTextSpanMaxLen(openToken),
   );
 
-  const useSysLyrStructFsm = openToken === '<sys_lyr>' && Boolean(lyricsFreeSysLyr);
-  const fsm = useSysLyrStructFsm ? new SysLyrStructuralFsm() : new Utf8ByteFsm();
+  const isSysLyr = openToken === '<sys_lyr>';
+  const fsm = isSysLyr ? new SysLyrStructuralFsm() : new Utf8ByteFsm();
   let outBytes = [TEXT_BOS_ID];
   let curTok = TEXT_BOS_ID;
   let curPos = Number(stepPos);
@@ -875,7 +874,7 @@ export async function runTextSpanDecodeLoop({
       }
 
       let nxt;
-      if (enableUtf8Mask) {
+      if (isSysLyr || enableUtf8Mask) {
         nxt = fsm.selectNextToken(logitsData, 0, vocabSize);
       } else {
         let bestId = TEXT_EOS_ID;
@@ -897,7 +896,7 @@ export async function runTextSpanDecodeLoop({
         hitEos = true;
         break;
       }
-      if (enableUtf8Mask) {
+      if (isSysLyr || enableUtf8Mask) {
         fsm.step(nxt);
       }
 
@@ -943,7 +942,7 @@ export async function runTextSpanDecodeLoop({
   if (dedupOnsetsOnFinalize) {
     cleanText = dedupOnsetSpanText(cleanText);
   }
-  if (useSysLyrStructFsm) {
+  if (isSysLyr) {
     cleanText = stripSysLyrText(cleanText);
   }
 
@@ -952,7 +951,7 @@ export async function runTextSpanDecodeLoop({
     byteIds: outBytes,
     rawText,
     text: cleanText,
-    formatted: formatTextSpanForBekern(openToken, cleanText, { lyricsFreeSysLyr }),
+    formatted: formatTextSpanForBekern(openToken, cleanText),
     steps,
     hitEos,
     cancelled,

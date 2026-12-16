@@ -34,6 +34,7 @@ from PIL import Image
 
 import amp_utils
 import band_tiler
+import bekern_canon
 import bekern_full
 import decode_flags
 import eval_northstar_runner as ns_runner
@@ -1821,6 +1822,7 @@ def _run_replay_ocr_from(
                 row = bekern_rows[pid]
                 out_xml = pred_dir / f"{pid}.musicxml"
                 toks_clean = list(row.get("toks_clean") or [])
+                toks_clean = bekern_canon.strip_sys_lyr_text_tokens(toks_clean)
                 pf = dict(row.get("pf") or {})
                 row_regions = row.get("ocr_regions")
                 _page_regions: Optional[list[Dict[str, Any]]] = (

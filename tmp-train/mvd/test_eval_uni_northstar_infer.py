@@ -1827,6 +1827,87 @@ def test_replay_ocr_no_gt_hwm_leak_and_respects_null_ocr_regions(tmp_path, monke
     assert not (pred_dir / "ocr_regions" / "p_hwm.ocr.json").exists()
 
 
+def test_replay_ocr_none_strips_cached_sys_lyr_words(tmp_path, monkeypatch):
+    from PIL import Image
+
+    img_path = tmp_path / "p_lyr.png"
+    Image.new("RGB", (256, 256), (255, 255, 255)).save(img_path)
+    manifest_path = tmp_path / "manifest.json"
+    manifest_path.write_text(
+        json.dumps({"pages": [{"page_id": "p_lyr", "domain": "CDR", "image_path": str(img_path)}]}),
+        encoding="utf-8",
+    )
+    bekern_jsonl = tmp_path / "decoded_bekern.jsonl"
+    bekern_jsonl.write_text(
+        json.dumps(
+            {
+                "page_id": "p_lyr",
+                "domain": "CDR",
+                "toks_clean": [
+                    "<schema:full>",
+                    "<sys>",
+                    "clef-G-2",
+                    "quarter", "C", "4",
+                    "<dir>", "@0", "dolce", "</text_span>",
+                    "<sys_lyr>", "v1", "@0", "CachedWord", "lyr-beg", "@1", "Leak", "lyr-end", "</text_span>",
+                    "bar",
+                ],
+                "ocr_regions": None,
+                "sys_y_norms": [[0.2, 0.4]],
+                "preprocess_cfg": {"raw_decode": True},
+                "pf": {},
+            }
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    exported_toks: list[list[str]] = []
+    fake_rust = tmp_path / "fake_rust.exe"
+    fake_rust.write_text("", encoding="utf-8")
+    monkeypatch.setattr(nsi, "find_assembly_serialize_bin", lambda: fake_rust)
+
+    def _capture_export(toks, **kw):
+        exported_toks.append(list(toks))
+        return '<score-partwise version="3.1"><part id="P1"><measure number="1"/></part></score-partwise>'
+
+    monkeypatch.setattr(nsi, "bekern_to_musicxml", _capture_export)
+
+    pred_dir = tmp_path / "pred_replay_none"
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "eval_uni_northstar_infer.py",
+            "--replay-ocr-from",
+            str(bekern_jsonl),
+            "--manifest",
+            str(manifest_path),
+            "--pred-dir",
+            str(pred_dir),
+            "--ocr-backend",
+            "none",
+            "--prefetch-workers",
+            "0",
+            "--export-workers",
+            "0",
+        ],
+    )
+    assert nsi.main() == 0
+    assert len(exported_toks) == 1
+    assert "CachedWord" not in exported_toks[0]
+    assert "Leak" not in exported_toks[0]
+    assert exported_toks[0] == [
+        "<schema:full>",
+        "<sys>",
+        "clef-G-2",
+        "quarter", "C", "4",
+        "<dir>", "@0", "dolce", "</text_span>",
+        "<sys_lyr>", "v=1", "@0", "lyr-beg", "@1", "lyr-end", "</text_span>",
+        "bar",
+    ]
+
+
 
 
 

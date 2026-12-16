@@ -231,7 +231,7 @@ def test_strip_sys_lyr_text_tokens_handles_unclosed_eof_span() -> None:
 # ---------------------------------------------------------------------------
 
 
-def test_bekern_full_encode_decode_strip_sys_lyr_text_round_trip() -> None:
+def test_bekern_full_encode_decode_unconditional_strip_sys_lyr_text() -> None:
     # Zero vocab breakage check
     assert bekern_full.FULL_VOCAB_SIZE == 750
 
@@ -248,14 +248,10 @@ def test_bekern_full_encode_decode_strip_sys_lyr_text_round_trip() -> None:
         "<fb> @0 6 4 </text_span>"
     )
 
-    enc_keep = bekern_full.encode_bekern_full_sequence(seq, add_bos_eos=True, strip_sys_lyr_text=False)
-    enc_strip = bekern_full.encode_bekern_full_sequence(seq, add_bos_eos=True, strip_sys_lyr_text=True)
+    enc = bekern_full.encode_bekern_full_sequence(seq, add_bos_eos=True)
+    assert len(enc["text_spans"]) == 7
 
-    # Identical music_ids (zero vocab/structural change)
-    assert enc_strip["music_ids"] == enc_keep["music_ids"]
-    assert len(enc_strip["text_spans"]) == len(enc_keep["text_spans"]) == 7
-
-    meta_by_tag = {m["tag"]: m["text"] for m in enc_strip["text_span_meta"]}
+    meta_by_tag = {m["tag"]: m["text"] for m in enc["text_span_meta"]}
     assert meta_by_tag["<sys_lyr>"] == "v=1 @0 @1 lyr-beg @2 lyr-end"
     assert meta_by_tag["<part_name>"] == "Soprano"
     assert meta_by_tag["<harm>"] == "@0 Cmaj7"
@@ -264,21 +260,25 @@ def test_bekern_full_encode_decode_strip_sys_lyr_text_round_trip() -> None:
     assert meta_by_tag["<reh>"] == "B"
     assert meta_by_tag["<fb>"] == "@0 6 4"
 
-    # Backward compatibility: default strip_sys_lyr_text=False keeps lyric words
-    meta_keep = {m["tag"]: m["text"] for m in enc_keep["text_span_meta"]}
-    assert meta_keep["<sys_lyr>"] == "v=1 @0 Come @1 be lyr-beg @2 lieve lyr-end"
+    # Unconditional stripping on decode too (even if raw span bytes contain lyric words)
+    raw_spans_with_lyrics = list(enc["text_spans"])
+    sys_lyr_span_idx = next(
+        i for i, m in enumerate(enc["text_span_meta"]) if m["tag"] == "<sys_lyr>"
+    )
+    raw_spans_with_lyrics[sys_lyr_span_idx] = bekern_full.encode_text_span_utf8(
+        "v1 @0 Come @1 be lyr-beg @2 lieve lyr-end", add_bos_eos=True
+    )
 
-    # Round-trip decode (both stripped encode -> normal decode AND keep encode -> stripped decode)
-    dec_from_stripped = bekern_full.decode_bekern_full_sequence(
-        enc_strip["music_ids"], enc_strip["text_spans"], strip_sys_lyr_text=True
+    dec_from_enc = bekern_full.decode_bekern_full_sequence(
+        enc["music_ids"], enc["text_spans"]
     )
-    dec_from_keep_with_strip = bekern_full.decode_bekern_full_sequence(
-        enc_keep["music_ids"], enc_keep["text_spans"], strip_sys_lyr_text=True
+    dec_from_dirty_spans = bekern_full.decode_bekern_full_sequence(
+        enc["music_ids"], raw_spans_with_lyrics
     )
-    assert dec_from_stripped == dec_from_keep_with_strip
-    assert "<sys_lyr> v=1 @0 @1 lyr-beg @2 lyr-end </text_span>" in dec_from_stripped
-    assert "Come" not in dec_from_stripped
-    assert "lieve" not in dec_from_stripped
+    assert dec_from_enc == dec_from_dirty_spans
+    assert "<sys_lyr> v=1 @0 @1 lyr-beg @2 lyr-end </text_span>" in dec_from_enc
+    assert "Come" not in dec_from_enc
+    assert "lieve" not in dec_from_enc
     for keep_fragment in (
         "<part_name> Soprano </text_span>",
         "<harm> @0 Cmaj7 </text_span>",
@@ -292,12 +292,12 @@ def test_bekern_full_encode_decode_strip_sys_lyr_text_round_trip() -> None:
         "D.C.",
         "Fine",
     ):
-        assert keep_fragment in dec_from_stripped
+        assert keep_fragment in dec_from_enc
 
 
 def test_bekern_full_encode_strip_unclosed_sys_lyr_at_eof() -> None:
     seq = "<schema:full> clef-G-2 quarter C 4 bar <sys_lyr> v2 @0 World lyr-ext"
-    enc = bekern_full.encode_bekern_full_sequence(seq, add_bos_eos=True, strip_sys_lyr_text=True)
+    enc = bekern_full.encode_bekern_full_sequence(seq, add_bos_eos=True)
     assert len(enc["text_span_meta"]) == 1
     assert enc["text_span_meta"][0]["tag"] == "<sys_lyr>"
     assert enc["text_span_meta"][0]["text"] == "v=2 @0 lyr-ext"
@@ -339,22 +339,13 @@ def test_uni_fullpage_dataset_disk_path_strips_sys_lyr_text(tmp_path: Path) -> N
     )
     pair = {"image": str(img_p), "bekerns": [str(bk_p)], "domain": "printed", "bekern_version": "full"}
 
-    ds_keep = uni_omr.UniFullPageDataset(
-        [pair], fullpage_max_dim=128, max_seq_len=256, augment=False, bekern_full=True, strip_sys_lyr_text=False
+    ds = uni_omr.UniFullPageDataset(
+        [pair], fullpage_max_dim=128, max_seq_len=256, augment=False, bekern_full=True
     )
-    ds_strip = uni_omr.UniFullPageDataset(
-        [pair], fullpage_max_dim=128, max_seq_len=256, augment=False, bekern_full=True, strip_sys_lyr_text=True
-    )
-
-    s_keep = ds_keep[0]
-    s_strip = ds_strip[0]
-
-    assert s_strip["seq"].tolist() == s_keep["seq"].tolist()
-    spans_keep = _decode_concat_text_targets(s_keep["text_byte_tgt"].tolist())
-    spans_strip = _decode_concat_text_targets(s_strip["text_byte_tgt"].tolist())
-
-    assert spans_keep == ["Tenor", "v1 @0 Sing @1 loud lyr-end", "@0 Am7", "Moderato"]
-    assert spans_strip == ["Tenor", "v=1 @0 @1 lyr-end", "@0 Am7", "Moderato"]
+    assert not hasattr(ds, "strip_sys_lyr_text")
+    sample = ds[0]
+    spans = _decode_concat_text_targets(sample["text_byte_tgt"].tolist())
+    assert spans == ["Tenor", "v=1 @0 @1 lyr-end", "@0 Am7", "Moderato"]
 
 
 def test_uni_fullpage_dataset_jit_path_strips_sys_lyr_text(tmp_path: Path) -> None:
@@ -391,7 +382,6 @@ def test_uni_fullpage_dataset_jit_path_strips_sys_lyr_text(tmp_path: Path) -> No
         bekern_full=True,
         online_jit_render_pool=_FakeJitPool(),
         online_jit_render_prob=1.0,
-        strip_sys_lyr_text=True,
     )
     sample = ds_jit_strip[0]
     spans = _decode_concat_text_targets(sample["text_byte_tgt"].tolist())
@@ -399,25 +389,23 @@ def test_uni_fullpage_dataset_jit_path_strips_sys_lyr_text(tmp_path: Path) -> No
 
 
 # ---------------------------------------------------------------------------
-# 4. CLI flag & iter35 recipe wiring
+# 4. No CLI opt-out flag & iter35 recipe parses cleanly
 # ---------------------------------------------------------------------------
 
 
-def test_cli_flag_and_iter35_recipe_wiring(tmp_path: Path) -> None:
+def test_no_cli_opt_out_flag_and_iter35_recipe_parses(tmp_path: Path) -> None:
     parser = train_uni_v2.build_arg_parser()
 
     defaults = parser.parse_args([])
-    assert defaults.lyrics_free_omr is True
-
-    explicit_on = parser.parse_args(["--lyrics-free-omr"])
-    assert explicit_on.lyrics_free_omr is True
-
-    explicit_off = parser.parse_args(["--no-lyrics-free-omr"])
-    assert explicit_off.lyrics_free_omr is False
+    assert not hasattr(defaults, "lyrics_free_omr")
+    with pytest.raises(SystemExit):
+        parser.parse_args(["--no-lyrics-free-omr"])
+    with pytest.raises(SystemExit):
+        parser.parse_args(["--lyrics-free-omr"])
 
     rec35 = iter_recipe.get_recipe("iter35")
     st = rec35.stage("s2_full")
-    assert st.flags.get("--lyrics-free-omr") is True
+    assert "--lyrics-free-omr" not in st.flags
 
     cmd, _warns = iter_recipe.build_train_cmd(
         recipe=rec35,
@@ -428,4 +416,4 @@ def test_cli_flag_and_iter35_recipe_wiring(tmp_path: Path) -> None:
         out_dir=str(tmp_path / "out_iter35"),
     )
     parsed = parser.parse_args(cmd[3:])
-    assert parsed.lyrics_free_omr is True
+    assert not hasattr(parsed, "lyrics_free_omr")

@@ -868,7 +868,6 @@ def _decompose_uint_tokens(num_str: str) -> List[str]:
 def encode_bekern_full_sequence(
     text: str,
     add_bos_eos: bool = True,
-    strip_sys_lyr_text: bool = False,
 ) -> Dict[str, Any]:
     """Split a ``bekern-full`` string into dual-head ``music_ids`` + UTF-8 ``text_spans``.
 
@@ -878,9 +877,9 @@ def encode_bekern_full_sequence(
     - Extracts every Layer 3 text payload (``<sys_lyr>``, ``<harm>``, ``<tempo>``,
       ``<dir>``, ``<reh>``, ``<fb>`` ... ``</text_span>``) into UTF-8 byte ID lists
       via ``encode_text_span_utf8()``.
-    - When ``strip_sys_lyr_text=True``, strips open-vocabulary lyric words inside
-      ``<sys_lyr>`` spans via ``strip_sys_lyr_span_body()`` (retaining only
-      ``v=N``, ``@i`` anchors, and ``lyr-{beg,mid,end,ext}``).
+    - Unconditionally strips open-vocabulary lyric words inside ``<sys_lyr>``
+      (and ``<sys_lyr:*>``) spans via ``strip_sys_lyr_span_body()`` (retaining
+      only ``v=N``, ``@i`` anchors, and ``lyr-{beg,mid,end,ext}``).
     """
     norm = _SYS_LYR_ATTR_RE.sub(r"<sys_lyr> \1", unicodedata.normalize("NFC", text))
     raw_toks = norm.split()
@@ -899,7 +898,7 @@ def encode_bekern_full_sequence(
             if tok == TEXT_SPAN_CLOSE_TOKEN:
                 payload_toks = (
                     strip_sys_lyr_span_body(cur_payload)
-                    if (strip_sys_lyr_text and cur_tag == "<sys_lyr>")
+                    if (cur_tag == "<sys_lyr>" or (cur_tag is not None and cur_tag.startswith("<sys_lyr:") and cur_tag.endswith(">")))
                     else cur_payload
                 )
                 payload_str = normalize_text_span(" ".join(payload_toks))
@@ -953,7 +952,7 @@ def encode_bekern_full_sequence(
     if in_span:
         payload_toks = (
             strip_sys_lyr_span_body(cur_payload)
-            if (strip_sys_lyr_text and cur_tag == "<sys_lyr>")
+            if (cur_tag == "<sys_lyr>" or (cur_tag is not None and cur_tag.startswith("<sys_lyr:") and cur_tag.endswith(">")))
             else cur_payload
         )
         payload_str = normalize_text_span(" ".join(payload_toks))
@@ -1001,7 +1000,6 @@ def decode_bekern_full_sequence(
     music_ids: Sequence[int],
     text_spans: Optional[Sequence[Union[Sequence[int], str]]] = None,
     skip_special: bool = True,
-    strip_sys_lyr_text: bool = False,
 ) -> str:
     """Reconstruct a ``bekern-full`` string from ``music_ids`` and UTF-8 ``text_spans``.
 
@@ -1071,7 +1069,7 @@ def decode_bekern_full_sequence(
                 span_idx += 1
                 decoded = sp if isinstance(sp, str) else decode_text_span_utf8(sp)
                 decoded = sanitize_decoded_text_span(decoded)
-                if strip_sys_lyr_text and tok == "<sys_lyr>":
+                if tok == "<sys_lyr>" or (tok.startswith("<sys_lyr:") and tok.endswith(">")):
                     decoded = " ".join(strip_sys_lyr_span_body(decoded.split()))
                 if decoded:
                     out.append(decoded)

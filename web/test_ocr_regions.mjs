@@ -111,7 +111,7 @@ test('extractCleanOcrCrop: rotates 90 deg upright, strips staff lines, preserves
   assert.ok(sumStem / 3 < 50);
 });
 
-test('emitOcrRegions: Layer-3 dedup & lyric_block verse partitioning', () => {
+test('emitOcrRegions: Layer-3 dedup & lyrics-free lyric_block verse partitioning', () => {
   const tokens = [
     'clef-G-2', 'time-4-4',
     'quarter', 'C', '4',
@@ -120,8 +120,8 @@ test('emitOcrRegions: Layer-3 dedup & lyric_block verse partitioning', () => {
     'bar',
     '<tempo>', 'Allegro', '</text_span>',
     '<dir>', '@0', 'con sord.', '</text_span>',
-    '<sys_lyr>', 'v1', '@0', 'Al-', '@1', 'le-', '@2', 'lu', '</text_span>',
-    '<sys_lyr>', 'v2', '@0', 'Glo-', '@1', 'ri-', '@2', 'a', '</text_span>',
+    '<sys_lyr>', 'v1', '@0', 'lyr-beg', '@1', 'lyr-mid', '@2', 'lyr-end', '</text_span>',
+    '<sys_lyr>', 'v=2', '@0', 'IgnoredWord', 'lyr-beg', '@1', 'lyr-ext', '@2', 'Stray', '</text_span>',
   ];
   const caXyStats = {
     notes: {
@@ -138,6 +138,7 @@ test('emitOcrRegions: Layer-3 dedup & lyric_block verse partitioning', () => {
   };
   const headBoxes = [
     { cls: 'verbal_directive_comment', orientation_deg: 0, bbox: [0.17, 0.235, 0.35, 0.285], conf: 0.91 },
+    { cls: 'lyric_block', orientation_deg: 0, bbox: [0.18, 0.34, 0.60, 0.38], conf: 0.92, omr_draft: 'ForbiddenDraft' },
     { cls: 'page_number', orientation_deg: 0, bbox: [0.90, 0.02, 0.95, 0.05], conf: 0.96 },
   ];
 
@@ -149,10 +150,21 @@ test('emitOcrRegions: Layer-3 dedup & lyric_block verse partitioning', () => {
 
   const lyrics = regions.filter((r) => r.cls === 'lyric_block');
   assert.equal(lyrics.length, 2);
+  for (const lyr of lyrics) {
+    assert.equal('omr_draft' in lyr, false, 'lyric_block must never emit omr_draft');
+    for (const syl of lyr.musical_anchor.syllables) {
+      assert.equal('omr_draft' in syl, false, 'lyric_block syllable must never emit omr_draft');
+    }
+  }
   const v1 = lyrics.find((r) => r.musical_anchor.verse === 1);
   assert.deepEqual(
     v1.musical_anchor.syllables.map((s) => s.syllable_affix),
     ['begin', 'middle', 'end'],
+  );
+  const v2 = lyrics.find((r) => r.musical_anchor.verse === 2);
+  assert.deepEqual(
+    v2.musical_anchor.syllables.map((s) => s.syllable_affix),
+    ['begin', 'single', 'single'],
   );
   const pageNums = regions.filter((r) => r.cls === 'page_number');
   assert.equal(pageNums.length, 1);

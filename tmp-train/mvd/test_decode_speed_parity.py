@@ -262,21 +262,21 @@ def _reference_decode_utf8_text_span(
             open_tok_id is not None
             and sys_lyr_open_id is not None
             and int(open_tok_id) == int(sys_lyr_open_id)
-            and bool(getattr(model, "_lyrics_free_sys_lyr", True))
         )
-        if not disable_utf8_mask:
-            if use_sys_lyr_struct:
-                utf8_mask = text_decode_guards.sys_lyr_structural_next_byte_mask(
-                    out_bytes,
-                    vocab_size=int(step_logits.shape[0]),
-                    eos_id=bekern_full.TEXT_EOS_ID,
-                )
-            else:
-                utf8_mask = text_decode_guards.utf8_valid_next_byte_mask(
-                    out_bytes,
-                    vocab_size=int(step_logits.shape[0]),
-                    eos_id=bekern_full.TEXT_EOS_ID,
-                )
+        if use_sys_lyr_struct:
+            utf8_mask = text_decode_guards.sys_lyr_structural_next_byte_mask(
+                out_bytes,
+                vocab_size=int(step_logits.shape[0]),
+                eos_id=bekern_full.TEXT_EOS_ID,
+            )
+            mask_t = torch.tensor(utf8_mask, dtype=torch.bool, device=step_logits.device)
+            step_logits.masked_fill_(~mask_t, float("-inf"))
+        elif not disable_utf8_mask:
+            utf8_mask = text_decode_guards.utf8_valid_next_byte_mask(
+                out_bytes,
+                vocab_size=int(step_logits.shape[0]),
+                eos_id=bekern_full.TEXT_EOS_ID,
+            )
             mask_t = torch.tensor(utf8_mask, dtype=torch.bool, device=step_logits.device)
             step_logits.masked_fill_(~mask_t, float("-inf"))
         else:

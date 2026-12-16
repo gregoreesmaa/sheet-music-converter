@@ -48,6 +48,8 @@ from typing import (
 
 import numpy as np
 
+from bekern_canon import strip_sys_lyr_text_tokens
+
 logger = logging.getLogger(__name__)
 
 # ---------------------------------------------------------------------------
@@ -1198,13 +1200,16 @@ def _match_region_for_span(
         if reg_span_idx == span_idx or anchor_span_idx == span_idx:
             return r_idx, reg
 
-    # Extract draft text & note indices for disambiguation
-    draft_words = [
-        t[4:] if t.startswith("txt_") else t
-        for t in body_tokens
-        if not _ANCHOR_RE.match(t) and not _VERSE_RE.match(t) and t not in LYRIC_AFFIX_TOKENS
-    ]
-    draft_str = " ".join(draft_words).strip().lower()
+    # Extract draft text (non-lyric spans only) & note indices for disambiguation
+    if canon_tag == "<sys_lyr>":
+        draft_str = ""
+    else:
+        draft_words = [
+            t[4:] if t.startswith("txt_") else t
+            for t in body_tokens
+            if not _ANCHOR_RE.match(t) and not _VERSE_RE.match(t) and t not in LYRIC_AFFIX_TOKENS
+        ]
+        draft_str = " ".join(draft_words).strip().lower()
     span_anchors = [int(t[1:]) for t in body_tokens if _ANCHOR_RE.match(t)]
 
     # 2. Tag / musical_anchor / class-compatible match in document order
@@ -1240,9 +1245,10 @@ def _match_region_for_span(
                 score += 2
             if span_anchors and anchor.get("note_index") == span_anchors[0]:
                 score += 6
-        reg_draft = str(reg.get("omr_draft", "")).strip().lower()
-        if draft_str and reg_draft and reg_draft == draft_str:
-            score += 5
+        if canon_tag != "<sys_lyr>":
+            reg_draft = str(reg.get("omr_draft", "")).strip().lower()
+            if draft_str and reg_draft and reg_draft == draft_str:
+                score += 5
 
         if best_cand is None or score > best_cand[0]:
             best_cand = (score, r_idx, reg)
@@ -1448,11 +1454,11 @@ def _align_syllables_monotonic_dp(
 
     Inputs:
       - ``ocr_syllables``: sequence of ``(ocr_text, x_ocr)``
-      - ``omr_slots``: sequence of ``(omr_draft, x_note)``
+      - ``omr_slots``: sequence of ``(slot_text, x_note)`` (empty string under Always-OCR)
 
     Returns ``{slot_j: ocr_text}`` for committed matched slots (leaving unmatched
-    slots to keep their OMR draft verbatim), or ``None`` if any anti-shift safety
-    guard aborts the line.
+    slots empty under Always-OCR), or ``None`` if any anti-shift safety guard
+    aborts the line.
     """
     if not ocr_syllables or not omr_slots:
         return None
@@ -1576,7 +1582,7 @@ def _align_syllables_monotonic_dp(
     if (float(n_viol) / float(len(matched))) > 0.30:
         return None
 
-    # Commit only confident/well-aligned matched pairs; unmatched slots stay OMR draft
+    # Commit only confident/well-aligned matched pairs; unmatched slots remain empty
     committed: Dict[int, str] = {}
     for i, j, score, dx in matched:
         if score >= 0.35 or dx <= 0.12:
@@ -1684,7 +1690,7 @@ def _replace_lyric_body_from_recovered(
     Uses exact 1-to-1 replacement when ``M == N``, and falls back to the monotonic
     Needleman-Wunsch DP aligner (``_align_syllables_monotonic_dp``) with anti-shift
     guards when ``M != N``, preserving every ``v=N`` verse marker, ``@nidx`` anchor,
-    existing ``lyr-*`` affix, and unmatched ``omr_draft`` verbatim.
+    and existing ``lyr-*`` affix while omitting text on unmatched slots (Always-OCR).
     """
     if not body_tokens or not recovered_syllables:
         return None
@@ -1729,14 +1735,8 @@ def _replace_lyric_body_from_recovered(
             text_slot_indices, slots, musical_anchor
         )
         omr_pairs: List[Tuple[str, float]] = [
-            (
-                " ".join(
-                    t[4:] if t.startswith("txt_") else t
-                    for t in slots[s_idx]["text_toks"]
-                ),
-                slot_x_norms[j],
-            )
-            for j, s_idx in enumerate(text_slot_indices)
+            ("", slot_x_norms[j])
+            for j in range(len(text_slot_indices))
         ]
         corridor_x_range: Optional[Tuple[float, float]] = None
         if (
@@ -1834,7 +1834,7 @@ def _replace_lyric_body(
     Uses exact 1-to-1 matching, word-group hyphen splitting, or monotonic
     Needleman-Wunsch DP alignment (``_align_syllables_monotonic_dp``) with anti-shift
     guards when ``M != N``. Returns ``None`` if alignment is unsafe, signaling the
-    caller to retain the original OMR draft without corrupting onset alignment.
+    caller to omit lyric text (retaining only structural anchors under Always-OCR).
     """
     if not body_tokens or not ocr_text.strip():
         return None
@@ -1886,10 +1886,7 @@ def _replace_lyric_body(
                     if len(clean_word) < len(grp):
                         ok = False
                         break
-                    weights = [
-                        max(1, len("".join(t[4:] if t.startswith("txt_") else t for t in slots[i]["text_toks"])))
-                        for i in grp
-                    ]
+                    weights = [1] * len(grp)
                     candidate.extend(_split_word_by_weights(clean_word, weights))
             if ok and len(candidate) == len(text_slot_indices):
                 slot_replacements = {
@@ -1905,14 +1902,8 @@ def _replace_lyric_body(
                     text_slot_indices, slots, musical_anchor
                 )
                 omr_pairs = [
-                    (
-                        " ".join(
-                            t[4:] if t.startswith("txt_") else t
-                            for t in slots[s_idx]["text_toks"]
-                        ),
-                        slot_xs[j],
-                    )
-                    for j, s_idx in enumerate(text_slot_indices)
+                    ("", slot_xs[j])
+                    for j in range(len(text_slot_indices))
                 ]
                 committed = _align_syllables_monotonic_dp(
                     list(zip(ocr_syls, ocr_xs)),
@@ -2373,9 +2364,12 @@ def refine_bekern_with_ocr(
         "backend_name": backend_name,
     }
 
-    if not tokens or backend is None:
+    if not tokens:
         stats["ocr_ms"] = round((time.perf_counter() - t0) * 1000.0, 3)
-        return list(tokens), stats
+        return [], stats
+    if backend is None:
+        stats["ocr_ms"] = round((time.perf_counter() - t0) * 1000.0, 3)
+        return strip_sys_lyr_text_tokens(tokens), stats
 
     staves_per_sys, part_names_per_sys, has_refinable = _analyze_token_systems(tokens)
     if not has_refinable:

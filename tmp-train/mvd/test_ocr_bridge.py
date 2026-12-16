@@ -229,7 +229,7 @@ def test_refine_sys_lyr_preserves_anchors_verses_and_affixes():
         "<sys>", "clef-G2", "4c", "4d", "4e", "4f",
         "<sys_lyr>", "v=1", "@0", "Blüm", "lyr-beg", "@1", "lein", "lyr-end", "@2", "lyr-ext", "@3", "blüht", "</text_span>",
         "<sys>", "clef-G2", "4g", "4a",
-        "<sys_lyr:2>", "@0", "Hal", "lyr-beg", "@1", "lo", "lyr-end", "</text_span>",
+        "<sys_lyr:2>", "@0", "Ha", "lyr-beg", "@1", "llo", "lyr-end", "</text_span>",
     ]
     assert stats["ocr_spans_replaced"] == 2
     assert stats["ocr_spans_kept_omr"] == 0
@@ -1496,3 +1496,26 @@ def test_always_ocr_dp_aligner_commits_geometrically_when_omr_draft_empty():
     ocr_far = [("Far", 0.95)]
     omr_far = [("", 0.10), ("", 0.20)]
     assert ob._align_syllables_monotonic_dp(ocr_far, omr_far) is None
+
+
+def test_refine_bekern_with_ocr_backend_none_strips_sys_lyr_words():
+    img = np.full((64, 64, 3), 255, dtype=np.uint8)
+    tokens = [
+        "<schema:full>",
+        "<sys>",
+        "clef-G-2",
+        "quarter", "C", "4",
+        "<dir>", "@0", "dolce", "</text_span>",
+        "<sys_lyr>", "v1", "@0", "Come", "@1", "sing", "lyr-end", "</text_span>",
+        "bar",
+    ]
+    refined, _stats = ob.refine_bekern_with_ocr(tokens, img, [], None)
+    assert refined == [
+        "<schema:full>",
+        "<sys>",
+        "clef-G-2",
+        "quarter", "C", "4",
+        "<dir>", "@0", "dolce", "</text_span>",
+        "<sys_lyr>", "v=1", "@0", "@1", "lyr-end", "</text_span>",
+        "bar",
+    ]

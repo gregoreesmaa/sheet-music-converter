@@ -7334,7 +7334,6 @@ class UniOMRv2Net(nn.Module):
         past_kvs_b: Optional[Any] = None,
         open_tok_id: Optional[int] = None,
         disable_cycle_guard: bool = False,
-        lyrics_free_sys_lyr: bool = True,
     ) -> List[int]:
         """Decode one Layer 3 UTF-8 byte span conditioned on the live music-stream ``past_kvs``."""
         if self.tok_emb_text is None or self.lm_head_text is None:
@@ -7343,13 +7342,9 @@ class UniOMRv2Net(nn.Module):
             disable_cycle_guard or getattr(self, "_raw_decode_bypass_text_cycle_guard", False)
         )
         eff_disable_utf8_mask = bool(getattr(self, "_raw_decode_bypass_utf8_mask", False))
-        eff_lyrics_free_sys_lyr = bool(
-            lyrics_free_sys_lyr and getattr(self, "_lyrics_free_sys_lyr", True)
-        )
         sys_lyr_open_id = bekern_full.FULL_TOKEN_TO_ID.get("<sys_lyr>")
         use_sys_lyr_struct_mask = bool(
-            eff_lyrics_free_sys_lyr
-            and open_tok_id is not None
+            open_tok_id is not None
             and sys_lyr_open_id is not None
             and int(open_tok_id) == int(sys_lyr_open_id)
         )
@@ -7411,38 +7406,38 @@ class UniOMRv2Net(nn.Module):
                 step_logits_cpu = txt_logits[0, -1, :].float().cpu()
                 v_text = int(step_logits_cpu.shape[0])
                 # Arch-V3-4 / Lyrics-Free Always-OCR: Byte-level FSA mask.
-                # For `<sys_lyr>` with `lyrics_free_sys_lyr`, enforce the exact structural
-                # byte FSA (`v=N`, `@N`, `lyr-{beg,mid,end,ext}`) so no lyric characters can
-                # ever be emitted. All other spans use the RFC 3629 UTF-8 automaton mask.
-                if not eff_disable_utf8_mask:
-                    if use_sys_lyr_struct_mask:
-                        struct_mask = text_decode_guards.sys_lyr_structural_next_byte_mask(
+                # For `<sys_lyr>`, UNCONDITIONALLY enforce the exact structural byte FSA
+                # (`v=N`, `@N`, `lyr-{beg,mid,end,ext}`) regardless of `eff_disable_utf8_mask`
+                # so no lyric characters can ever be emitted. All other spans use the
+                # RFC 3629 UTF-8 automaton mask unless bypassed.
+                if use_sys_lyr_struct_mask:
+                    struct_mask = text_decode_guards.sys_lyr_structural_next_byte_mask(
+                        out_bytes,
+                        vocab_size=v_text,
+                        eos_id=bekern_full.TEXT_EOS_ID,
+                    )
+                    invalid_mask = ~torch.tensor(struct_mask, dtype=torch.bool)
+                    masked_logits = step_logits_cpu.masked_fill(invalid_mask, float("-inf"))
+                elif not eff_disable_utf8_mask:
+                    rem_cont, next_lo, next_hi = text_decode_guards._utf8_automaton_state(out_bytes)
+                    in_cont = rem_cont > 0
+                    cache_key = (
+                        v_text,
+                        bekern_full.TEXT_EOS_ID,
+                        in_cont,
+                        next_lo if in_cont else 0,
+                        next_hi if in_cont else 0,
+                    )
+                    invalid_mask = mask_cache.get(cache_key)
+                    if invalid_mask is None:
+                        utf8_mask = text_decode_guards.utf8_valid_next_byte_mask(
                             out_bytes,
                             vocab_size=v_text,
                             eos_id=bekern_full.TEXT_EOS_ID,
                         )
-                        invalid_mask = ~torch.tensor(struct_mask, dtype=torch.bool)
-                        masked_logits = step_logits_cpu.masked_fill(invalid_mask, float("-inf"))
-                    else:
-                        rem_cont, next_lo, next_hi = text_decode_guards._utf8_automaton_state(out_bytes)
-                        in_cont = rem_cont > 0
-                        cache_key = (
-                            v_text,
-                            bekern_full.TEXT_EOS_ID,
-                            in_cont,
-                            next_lo if in_cont else 0,
-                            next_hi if in_cont else 0,
-                        )
-                        invalid_mask = mask_cache.get(cache_key)
-                        if invalid_mask is None:
-                            utf8_mask = text_decode_guards.utf8_valid_next_byte_mask(
-                                out_bytes,
-                                vocab_size=v_text,
-                                eos_id=bekern_full.TEXT_EOS_ID,
-                            )
-                            invalid_mask = ~torch.tensor(utf8_mask, dtype=torch.bool)
-                            mask_cache[cache_key] = invalid_mask
-                        masked_logits = step_logits_cpu.masked_fill(invalid_mask, float("-inf"))
+                        invalid_mask = ~torch.tensor(utf8_mask, dtype=torch.bool)
+                        mask_cache[cache_key] = invalid_mask
+                    masked_logits = step_logits_cpu.masked_fill(invalid_mask, float("-inf"))
                 else:
                     masked_logits = step_logits_cpu.clone()
                     # Never emit TEXT_BOS or TEXT_PAD inside a decoded UTF-8 byte span
