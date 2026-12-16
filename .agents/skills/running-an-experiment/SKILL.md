@@ -63,8 +63,12 @@ Must detail ALL of the following:
    - **Ephemeral-VM HF Sync & Auto-Resume (MANDATORY on Colab / Kaggle):** Because Colab `/content` and Kaggle `/kaggle/working` are ephemeral, **every** remote script running `> 15 min` MUST (a) check HF Private Hub (`checkpoints/<exp_id>/`) on startup and automatically resume from the latest saved state/arm/page, and (b) push incremental state (per-arm JSONs, rolling training checkpoints every `10–15 min`, or per-25-page eval tarballs + `SIGTERM`/final flush) to HF Private Hub so a dropped terminal or VM preemption never loses work.
    - Exact resume command if preempted/timed out.
 6. **Evaluation Gate & Decision Tree ("What We Do With the Result"):**
-   - Exact metric(s) to measure (e.g., 45-piece `suite31_hw` `printed_clean`, `printed_photo`, `hw_clean`, `hw_photo`, `all45_clean/photo`, plus speed/size if applicable).
+   - Exact metric(s) to measure (e.g., `OMR-NorthStar v0.3` `NS Score`, `M_geom`, `CFR_max`, `CDR/ALS/RWP/HWM`, `NC Pass`, `Δ_heur`, plus speed/size if applicable).
    - Concrete **Promote** condition (what gets merged/wired into the next Iter), **Iterate** condition (what follow-up experiment to spawn), and **Discard** condition (when to drop cleanly).
+7. **Anti-Whack-a-Mole & Band-Aid Sunset Gate (MANDATORY Before Launching a New `iter`):**
+   - List every active **`[WHACK-A-MOLE ESCALATION]`** item from the last `>= 2` NorthStar ledgers / `OUTCOME.md` files (or explicitly record `None`).
+   - Confirm the **4-Layer Root-Cause Trace** (Training GT & Sidecars, Loss/Tokenizer/Truncation, Model Architecture & Capacity, Inference/Serializer Interaction) is complete and that the **upstream root-cause fix is baked into this run's data, loss, or architecture** (never launch an `iter` relying on stacked Bucket B/C surface patches).
+   - Audit `# TEMPORARY-BAND-AID(root-cause: ..., sunset: <iter>)` tags and the **Band-Aid Sunset Ledger** (`todo.md`): confirm which deprecated Band-Aids from earlier runs can be deleted/undone now or upon NorthStar verification of this run.
 
 ### C. `OUTCOME.md` (Written IMMEDIATELY After Results Arrive)
 Must record:
@@ -79,7 +83,7 @@ Must record:
 
 ## 3. Mandatory 5-Step Lifecycle & Git Checkpointing
 
-1. **Create & Plan (with Mandatory Pre-Launch Perf Gate):** Create `experiments/YYYY-MM-DDTHH-MM-<slug>/` with `README.md` and `PLAN.md`, and add a row to `experiments/README.md` (or keep it current). **Before launching any flagship `iter` training run (or `>= 4k`-step GPU run), activate `.agents/skills/optimize-training-perf/SKILL.md`**, pass the 20-step perf gate (`GPU util >= 85%`, `data-wait <= 15%`, Windows 4080S `VRAM <= 13.8 GB`) + Parity Gate, and record the measured `steps/s`, `samples/s`, `tokens/s`, and peak VRAM in `PLAN.md`.
+1. **Create & Plan (with Mandatory Pre-Launch Perf & Anti-Whack-a-Mole Gates):** Create `experiments/YYYY-MM-DDTHH-MM-<slug>/` with `README.md` and `PLAN.md`, and add a row to `experiments/README.md` (or keep it current). Complete the **Anti-Whack-a-Mole & Band-Aid Sunset Gate** in `PLAN.md` (Section 2.B.7). **Before launching any flagship `iter` training run (or `>= 4k`-step GPU run), activate `.agents/skills/optimize-training-perf/SKILL.md`**, pass the 20-step perf gate (`GPU util >= 85%`, `data-wait <= 15%`, Windows 4080S `VRAM <= 13.8 GB`) + Parity Gate, and record the measured `steps/s`, `samples/s`, `tokens/s`, and peak VRAM in `PLAN.md`.
 2. **Commit & Push BEFORE Launch:**
    ```powershell
    git add experiments/YYYY-MM-DDTHH-MM-<slug>/

@@ -29,6 +29,7 @@ description: >-
 9. **Ban eval-slug targeting & PIL-clone NC mirroring (MANDATORY):** Never curate training samples targeting specific NorthStar eval slugs/works or PIL-rendered synthetic clones of negative-control pages; improve general domain/era/substrate distributions instead.
 10. **Log `--raw-decode` heuristic debt (`Δ_heur`) on every promotion candidate:** Run both guarded and `--raw-decode` inference and report `Δ_heur = NS_guarded - NS_raw` on every promotion candidate so inference-time guards never silently mask model capability regressions.
 11. **Hyperparameter Discipline (Differentiable-First or Mandatory HPO):** Whenever a Bucket A (model/training) or Bucket C (inference) fix introduces a new hyperparameter (loss weight, probability, temperature, threshold, scaling factor), first evaluate whether it can be made **differentiable** and learned during training (with stability clamps); if not differentiable, wire it into **in-training online HPO** (`--online-hpo-every` / `--online-hpo-arms` / `DeficitJitController`) or **post-training decode HPO** (`EXP-HPO-01..04`) so it is actively optimized in every training session.
+12. **Anti-Whack-a-Mole & Band-Aid Sunset Discipline (MANDATORY):** Never stack surface Bucket B/C workarounds on a recurring failure mode. Every scout and synthesis pass MUST enforce the **Anti-Whack-a-Mole & Recurrence Escalation Protocol** below and prune obsolete `# TEMPORARY-BAND-AID(...)` patches once upstream root causes are fixed.
 
 ---
 
@@ -54,7 +55,7 @@ Present a compact comparison table benchmarking **Previous UniOMR Iter(s) → Cu
 
 ## Step 2 — Mandatory 6-Scout Parallel CPU Forensic Swarm
 
-Spawn **6 parallel read-only CPU subagents** (`typeName: "self"`, explicit constraint: *STRICTLY READ-ONLY, ZERO FILE EDITS, CPU-only*). Each scout MUST cite exact piece IDs, measured deltas, and visual/token evidence:
+Spawn **6 parallel read-only CPU subagents** (`typeName: "self"`, explicit constraint: *STRICTLY READ-ONLY, ZERO FILE EDITS, CPU-only*). Each scout MUST cite exact piece IDs, measured deltas, and visual/token evidence, and MUST run **Recurrence Detection** (see protocol below) against the last `>= 2` NorthStar ledgers / `OUTCOME.md` files before proposing any fix:
 
 1. **Scout 1 — `CDR`/`RWP` `CFR` & MusicXML Export / CER Alignment Autopsy:**
    - Inspect every `CDR` and `RWP` catastrophic failure (`CFR`) and worst-scoring outlier; eyeball input PNGs (`read_file`) alongside predicted `beKern`, exported MusicXML, and GT MusicXML.
@@ -77,9 +78,26 @@ Spawn **6 parallel read-only CPU subagents** (`typeName: "self"`, explicit const
 
 ---
 
+## Anti-Whack-a-Mole & Recurrence Escalation Protocol (MANDATORY)
+
+1. **Recurrence Detection (Required Before Proposing ANY Fix):**
+   - Before recommending a fix, every scout MUST check the last `>= 2` NorthStar ledgers / `OUTCOME.md` files for the same failing page, CFR class, or symptom (e.g., `single-multirest`, `hallucination_loop`, `structural_collapse`).
+   - If a failure mode recurs across `>= 2` consecutive runs after a prior Bucket B/C patch attempted to fix it, the scout MUST tag it **`[WHACK-A-MOLE ESCALATION]`**.
+2. **Mandatory 4-Layer Root-Cause Trace (Forbids Stacking Surface Patches):**
+   - Any **`[WHACK-A-MOLE ESCALATION]`** item **FORBIDS** adding another surface inference logit-penalty, post-hoc trimmer, or serializer workaround until ALL 4 upstream layers are audited with quantitative evidence:
+     1. **Training GT & Sidecars:** Inspect actual manifest/sidecar tokens for GT contamination, schema drift, or sparsity (e.g., 77% uncollapsed multirests).
+     2. **Loss, Tokenizer & Truncation:** Check CE loss weights, `<eos>` starvation, silent token-cap truncation, and RLVR reward blind spots.
+     3. **Model Architecture & Capacity:** Compare checkpoints/configs across lineage transitions (e.g., decoder depth, FFN width, cross-KV, DeepStack).
+     4. **Inference / Serializer Interaction:** Check whether an earlier patch is being bypassed or causing collateral damage (e.g., mid-system `<eos>` amputation).
+3. **Mandatory Patch-Pruning / Band-Aid Sunset Rule:**
+   - Whenever a temporary Bucket B/C workaround IS added (strictly for zero-retrain evaluation of an existing checkpoint), tag it in code with `# TEMPORARY-BAND-AID(root-cause: <cause>, sunset: <iter>)` and log it in the **Band-Aid Sunset Ledger** in `todo.md`.
+   - As soon as the upstream root cause is fixed and verified on NorthStar, **actively delete/undo the obsolete Band-Aids** (and confirm `Δ_heur` drops) instead of letting brittle heuristics accumulate.
+
+---
+
 ## Step 3 — Actionable Fix Categorization
 
-Synthesize all 6 scout reports into a single ranked action table, strictly separating every finding into **four non-overlapping buckets** (never conflate a scorer/exporter bug with a model bug!):
+Synthesize all 6 scout reports into a single ranked action table, strictly separating every finding into **four non-overlapping buckets** (never conflate a scorer/exporter bug with a model bug!). Flag any recurring item as **`[WHACK-A-MOLE ESCALATION]`** with its 4-layer root-cause trace, and list any obsolete `# TEMPORARY-BAND-AID(...)` patches ready for deletion:
 
 | Bucket | Scope | Examples |
 |---|---|---|
