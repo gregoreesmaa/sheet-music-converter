@@ -23,6 +23,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, Callable, Dict, Iterator, Mapping, Optional, Sequence, Tuple
 
+import numpy as np
 import torch
 
 _THIS_DIR = Path(__file__).resolve().parent
@@ -37,6 +38,7 @@ import bekern_full
 import decode_flags
 import eval_northstar_runner as ns_runner
 import eval_uni_suite31 as E
+import ocr_bridge
 import ocr_regions
 import preprocess_dewarp
 import prose_layout_head
@@ -124,6 +126,126 @@ def has_prose_layout_head(model: Any) -> bool:
     return getattr(getattr(model, "encoder", None), "prose_layout_head", None) is not None
 
 
+def _coerce_sys_y_norms(raw: Any) -> Optional[list[Any]]:
+    """Normalize ``sys_y_norms`` / ``sys_y`` (Tensor, ndarray, or sequence) into a plain list."""
+    if raw is None:
+        return None
+    if isinstance(raw, torch.Tensor):
+        arr = raw.detach().float().cpu()
+        if arr.ndim == 2 and arr.shape[0] == 1 and arr.shape[1] != 2:
+            arr = arr.squeeze(0)
+        elif arr.ndim == 3 and arr.shape[0] == 1:
+            arr = arr.squeeze(0)
+        vals = arr.tolist()
+    elif isinstance(raw, np.ndarray):
+        arr_np = raw
+        if arr_np.ndim == 2 and arr_np.shape[0] == 1 and arr_np.shape[1] != 2:
+            arr_np = arr_np[0]
+        elif arr_np.ndim == 3 and arr_np.shape[0] == 1:
+            arr_np = arr_np[0]
+        vals = arr_np.tolist()
+    elif isinstance(raw, (list, tuple)):
+        vals = list(raw)
+    else:
+        return None
+    if not isinstance(vals, list) or not vals:
+        return None
+    return vals
+
+
+def _estimate_sys_y_norms_from_image(
+    img: Image.Image,
+    n_systems: int = 0,
+) -> Optional[list[Tuple[float, float]]]:
+    """Fast (<1 ms) CPU horizontal ink-projection estimator for normalized system ``(y0, y1)`` bands.
+
+    Used as a zero-extra-forward-pass fallback when the model/decoder does not expose
+    explicit ``sys_y_norms`` in ``aux_out``.
+    """
+    if img is None:
+        return None
+    w_orig, h_orig = img.size
+    if w_orig <= 0 or h_orig <= 0:
+        return None
+    target_w = min(w_orig, 256)
+    target_h = max(16, int(round(h_orig * (float(target_w) / float(w_orig)))))
+    gray_im = img.convert("L")
+    if (target_w, target_h) != (w_orig, h_orig):
+        gray_im = gray_im.resize((target_w, target_h), Image.Resampling.BILINEAR)
+    arr = np.asarray(gray_im, dtype=np.float32) / 255.0
+    h, w = arr.shape
+    x0 = int(round(w * 0.06))
+    x1 = max(x0 + 1, int(round(w * 0.94)))
+    row_luma = arr[:, x0:x1].mean(axis=1)
+    bg_luma = float(np.quantile(row_luma, 0.90))
+    row_ink = np.clip(bg_luma - row_luma, 0.0, 1.0)
+    # 1D vertical box smoothing bridges white spaces between the 5 lines of a staff
+    k_win = max(3, int(round(h * 0.025)))
+    if k_win % 2 == 0:
+        k_win += 1
+    if h >= k_win:
+        kernel = np.ones(k_win, dtype=np.float32) / float(k_win)
+        row_ink = np.convolve(row_ink, kernel, mode="same")
+    peak = float(row_ink.max()) if h > 0 else 0.0
+
+    bands: list[Tuple[float, float]] = []
+    if peak >= 0.01:
+        thr = max(0.01, 0.25 * peak)
+        min_band_h = max(3, int(round(h * 0.015)))
+        min_gap_h = max(2, int(round(h * 0.010)))
+        active = row_ink >= thr
+        in_band = False
+        b_start = 0
+        gap = min_gap_h
+        for y in range(h):
+            if active[y]:
+                if not in_band:
+                    if bands and gap < min_gap_h:
+                        # Merge across tiny gap with previous band
+                        b_start = int(round(bands.pop()[0] * h))
+                    else:
+                        b_start = y
+                    in_band = True
+                gap = 0
+            else:
+                if in_band:
+                    if (y - b_start) >= min_band_h:
+                        bands.append((float(b_start) / float(h), float(y) / float(h)))
+                    in_band = False
+                gap += 1
+        if in_band and (h - b_start) >= min_band_h:
+            bands.append((float(b_start) / float(h), 1.0))
+
+    n_sys = int(n_systems or 0)
+    if n_sys >= 1:
+        while len(bands) > n_sys:
+            # Merge the two adjacent bands with the smallest vertical gap (e.g. staves in one system)
+            best_k = min(range(len(bands) - 1), key=lambda k: bands[k + 1][0] - bands[k][1])
+            merged = (bands[best_k][0], bands[best_k + 1][1])
+            bands[best_k : best_k + 2] = [merged]
+        if not bands:
+            # Uniform safe interior bands when page ink is very faint
+            y_lo, y_hi = 0.10, 0.90
+            step = (y_hi - y_lo) / float(n_sys)
+            bands = [
+                (round(y_lo + k * step + 0.1 * step, 4), round(y_lo + (k + 1) * step - 0.1 * step, 4))
+                for k in range(n_sys)
+            ]
+        elif len(bands) < n_sys:
+            y_lo = bands[0][0]
+            y_hi = max(y_lo + 0.04 * n_sys, bands[-1][1])
+            y_hi = min(0.98, y_hi)
+            step = (y_hi - y_lo) / float(n_sys)
+            bands = [
+                (
+                    max(0.0, round(y_lo + k * step, 4)),
+                    min(1.0, round(y_lo + (k + 1) * step, 4)),
+                )
+                for k in range(n_sys)
+            ]
+    return bands if bands else None
+
+
 def extract_page_ocr_regions(
     cand: Mapping[str, Any],
     *,
@@ -131,11 +253,14 @@ def extract_page_ocr_regions(
     score_thresh: float = DEFAULT_PROSE_SCORE_THRESH,
     topk: int = 64,
     suppress_on_empty_abstain: bool = True,
+    sys_y_norms: Optional[Sequence[Any]] = None,
 ) -> list[Dict[str, Any]]:
     """Decode ``ProseLayoutHead`` outputs captured during encoding into ``ocr_regions[]``.
 
     Supports both Gear-1 single-pass (``cand["prose_layout_out"]``) and Gear-2
-    multi-band (``cand["prose_bands"]``) outputs with zero extra backbone passes.
+    multi-band (``cand["prose_bands"]``) outputs with zero extra backbone passes,
+    and forwards ``sys_y_norms`` into ``ocr_regions.emit_ocr_regions`` so Layer-3
+    text spans receive real pixel bboxes (``is_dummy_bbox=False``).
 
     When ``suppress_on_empty_abstain`` is True (default) and ``is_empty_abstention(tokens)``
     holds (no musical content / NC-abstained page), suppresses unanchored
@@ -143,6 +268,12 @@ def extract_page_ocr_regions(
     """
     if suppress_on_empty_abstain and is_empty_abstention(tokens):
         return []
+    eff_sys_y = _coerce_sys_y_norms(sys_y_norms)
+    if eff_sys_y is None:
+        eff_sys_y = _coerce_sys_y_norms(cand.get("sys_y_norms"))
+    if eff_sys_y is None:
+        eff_sys_y = _coerce_sys_y_norms(cand.get("sys_y"))
+
     prose_bands = cand.get("prose_bands")
     if isinstance(prose_bands, list) and prose_bands:
         band_entries: list[Dict[str, Any]] = []
@@ -159,7 +290,11 @@ def extract_page_ocr_regions(
                 topk=int(topk),
             )[0]
             band_entries.append({"y_range_norm": list(y_rng), "boxes": dets})
-        return ocr_regions.emit_ocr_regions(band_entries, tokens=tokens)
+        return ocr_regions.emit_ocr_regions(
+            band_entries,
+            tokens=tokens,
+            sys_y_norms=eff_sys_y,
+        )
 
     prose_out = cand.get("prose_layout_out")
     if isinstance(prose_out, Mapping):
@@ -174,7 +309,10 @@ def extract_page_ocr_regions(
             dets,
             tokens=tokens,
             content_hw_px=prose_out.get("content_hw_px"),
+            sys_y_norms=eff_sys_y,
         )
+    if eff_sys_y is not None:
+        return ocr_regions.emit_ocr_regions([], tokens=tokens, sys_y_norms=eff_sys_y)
     return []
 
 
@@ -681,6 +819,7 @@ def build_ns_flags_summary(
     mode_gate_thresh: Optional[float] = None,
     ocr_regions_enabled: bool = False,
     ocr_regions_telemetry: Optional[Mapping[str, Any]] = None,
+    ocr_bridge_backend: str = "none",
 ) -> Dict[str, Any]:
     """Build ``ns_infer_flags.json`` payload with explicit unreferenced rest-bar note."""
     summ = decode_flags.summarize_flags(
@@ -711,6 +850,17 @@ def build_ns_flags_summary(
                     any_w = True
             if any_w:
                 decode_warnings_pages_count += 1
+    ocr_bridge_spans_replaced = 0
+    ocr_bridge_spans_kept_omr = 0
+    ocr_bridge_dummy_bbox_skipped = 0
+    ocr_bridge_total_ms = 0.0
+    for f in page_flags.values():
+        ob = f.get("ocr_bridge")
+        if isinstance(ob, Mapping):
+            ocr_bridge_spans_replaced += int(ob.get("ocr_spans_replaced", 0) or 0)
+            ocr_bridge_spans_kept_omr += int(ob.get("ocr_spans_kept_omr", 0) or 0)
+            ocr_bridge_dummy_bbox_skipped += int(ob.get("ocr_dummy_bbox_skipped", 0) or 0)
+            ocr_bridge_total_ms += float(ob.get("ocr_ms", 0.0) or 0.0)
     summ.update(
         {
             "n_pages": int(n_pages),
@@ -738,6 +888,11 @@ def build_ns_flags_summary(
                 if ocr_regions_telemetry is not None
                 else {}
             ),
+            "ocr_bridge_backend": str(ocr_bridge_backend or "none"),
+            "ocr_bridge_spans_replaced": int(ocr_bridge_spans_replaced),
+            "ocr_bridge_spans_kept_omr": int(ocr_bridge_spans_kept_omr),
+            "ocr_bridge_dummy_bbox_skipped": int(ocr_bridge_dummy_bbox_skipped),
+            "ocr_bridge_total_ms": round(float(ocr_bridge_total_ms), 3),
             # NorthStar has no beKern GT reference; rest_bar_excess == raw rest_bar_hyp.
             "rest_bar_hyp_unreferenced": rest_bar_hyp_total,
             "rest_bar_hyp_total": rest_bar_hyp_total,
@@ -1047,6 +1202,21 @@ def build_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
         help="Maximum top-k peaks per page for decode_prose_boxes (default: 64).",
     )
     ap.add_argument(
+        "--ocr-backend",
+        choices=("none", "rapidocr", "trocr", "hybrid"),
+        default="none",
+        help=(
+            "Optional external OCR/HTR refinement backend for Layer-3 bekern text spans "
+            "(default: none = 100%% backward-compatible bit-exact OMR-only decode)."
+        ),
+    )
+    ap.add_argument(
+        "--ocr-conf-thresh",
+        type=float,
+        default=0.65,
+        help="Minimum OCR confidence in [0, 1] required to replace a Layer-3 text span payload (default: 0.65).",
+    )
+    ap.add_argument(
         "--device",
         default="cuda" if torch.cuda.is_available() else "cpu",
         choices=("cuda", "cpu"),
@@ -1311,6 +1481,7 @@ def _decode_view_candidate(
         "mean_logprob": mean_lp,
         "mtp_acc": mtp_acc,
         "sys_count_pred": aux_out.get("sys_count_pred"),
+        "sys_y_norms": _coerce_sys_y_norms(aux_out.get("sys_y_norms") or aux_out.get("sys_y")),
         "rewind_telemetry": aux_out.get("rewind_telemetry"),
         "prose_layout_out": aux_out.get("prose_layout_out"),
         "emitted_sys": struct_mbr.count_emitted_systems(toks_clean),
@@ -1386,6 +1557,9 @@ def main() -> int:
         else struct_mbr.DEFAULT_MBR_VIEWS
     )
     emit_ocr_active = bool(getattr(args, "emit_ocr_regions", True)) and has_prose_layout_head(model)
+    ocr_backend_name = str(getattr(args, "ocr_backend", "none") or "none").strip().lower()
+    ocr_conf_thresh = float(getattr(args, "ocr_conf_thresh", 0.65))
+    ocr_backend = ocr_bridge.build_ocr_backend(ocr_backend_name) if ocr_backend_name != "none" else None
     print(
         f"[ns-infer] arch={meta['arch']} step={meta.get('step')} "
         f"vocab_size={int(cfg.vocab_size)} bekern_full={is_bekern_full} "
@@ -1395,6 +1569,7 @@ def main() -> int:
         f"mode_gate_thresh={mode_gate_thresh_override if mode_gate_thresh_override is not None else getattr(cfg, 'mode_gate_conf_thresh', None)} "
         f"router_eval_thr={_active_rthr} raw_decode={bool(getattr(args, 'raw_decode', False))} "
         f"prose_head={has_prose_layout_head(model)} emit_ocr_regions={emit_ocr_active} "
+        f"ocr_backend={ocr_backend_name} ocr_conf_thresh={ocr_conf_thresh} "
         f"amp_dtype={amp_dtype} shard={shard_idx}/{num_shards}",
         flush=True,
     )
@@ -1553,6 +1728,7 @@ def main() -> int:
                 mode_gate_thresh=mode_gate_thresh_override,
                 ocr_regions_enabled=emit_ocr_active,
                 ocr_regions_telemetry=_ocr_telem,
+                ocr_bridge_backend=ocr_backend_name,
             )
             _atomic_write_text(_flags_path, json.dumps(_flush_summ, indent=2))
 
@@ -1692,6 +1868,7 @@ def main() -> int:
                                 else None
                             ),
                             "sys_count_pred": tg_aux.get("sys_count_pred"),
+                            "sys_y_norms": _coerce_sys_y_norms(tg_aux.get("sys_y_norms") or tg_aux.get("sys_y")),
                             "rewind_telemetry": tg_aux.get("rewind_telemetry"),
                             "prose_layout_out": tg_aux.get("prose_layout_out"),
                             "prose_bands": tg_aux.get("prose_bands"),
@@ -1881,15 +2058,44 @@ def main() -> int:
                     pf["schema_v2a"] = bool("<schema:v2a>" in toks_clean or "<schema:v2>" in toks_clean)
 
                     _page_regions: Optional[list[Dict[str, Any]]] = None
-                    if emit_ocr_active:
-                        _page_regions = extract_page_ocr_regions(
+                    _bridge_regions: Optional[list[Dict[str, Any]]] = None
+                    if emit_ocr_active or ocr_backend is not None:
+                        _page_sys_y = _coerce_sys_y_norms(
+                            selected_cand.get("sys_y_norms")
+                        ) or _coerce_sys_y_norms(selected_cand.get("sys_y"))
+                        if _page_sys_y is None and not is_empty_abstention(toks_clean):
+                            _n_sys_hint = int(
+                                selected_cand.get("emitted_sys")
+                                or struct_mbr.count_emitted_systems(toks_clean)
+                                or 0
+                            )
+                            _page_sys_y = _estimate_sys_y_norms_from_image(
+                                page_work_rgb, n_systems=_n_sys_hint
+                            )
+                        _extracted_regions = extract_page_ocr_regions(
                             selected_cand,
                             tokens=toks_clean,
                             score_thresh=float(
                                 getattr(args, "prose_score_thresh", DEFAULT_PROSE_SCORE_THRESH)
                             ),
                             topk=int(getattr(args, "prose_topk", 64)),
+                            sys_y_norms=_page_sys_y,
                         )
+                        if emit_ocr_active:
+                            _page_regions = _extracted_regions
+                        _bridge_regions = _extracted_regions
+
+                    if ocr_backend is not None and not is_empty_abstention(toks_clean):
+                        _is_hw = str(rec.get("domain", "")).upper() == "HWM"
+                        toks_clean, _ocr_bridge_stats = ocr_bridge.refine_bekern_with_ocr(
+                            toks_clean,
+                            np.asarray(page_work_rgb.convert("RGB")),
+                            _bridge_regions or [],
+                            ocr_backend,
+                            conf_thresh=ocr_conf_thresh,
+                            is_handwritten=_is_hw,
+                        )
+                        pf["ocr_bridge"] = _ocr_bridge_stats
 
                     # Pass pre-stitched toks_clean (with <sys> intact) so _prepare_bekern_and_breaks
                     # accurately injects <print new-system="yes"/> and preserves bekern-full <sys> anchors.
@@ -1962,6 +2168,7 @@ def main() -> int:
         mode_gate_thresh=mode_gate_thresh_override,
         ocr_regions_enabled=emit_ocr_active,
         ocr_regions_telemetry=_final_ocr_telem,
+        ocr_bridge_backend=ocr_backend_name,
     )
     _atomic_write_text(_flags_path, json.dumps(summ, indent=2))
     mbr_msg = (
@@ -1975,9 +2182,17 @@ def main() -> int:
         if _final_ocr_telem is not None
         else ""
     )
+    ocr_bridge_msg = (
+        f" ocr_bridge[{ocr_backend_name}]: replaced={summ['ocr_bridge_spans_replaced']} "
+        f"kept_omr={summ['ocr_bridge_spans_kept_omr']} "
+        f"dummy_skip={summ['ocr_bridge_dummy_bbox_skipped']} "
+        f"ms={summ['ocr_bridge_total_ms']}"
+        if ocr_backend_name != "none"
+        else ""
+    )
     print(
         f"[ns-infer] decode flags: truncated={summ['truncated_count']} no_eos={summ['no_eos_count']} "
-        f"rest_bar_hyp_unreferenced={summ['rest_bar_hyp_unreferenced']}{mbr_msg}{ocr_msg}",
+        f"rest_bar_hyp_unreferenced={summ['rest_bar_hyp_unreferenced']}{mbr_msg}{ocr_msg}{ocr_bridge_msg}",
         flush=True,
     )
     if n_ok_py:

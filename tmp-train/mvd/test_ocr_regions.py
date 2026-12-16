@@ -13,6 +13,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from ocr_regions import (  # noqa: E402
     CleanedCrop,
     emit_ocr_regions,
+    estimate_span_bboxes_from_sys_y,
     extract_clean_ocr_crop,
 )
 
@@ -166,3 +167,152 @@ def test_layer3_dedup_and_lyric_partitioning():
 
     page_nums = [r for r in regions if r["cls"] == "page_number"]
     assert len(page_nums) == 1 and page_nums[0]["is_boilerplate"] is True
+    assert all(r["is_dummy_bbox"] is False for r in regions)
+    assert dirs[0]["musical_anchor"]["span_index"] == 1
+    assert v1["musical_anchor"]["span_index"] == 2
+
+
+def test_lyric_affix_bekern_control_tokens_and_verse_equals_syntax():
+    tokens = [
+        "clef-G-2", "time-4-4",
+        "quarter", "C", "4",
+        "quarter", "D", "4",
+        "quarter", "E", "4",
+        "quarter", "F", "4",
+        "bar",
+        "<sys_lyr>", "v=1",
+        "@0", "Al", "lyr-beg",
+        "@1", "le", "lyr-mid",
+        "@2", "lu", "lyr-end",
+        "@3", "ja",
+        "</text_span>",
+        "<sys_lyr>", "v=2",
+        "@0", "lyr-beg", "Glo",
+        "@1", "lyr-end", "ry",
+        "</text_span>",
+    ]
+    regions = emit_ocr_regions([], tokens=tokens, ca_xy_stats=None, sys_y_norms=[0.25])
+    assert len(regions) == 2
+
+    by_verse = {r["musical_anchor"]["verse"]: r for r in regions}
+    assert set(by_verse.keys()) == {1, 2}
+
+    v1 = by_verse[1]
+    assert v1["musical_anchor"]["span_index"] == 0
+    assert v1["omr_draft"] == "Al le lu ja"
+    assert "lyr-beg" not in v1["omr_draft"]
+    assert "lyr-mid" not in v1["omr_draft"]
+    assert "lyr-end" not in v1["omr_draft"]
+    assert [s["omr_draft"] for s in v1["musical_anchor"]["syllables"]] == ["Al", "le", "lu", "ja"]
+    assert [s["syllable_affix"] for s in v1["musical_anchor"]["syllables"]] == ["begin", "middle", "end", "single"]
+
+    v2 = by_verse[2]
+    assert v2["musical_anchor"]["span_index"] == 1
+    assert v2["omr_draft"] == "Glo ry"
+    assert [s["omr_draft"] for s in v2["musical_anchor"]["syllables"]] == ["Glo", "ry"]
+    assert [s["syllable_affix"] for s in v2["musical_anchor"]["syllables"]] == ["begin", "end"]
+    # Verse 2 strip sits below verse 1 strip
+    assert v2["bbox"][1] > v1["bbox"][1]
+
+
+def test_sys_y_norms_fallback_bboxes_and_harm_span_index():
+    tokens = [
+        "<schema:full>",
+        "<sys>",
+        "<part_name>", "Soprano", "</text_span>",
+        "<tempo>", "Andante", "</text_span>",
+        "clef-G-2", "time-4-4",
+        "<harm>", "@0", "Cmaj7", "</text_span>",
+        "quarter", "C", "4",
+        "quarter", "D", "4",
+        "bar",
+        "<reh>", "A", "</text_span>",
+        "<dir>", "@2", "dolce", "</text_span>",
+        "quarter", "E", "4",
+        "quarter", "F", "4",
+        "bar",
+        "<sys_lyr>", "v=1", "@0", "Sing", "@1", "to", "@2", "me", "@3", "now", "</text_span>",
+        "<sys>",
+        "<part_name>", "Sop.", "</text_span>",
+        "clef-G-2",
+        "quarter", "G", "4",
+        "bar",
+        "<dir>", "@0", "cresc.", "</text_span>",
+    ]
+
+    # 1. Without ca_xy_stats OR sys_y_norms -> dummy bboxes flagged
+    dummy_regions = emit_ocr_regions([], tokens=tokens, ca_xy_stats=None, sys_y_norms=None)
+    assert len(dummy_regions) == 8
+    assert all(r["is_dummy_bbox"] is True for r in dummy_regions)
+    assert sorted(r["musical_anchor"]["span_index"] for r in dummy_regions) == list(range(8))
+
+    # 2. With float center sys_y_norms -> 100% real bboxes, zero dummy flags
+    sys_centers = [0.22, 0.68]
+    est = estimate_span_bboxes_from_sys_y(tokens, sys_centers)
+    assert set(est["spans"].keys()) == set(range(8))
+
+    regions = emit_ocr_regions([], tokens=tokens, ca_xy_stats=None, sys_y_norms=sys_centers)
+    assert len(regions) == 8
+    assert all(r["is_dummy_bbox"] is False for r in regions)
+
+    by_span = {r["musical_anchor"]["span_index"]: r for r in regions}
+
+    # Span 0: <part_name> on sys 0 -> left margin [0.0, 0.20] around y=0.22
+    pn0 = by_span[0]
+    assert pn0["cls"] == "part_label"
+    assert pn0["bbox"][0] == pytest.approx(0.0)
+    assert pn0["bbox"][2] == pytest.approx(0.20)
+    assert pn0["bbox"][1] < 0.22 < pn0["bbox"][3]
+
+    # Span 1: <tempo> at measure 0 of sys 0 -> above sys 0 near left
+    tempo0 = by_span[1]
+    assert tempo0["cls"] == "tempo_prose"
+    assert tempo0["bbox"][3] <= 0.22
+
+    # Span 2: <harm> at @0 of sys 0 -> verbal_directive_comment with tag=<harm>, above sys 0
+    harm0 = by_span[2]
+    assert harm0["cls"] == "verbal_directive_comment"
+    assert harm0["musical_anchor"]["tag"] == "<harm>"
+    assert harm0["omr_draft"] == "Cmaj7"
+    assert harm0["bbox"][3] <= 0.22
+
+    # Span 3: <reh> at measure 1 of sys 0 -> above sys 0 and strictly to the right of <tempo>
+    reh0 = by_span[3]
+    assert reh0["cls"] == "section_header"
+    assert reh0["bbox"][0] > tempo0["bbox"][0]
+    assert reh0["bbox"][3] <= 0.22
+
+    # Span 4: <dir> at @2 of sys 0 -> below sys 0
+    dir0 = by_span[4]
+    assert dir0["cls"] == "verbal_directive_comment"
+    assert dir0["musical_anchor"]["tag"] == "<dir>"
+    assert dir0["bbox"][1] >= 0.22
+
+    # Span 5: <sys_lyr> on sys 0 -> strip [0.05, 0.96] below sys 0 with increasing syllable x_norms
+    lyr0 = by_span[5]
+    assert lyr0["cls"] == "lyric_block"
+    assert lyr0["bbox"][0] == pytest.approx(0.05)
+    assert lyr0["bbox"][2] == pytest.approx(0.96)
+    assert lyr0["bbox"][1] >= 0.22
+    syl_xs = [s["x_norm"] for s in lyr0["musical_anchor"]["syllables"]]
+    assert syl_xs == sorted(syl_xs) and syl_xs[0] < syl_xs[-1]
+
+    # Span 6 & 7 on sys 1 (y=0.68) sit well below sys 0 spans
+    pn1 = by_span[6]
+    dir1 = by_span[7]
+    assert pn1["musical_anchor"]["system_index"] == 1
+    assert pn1["bbox"][1] > 0.50
+    assert dir1["musical_anchor"]["system_index"] == 1
+    assert dir1["bbox"][1] >= 0.68
+
+    # 3. Tuple (y0, y1) sys_y_norms + fusion with ProseLayoutHead box
+    sys_bands = [(0.16, 0.28), (0.62, 0.74)]
+    head_boxes = [
+        {"cls": "part_label", "orientation_deg": 0, "bbox": [0.01, 0.17, 0.18, 0.27], "conf": 0.95},
+    ]
+    fused = emit_ocr_regions(head_boxes, tokens=tokens, ca_xy_stats=None, sys_y_norms=sys_bands)
+    assert len(fused) == 8  # head box fused with span 0 <part_name>
+    f_pn0 = next(r for r in fused if r["musical_anchor"]["span_index"] == 0)
+    assert f_pn0["bbox"] == pytest.approx([0.01, 0.17, 0.18, 0.27])
+    assert f_pn0["omr_draft"] == "Soprano"
+    assert f_pn0["is_dummy_bbox"] is False

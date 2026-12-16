@@ -799,3 +799,463 @@ def test_prose_layout_regions_suppressed_on_nc_empty_abstain(tmp_path):
     assert sidecar["ocr_regions"] == []
 
 
+def test_build_args_ocr_backend_and_conf_thresh_defaults_and_parsing():
+    base = ["--ckpt", "m.pt", "--manifest", "man.json", "--pred-dir", "out"]
+    args_def = nsi.build_args(base)
+    assert args_def.ocr_backend == "none"
+    assert args_def.ocr_conf_thresh == pytest.approx(0.65)
+
+    for backend in ("none", "rapidocr", "trocr", "hybrid"):
+        a = nsi.build_args(base + ["--ocr-backend", backend, "--ocr-conf-thresh", "0.78"])
+        assert a.ocr_backend == backend
+        assert a.ocr_conf_thresh == pytest.approx(0.78)
+
+    with pytest.raises(SystemExit):
+        nsi.build_args(base + ["--ocr-backend", "unknown_backend"])
+
+
+def test_extract_page_ocr_regions_with_sys_y_norms_produces_real_bboxes():
+    import torch
+    from PIL import Image, ImageDraw
+    import ocr_bridge
+
+    toks = [
+        "<sys>",
+        "clef-G-2",
+        "<dir>",
+        "@0",
+        "dolce",
+        "</text_span>",
+        "4c",
+        "4d",
+        "<sys_lyr>",
+        "v=1",
+        "@0",
+        "Hal",
+        "lyr-beg",
+        "@1",
+        "lo",
+        "lyr-end",
+        "</text_span>",
+        "bar",
+        "<sys>",
+        "clef-G-2",
+        "<dir>",
+        "@2",
+        "espressivo",
+        "</text_span>",
+        "4e",
+        "bar",
+    ]
+    p_out = _make_prose_layout_out([("title", 0, 4, 3.5)])
+
+    # 1. Explicit sys_y_norms kwarg -> all Layer-3 <dir>/<sys_lyr> spans have non-dummy bboxes
+    regs = nsi.extract_page_ocr_regions(
+        {"prose_layout_out": p_out},
+        tokens=toks,
+        sys_y_norms=[0.25, 0.72],
+    )
+    l3_regs = [r for r in regs if r.get("musical_anchor") is not None]
+    assert len(l3_regs) == 3
+    for r in l3_regs:
+        assert r["is_dummy_bbox"] is False
+        assert ocr_bridge.is_dummy_bbox(r["bbox"]) is False
+    dir_regs = [r for r in l3_regs if r["cls"] == "verbal_directive_comment"]
+    lyr_regs = [r for r in l3_regs if r["cls"] == "lyric_block"]
+    assert len(dir_regs) == 2
+    assert len(lyr_regs) == 1
+    # System-1 directive/lyric near y=0.25, System-2 directive near y=0.72
+    assert dir_regs[0]["bbox"][1] < 0.45
+    assert dir_regs[1]["bbox"][1] > 0.50
+    assert lyr_regs[0]["bbox"][1] > 0.15 and lyr_regs[0]["bbox"][3] < 0.50
+
+    # 2. Works when sys_y_norms is stored in cand["sys_y_norms"] or cand["sys_y"] (Tensor)
+    regs_from_cand = nsi.extract_page_ocr_regions(
+        {"prose_layout_out": p_out, "sys_y": torch.tensor([[0.25, 0.72]])},
+        tokens=toks,
+    )
+    l3_cand = [r for r in regs_from_cand if r.get("musical_anchor") is not None]
+    assert len(l3_cand) == 3
+    assert all(r["is_dummy_bbox"] is False for r in l3_cand)
+
+    # 3. Works even when prose_layout_out is absent (legacy checkpoint + sys_y_norms)
+    regs_no_head = nsi.extract_page_ocr_regions({}, tokens=toks, sys_y_norms=[0.25, 0.72])
+    assert len(regs_no_head) == 3
+    assert all(r["is_dummy_bbox"] is False for r in regs_no_head)
+
+    # 4. _estimate_sys_y_norms_from_image detects 2 horizontal staff bands cleanly on CPU
+    img = Image.new("RGB", (400, 500), (255, 255, 255))
+    draw = ImageDraw.Draw(img)
+    for y_base in (110, 340):
+        for k in range(5):
+            draw.line([(35, y_base + k * 8), (365, y_base + k * 8)], fill=(15, 15, 15), width=2)
+    est_bands = nsi._estimate_sys_y_norms_from_image(img, n_systems=2)
+    assert est_bands is not None and len(est_bands) == 2
+    assert 0.18 <= est_bands[0][0] <= 0.25
+    assert 0.64 <= est_bands[1][0] <= 0.72
+
+
+def test_eval_uni_northstar_infer_main_ocr_bridge_mock_and_none_parity(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    from PIL import Image, ImageDraw
+    import eval_uni_suite31 as E
+    import ocr_bridge
+
+    # Build 3 synthetic pages: CDR (printed), HWM (handwritten), and NC (empty abstention)
+    img_cdr = tmp_path / "p_cdr.png"
+    img_hwm = tmp_path / "p_hwm.png"
+    img_nc = tmp_path / "p_nc.png"
+    for p in (img_cdr, img_hwm):
+        im = Image.new("RGB", (400, 500), (255, 255, 255))
+        d = ImageDraw.Draw(im)
+        for k in range(5):
+            d.line([(30, 120 + k * 8), (370, 120 + k * 8)], fill=(15, 15, 15), width=2)
+        im.save(p)
+    Image.new("RGB", (200, 200), (255, 255, 255)).save(img_nc)
+
+    manifest_path = tmp_path / "manifest.json"
+    manifest_path.write_text(
+        json.dumps(
+            {
+                "pages": [
+                    {"page_id": "p_cdr", "domain": "CDR", "image_path": str(img_cdr)},
+                    {"page_id": "p_hwm", "domain": "HWM", "image_path": str(img_hwm)},
+                    {"page_id": "p_nc", "domain": "CDR", "image_path": str(img_nc)},
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    cdr_toks = [
+        "<sys>",
+        "clef-G-2",
+        "<tempo>",
+        "@0",
+        "Alegro",
+        "</text_span>",
+        "<dir>",
+        "@0",
+        "dolc",
+        "</text_span>",
+        "4c",
+        "4d",
+        "<sys_lyr>",
+        "v=1",
+        "@0",
+        "Blum",
+        "lyr-beg",
+        "@1",
+        "len",
+        "lyr-end",
+        "</text_span>",
+        "bar",
+    ]
+    hwm_toks = [
+        "<sys>",
+        "clef-G-2",
+        "<dir>",
+        "@0",
+        "espres",
+        "</text_span>",
+        "4e",
+        "bar",
+    ]
+
+    fake_model = SimpleNamespace(
+        encoder=SimpleNamespace(prose_layout_head=object()),
+        cfg=SimpleNamespace(vocab_size=265, max_mem_tokens=4096, mode_gate_conf_thresh=0.5),
+    )
+    fake_cfg = fake_model.cfg
+    fake_meta = {"arch": "uni_omr_v2", "step": 4000, "missing_keys": []}
+    p_out = _make_prose_layout_out([("title", 0, 4, 3.5)])
+
+    fake_rust = tmp_path / "fake_rust.exe"
+    fake_rust.write_text("", encoding="utf-8")
+    monkeypatch.setattr(nsi, "find_assembly_serialize_bin", lambda: fake_rust)
+    monkeypatch.setattr(E, "load_uni_checkpoint", lambda ckpt, dev: (fake_model, fake_cfg, fake_meta))
+    monkeypatch.setattr(E, "apply_raw_decode_overrides", lambda args, model=None: None)
+    monkeypatch.setattr(E, "_get_model_router", lambda model: None)
+    monkeypatch.setattr(E, "override_router_eval_thr", lambda m, t: nsi.contextlib.nullcontext())
+    monkeypatch.setattr(E, "override_router_percentile_border_thr", lambda m, b: nsi.contextlib.nullcontext())
+    monkeypatch.setattr(nsi.preprocess_dewarp, "oemer_staffline_vertical_dewarp", lambda im, **kw: (im, {}))
+
+    def _run_with_backend(backend_name: str, pred_sub: str):
+        call_idx = {"i": 0}
+        exported_tokens: dict[str, list[str]] = {}
+        observed_hw_flags: list[bool] = []
+
+        def _fake_decode_cand(**_kw):
+            idx = call_idx["i"]
+            call_idx["i"] += 1
+            if idx == 0:
+                toks = list(cdr_toks)
+                sys_y = [0.28]
+            elif idx == 1:
+                toks = list(hwm_toks)
+                sys_y = [0.28]
+            else:
+                toks = []
+                sys_y = None
+            return {
+                "view": "orig",
+                "toks": toks,
+                "hyp_toks": toks,
+                "hit_eos": True,
+                "mean_logprob": -0.1,
+                "mtp_acc": None,
+                "sys_count_pred": 1.0 if toks else 0.0,
+                "sys_y_norms": sys_y,
+                "rewind_telemetry": None,
+                "prose_layout_out": p_out,
+                "emitted_sys": 1 if toks else 0,
+                "rest_bar_excess": 0,
+                "rest_bar_excess_unreferenced": True,
+                "pf": {"truncated": False, "no_eos": False, "rest_bar_hyp": 0, "rest_bar_excess": 0},
+            }
+
+        def _fake_bekern_to_xml(toks, **_kw):
+            key = f"call_{len(exported_tokens)}"
+            exported_tokens[key] = list(toks)
+            return '<score-partwise version="3.1"><part id="P1"><measure number="1"/></part></score-partwise>'
+
+        class _MockHybrid(ocr_bridge.HybridOCRBackend):
+            def __init__(self):
+                self._resps = [
+                    ("Allegro", 0.96),
+                    ("dolce", 0.94),
+                    ("Blüm-lein", 0.95),
+                    ("espressivo", 0.92),
+                ]
+                self._k = 0
+                self.name = "mock_hybrid"
+
+            def recognize_crop(self, crop_rgb, *, is_handwritten=None, multiline=False):
+                observed_hw_flags.append(bool(is_handwritten))
+                r = self._resps[min(self._k, len(self._resps) - 1)]
+                self._k += 1
+                return r
+
+        monkeypatch.setattr(nsi, "_decode_view_candidate", _fake_decode_cand)
+        monkeypatch.setattr(nsi, "bekern_to_musicxml", _fake_bekern_to_xml)
+        monkeypatch.setattr(
+            ocr_bridge,
+            "build_ocr_backend",
+            lambda name, **kw: None if name == "none" else _MockHybrid(),
+        )
+
+        pred_dir = tmp_path / pred_sub
+        monkeypatch.setattr(
+            sys,
+            "argv",
+            [
+                "eval_uni_northstar_infer.py",
+                "--ckpt",
+                "dummy.pt",
+                "--manifest",
+                str(manifest_path),
+                "--pred-dir",
+                str(pred_dir),
+                "--device",
+                "cpu",
+                "--no-eos-retry",
+                "--prefetch-workers",
+                "0",
+                "--export-workers",
+                "0",
+                "--ocr-backend",
+                backend_name,
+                "--ocr-conf-thresh",
+                "0.65",
+            ],
+        )
+        rc = nsi.main()
+        assert rc == 0
+        flags = json.loads((pred_dir / "ns_infer_flags.json").read_text(encoding="utf-8"))
+        return exported_tokens, observed_hw_flags, flags
+
+    # 1. --ocr-backend none -> 100% untouched tokens, zero OCR bridge spans replaced
+    toks_none, hw_none, flags_none = _run_with_backend("none", "pred_none")
+    assert toks_none["call_0"] == cdr_toks
+    assert toks_none["call_1"] == hwm_toks
+    assert hw_none == []
+    assert flags_none["ocr_bridge_backend"] == "none"
+    assert flags_none["ocr_bridge_spans_replaced"] == 0
+    assert flags_none["ocr_bridge_spans_kept_omr"] == 0
+    assert flags_none["ocr_bridge_dummy_bbox_skipped"] == 0
+    assert "ocr_bridge" not in flags_none["pages"]["p_cdr"]
+
+    # 2. --ocr-backend hybrid -> replaces UTF-8 payloads upstream of assembly-serialize while keeping @nidx & affixes
+    toks_ocr, hw_ocr, flags_ocr = _run_with_backend("hybrid", "pred_hybrid")
+    assert toks_ocr["call_0"] == [
+        "<sys>",
+        "clef-G-2",
+        "<tempo>",
+        "@0",
+        "Allegro",
+        "</text_span>",
+        "<dir>",
+        "@0",
+        "dolce",
+        "</text_span>",
+        "4c",
+        "4d",
+        "<sys_lyr>",
+        "v=1",
+        "@0",
+        "Blüm",
+        "lyr-beg",
+        "@1",
+        "lein",
+        "lyr-end",
+        "</text_span>",
+        "bar",
+    ]
+    assert toks_ocr["call_1"] == [
+        "<sys>",
+        "clef-G-2",
+        "<dir>",
+        "@0",
+        "espressivo",
+        "</text_span>",
+        "4e",
+        "bar",
+    ]
+    # First 3 spans came from CDR (is_handwritten=False), 4th from HWM (is_handwritten=True)
+    assert hw_ocr == [False, False, False, True]
+    assert flags_ocr["ocr_bridge_backend"] == "hybrid"
+    assert flags_ocr["ocr_bridge_spans_replaced"] == 4
+    assert flags_ocr["ocr_bridge_spans_kept_omr"] == 0
+    assert flags_ocr["ocr_bridge_dummy_bbox_skipped"] == 0
+    assert flags_ocr["ocr_bridge_total_ms"] >= 0.0
+    assert flags_ocr["pages"]["p_cdr"]["ocr_bridge"]["ocr_spans_replaced"] == 3
+    assert flags_ocr["pages"]["p_hwm"]["ocr_bridge"]["ocr_spans_replaced"] == 1
+    assert "ocr_bridge" not in flags_ocr["pages"]["p_nc"]
+
+
+def test_eval_uni_northstar_infer_real_rapidocr_on_synthetic_score(tmp_path, monkeypatch):
+    pytest.importorskip("rapidocr")
+    from types import SimpleNamespace
+    from PIL import Image, ImageDraw, ImageFont
+    import eval_uni_suite31 as E
+
+    # Render a crisp synthetic 1-system score with "Allegro" above the staff where <tempo> bbox lands
+    w, h = 600, 600
+    im = Image.new("RGB", (w, h), (255, 255, 255))
+    draw = ImageDraw.Draw(im)
+    font = None
+    for fpath in (
+        "C:/Windows/Fonts/arial.ttf",
+        "C:/Windows/Fonts/times.ttf",
+        "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+    ):
+        if Path(fpath).exists():
+            try:
+                font = ImageFont.truetype(fpath, 34)
+                break
+            except Exception:
+                continue
+    if font is None:
+        font = ImageFont.load_default()
+
+    # With sys_y_norms=[(0.42, 0.56)], <tempo> bbox sits just above y=0.42 (approx y in [0.34, 0.42], x in [0.06, 0.40])
+    draw.text((48, 208), "Allegro", fill=(10, 10, 10), font=font)
+    for k in range(5):
+        y_line = int(round(h * 0.44)) + k * 14
+        draw.line([(40, y_line), (560, y_line)], fill=(15, 15, 15), width=2)
+
+    img_path = tmp_path / "synth_allegro.png"
+    im.save(img_path)
+
+    manifest_path = tmp_path / "manifest.json"
+    manifest_path.write_text(
+        json.dumps({"pages": [{"page_id": "p_allegro", "domain": "CDR", "image_path": str(img_path)}]}),
+        encoding="utf-8",
+    )
+
+    fake_model = SimpleNamespace(
+        encoder=SimpleNamespace(prose_layout_head=None),
+        cfg=SimpleNamespace(vocab_size=265, max_mem_tokens=4096, mode_gate_conf_thresh=0.5),
+    )
+    fake_rust = tmp_path / "fake_rust.exe"
+    fake_rust.write_text("", encoding="utf-8")
+
+    monkeypatch.setattr(nsi, "find_assembly_serialize_bin", lambda: fake_rust)
+    monkeypatch.setattr(E, "load_uni_checkpoint", lambda ckpt, dev: (fake_model, fake_model.cfg, {"arch": "uni_omr_v2", "step": 1, "missing_keys": []}))
+    monkeypatch.setattr(E, "apply_raw_decode_overrides", lambda args, model=None: None)
+    monkeypatch.setattr(E, "_get_model_router", lambda model: None)
+    monkeypatch.setattr(E, "override_router_eval_thr", lambda m, t: nsi.contextlib.nullcontext())
+    monkeypatch.setattr(E, "override_router_percentile_border_thr", lambda m, b: nsi.contextlib.nullcontext())
+    monkeypatch.setattr(nsi.preprocess_dewarp, "oemer_staffline_vertical_dewarp", lambda img, **kw: (img, {}))
+
+    init_toks = ["<sys>", "clef-G-2", "<tempo>", "@0", "Al1egr0", "</text_span>", "4c", "bar"]
+    captured: list[list[str]] = []
+
+    monkeypatch.setattr(
+        nsi,
+        "_decode_view_candidate",
+        lambda **_kw: {
+            "view": "orig",
+            "toks": list(init_toks),
+            "hyp_toks": list(init_toks),
+            "hit_eos": True,
+            "mean_logprob": -0.1,
+            "mtp_acc": None,
+            "sys_count_pred": 1.0,
+            "sys_y_norms": [(0.42, 0.56)],
+            "rewind_telemetry": None,
+            "prose_layout_out": None,
+            "emitted_sys": 1,
+            "rest_bar_excess": 0,
+            "rest_bar_excess_unreferenced": True,
+            "pf": {"truncated": False, "no_eos": False, "rest_bar_hyp": 0, "rest_bar_excess": 0},
+        },
+    )
+    monkeypatch.setattr(
+        nsi,
+        "bekern_to_musicxml",
+        lambda toks, **_kw: (
+            captured.append(list(toks))
+            or '<score-partwise version="3.1"><part id="P1"><measure number="1"/></part></score-partwise>'
+        ),
+    )
+
+    pred_dir = tmp_path / "pred_rapid"
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "eval_uni_northstar_infer.py",
+            "--ckpt",
+            "dummy.pt",
+            "--manifest",
+            str(manifest_path),
+            "--pred-dir",
+            str(pred_dir),
+            "--device",
+            "cpu",
+            "--no-eos-retry",
+            "--prefetch-workers",
+            "0",
+            "--export-workers",
+            "0",
+            "--ocr-backend",
+            "rapidocr",
+            "--ocr-conf-thresh",
+            "0.55",
+        ],
+    )
+    rc = nsi.main()
+    assert rc == 0
+    assert len(captured) == 1
+    assert captured[0][:4] == ["<sys>", "clef-G-2", "<tempo>", "@0"]
+    assert captured[0][-3:] == ["</text_span>", "4c", "bar"]
+    # Real RapidOCR should recognize "Allegro" from the synthetic score crop and replace "Al1egr0"
+    assert "Allegro" in captured[0]
+    flags = json.loads((pred_dir / "ns_infer_flags.json").read_text(encoding="utf-8"))
+    assert flags["ocr_bridge_backend"] == "rapidocr"
+    assert flags["ocr_bridge_spans_replaced"] == 1
+    assert flags["ocr_bridge_dummy_bbox_skipped"] == 0
+
+
+
