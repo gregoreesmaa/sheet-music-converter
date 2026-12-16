@@ -475,7 +475,7 @@ def test_cpu_dry_run_with_iter34_flags(tmp_path: Path) -> None:
 
 EXPECTED_ITER35_FLAGS: Dict[str, Any] = {
     **EXPECTED_ITER34_FLAGS,
-    "--eos-token-loss-weight": 5.0,
+    "--eos-token-loss-weight": 2.5,
     "--online-jit-render-timeout-sec": 40.0,
     "--online-jit-deficit-json": r"D:\tmp\iter34_8k_northstar_deficits.json",
     "--online-rust-degrade-prob": 0.45,
@@ -524,7 +524,7 @@ def test_iter35_recipe_resolves_and_all_flags_parse(
         assert cmd[2].endswith("train_uni_v2.py")
         parsed = parser.parse_args(cmd[3:])
 
-        assert parsed.eos_token_loss_weight == pytest.approx(5.0)
+        assert parsed.eos_token_loss_weight == pytest.approx(2.5)
         assert parsed.online_jit_render_timeout_sec == pytest.approx(40.0)
         assert parsed.online_jit_deficit_json == r"D:\tmp\iter34_8k_northstar_deficits.json"
         assert parsed.steps == 32000
@@ -552,7 +552,7 @@ def test_iter35_recipe_resolves_and_all_flags_parse(
     rc = iter_recipe.main(["--recipe", "iter35", "--stage", "s2_full", "--print-cmd"])
     assert rc == 0
     out = capsys.readouterr().out
-    assert "--eos-token-loss-weight 5" in out
+    assert "--eos-token-loss-weight 2.5" in out
     assert "--online-jit-render-timeout-sec 40" in out
     assert r"--online-jit-deficit-json D:\tmp\iter34_8k_northstar_deficits.json" in out
     assert "--online-rust-degrade-prob 0.45" in out

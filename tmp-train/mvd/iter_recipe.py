@@ -835,7 +835,7 @@ def recipe_iter35() -> Recipe:
     )
     s2.flags.update(
         {
-            "--eos-token-loss-weight": 5.0,
+            "--eos-token-loss-weight": 2.5,
             "--online-jit-render-timeout-sec": 40.0,
             "--online-jit-deficit-json": r"D:\tmp\iter34_8k_northstar_deficits.json",
             "--online-rust-degrade-prob": 0.45,
