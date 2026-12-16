@@ -101,11 +101,20 @@ _VOWELS = frozenset(
     "aeiouyàáâãäåæèéêëìíîïòóôõöøùúûüýÿœ"
     "AEIOUYÀÁÂÃÄÅÆÈÉÊËÌÍÎÏÒÓÔÕÖØÙÚÛÜÝŸŒ"
 )
-_ULTRA_NARROW_CHARS = frozenset("iljI!|.',:;`()")
+_ULTRA_NARROW_CHARS = frozenset("iljI!|.',:;`()’")
 _SEMI_NARROW_CHARS = frozenset("tfr1-[]")
 _WIDE_CHARS = frozenset("mwMWæœÆŒ@#%&")
+_SMALL_KANA = frozenset("ゃゅょっーぁぃぅぇぉゎャュョッァィゥェォヮヵヶ")
+_ELISION_SLUR = "\u203f"  # ‿
+_APOSTROPHES = frozenset("'’")
+_INDIVISIBLE_DIGRAPHS = ("sch", "ch", "ck", "th", "sh", "gn", "gl", "qu", "ph")
 _DASH_ONLY_RE = re.compile(r"^[-–—_]+$")
 _WS_RE = re.compile(r"\s+")
+_VERSE_NUM_ONLY_RE = re.compile(r"^\s*\d+[.)]?\s*$")
+_VERSE_NUM_PUNCT_ONLY_RE = re.compile(r"^\s*\d+[.)]\s*$")
+_VERSE_NUM_PREFIX_RE = re.compile(r"^\s*\d+[.)]\s*(?=\S)")
+_APOS_SPACE_RE = re.compile(r"([^\s'’]['’])\s+(\S)")
+_ELISION_SPACE_RE = re.compile(r"\s*\u203f\s*")
 
 
 def _ensure_rgb_uint8(img: np.ndarray) -> Optional[np.ndarray]:
@@ -174,29 +183,74 @@ def _estimate_border_rgb(rgb: np.ndarray) -> np.ndarray:
     return np.clip(np.round(med), 0, 255).astype(np.uint8)
 
 
+def _is_cjk_char(ch: str) -> bool:
+    """Return True if ``ch`` is a CJK ideograph, Hiragana, Katakana, or Hangul syllable."""
+    if not ch:
+        return False
+    cp = ord(ch)
+    return (
+        0x3040 <= cp <= 0x309F  # Hiragana
+        or 0x30A0 <= cp <= 0x30FF  # Katakana
+        or 0x31F0 <= cp <= 0x31FF  # Katakana Phonetic Extensions
+        or 0x3400 <= cp <= 0x4DBF  # CJK Extension A
+        or 0x4E00 <= cp <= 0x9FFF  # CJK Unified Ideographs
+        or 0xAC00 <= cp <= 0xD7AF  # Hangul Syllables
+        or 0xF900 <= cp <= 0xFAFF  # CJK Compatibility Ideographs
+        or ch == "ー"
+    )
+
+
+def _is_cjk_text(text: str) -> bool:
+    """Return True if at least half of non-whitespace/non-punct characters are CJK."""
+    cjk = 0
+    total = 0
+    for ch in text:
+        if ch.isspace() or ch in "-–—_.,!?;:'\"()[]「」『』、。":
+            continue
+        total += 1
+        if _is_cjk_char(ch):
+            cjk += 1
+    return total > 0 and (cjk / total) >= 0.50
+
+
 def _split_grapheme_clusters(text: str) -> List[str]:
-    """Split a Unicode string into base-char + combining-mark grapheme clusters."""
+    """Split a Unicode string into grapheme clusters.
+
+    Keeps combining marks (``Mn``/``Mc``/``Me``) attached to their base char,
+    fuses small kana (``ゃゅょっー`` etc.) onto the preceding CJK/kana base,
+    and fuses elision slurs ``‿`` (U+203F) with both flanking characters so
+    elided syllables like ``e‿in`` are never split across ``‿``.
+    """
     clusters: List[str] = []
+    fuse_next = False
     for ch in text:
         cat = unicodedata.category(ch)
         if clusters and cat in ("Mn", "Mc", "Me"):
             clusters[-1] += ch
+        elif clusters and ch in _SMALL_KANA and _is_cjk_char(clusters[-1][0]):
+            clusters[-1] += ch
+        elif clusters and ch == _ELISION_SLUR:
+            clusters[-1] += ch
+            fuse_next = True
+        elif fuse_next and clusters:
+            clusters[-1] += ch
+            fuse_next = False
         else:
             clusters.append(ch)
+            fuse_next = False
     return clusters
 
 
-def _char_advance_weight(ch: str) -> float:
-    """Proportional glyph-advance-width weight for a character or grapheme cluster."""
-    if not ch:
+def _single_char_advance_weight(base: str) -> float:
+    """Proportional glyph-advance-width weight for a single non-combining character."""
+    if not base:
         return 1.0
-    base = ch[0]
-    # Check CJK / full-width glyphs first
+    if base == _ELISION_SLUR:
+        return 0.45
     if unicodedata.east_asian_width(base) in ("W", "F"):
         return 1.60
     if base in _WIDE_CHARS:
         return 1.48
-    # Decompose Latin diacritics (e.g. í/ì/î/ï -> i) to match base letter width
     decomp = unicodedata.normalize("NFD", base)
     root = decomp[0] if decomp else base
     if root in _ULTRA_NARROW_CHARS:
@@ -210,6 +264,20 @@ def _char_advance_weight(ch: str) -> float:
     return 1.00
 
 
+def _char_advance_weight(ch: str) -> float:
+    """Proportional glyph-advance-width weight for a character or grapheme cluster."""
+    if not ch:
+        return 1.0
+    if len(ch) == 1:
+        return _single_char_advance_weight(ch)
+    total = 0.0
+    for c in ch:
+        if unicodedata.category(c) in ("Mn", "Mc", "Me"):
+            continue
+        total += _single_char_advance_weight(c)
+    return total if total > 0.0 else _single_char_advance_weight(ch[0])
+
+
 def _has_vowel(text: str) -> bool:
     for ch in text:
         if ch in _VOWELS:
@@ -217,9 +285,145 @@ def _has_vowel(text: str) -> bool:
     return False
 
 
+def _has_single_vertical_run(ink_patch: np.ndarray) -> bool:
+    """Return True if at least 75% of ink-bearing columns have a single vertical ink run.
+
+    Accepts solid horizontal hyphens ``-`` while rejecting stacked strokes like
+    ``=`` or broken crossbars that exhibit >= 2 vertical runs per column.
+    """
+    if ink_patch.size == 0:
+        return False
+    col_has = ink_patch.any(axis=0)
+    active_cols = np.flatnonzero(col_has)
+    if active_cols.size == 0:
+        return False
+    multi_cols = 0
+    for c in active_cols:
+        col = ink_patch[:, c]
+        runs = int(col[0]) + int(np.count_nonzero(col[1:] & ~col[:-1]))
+        if runs > 1:
+            multi_cols += 1
+    return (multi_cols / float(active_cols.size)) < 0.25
+
+
+def _otsu_1d_threshold(values: Sequence[float]) -> Optional[float]:
+    """Compute 1D Otsu between-class-variance threshold over scalar gap values."""
+    arr = np.sort(np.asarray(values, dtype=np.float64))
+    if arr.size < 2 or float(arr[-1] - arr[0]) <= 1e-6:
+        return None
+    uniq = np.unique(arr)
+    if uniq.size < 2:
+        return None
+    best_t: Optional[float] = None
+    best_var = -1.0
+    n = float(arr.size)
+    for i in range(uniq.size - 1):
+        t = 0.5 * float(uniq[i] + uniq[i + 1])
+        low = arr[arr <= t]
+        high = arr[arr > t]
+        if low.size == 0 or high.size == 0:
+            continue
+        w0 = low.size / n
+        w1 = high.size / n
+        var = w0 * w1 * (float(low.mean()) - float(high.mean())) ** 2
+        if var > best_var:
+            best_var = var
+            best_t = t
+    return best_t
+
+
 # ---------------------------------------------------------------------------
 # 1. Verse Slicing
 # ---------------------------------------------------------------------------
+
+
+def _find_tile_valleys(
+    tile_u8: np.ndarray,
+    est_line_h: float,
+) -> List[Tuple[int, float]]:
+    """Find inter-verse local-minima valleys in a single horizontal tile.
+
+    Returns ``[(y_center, norm_depth), ...]`` sorted top-to-bottom where
+    ``norm_depth < 0.12`` of peak ink and adjacent valleys (and top/bottom ink
+    edges) are spaced by at least ``0.75 * est_line_h``.
+    """
+    h = tile_u8.shape[0]
+    raw_proj = tile_u8.sum(axis=1).astype(np.float32)
+    nz = np.flatnonzero(raw_proj > 0)
+    if nz.size == 0:
+        return []
+    top_y = int(nz[0])
+    bot_y = int(nz[-1]) + 1
+    min_spacing = max(6, int(round(0.75 * est_line_h)))
+    if (bot_y - top_y) < int(round(1.5 * est_line_h)):
+        return []
+
+    # Gentle 1D smoothing to suppress 1-px stroke jitter without filling real valleys
+    k = max(3, int(round(0.12 * est_line_h)) | 1)
+    k = min(k, 7)
+    kernel = np.ones(k, dtype=np.float32) / float(k)
+    proj = np.convolve(raw_proj, kernel, mode="same")
+    peak = float(proj[top_y:bot_y].max())
+    if peak <= 0.0:
+        return []
+
+    valley_thresh = 0.12 * peak
+    low_mask = (proj < valley_thresh) | (raw_proj == 0)
+
+    # Collect contiguous low-ink intervals strictly inside [top_y + min_spacing, bot_y - min_spacing]
+    lo_y = top_y + min_spacing
+    hi_y = bot_y - min_spacing
+    if lo_y >= hi_y:
+        return []
+
+    candidates: List[Tuple[int, float]] = []
+    in_val = False
+    v0 = 0
+    for y in range(lo_y, hi_y):
+        if low_mask[y] and not in_val:
+            v0 = y
+            in_val = True
+        elif not low_mask[y] and in_val:
+            seg = proj[v0:y]
+            min_v = float(seg.min())
+            min_idxs = np.flatnonzero(seg <= min_v + max(1e-6, 0.02 * peak))
+            y_c = v0 + int(round(float(min_idxs.mean())))
+            candidates.append((y_c, min_v / peak))
+            in_val = False
+    if in_val:
+        seg = proj[v0:hi_y]
+        min_v = float(seg.min())
+        min_idxs = np.flatnonzero(seg <= min_v + max(1e-6, 0.02 * peak))
+        y_c = v0 + int(round(float(min_idxs.mean())))
+        candidates.append((y_c, min_v / peak))
+
+    if not candidates:
+        return []
+
+    # Verify substantial text ink (>= 25% of peak) both above and below each valley
+    valid: List[Tuple[int, float]] = []
+    for y_c, depth in candidates:
+        above_peak = float(proj[top_y:y_c].max()) if y_c > top_y else 0.0
+        below_peak = float(proj[y_c + 1 : bot_y].max()) if y_c + 1 < bot_y else 0.0
+        if above_peak >= 0.25 * peak and below_peak >= 0.25 * peak:
+            valid.append((y_c, depth))
+
+    if not valid:
+        return []
+
+    # Enforce >= 0.75 * est_line_h spacing AND a real verse peak (>= 25% of peak)
+    # between every pair of consecutive valleys (keep deeper on conflict).
+    spaced: List[Tuple[int, float]] = [valid[0]]
+    for y_c, depth in valid[1:]:
+        prev_y, prev_d = spaced[-1]
+        between_peak = float(proj[prev_y:y_c].max()) if y_c > prev_y else 0.0
+        if (y_c - prev_y) < min_spacing or between_peak < 0.25 * peak:
+            if depth < prev_d:
+                spaced[-1] = (y_c, depth)
+        else:
+            spaced.append((y_c, depth))
+
+    return spaced
 
 
 def slice_verse_strips(
@@ -230,7 +434,9 @@ def slice_verse_strips(
     """Split a stacked 1-4 verse lyric corridor into clean 1-verse horizontal strips.
 
     Ignores thin tall vertical stems/barlines spanning > 75% of corridor height
-    before computing horizontal ink projections.
+    and uses 3-tile local-minima valley splitting (``< 12%`` of peak, spaced
+    ``>= 0.75 * est_line_h``) so tilted corridors and touching descenders/ascenders
+    still split cleanly into separate level verse strips.
 
     Returns ``[(strip_rgb, (y0_frac, y1_frac)), ...]`` sorted top-to-bottom.
     """
@@ -260,8 +466,10 @@ def slice_verse_strips(
     else:
         clean_u8 = ink_u8.copy()
 
-    # 2) Also remove thin tall disconnected components (> 75% height) and 1-px dust
+    # 2) Also remove thin tall disconnected components (> 75% height) and 1-px dust,
+    #    and estimate single-verse line height from non-flat letter components.
     num_labels, labels, stats, _ = cv2.connectedComponentsWithStats(clean_u8, connectivity=8)
+    comp_hs: List[int] = []
     for lbl in range(1, num_labels):
         comp_w = int(stats[lbl, cv2.CC_STAT_WIDTH])
         comp_h = int(stats[lbl, cv2.CC_STAT_HEIGHT])
@@ -271,101 +479,184 @@ def slice_verse_strips(
             stem_mask |= labels == lbl
         elif area <= 1 and h >= 16:
             clean_u8[labels == lbl] = 0
+        elif area >= 4 and comp_h >= 4 and not (comp_w >= 2.2 * comp_h and comp_h <= 6):
+            comp_hs.append(comp_h)
 
     row_proj = clean_u8.sum(axis=1)
-    active = row_proj > 0
-    if not np.any(active):
+    active_rows = np.flatnonzero(row_proj > 0)
+    if active_rows.size == 0:
         return []
 
-    # Extract contiguous active row runs [r0, r1)
-    runs: List[List[int]] = []
-    in_run = False
-    start = 0
-    for y in range(h):
-        if active[y] and not in_run:
-            start = y
-            in_run = True
-        elif not active[y] and in_run:
-            runs.append([start, y])
-            in_run = False
-    if in_run:
-        runs.append([start, h])
-
-    if not runs:
-        return []
-
-    # Merge thin diacritic / descender satellite bands into their nearest main verse band
-    max_run_h = max(r[1] - r[0] for r in runs)
-    thin_h_thresh = max(5, int(round(0.35 * max_run_h)))
-    sat_gap_thresh = max(6, int(round(0.45 * max_run_h)))
-
-    merged = True
-    while merged and len(runs) > 1:
-        merged = False
-        for i, (r0, r1) in enumerate(runs):
-            rh = r1 - r0
-            if rh > thin_h_thresh:
-                continue
-            gap_up = (r0 - runs[i - 1][1]) if i > 0 else 10**9
-            gap_dn = (runs[i + 1][0] - r1) if i + 1 < len(runs) else 10**9
-            best_gap = min(gap_up, gap_dn)
-            if best_gap <= sat_gap_thresh:
-                # Prefer merging downward on ties (diacritics sit above letters)
-                if gap_dn <= gap_up:
-                    runs[i + 1][0] = r0
-                    runs.pop(i)
-                else:
-                    runs[i - 1][1] = r1
-                    runs.pop(i)
-                merged = True
-                break
-
-    # Merge tiny micro-gaps between parts of the same verse
-    i = 0
-    while i + 1 < len(runs):
-        h_a = runs[i][1] - runs[i][0]
-        h_b = runs[i + 1][1] - runs[i + 1][0]
-        gap = runs[i + 1][0] - runs[i][1]
-        if gap <= max(2, int(round(0.12 * min(h_a, h_b)))):
-            runs[i][1] = runs[i + 1][1]
-            runs.pop(i + 1)
-        else:
-            i += 1
-
-    # Drop tiny noise bands (< 2% of total ink) if multiple bands exist
-    if len(runs) > 1:
-        total_ink = float(row_proj.sum())
-        kept = [r for r in runs if float(row_proj[r[0] : r[1]].sum()) >= 0.02 * total_ink]
-        if kept:
-            runs = kept
-
-    # Cap to max_verses by merging closest adjacent bands
-    while len(runs) > max_verses:
-        best_idx = min(range(len(runs) - 1), key=lambda k: runs[k + 1][0] - runs[k][1])
-        runs[best_idx][1] = runs[best_idx + 1][1]
-        runs.pop(best_idx + 1)
+    est_line_h = (
+        max(8.0, float(np.percentile(comp_hs, 75)))
+        if comp_hs
+        else max(8.0, float(active_rows[-1] - active_rows[0] + 1))
+    )
 
     # Erase detected corridor-spanning vertical stems/barlines from output strips
     # so they are not segmented as spurious lyric islands downstream.
+    bg_rgb = _estimate_border_rgb(rgb)
     rgb_clean = rgb
     if np.any(stem_mask):
         rgb_clean = rgb.copy()
-        bg_rgb = _estimate_border_rgb(rgb)
         rgb_clean[stem_mask] = bg_rgb
 
-    # Slice each verse with clean non-overlapping vertical padding
-    out: List[Tuple[np.ndarray, Tuple[float, float]]] = []
-    for idx, (r0, r1) in enumerate(runs):
-        rh = r1 - r0
-        pad = min(max(3, int(round(0.15 * rh))), 10)
-        lo_lim = 0 if idx == 0 else (runs[idx - 1][1] + r0) // 2
-        hi_lim = h if idx + 1 == len(runs) else (r1 + runs[idx + 1][0]) // 2
-        y0 = max(lo_lim, r0 - pad)
-        y1 = min(hi_lim, r1 + pad)
-        if y1 <= y0:
+    # 3) Tiled local-minima valley detection across 3 horizontal tiles
+    num_tiles = 3 if w >= 30 else 1
+    tile_edges = [int(round(i * w / num_tiles)) for i in range(num_tiles + 1)]
+    total_ink = float(clean_u8.sum())
+
+    tile_valleys: List[Tuple[float, List[Tuple[int, float]]]] = []
+    for t in range(num_tiles):
+        tx0, tx1 = tile_edges[t], tile_edges[t + 1]
+        tile_u8 = clean_u8[:, tx0:tx1]
+        if float(tile_u8.sum()) < 0.05 * total_ink:
             continue
-        strip = rgb_clean[y0:y1, :, :].copy()
-        out.append((strip, (float(y0) / float(h), float(y1) / float(h))))
+        vals = _find_tile_valleys(tile_u8, est_line_h)
+        xc = 0.5 * float(tx0 + tx1)
+        tile_valleys.append((xc, vals))
+
+    # Build linear seam functions y_seam(x) = slope * x + intercept for each verse boundary
+    seams: List[Tuple[float, float, float]] = []  # (slope, intercept, mean_depth)
+    if max_verses > 1 and tile_valleys:
+        max_k = max(len(vs) for _, vs in tile_valleys)
+        if max_k > 0:
+            # Anchor on tiles that detected max_k valleys; match partial tiles by nearest y
+            full_tiles = [(xc, vs) for xc, vs in tile_valleys if len(vs) == max_k]
+            partial_tiles = [(xc, vs) for xc, vs in tile_valleys if 0 < len(vs) < max_k]
+            for k_idx in range(max_k):
+                pts_x = [xc for xc, _ in full_tiles]
+                pts_y = [float(vs[k_idx][0]) for _, vs in full_tiles]
+                depths = [float(vs[k_idx][1]) for _, vs in full_tiles]
+                ref_y = float(np.median(pts_y))
+                for xc, vs in partial_tiles:
+                    best_y, best_d = min(vs, key=lambda vd: abs(vd[0] - ref_y))
+                    if abs(best_y - ref_y) <= 0.65 * est_line_h:
+                        pts_x.append(xc)
+                        pts_y.append(float(best_y))
+                        depths.append(float(best_d))
+                if len(pts_x) >= 2:
+                    slope, intercept = np.polyfit(
+                        np.asarray(pts_x, dtype=np.float64),
+                        np.asarray(pts_y, dtype=np.float64),
+                        1,
+                    )
+                    slope = float(np.clip(slope, -0.12, 0.12))
+                    intercept = float(np.mean(pts_y) - slope * np.mean(pts_x))
+                else:
+                    slope = 0.0
+                    intercept = float(pts_y[0])
+                seams.append((slope, intercept, float(np.mean(depths))))
+
+            # Ensure seams are ordered top-to-bottom at midpoint x = w/2 and respect max_verses
+            mid_x = 0.5 * float(w)
+            seams.sort(key=lambda s: s[0] * mid_x + s[1])
+            if len(seams) > max_verses - 1:
+                # Keep the (max_verses - 1) deepest valleys
+                keep_idx = sorted(
+                    range(len(seams)),
+                    key=lambda idx: seams[idx][2],
+                )[: max_verses - 1]
+                seams = [seams[idx] for idx in sorted(keep_idx)]
+
+    # 4) Extract each verse band (fast horizontal slice if level; column-rectified if tilted)
+    xs_col = np.arange(w, dtype=np.float64)
+    seam_arrays: List[np.ndarray] = [
+        np.clip(np.round(sl * xs_col + ic).astype(np.int32), 0, h)
+        for sl, ic, _ in seams
+    ]
+    # Enforce monotonic non-crossing seams per column
+    for idx in range(1, len(seam_arrays)):
+        seam_arrays[idx] = np.maximum(seam_arrays[idx], seam_arrays[idx - 1])
+
+    max_drift = max(
+        (int(sa.max() - sa.min()) for sa in seam_arrays),
+        default=0,
+    )
+
+    out: List[Tuple[np.ndarray, Tuple[float, float]]] = []
+    num_bands = len(seam_arrays) + 1
+
+    if max_drift <= 2:
+        # Level corridor: fast horizontal slicing with clean non-overlapping padding
+        cuts = [0] + [int(round(float(np.median(sa)))) for sa in seam_arrays] + [h]
+        band_runs: List[Tuple[int, int, int, int]] = []  # (r0, r1, lo_lim, hi_lim)
+        for b in range(num_bands):
+            lo_lim, hi_lim = cuts[b], cuts[b + 1]
+            if hi_lim <= lo_lim:
+                continue
+            sub_proj = row_proj[lo_lim:hi_lim]
+            nz = np.flatnonzero(sub_proj > 0)
+            if nz.size == 0:
+                continue
+            if num_bands > 1 and float(sub_proj.sum()) < 0.02 * total_ink:
+                continue
+            r0 = lo_lim + int(nz[0])
+            r1 = lo_lim + int(nz[-1]) + 1
+            band_runs.append((r0, r1, lo_lim, hi_lim))
+
+        for r0, r1, lo_lim, hi_lim in band_runs:
+            rh = r1 - r0
+            pad = min(max(3, int(round(0.15 * rh))), 10)
+            y0 = max(lo_lim, r0 - pad)
+            y1 = min(hi_lim, r1 + pad)
+            if y1 <= y0:
+                continue
+            strip = rgb_clean[y0:y1, :, :].copy()
+            out.append((strip, (float(y0) / float(h), float(y1) / float(h))))
+    else:
+        # Tilted corridor: rectify each verse along its fitted linear seam slope so
+        # cross-verse ink never contaminates adjacent strips.
+        mean_slope = float(np.median([sl for sl, _, _ in seams])) if seams else 0.0
+        mid_x = 0.5 * float(w)
+        col_shifts = np.round(-mean_slope * (xs_col - mid_x)).astype(np.int32)
+        min_sh = int(col_shifts.min())
+        max_sh = int(col_shifts.max())
+        rect_h = h + (max_sh - min_sh)
+        y_offset = -min_sh
+
+        for b in range(num_bands):
+            y_top_col = np.zeros(w, dtype=np.int32) if b == 0 else seam_arrays[b - 1]
+            y_bot_col = np.full(w, h, dtype=np.int32) if b == num_bands - 1 else seam_arrays[b]
+
+            band_canvas = np.empty((rect_h, w, 3), dtype=np.uint8)
+            band_canvas[:, :, :] = bg_rgb
+            band_ink = np.zeros((rect_h, w), dtype=np.uint8)
+
+            for x in range(w):
+                yt = int(y_top_col[x])
+                yb = int(y_bot_col[x])
+                if yb <= yt:
+                    continue
+                sh = int(col_shifts[x]) + y_offset
+                dst0 = yt + sh
+                dst1 = yb + sh
+                band_canvas[dst0:dst1, x, :] = rgb_clean[yt:yb, x, :]
+                band_ink[dst0:dst1, x] = clean_u8[yt:yb, x]
+
+            b_proj = band_ink.sum(axis=1)
+            nz = np.flatnonzero(b_proj > 0)
+            if nz.size == 0:
+                continue
+            if num_bands > 1 and float(b_proj.sum()) < 0.02 * total_ink:
+                continue
+            r0 = int(nz[0])
+            r1 = int(nz[-1]) + 1
+            rh = r1 - r0
+            pad = min(max(3, int(round(0.15 * rh))), 10)
+            y0 = max(0, r0 - pad)
+            y1 = min(rect_h, r1 + pad)
+            if y1 <= y0:
+                continue
+            strip = band_canvas[y0:y1, :, :].copy()
+
+            # Report normalized vertical bounds at midpoint x = w/2
+            mid_y0 = float(np.clip(y0 - y_offset, 0, h)) / float(h)
+            mid_y1 = float(np.clip(y1 - y_offset, 0, h)) / float(h)
+            if mid_y1 <= mid_y0:
+                mid_y0 = float(y_top_col[w // 2]) / float(h)
+                mid_y1 = float(y_bot_col[w // 2]) / float(h)
+            out.append((strip, (mid_y0, mid_y1)))
 
     return out
 
@@ -379,10 +670,13 @@ def segment_lyric_strip(strip_rgb: np.ndarray) -> List[LyricIsland]:
     """Segment a 1-verse lyric strip into sorted syllable islands.
 
     Preserves vertically overlapping glyph parts (``i``/``j`` dots, ``ä``/``ö``/
-    ``ü``/``é`` diacritics), detects isolated ``-`` hyphens and ``___`` melisma
-    underscores, marks ``is_hyphen_after`` / ``has_melisma_after`` on preceding
-    syllables, and returns sorted ``kind="syllable"`` islands with exact
-    ``x_center_norm``.
+    ``ü``/``é`` diacritics) using resolution-scaled tolerance and vertical
+    separation, uses column-ink overlap to avoid fusing slanted italic letters,
+    strictly guards isolated ``-`` hyphens (L/R gaps, width cap, single vertical
+    ink run) and ``___`` melisma underscores, drops flat top-edge artifacts,
+    groups letters via adaptive 1D Otsu gap thresholding clamped to
+    ``[0.25, 0.55] * p80_char_h`` with trailing-punctuation attachment, and
+    returns sorted ``kind="syllable"`` islands with exact ``x_center_norm``.
     """
     rgb = _ensure_rgb_uint8(strip_rgb)
     if rgb is None:
@@ -393,11 +687,12 @@ def segment_lyric_strip(strip_rgb: np.ndarray) -> List[LyricIsland]:
     if not np.any(ink):
         return []
 
-    num_labels, _, stats, _ = cv2.connectedComponentsWithStats(
+    num_labels, labels, stats, _ = cv2.connectedComponentsWithStats(
         ink.astype(np.uint8), connectivity=8
     )
 
-    raw_boxes: List[List[int]] = []
+    # Each entry: (box [x0, y0, x1, y1], set_of_cc_labels)
+    raw_items: List[Tuple[List[int], List[int]]] = []
     for lbl in range(1, num_labels):
         x0 = int(stats[lbl, cv2.CC_STAT_LEFT])
         y0 = int(stats[lbl, cv2.CC_STAT_TOP])
@@ -406,86 +701,123 @@ def segment_lyric_strip(strip_rgb: np.ndarray) -> List[LyricIsland]:
         area = int(stats[lbl, cv2.CC_STAT_AREA])
         if area <= 1 and h >= 16:
             continue
-        raw_boxes.append([x0, y0, x0 + cw, y0 + ch])
+        raw_items.append(([x0, y0, x0 + cw, y0 + ch], [lbl]))
 
-    if not raw_boxes:
+    if not raw_items:
         return []
 
     # Preliminary height estimate (excluding very flat strokes) to guard melismas
-    max_raw_h = max(b[3] - b[1] for b in raw_boxes)
+    max_raw_h = max(b[3] - b[1] for b, _ in raw_items)
     non_flat_raw = [
         b[3] - b[1]
-        for b in raw_boxes
+        for b, _ in raw_items
         if not ((b[2] - b[0]) >= 2.0 * (b[3] - b[1]) and (b[3] - b[1]) <= 0.40 * max_raw_h)
     ]
     est_h = float(np.median(non_flat_raw)) if non_flat_raw else float(max_raw_h)
     est_h = max(4.0, est_h)
+    diacritic_tol = max(1, int(0.12 * est_h))
 
     def _is_long_horizontal(box: List[int]) -> bool:
         bw = box[2] - box[0]
         bh = max(1, box[3] - box[1])
         return (bw >= 4.0 * bh or bw >= 1.8 * est_h) and bh <= 0.35 * est_h
 
-    # Merge vertically overlapping glyph parts (diacritics, i/j dots, split strokes)
-    # without ever absorbing a long melisma underscore.
-    raw_boxes.sort(key=lambda b: (b[0], b[1]))
-    merged_boxes: List[List[int]] = []
-    for box in raw_boxes:
-        if _is_long_horizontal(box):
-            merged_boxes.append(box)
-            continue
-
+    def _is_small_mark(box: List[int]) -> bool:
         bw = box[2] - box[0]
         bh = box[3] - box[1]
-        is_small_mark = bh <= 0.45 * est_h and bw <= 0.70 * est_h
-        tol = 2 if is_small_mark else 0
+        return bh <= 0.45 * est_h and bw <= 0.70 * est_h
+
+    def _vertically_separated(b1: List[int], b2: List[int]) -> bool:
+        """Require vertical separation above/below x-height before merging diacritics."""
+        y_ov = min(b1[3], b2[3]) - max(b1[1], b2[1])
+        min_h = max(1, min(b1[3] - b1[1], b2[3] - b2[1]))
+        if y_ov <= int(round(0.25 * min_h)):
+            return True
+        # Also allow when the smaller box sits cleanly in the upper/lower 35% of the taller box
+        small, tall = (b1, b2) if (b1[3] - b1[1]) <= (b2[3] - b2[1]) else (b2, b1)
+        th = max(1, tall[3] - tall[1])
+        return small[3] <= tall[1] + 0.35 * th or small[1] >= tall[3] - 0.35 * th
+
+    def _col_ink_overlap(
+        b1: List[int], lbls1: List[int], b2: List[int], lbls2: List[int]
+    ) -> int:
+        """Count columns where BOTH components actually contain ink pixels."""
+        ox0 = max(b1[0], b2[0])
+        ox1 = min(b1[2], b2[2])
+        if ox1 <= ox0:
+            return 0
+        oy0 = min(b1[1], b2[1])
+        oy1 = max(b1[3], b2[3])
+        sub = labels[oy0:oy1, ox0:ox1]
+        m1 = np.isin(sub, lbls1).any(axis=0)
+        m2 = np.isin(sub, lbls2).any(axis=0)
+        return int(np.count_nonzero(m1 & m2))
+
+    def _can_merge_parts(
+        b1: List[int], lbls1: List[int], b2: List[int], lbls2: List[int]
+    ) -> int:
+        """Return positive merge score if two CC groups belong to the same glyph, else 0."""
+        if _is_long_horizontal(b1) or _is_long_horizontal(b2):
+            return 0
+        small_either = _is_small_mark(b1) or _is_small_mark(b2)
+        if small_either and _vertically_separated(b1, b2):
+            ov = min(b1[2] + diacritic_tol, b2[2] + diacritic_tol) - max(
+                b1[0] - diacritic_tol, b2[0] - diacritic_tol
+            )
+            return ov if ov > 0 else 0
+
+        # Non-diacritic parts: use column-ink overlap rather than raw bbox overlap
+        # so slanted italic glyphs whose bboxes graze each other stay separate,
+        # while truly vertically stacked strokes (e.g. '=', ':', broken stems) merge.
+        ink_ov = _col_ink_overlap(b1, lbls1, b2, lbls2)
+        min_w = max(1, min(b1[2] - b1[0], b2[2] - b2[0]))
+        if ink_ov >= max(1, int(round(0.45 * min_w))):
+            return ink_ov
+        return 0
+
+    # Pass 1: merge vertically overlapping glyph parts (diacritics, i/j dots, stacked strokes)
+    raw_items.sort(key=lambda item: (item[0][0], item[0][1]))
+    merged_items: List[Tuple[List[int], List[int]]] = []
+    for box, lbls in raw_items:
+        if _is_long_horizontal(box):
+            merged_items.append((box, lbls))
+            continue
 
         best_idx = -1
-        best_overlap = -1
-        for idx, mb in enumerate(merged_boxes):
-            if _is_long_horizontal(mb):
-                continue
-            ov = min(box[2] + tol, mb[2] + tol) - max(box[0] - tol, mb[0] - tol)
-            # Require strict X overlap for normal strokes, or within tol for diacritic marks
-            if ov > 0:
-                if ov > best_overlap:
-                    best_overlap = ov
-                    best_idx = idx
+        best_score = 0
+        for idx, (mb, mlbls) in enumerate(merged_items):
+            score = _can_merge_parts(box, lbls, mb, mlbls)
+            if score > best_score:
+                best_score = score
+                best_idx = idx
         if best_idx >= 0:
-            mb = merged_boxes[best_idx]
+            mb, mlbls = merged_items[best_idx]
             mb[0] = min(mb[0], box[0])
             mb[1] = min(mb[1], box[1])
             mb[2] = max(mb[2], box[2])
             mb[3] = max(mb[3], box[3])
+            mlbls.extend(lbls)
         else:
-            merged_boxes.append(box)
+            merged_items.append((box, lbls))
 
-    # Second pass: catch any small diacritic mark that appeared before its base letter
-    merged_boxes.sort(key=lambda b: (b[0], b[1]))
-    glyphs: List[List[int]] = []
-    for box in merged_boxes:
-        if _is_long_horizontal(box) or not glyphs:
-            glyphs.append(box)
+    # Pass 2: catch any small diacritic mark that appeared before its base letter
+    merged_items.sort(key=lambda item: (item[0][0], item[0][1]))
+    glyph_items: List[Tuple[List[int], List[int]]] = []
+    for box, lbls in merged_items:
+        if not glyph_items:
+            glyph_items.append((box, lbls))
             continue
-        prev = glyphs[-1]
-        if _is_long_horizontal(prev):
-            glyphs.append(box)
-            continue
-        bw = box[2] - box[0]
-        bh = box[3] - box[1]
-        pw = prev[2] - prev[0]
-        ph = prev[3] - prev[1]
-        small_either = (bh <= 0.45 * est_h and bw <= 0.70 * est_h) or (
-            ph <= 0.45 * est_h and pw <= 0.70 * est_h
-        )
-        tol = 2 if small_either else 0
-        if min(box[2] + tol, prev[2] + tol) > max(box[0] - tol, prev[0] - tol):
-            prev[0] = min(prev[0], box[0])
-            prev[1] = min(prev[1], box[1])
-            prev[2] = max(prev[2], box[2])
-            prev[3] = max(prev[3], box[3])
+        prev_box, prev_lbls = glyph_items[-1]
+        if _can_merge_parts(box, lbls, prev_box, prev_lbls) > 0:
+            prev_box[0] = min(prev_box[0], box[0])
+            prev_box[1] = min(prev_box[1], box[1])
+            prev_box[2] = max(prev_box[2], box[2])
+            prev_box[3] = max(prev_box[3], box[3])
+            prev_lbls.extend(lbls)
         else:
-            glyphs.append(box)
+            glyph_items.append((box, lbls))
+
+    glyphs = [b for b, _ in glyph_items]
 
     # Compute letter-band geometry from non-flat glyphs
     letter_glyphs = [
@@ -496,15 +828,31 @@ def segment_lyric_strip(strip_rgb: np.ndarray) -> List[LyricIsland]:
     if not letter_glyphs:
         letter_glyphs = glyphs
 
-    med_char_h = float(np.median([g[3] - g[1] for g in letter_glyphs]))
-    med_char_h = max(4.0, med_char_h)
-    band_y0 = float(np.percentile([g[1] for g in letter_glyphs], 10))
-    band_y1 = float(np.percentile([g[3] for g in letter_glyphs], 90))
+    letter_hs = [g[3] - g[1] for g in letter_glyphs]
+    med_char_h = max(4.0, float(np.median(letter_hs)))
+    p80_char_h = max(4.0, float(np.percentile(letter_hs, 80)))
+    band_y0 = float(np.percentile([g[1] for g in letter_glyphs], 20))
+    band_y1 = float(np.percentile([g[3] for g in letter_glyphs], 85))
     band_h = max(med_char_h, band_y1 - band_y0, 1.0)
+
+    # First filter out flat top-edge artifacts (e.g. dipping slurs / staff fragments)
+    # so they neither become false syllables nor distort hyphen L/R gaps.
+    kept_glyphs: List[List[int]] = []
+    for g in glyphs:
+        gw = g[2] - g[0]
+        gh = max(1, g[3] - g[1])
+        yc_rel = (0.5 * (g[1] + g[3]) - band_y0) / band_h
+        if yc_rel < 0.22 and gw >= 2.0 * gh:
+            continue
+        kept_glyphs.append(g)
+
+    if not kept_glyphs:
+        return []
 
     # Classify each glyph as "melisma", "hyphen", or "letter"
     tagged: List[Tuple[str, List[int]]] = []
-    for g in glyphs:
+    min_hyphen_gap = 0.25 * med_char_h
+    for idx, g in enumerate(kept_glyphs):
         gw = g[2] - g[0]
         gh = max(1, g[3] - g[1])
         yc_rel = (0.5 * (g[1] + g[3]) - band_y0) / band_h
@@ -514,12 +862,21 @@ def segment_lyric_strip(strip_rgb: np.ndarray) -> List[LyricIsland]:
             and gh <= 0.32 * med_char_h
             and yc_rel >= 0.60
         )
+        left_gap = float(g[0] - kept_glyphs[idx - 1][2]) if idx > 0 else float("inf")
+        right_gap = (
+            float(kept_glyphs[idx + 1][0] - g[2])
+            if idx + 1 < len(kept_glyphs)
+            else float("inf")
+        )
         is_hyphen = (
             not is_melisma
             and gw >= 1.5 * gh
             and gh <= 0.38 * med_char_h
-            and gw <= 1.6 * med_char_h
+            and gw <= 1.0 * med_char_h
             and 0.25 <= yc_rel <= 0.75
+            and left_gap >= min_hyphen_gap
+            and right_gap >= min_hyphen_gap
+            and _has_single_vertical_run(ink[g[1] : g[3], g[0] : g[2]])
         )
         if is_melisma:
             tagged.append(("melisma", g))
@@ -528,8 +885,43 @@ def segment_lyric_strip(strip_rgb: np.ndarray) -> List[LyricIsland]:
         else:
             tagged.append(("letter", g))
 
+    # Adaptive 1D Otsu gap threshold clamped to [0.25, 0.55] * p80_char_h
+    lo_gap = max(3.0, 0.25 * p80_char_h)
+    hi_gap = max(lo_gap + 1.0, 0.55 * p80_char_h)
+    letter_gaps: List[float] = []
+    for idx in range(len(tagged) - 1):
+        k0, b0 = tagged[idx]
+        k1, b1 = tagged[idx + 1]
+        if k0 == "letter" and k1 == "letter":
+            g_val = float(b1[0] - b0[2])
+            if g_val > 0.0:
+                letter_gaps.append(g_val)
+
+    otsu_t = _otsu_1d_threshold(letter_gaps) if len(letter_gaps) >= 3 else None
+    if otsu_t is not None:
+        gap_thresh = float(np.clip(otsu_t, lo_gap, hi_gap))
+    else:
+        gap_thresh = float(np.clip(0.32 * p80_char_h, lo_gap, hi_gap))
+    punct_max_gap = max(gap_thresh, 0.45 * est_h)
+
+    def _is_trailing_punct(idx: int, box: List[int]) -> bool:
+        """Detect small trailing punctuation (., ';:!?) to keep attached to its syllable."""
+        bw = box[2] - box[0]
+        bh = max(1, box[3] - box[1])
+        if bw <= 0.42 * est_h and bh <= 0.55 * est_h:
+            return True
+        # Narrow 2-run punctuation ('!', '?') at end of a syllable/word
+        if bw <= 0.45 * est_h and not _has_single_vertical_run(
+            ink[box[1] : box[3], box[0] : box[2]]
+        ):
+            if idx + 1 >= len(tagged):
+                return True
+            nk, nb = tagged[idx + 1]
+            if nk != "letter" or float(nb[0] - box[2]) > gap_thresh:
+                return True
+        return False
+
     # Group close letters into syllables while keeping hyphens/melismas & wide gaps separate
-    gap_thresh = max(3, int(0.28 * med_char_h))
     raw_islands: List[LyricIsland] = []
     cur_syl: Optional[List[int]] = None
 
@@ -549,7 +941,7 @@ def segment_lyric_strip(strip_rgb: np.ndarray) -> List[LyricIsland]:
             )
             cur_syl = None
 
-    for kind, box in tagged:
+    for idx, (kind, box) in enumerate(tagged):
         if kind in ("hyphen", "melisma"):
             _flush_syl()
             x0, y0, x1, y1 = box
@@ -566,14 +958,16 @@ def segment_lyric_strip(strip_rgb: np.ndarray) -> List[LyricIsland]:
         else:
             if cur_syl is None:
                 cur_syl = list(box)
-            elif (box[0] - cur_syl[2]) <= gap_thresh:
-                cur_syl[0] = min(cur_syl[0], box[0])
-                cur_syl[1] = min(cur_syl[1], box[1])
-                cur_syl[2] = max(cur_syl[2], box[2])
-                cur_syl[3] = max(cur_syl[3], box[3])
             else:
-                _flush_syl()
-                cur_syl = list(box)
+                gap = float(box[0] - cur_syl[2])
+                if gap <= gap_thresh or (gap <= punct_max_gap and _is_trailing_punct(idx, box)):
+                    cur_syl[0] = min(cur_syl[0], box[0])
+                    cur_syl[1] = min(cur_syl[1], box[1])
+                    cur_syl[2] = max(cur_syl[2], box[2])
+                    cur_syl[3] = max(cur_syl[3], box[3])
+                else:
+                    _flush_syl()
+                    cur_syl = list(box)
     _flush_syl()
 
     # Attach hyphen/melisma flags to preceding syllables and return syllables only
@@ -787,11 +1181,85 @@ def stitch_compacted_lyric_strip(
 # ---------------------------------------------------------------------------
 
 
+def _strip_leading_verse_number_syllables(
+    syllables: List[RecoveredSyllable],
+) -> List[RecoveredSyllable]:
+    """Strip a leading verse number (e.g. ``1.``, ``2)``, isolated ``1``) from recovered syllables."""
+    if not syllables:
+        return syllables
+    first = syllables[0]
+    txt = first.text.strip()
+    # Case 1: isolated leftmost short single-slot island matching ^\d+[.)]?$
+    if first.affix == "single" and len(syllables) > 1 and _VERSE_NUM_ONLY_RE.match(txt):
+        return syllables[1:]
+    # Case 2: leading "1. " / "2) " prefix attached to the first lyric syllable
+    if _VERSE_NUM_PREFIX_RE.match(txt):
+        stripped = _VERSE_NUM_PREFIX_RE.sub("", txt, count=1).strip()
+        if stripped:
+            out = list(syllables)
+            out[0] = RecoveredSyllable(
+                text=stripped,
+                affix=first.affix,
+                x_center_norm=first.x_center_norm,
+                has_melisma=first.has_melisma,
+            )
+            return out
+    return syllables
+
+
+def _is_vowel_cluster(cluster: str) -> bool:
+    return bool(cluster) and _has_vowel(cluster)
+
+
+def _right_starts_with_cv(right_clusters: Sequence[str]) -> bool:
+    """Return True if ``right_clusters`` begins with an onset consonant/digraph + vowel."""
+    if len(right_clusters) < 2:
+        return False
+    if _is_vowel_cluster(right_clusters[0]):
+        return False
+    # Check multi-char indivisible digraph onsets (e.g. "schö", "chen", "the")
+    joined = "".join(right_clusters).lower()
+    for dg in _INDIVISIBLE_DIGRAPHS:
+        if joined.startswith(dg):
+            rem = joined[len(dg) :]
+            return bool(rem) and _has_vowel(rem[0])
+    return _is_vowel_cluster(right_clusters[1])
+
+
+def _splits_indivisible_digraph(clusters: Sequence[str], cut_idx: int) -> bool:
+    """Return True if cutting ``clusters`` at ``cut_idx`` splits an indivisible digraph."""
+    if cut_idx <= 0 or cut_idx >= len(clusters):
+        return False
+    # Map cluster index -> char offset in lowercased joined string
+    offsets: List[int] = [0]
+    parts: List[str] = []
+    for c in clusters:
+        parts.append(c.lower())
+        offsets.append(offsets[-1] + len(c))
+    word_low = "".join(parts)
+    cut_char = offsets[cut_idx]
+    for dg in _INDIVISIBLE_DIGRAPHS:
+        dg_len = len(dg)
+        start = max(0, cut_char - dg_len + 1)
+        end = min(len(word_low) - dg_len, cut_char - 1)
+        for pos in range(start, end + 1):
+            if word_low[pos : pos + dg_len] == dg:
+                return True
+    return False
+
+
 def _split_word_into_slots(
     word: str,
     slots: Sequence[StitchedSyllableSlot],
 ) -> Optional[List[str]]:
-    """Split a recognized word into ``len(slots)`` non-empty syllable strings."""
+    """Split a recognized word into ``len(slots)`` non-empty syllable strings.
+
+    Uses proportional glyph-advance-width targeting plus a zero-dep Maximal
+    Onset / digraph-protection soft tie-breaker within ``±1`` grapheme cluster
+    (penalizing splits through ``sch``/``ch``/``ck``/``th``/``sh``/``gn``/``gl``/
+    ``qu``/``ph``, apostrophes, and vowelless chunks, and rewarding clean
+    ``V|CV`` and ``VC|CV`` boundaries).
+    """
     k = len(slots)
     if k == 0:
         return []
@@ -811,6 +1279,8 @@ def _split_word_into_slots(
     n = len(clusters)
     if n < k:
         return None
+    if n == k:
+        return list(clusters)
 
     # Cumulative proportional glyph-advance weights of the OCR word's grapheme clusters
     c_weights = [_char_advance_weight(c) for c in clusters]
@@ -835,28 +1305,58 @@ def _split_word_into_slots(
         cuts.append(best_pos)
     cuts.append(n)
 
-    # Gentle <= 1 char snap only when a slice lacks a vowel AND the shifted cut
-    # stays close to the pixel-width proportion (never overriding clear matches
-    # like all-consonant syllables).
+    # Maximal Onset / Digraph-Protection soft tie-breaker within +-1 cluster
+    word_has_vowel = _has_vowel(clean_word)
     for b in range(1, k):
-        left_txt = "".join(clusters[cuts[b - 1] : cuts[b]])
-        right_txt = "".join(clusters[cuts[b] : cuts[b + 1]])
-        if _has_vowel(left_txt) and _has_vowel(right_txt):
-            continue
         target_frac = float(sum(s_widths[:b])) / total_sw
         cur_p = cuts[b]
-        cur_err = abs((cum_cw[cur_p] / total_cw) - target_frac)
-        for cand_p in (cur_p - 1, cur_p + 1):
-            if cand_p <= cuts[b - 1] or cand_p >= cuts[b + 1]:
+        lo_bound = cuts[b - 1]
+        hi_bound = cuts[b + 1]
+        base_err = abs((cum_cw[cur_p] / total_cw) - target_frac)
+
+        best_p = cur_p
+        best_score = float("inf")
+        for cand_p in (cur_p - 1, cur_p, cur_p + 1):
+            if cand_p <= lo_bound or cand_p >= hi_bound:
                 continue
-            cand_err = abs((cum_cw[cand_p] / total_cw) - target_frac)
-            if cand_err > cur_err + 0.035:
+            w_err = abs((cum_cw[cand_p] / total_cw) - target_frac)
+            if cand_p != cur_p and w_err > base_err + 0.08:
                 continue
-            cand_l = "".join(clusters[cuts[b - 1] : cand_p])
-            cand_r = "".join(clusters[cand_p : cuts[b + 1]])
-            if _has_vowel(cand_l) and _has_vowel(cand_r):
-                cuts[b] = cand_p
-                break
+
+            left_c = clusters[lo_bound:cand_p]
+            right_c = clusters[cand_p:hi_bound]
+            left_s = "".join(left_c)
+            right_s = "".join(right_c)
+
+            penalty = 0.0
+            # Penalize splitting indivisible digraphs/trigraphs
+            if _splits_indivisible_digraph(clusters, cand_p):
+                penalty += 0.06
+            # Penalize splitting immediately across FR/IT apostrophes (l'|a or l|'a)
+            if (left_s and left_s[-1] in _APOSTROPHES) or (
+                right_s and right_s[0] in _APOSTROPHES
+            ):
+                penalty += 0.06
+            # Penalize vowelless chunks (gentle so all-consonant slots aren't overridden)
+            if word_has_vowel:
+                if not _has_vowel(left_s):
+                    penalty += 0.04
+                if not _has_vowel(right_s):
+                    penalty += 0.04
+            # Reward clean V|CV and VC|CV Maximal Onset boundaries
+            if _right_starts_with_cv(right_c):
+                if _is_vowel_cluster(left_c[-1]):
+                    penalty -= 0.022
+                elif len(left_c) >= 2 and _is_vowel_cluster(left_c[-2]):
+                    penalty -= 0.018
+
+            score = w_err + penalty
+            if score < best_score - 1e-9 or (
+                abs(score - best_score) <= 1e-9 and cand_p == cur_p
+            ):
+                best_score = score
+                best_p = cand_p
+        cuts[b] = best_p
 
     return ["".join(clusters[cuts[i] : cuts[i + 1]]) for i in range(k)]
 
@@ -867,6 +1367,9 @@ def split_ocr_text_to_syllables(
 ) -> Optional[List[RecoveredSyllable]]:
     """Map OCR output text back to exact syllables, affixes, and note x-centers.
 
+    Applies multilingual rules (FR/IT apostrophes kept word-internal, elision
+    slur ``‿`` never split, CJK 1 grapheme cluster = 1 syllable with
+    hyphen-chaining disabled) and strips leading verse numbers (``1.``, ``2.``).
     Returns ``None`` on unresolvable word-count mismatch so callers never
     corrupt note alignment.
     """
@@ -876,12 +1379,57 @@ def split_ocr_text_to_syllables(
         return None
 
     norm = unicodedata.normalize("NFC", str(ocr_text))
+    # Keep elision slur ‿ attached to both flanking syllables even if OCR inserted spaces
+    norm = _ELISION_SPACE_RE.sub(_ELISION_SLUR, norm)
     raw_tokens = [t for t in _WS_RE.split(norm.strip()) if t]
     ocr_words = [t for t in raw_tokens if not _DASH_ONLY_RE.match(t)]
     if not ocr_words:
         return None
 
+    # Strip leading verse-number prefix when OCR emitted "1. Hallelujah" vs 2 word groups
     total_syllables = sum(len(g.slots) for g in word_groups)
+    if (
+        len(ocr_words) > 1
+        and _VERSE_NUM_PUNCT_ONLY_RE.match(ocr_words[0])
+        and len(ocr_words) - 1 in (len(word_groups), total_syllables)
+    ):
+        ocr_words = ocr_words[1:]
+    elif ocr_words and _VERSE_NUM_PREFIX_RE.match(ocr_words[0]):
+        cleaned_first = _VERSE_NUM_PREFIX_RE.sub("", ocr_words[0], count=1).strip()
+        if cleaned_first:
+            ocr_words[0] = cleaned_first
+
+    # Re-join FR/IT apostrophe splits if OCR inserted a space (e.g. "l' amor" -> "l'amor")
+    if len(ocr_words) > len(word_groups):
+        rejoined = _APOS_SPACE_RE.sub(r"\1\2", " ".join(ocr_words))
+        cand_words = [t for t in _WS_RE.split(rejoined.strip()) if t and not _DASH_ONLY_RE.match(t)]
+        if len(cand_words) in (len(word_groups), total_syllables):
+            ocr_words = cand_words
+
+    # Multilingual CJK rule: 1 grapheme cluster (fusing small kana ゃゅょっー) = 1 syllable,
+    # with hyphen-chaining disabled (all affixes = "single").
+    if _is_cjk_text(" ".join(ocr_words)):
+        flat_slots = [slot for grp in word_groups for slot in grp.slots]
+        # Strip leading verse number token if present before CJK text
+        cjk_words = list(ocr_words)
+        if len(cjk_words) > 1 and _VERSE_NUM_ONLY_RE.match(cjk_words[0]):
+            if len(flat_slots) > 1 and word_groups[0].slots[0].affix == "single":
+                cjk_words = cjk_words[1:]
+                flat_slots = flat_slots[1:]
+            else:
+                cjk_words = cjk_words[1:]
+        cjk_stream = re.sub(r"[-–—_\s]+", "", "".join(cjk_words))
+        cjk_clusters = _split_grapheme_clusters(cjk_stream)
+        if len(cjk_clusters) == len(flat_slots):
+            return [
+                RecoveredSyllable(
+                    text=cl,
+                    affix="single",
+                    x_center_norm=slot.orig_x_center_norm,
+                    has_melisma=slot.has_melisma,
+                )
+                for cl, slot in zip(cjk_clusters, flat_slots)
+            ]
 
     # Case A: exact word-group count match
     if len(ocr_words) == len(word_groups):
@@ -899,7 +1447,7 @@ def split_ocr_text_to_syllables(
                         has_melisma=slot.has_melisma,
                     )
                 )
-        return recovered
+        return _strip_leading_verse_number_syllables(recovered)
 
     # Case B: 1-to-1 syllable count match (e.g. OCR emitted spaces between syllables)
     if len(ocr_words) == total_syllables:
@@ -917,7 +1465,7 @@ def split_ocr_text_to_syllables(
                     has_melisma=slot.has_melisma,
                 )
             )
-        return recovered
+        return _strip_leading_verse_number_syllables(recovered)
 
     # Safe fallback: never misalign notes on ambiguous word counts
     return None
@@ -975,15 +1523,18 @@ def split_ocr_chars_by_x(
 
         buckets[matched_idx].append(ch)
 
-    return [
+    raw_texts = [unicodedata.normalize("NFC", "".join(chars)) for chars in buckets]
+    is_cjk = _is_cjk_text(" ".join(raw_texts))
+    recovered = [
         RecoveredSyllable(
-            text=unicodedata.normalize("NFC", "".join(chars)),
-            affix=slot.affix,
+            text=txt,
+            affix="single" if is_cjk else slot.affix,
             x_center_norm=slot.orig_x_center_norm,
             has_melisma=slot.has_melisma,
         )
-        for chars, slot in zip(buckets, flat_slots)
+        for txt, slot in zip(raw_texts, flat_slots)
     ]
+    return _strip_leading_verse_number_syllables(recovered)
 
 
 # ---------------------------------------------------------------------------
@@ -998,8 +1549,17 @@ def recognize_lyric_corridor(
     strip_hyphens: bool = True,
     conf_thresh: float = 0.65,
     max_verses: int = 4,
+    recognize_char_x_fn: Optional[
+        Callable[[np.ndarray], Tuple[str, float, List[Tuple[str, float]]]]
+    ] = None,
 ) -> Tuple[List[List[RecoveredSyllable]], Dict[str, Any]]:
     """Run full lyric corridor OCR: verse slicing -> stitching -> OCR -> syllable recovery.
+
+    When ``recognize_char_x_fn`` is provided and returns non-empty
+    ``chars_with_x`` (``[(char, x_px), ...]``), maps characters directly onto
+    stitched ``[dst_x0, dst_x1]`` slots via ``split_ocr_chars_by_x`` (zero
+    font-width assumptions), falling back to ``split_ocr_text_to_syllables``
+    only if ``chars_with_x`` is empty or fails to populate all slots.
 
     Returns ``(per_verse_syllables, stats)``.
     """
@@ -1032,7 +1592,12 @@ def recognize_lyric_corridor(
             islands,
             strip_hyphens=strip_hyphens,
         )
-        ocr_text, ocr_conf = recognize_fn(compacted.image_rgb)
+        chars_with_x: List[Tuple[str, float]] = []
+        if recognize_char_x_fn is not None:
+            ocr_text, ocr_conf, raw_cx = recognize_char_x_fn(compacted.image_rgb)
+            chars_with_x = list(raw_cx) if raw_cx else []
+        else:
+            ocr_text, ocr_conf = recognize_fn(compacted.image_rgb)
         ocr_text_str = str(ocr_text or "").strip()
         ocr_conf_f = float(ocr_conf or 0.0)
 
@@ -1052,7 +1617,21 @@ def recognize_lyric_corridor(
             )
             continue
 
-        syllables = split_ocr_text_to_syllables(ocr_text_str, compacted.word_groups)
+        syllables: Optional[List[RecoveredSyllable]] = None
+        align_method = "text"
+        if chars_with_x:
+            try:
+                cand_syls = split_ocr_chars_by_x(chars_with_x, compacted.word_groups)
+                if cand_syls and all(s.text for s in cand_syls):
+                    syllables = cand_syls
+                    align_method = "ctc_x"
+            except Exception:
+                syllables = None
+
+        if syllables is None:
+            syllables = split_ocr_text_to_syllables(ocr_text_str, compacted.word_groups)
+            align_method = "text"
+
         if syllables is None:
             per_verse_out.append([])
             per_verse_stats.append(
@@ -1080,6 +1659,7 @@ def recognize_lyric_corridor(
                 "num_word_groups": len(compacted.word_groups),
                 "ocr_text": ocr_text_str,
                 "ocr_conf": ocr_conf_f,
+                "align_method": align_method,
                 "status": "ok",
                 "num_recovered": len(syllables),
             }

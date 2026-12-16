@@ -524,3 +524,366 @@ def test_split_ocr_chars_by_x_exact_ctc_alignment() -> None:
     assert [r.x_center_norm for r in rec] == [0.15, 0.50, 0.85]
     assert [r.has_melisma for r in rec] == [False, True, False]
 
+
+# ---------------------------------------------------------------------------
+# Test 7: Tiled Valley Verse Slicing (Tilted + Touching Descenders/Ascenders)
+# ---------------------------------------------------------------------------
+
+
+def test_slice_verse_strips_tilted_and_touching_two_verses() -> None:
+    """3-tile valley slicing splits both touching-descender and ~2.5 deg tilted 2-verse corridors."""
+    v1_rgb, _ = _render_lyric_line(
+        [("syl", "Hal"), ("hyphen", "-"), ("syl", "le"), ("space", ""), ("syl", "praise")],
+        width=900,
+        height=56,
+        font_size=28,
+    )
+    v2_rgb, _ = _render_lyric_line(
+        [("syl", "Blüm"), ("hyphen", "-"), ("syl", "lein"), ("space", ""), ("syl", "blüht")],
+        width=900,
+        height=56,
+        font_size=28,
+    )
+    bg = (248, 245, 238)
+
+    # Case A: Touching descender/ascender bridge (no zero row anywhere in global projection)
+    v1_tight = v1_rgb[8:48, :, :]
+    v2_tight = v2_rgb[8:48, :, :]
+    spacer_touch = np.full((6, 900, 3), bg, dtype=np.uint8)
+    corridor_touch = np.concatenate([v1_tight, spacer_touch, v2_tight], axis=0)
+    # Paint 2 narrow descender/ascender bridges connecting actual letters of verse 1 and verse 2
+    corridor_touch[26:62, 60:62, :] = (20, 20, 22)
+    corridor_touch[26:62, 375:377, :] = (20, 20, 22)
+
+    verses_touch = slice_verse_strips(corridor_touch, max_verses=4)
+    assert len(verses_touch) == 2, f"Expected 2 verses on touching corridor, got {len(verses_touch)}"
+    assert len(segment_lyric_strip(verses_touch[0][0])) == 3
+    assert len(segment_lyric_strip(verses_touch[1][0])) == 3
+
+    # Case B: Tilted ~2.5 deg 2-verse corridor (global row_proj smears both verses together)
+    spacer_tilt = np.full((18, 900, 3), bg, dtype=np.uint8)
+    flat_2v = np.concatenate([v1_rgb, spacer_tilt, v2_rgb], axis=0)
+    pad_top_bot = np.full((32, 900, 3), bg, dtype=np.uint8)
+    padded = np.concatenate([pad_top_bot, flat_2v, pad_top_bot], axis=0)
+    pil_tilted = Image.fromarray(padded).rotate(
+        2.5, resample=Image.Resampling.BICUBIC, expand=False, fillcolor=bg
+    )
+    tilted_rgb = np.asarray(pil_tilted, dtype=np.uint8)
+
+    verses_tilt = slice_verse_strips(tilted_rgb, max_verses=4)
+    assert len(verses_tilt) == 2, f"Expected 2 verses on tilted corridor, got {len(verses_tilt)}"
+    (s1, (y0_1, y1_1)), (s2, (y0_2, y1_2)) = verses_tilt
+    assert 0.0 <= y0_1 < y1_1 <= y0_2 + 0.05 < y1_2 <= 1.0
+    assert len(segment_lyric_strip(s1)) == 3
+    assert len(segment_lyric_strip(s2)) == 3
+
+
+# ---------------------------------------------------------------------------
+# Test 8: Strict Hyphen Guard ('=' vs '-'), Top-Edge Slur Drop, Trailing Punct
+# ---------------------------------------------------------------------------
+
+
+def test_segment_rejects_equals_as_hyphen_drops_top_artifact_and_keeps_punct() -> None:
+    """'=' is rejected as a hyphen, flat top-edge slur fragments are dropped, and ',' stays attached."""
+    strip_rgb, _ = _render_lyric_line(
+        [
+            ("syl", "Blüm"),
+            ("hyphen", "-"),
+            ("syl", "lein,"),
+            ("space", ""),
+            ("syl", "blüht"),
+        ],
+        width=1050,
+        height=76,
+        font_size=32,
+        musical_gap_px=100,
+    )
+    # Paint a flat top-edge slur/staff fragment near top of strip (yc_rel < 0.22, gw >= 2 * gh)
+    strip_rgb = strip_rgb.copy()
+    strip_rgb[4:7, 680:720, :] = (20, 20, 22)
+
+    islands = segment_lyric_strip(strip_rgb)
+    assert len(islands) == 3, f"Expected 3 syllables (top artifact dropped, comma kept), got {islands}"
+    assert [isl.is_hyphen_after for isl in islands] == [True, False, False]
+
+    # Now build a strip with an isolated '=' between two words (2 vertical ink runs -> NOT a hyphen)
+    strip_eq, exp_eq = _render_lyric_line(
+        [("syl", "Hal"), ("space", ""), ("syl", "praise")],
+        width=900,
+        height=76,
+        font_size=32,
+        musical_gap_px=95,
+    )
+    strip_eq = strip_eq.copy()
+    mid_x = int(0.5 * (exp_eq[0]["x1"] + exp_eq[1]["x0"]))
+    # Two stacked 12x3 horizontal bars separated by a 4px vertical gap ('=')
+    strip_eq[36:39, mid_x - 6 : mid_x + 6, :] = (20, 20, 22)
+    strip_eq[43:46, mid_x - 6 : mid_x + 6, :] = (20, 20, 22)
+
+    islands_eq = segment_lyric_strip(strip_eq)
+    assert all(not isl.is_hyphen_after for isl in islands_eq), (
+        f"'=' must NEVER be classified as a hyphen: {islands_eq}"
+    )
+
+
+# ---------------------------------------------------------------------------
+# Test 9: Leading Verse-Number Stripping ("1.", "2.")
+# ---------------------------------------------------------------------------
+
+
+def test_leading_verse_number_stripping() -> None:
+    """Leading '1.' / '2.' verse numbers never become syllable #0 or shift alignment."""
+    strip_v1, exp_v1 = _render_lyric_line(
+        [
+            ("syl", "1."),
+            ("space", ""),
+            ("syl", "Blüm"),
+            ("hyphen", "-"),
+            ("syl", "lein"),
+            ("space", ""),
+            ("syl", "blüht"),
+        ],
+        width=1100,
+        height=76,
+        font_size=32,
+        musical_gap_px=95,
+    )
+    islands = segment_lyric_strip(strip_v1)
+    assert len(islands) == 4  # "1.", "Blüm-", "lein", "blüht"
+    comp = stitch_compacted_lyric_strip(strip_v1, islands, strip_hyphens=True)
+
+    # Case A: text-splitting path with isolated leftmost "1."
+    rec = split_ocr_text_to_syllables("1. Blümlein blüht", comp.word_groups)
+    assert rec is not None
+    assert [r.text for r in rec] == ["Blüm", "lein", "blüht"]
+    assert [r.affix for r in rec] == ["begin", "end", "single"]
+    for r, e in zip(rec, exp_v1[1:]):
+        assert abs(r.x_center_norm - e["x_center_norm"]) < 0.005
+
+    # Case B: OCR prefix attached to first word without separate "1." island
+    rec_pref = split_ocr_text_to_syllables("2. Blümlein blüht", comp.word_groups[1:])
+    assert rec_pref is not None
+    assert [r.text for r in rec_pref] == ["Blüm", "lein", "blüht"]
+
+    rec_glued = split_ocr_text_to_syllables("1.Blümlein blüht", comp.word_groups[1:])
+    assert rec_glued is not None
+    assert [r.text for r in rec_glued] == ["Blüm", "lein", "blüht"]
+
+    # Case C: CTC char-x path with "1." in slot 0
+    slots = [s for g in comp.word_groups for s in g.slots]
+    chars_x: List[Tuple[str, float]] = []
+    for text_i, slot in zip(["1.", "Blüm", "lein", "blüht"], slots):
+        xs = np.linspace(slot.dst_x0 + 2, slot.dst_x1 - 2, len(text_i))
+        for ch, x in zip(text_i, xs):
+            chars_x.append((ch, float(x)))
+    rec_x = split_ocr_chars_by_x(chars_x, comp.word_groups)
+    assert [r.text for r in rec_x] == ["Blüm", "lein", "blüht"]
+    assert abs(rec_x[0].x_center_norm - exp_v1[1]["x_center_norm"]) < 0.005
+
+
+# ---------------------------------------------------------------------------
+# Test 10: Multilingual Rules (FR/IT Apostrophes, Elision Slur ‿, CJK)
+# ---------------------------------------------------------------------------
+
+
+def test_multilingual_apostrophe_elision_and_cjk() -> None:
+    """FR/IT apostrophes stay internal, ‿ elision never splits, and CJK splits 1 cluster = 1 syllable."""
+    # 1) FR/IT apostrophes: "l'a-mor" -> ["l'a", "mor"], "d'un" -> ["d'un"]
+    wg_fr = [
+        StitchedWordGroup(
+            word_index=0,
+            slots=[
+                StitchedSyllableSlot(0.20, 10, 42, 10, 42, pixel_width=32, affix="begin", has_melisma=False),
+                StitchedSyllableSlot(0.50, 110, 166, 44, 100, pixel_width=56, affix="end", has_melisma=False),
+            ],
+            dst_x0=10,
+            dst_x1=100,
+        ),
+        StitchedWordGroup(
+            word_index=1,
+            slots=[
+                StitchedSyllableSlot(0.80, 260, 320, 120, 180, pixel_width=60, affix="single", has_melisma=False),
+            ],
+            dst_x0=120,
+            dst_x1=180,
+        ),
+    ]
+    for ocr_variant in ("l'a-mor d'un", "l'amor d'un", "l' amor d' un"):
+        rec_fr = split_ocr_text_to_syllables(ocr_variant, wg_fr)
+        assert rec_fr is not None, f"Failed on FR/IT variant: {ocr_variant}"
+        assert [r.text for r in rec_fr] == ["l'a", "mor", "d'un"]
+        assert [r.affix for r in rec_fr] == ["begin", "end", "single"]
+
+    # 2) Elision slur ‿ (U+203F): "e‿in" stays on 1 syllable slot; "e‿in-no" never splits across ‿
+    wg_elision_1 = [
+        StitchedWordGroup(
+            word_index=0,
+            slots=[
+                StitchedSyllableSlot(0.50, 10, 70, 10, 70, pixel_width=60, affix="single", has_melisma=False),
+            ],
+            dst_x0=10,
+            dst_x1=70,
+        )
+    ]
+    for variant in ("e‿in", "e ‿ in"):
+        rec_el = split_ocr_text_to_syllables(variant, wg_elision_1)
+        assert rec_el is not None
+        assert [r.text for r in rec_el] == ["e‿in"]
+
+    wg_elision_2 = [
+        StitchedWordGroup(
+            word_index=0,
+            slots=[
+                StitchedSyllableSlot(0.25, 10, 56, 10, 56, pixel_width=46, affix="begin", has_melisma=False),
+                StitchedSyllableSlot(0.75, 120, 154, 58, 92, pixel_width=34, affix="end", has_melisma=False),
+            ],
+            dst_x0=10,
+            dst_x1=92,
+        )
+    ]
+    rec_el2 = split_ocr_text_to_syllables("e‿inno", wg_elision_2)
+    assert rec_el2 is not None
+    assert [r.text for r in rec_el2] == ["e‿in", "no"]
+
+    # 3) CJK: 1 grapheme cluster (fusing small kana ゃゅょっー) = 1 syllable, hyphen-chaining disabled
+    wg_cjk = [
+        StitchedWordGroup(
+            word_index=0,
+            slots=[
+                StitchedSyllableSlot(0.20, 10, 42, 10, 42, pixel_width=32, affix="begin", has_melisma=False),
+                StitchedSyllableSlot(0.50, 100, 132, 44, 76, pixel_width=32, affix="middle", has_melisma=False),
+                StitchedSyllableSlot(0.80, 190, 222, 78, 110, pixel_width=32, affix="end", has_melisma=False),
+            ],
+            dst_x0=10,
+            dst_x1=110,
+        )
+    ]
+    rec_kana = split_ocr_text_to_syllables("きゃーくら", wg_cjk)
+    assert rec_kana is not None
+    assert [r.text for r in rec_kana] == ["きゃー", "く", "ら"]
+    assert [r.affix for r in rec_kana] == ["single", "single", "single"]
+
+    wg_han = [
+        StitchedWordGroup(
+            word_index=0,
+            slots=[
+                StitchedSyllableSlot(0.15, 10, 40, 10, 40, pixel_width=30, affix="single", has_melisma=False),
+                StitchedSyllableSlot(0.40, 80, 110, 50, 80, pixel_width=30, affix="single", has_melisma=False),
+                StitchedSyllableSlot(0.65, 150, 180, 90, 120, pixel_width=30, affix="single", has_melisma=False),
+                StitchedSyllableSlot(0.90, 220, 250, 130, 160, pixel_width=30, affix="single", has_melisma=False),
+            ],
+            dst_x0=10,
+            dst_x1=160,
+        )
+    ]
+    rec_han = split_ocr_text_to_syllables("春夏秋冬", wg_han)
+    assert rec_han is not None
+    assert [r.text for r in rec_han] == ["春", "夏", "秋", "冬"]
+    assert [r.affix for r in rec_han] == ["single", "single", "single", "single"]
+
+
+# ---------------------------------------------------------------------------
+# Test 11: Digraph-Safe Maximal Onset Tie-Breaker ("Blüm-lein", "schö-ne", "ma-chen")
+# ---------------------------------------------------------------------------
+
+
+def test_digraph_safe_maximal_onset_tie_breaker() -> None:
+    """Soft tie-breaker protects indivisible digraphs and prefers clean V|CV & VC|CV cuts."""
+
+    def _two_slot_wg(w0: int, w1: int) -> List[StitchedWordGroup]:
+        return [
+            StitchedWordGroup(
+                word_index=0,
+                slots=[
+                    StitchedSyllableSlot(0.25, 10, 10 + w0, 10, 10 + w0, pixel_width=w0, affix="begin", has_melisma=False),
+                    StitchedSyllableSlot(0.75, 120, 120 + w1, 12 + w0, 12 + w0 + w1, pixel_width=w1, affix="end", has_melisma=False),
+                ],
+                dst_x0=10,
+                dst_x1=12 + w0 + w1,
+            )
+        ]
+
+    # Slightly perturbed slot widths that would naively split "Blü|mlein" -> VC|CV picks "Blüm|lein"
+    rec_bl = split_ocr_text_to_syllables("Blümlein", _two_slot_wg(48, 52))
+    assert rec_bl is not None
+    assert [r.text for r in rec_bl] == ["Blüm", "lein"]
+
+    # Slightly perturbed slot widths that would naively split "sch|öne" -> vowelless + V|CV picks "schö|ne"
+    rec_sc = split_ocr_text_to_syllables("schöne", _two_slot_wg(56, 44))
+    assert rec_sc is not None
+    assert [r.text for r in rec_sc] == ["schö", "ne"]
+
+    # Slightly perturbed slot widths that would naively split "mac|hen" -> digraph 'ch' protection picks "ma|chen"
+    rec_ma = split_ocr_text_to_syllables("machen", _two_slot_wg(46, 54))
+    assert rec_ma is not None
+    assert [r.text for r in rec_ma] == ["ma", "chen"]
+
+    # Slightly perturbed slot widths that would naively split "was|chen" -> trigraph 'sch' protection picks "wa|schen"
+    rec_wa = split_ocr_text_to_syllables("waschen", _two_slot_wg(42, 58))
+    assert rec_wa is not None
+    assert [r.text for r in rec_wa] == ["wa", "schen"]
+
+
+# ---------------------------------------------------------------------------
+# Test 12: Direct CTC Frame-X Hook (recognize_char_x_fn) in recognize_lyric_corridor
+# ---------------------------------------------------------------------------
+
+
+def test_recognize_lyric_corridor_char_x_hook_and_fallback() -> None:
+    """recognize_char_x_fn uses CTC x-coords first and falls back to text splitting when empty."""
+    strip_rgb, exp = _render_lyric_line(
+        [
+            ("syl", "Blüm"),
+            ("hyphen", "-"),
+            ("syl", "lein"),
+            ("space", ""),
+            ("syl", "blüht"),
+        ],
+        width=1000,
+        height=74,
+        font_size=32,
+        musical_gap_px=100,
+    )
+    islands = segment_lyric_strip(strip_rgb)
+    comp = stitch_compacted_lyric_strip(strip_rgb, islands, strip_hyphens=True)
+    flat_slots = [s for g in comp.word_groups for s in g.slots]
+    true_syls = ["Blüm", "lein", "blüht"]
+
+    def _mock_ctc_char_x(crop_rgb: np.ndarray) -> Tuple[str, float, List[Tuple[str, float]]]:
+        chars_x: List[Tuple[str, float]] = []
+        for syl_txt, slot in zip(true_syls, flat_slots):
+            xs = np.linspace(slot.dst_x0 + 2, slot.dst_x1 - 2, len(syl_txt))
+            for ch, x in zip(syl_txt, xs):
+                chars_x.append((ch, float(x)))
+        # Even if raw text had no spaces between words, CTC char-x aligns directly!
+        return "Blümleinblüht", 0.96, chars_x
+
+    def _should_not_be_called(_: np.ndarray) -> Tuple[str, float]:
+        raise AssertionError("recognize_fn should not be called when recognize_char_x_fn is provided")
+
+    verses_x, stats_x = recognize_lyric_corridor(
+        strip_rgb,
+        _should_not_be_called,
+        recognize_char_x_fn=_mock_ctc_char_x,
+    )
+    assert stats_x["verses_recovered"] == 1
+    assert stats_x["per_verse"][0]["align_method"] == "ctc_x"
+    assert [r.text for r in verses_x[0]] == ["Blüm", "lein", "blüht"]
+    assert [r.affix for r in verses_x[0]] == ["begin", "end", "single"]
+    for r, e in zip(verses_x[0], exp):
+        assert abs(r.x_center_norm - e["x_center_norm"]) < 0.005
+
+    # Fallback: when recognize_char_x_fn returns empty chars_with_x, fall back to text splitter
+    def _mock_empty_char_x(_: np.ndarray) -> Tuple[str, float, List[Tuple[str, float]]]:
+        return "Blümlein blüht", 0.92, []
+
+    verses_fb, stats_fb = recognize_lyric_corridor(
+        strip_rgb,
+        _should_not_be_called,
+        recognize_char_x_fn=_mock_empty_char_x,
+    )
+    assert stats_fb["verses_recovered"] == 1
+    assert stats_fb["per_verse"][0]["align_method"] == "text"
+    assert [r.text for r in verses_fb[0]] == ["Blüm", "lein", "blüht"]
+
+

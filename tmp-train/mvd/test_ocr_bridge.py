@@ -748,3 +748,215 @@ def test_end_to_end_refine_sys_lyr_widely_spaced_hyphenated_with_real_rapidocr()
     assert stats["ocr_lyric_syllables_recovered"] == 3
     assert stats["ocr_spans_replaced"] == 1
     assert stats["ocr_spans_kept_omr"] == 0
+
+
+# ---------------------------------------------------------------------------
+# Scout 1: Direct CTC Frame-x Extractor Tests (Real RapidOCR on CPU)
+# ---------------------------------------------------------------------------
+
+
+def _render_spaced_lyric_strip(
+    parts: Sequence[Tuple[int, str]],
+    *,
+    width: int = 700,
+    height: int = 90,
+    font_size: int = 36,
+    baseline_y: int = 24,
+) -> np.ndarray:
+    """Render widely-spaced lyric syllables/hyphens onto a clean white RGB strip."""
+    img = Image.new("RGB", (width, height), (255, 255, 255))
+    draw = ImageDraw.Draw(img)
+    font = _load_font(font_size)
+    for x0, txt in parts:
+        draw.text((x0, baseline_y), txt, fill=(15, 15, 15), font=font)
+    return np.asarray(img, dtype=np.uint8)
+
+
+def test_rapidocr_recognize_crop_with_char_x_monotonic_and_split_zero_width_assumptions():
+    """Real CPU test of RapidOCRBackend.recognize_crop_with_char_x on 'iiii-wwww' and
+    'mil-lion':
+      1. Exact decoded text with 1.35x stretch preventing CTC blank collapse on 'iiii'.
+      2. Strictly monotonic x_px timestamps in original crop pixel coordinates.
+      3. Direct integration with lyric_ocr_stitch.split_ocr_chars_by_x splitting
+         'iiii' vs 'wwww' and 'mil' vs 'lion' with ZERO character-width assumptions.
+      4. HybridOCRBackend delegates recognize_crop_with_char_x to Tier-1, and blank
+         crops return ('', 0.0, []).
+    """
+    import lyric_ocr_stitch as los
+
+    backend = ob.RapidOCRBackend(lang="LATIN", ocr_version="PPOCRV5", use_det=False)
+
+    # 1. Direct rendered crops: "iiii-wwww" and "mil-lion"
+    for expected in ("iiii-wwww", "mil-lion"):
+        crop = _render_text_crop(expected, font_size=36, pad=16)
+        ch, cw = crop.shape[:2]
+        txt, conf, char_xs = backend.recognize_crop_with_char_x(crop)
+        assert txt == expected, f"Expected {expected!r}, got {txt!r} (conf={conf:.3f})"
+        assert conf >= 0.75
+        assert len(char_xs) == len(expected)
+        xs = [x for _, x in char_xs]
+        assert all(0.0 <= x <= float(cw) for x in xs)
+        # Monotonic left-to-right frame timestamps
+        assert all(xs[i] < xs[i + 1] for i in range(len(xs) - 1)), f"Non-monotonic xs: {char_xs}"
+
+    # 2. Compacted lyric strip + split_ocr_chars_by_x (0 width assumptions!)
+    for spaced_parts, expected_syls in (
+        ([(40, "iiii"), (190, "-"), (310, "wwww")], ["iiii", "wwww"]),
+        ([(40, "mil"), (210, "-"), (340, "lion")], ["mil", "lion"]),
+    ):
+        strip = _render_spaced_lyric_strip(spaced_parts, width=620, height=90)
+        islands = los.segment_lyric_strip(strip)
+        assert len(islands) == 2
+        compacted = los.stitch_compacted_lyric_strip(strip, islands, strip_hyphens=True)
+        txt, conf, char_xs = backend.recognize_crop_with_char_x(compacted.image_rgb)
+        assert txt == "".join(expected_syls), f"Expected {''.join(expected_syls)!r}, got {txt!r}"
+        assert conf >= 0.75
+        recovered = los.split_ocr_chars_by_x(char_xs, compacted.word_groups)
+        assert [r.text for r in recovered] == expected_syls
+        assert [r.affix for r in recovered] == ["begin", "end"]
+
+    # 3. HybridOCRBackend delegates recognize_crop_with_char_x to Tier-1
+    hybrid = ob.HybridOCRBackend(tier1=backend, enable_tier2=False)
+    h_txt, h_conf, h_char_xs = hybrid.recognize_crop_with_char_x(_render_text_crop("mil-lion"))
+    assert h_txt == "mil-lion" and h_conf >= 0.75 and len(h_char_xs) == len("mil-lion")
+
+    # 4. Blank white crop -> empty
+    blank = np.full((48, 120, 3), 255, dtype=np.uint8)
+    assert backend.recognize_crop_with_char_x(blank) == ("", 0.0, [])
+
+
+# ---------------------------------------------------------------------------
+# Scout 8: Monotonic Needleman-Wunsch DP Aligner (M != N) & Anti-Shift Tests
+# ---------------------------------------------------------------------------
+
+
+def test_align_syllables_monotonic_dp_dropped_extra_verse_num_and_antishift():
+    """Unit tests for _align_syllables_monotonic_dp on M != N cases:
+      1. 1 dropped OCR syllable out of 6 -> commits 5 matched, keeps dropped OMR verbatim.
+      2. 1 extra spurious OCR token -> skips spurious token, commits all 6 real slots.
+      3. Leading '1.' / '2)' verse number stripped cleanly from first OCR token.
+      4. Intentionally shifted / offset-inconsistent line triggers anti-shift guard -> None.
+    """
+    omr_6 = [
+        ("Blum", 0.10),
+        ("len", 0.26),
+        ("bluht", 0.42),
+        ("im", 0.58),
+        ("Mai", 0.74),
+        ("en", 0.90),
+    ]
+
+    # Case 1: 1 dropped OCR syllable out of 6 (slot 3 'im' dropped by OCR)
+    ocr_dropped = [
+        ("Blüm", 0.10),
+        ("lein", 0.26),
+        ("blüht", 0.42),
+        ("Mai", 0.74),
+        ("en", 0.90),
+    ]
+    res_drop = ob._align_syllables_monotonic_dp(ocr_dropped, omr_6)
+    assert res_drop is not None
+    assert res_drop == {0: "Blüm", 1: "lein", 2: "blüht", 4: "Mai", 5: "en"}
+    assert 3 not in res_drop  # dropped slot stays OMR draft!
+
+    # Case 2: 1 extra spurious OCR token inserted between slot 2 and slot 3
+    ocr_extra = [
+        ("Blüm", 0.10),
+        ("lein", 0.26),
+        ("blüht", 0.42),
+        ("zz", 0.50),  # spurious noise token
+        ("im", 0.58),
+        ("Mai", 0.74),
+        ("en", 0.90),
+    ]
+    res_extra = ob._align_syllables_monotonic_dp(ocr_extra, omr_6)
+    assert res_extra is not None
+    assert res_extra == {0: "Blüm", 1: "lein", 2: "blüht", 3: "im", 4: "Mai", 5: "en"}
+
+    # Case 3a: Standalone leading verse number "1." stripped before alignment
+    ocr_vnum_sep = [("1.", 0.03)] + [
+        ("Blüm", 0.10),
+        ("lein", 0.26),
+        ("blüht", 0.42),
+        ("im", 0.58),
+        ("Mai", 0.74),
+        ("en", 0.90),
+    ]
+    res_vnum_sep = ob._align_syllables_monotonic_dp(ocr_vnum_sep, omr_6)
+    assert res_vnum_sep == {0: "Blüm", 1: "lein", 2: "blüht", 3: "im", 4: "Mai", 5: "en"}
+
+    # Case 3b: Attached leading verse number "2)Blüm" stripped cleanly
+    ocr_vnum_att = [
+        ("2)Blüm", 0.10),
+        ("lein", 0.26),
+        ("blüht", 0.42),
+        ("im", 0.58),
+        ("Mai", 0.74),
+        ("en", 0.90),
+    ]
+    res_vnum_att = ob._align_syllables_monotonic_dp(ocr_vnum_att, omr_6)
+    assert res_vnum_att == {0: "Blüm", 1: "lein", 2: "blüht", 3: "im", 4: "Mai", 5: "en"}
+
+    # Case 4a: Anti-shift guard — half the line shifted by +0.25 relative to median_dx (>30% violations)
+    ocr_shifted = [
+        ("Blüm", 0.05),
+        ("lein", 0.15),
+        ("blüht", 0.25),
+        ("im", 0.78),
+        ("Mai", 0.89),
+        ("en", 1.00),
+    ]
+    # Note: raw omr_6 is uniform [0.10..0.90] -> normalized [0.0, 0.2, 0.4, 0.6, 0.8, 1.0];
+    # ocr_shifted normalized is [0.0, 0.105, 0.211, 0.768, 0.884, 1.0].
+    # Offsets for pairs 0..5: [0.0, -0.095, -0.189, +0.168, +0.084, 0.0] -> median ~0.0,
+    # pairs 2 (-0.189) and 3 (+0.168) violate |d - median| > 0.16 -> 2/6 = 33.3% > 30% -> ABORT!
+    assert ob._align_syllables_monotonic_dp(ocr_shifted, omr_6) is None
+
+    # Case 4b: Anti-shift guard — excessive count divergence |M - N| > max(3, ceil(0.35 * N))
+    ocr_too_short = [("Blüm", 0.10), ("lein", 0.50)]  # |2 - 6| = 4 > max(3, 3) = 3
+    assert ob._align_syllables_monotonic_dp(ocr_too_short, omr_6) is None
+
+
+def test_replace_lyric_body_from_recovered_m_neq_n_preserves_unmatched_and_affixes():
+    """Verify _replace_lyric_body_from_recovered rescues M != N lines via DP while
+    keeping unmatched OMR draft, @nidx, v=N, and lyr-* affixes verbatim.
+    """
+    import lyric_ocr_stitch as los
+
+    body = [
+        "v=1",
+        "@0", "Blum", "lyr-beg",
+        "@1", "len", "lyr-end",
+        "@2", "bluht",
+        "@3", "im",
+        "@4", "Mai", "lyr-beg",
+        "@5", "en", "lyr-end",
+    ]
+    anchor = {
+        "syllables": [
+            {"note_index": 0, "x_norm": 0.10},
+            {"note_index": 1, "x_norm": 0.26},
+            {"note_index": 2, "x_norm": 0.42},
+            {"note_index": 3, "x_norm": 0.58},
+            {"note_index": 4, "x_norm": 0.74},
+            {"note_index": 5, "x_norm": 0.90},
+        ]
+    }
+    # OCR dropped '@3 im' -> 5 recovered syllables for 6 OMR slots
+    recovered = [
+        los.RecoveredSyllable("Blüm", "begin", 0.10, False),
+        los.RecoveredSyllable("lein", "end", 0.26, False),
+        los.RecoveredSyllable("blüht", "single", 0.42, False),
+        los.RecoveredSyllable("Mai", "begin", 0.74, False),
+        los.RecoveredSyllable("en", "end", 0.90, False),
+    ]
+    out = ob._replace_lyric_body_from_recovered(body, recovered, musical_anchor=anchor)
+    assert out == [
+        "v=1",
+        "@0", "Blüm", "lyr-beg",
+        "@1", "lein", "lyr-end",
+        "@2", "blüht",
+        "@3", "im",  # unmatched slot preserved verbatim!
+        "@4", "Mai", "lyr-beg",
+        "@5", "en", "lyr-end",
+    ]

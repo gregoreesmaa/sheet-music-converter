@@ -25,9 +25,11 @@ Provides:
 
 from __future__ import annotations
 
+import inspect
 import logging
 import math
 import re
+import statistics
 import threading
 import time
 import unicodedata
@@ -431,6 +433,112 @@ class RapidOCRBackend:
     ) -> List[Tuple[str, float]]:
         return [self.recognize_crop(crop, multiline=multiline) for crop in crops_rgb]
 
+    def recognize_crop_with_char_x(
+        self,
+        crop_rgb: np.ndarray,
+    ) -> Tuple[str, float, List[Tuple[str, float]]]:
+        """Run a single PP-OCRv5 ONNX recognition pass and extract exact CTC frame-x
+        coordinates ``(char, x_px)`` in the input ``crop_rgb`` pixel coordinate space.
+
+        Applies a mild ``1.35x`` horizontal stretch for narrow/dense crops
+        (``w / h <= 6.5``) and maps ``x_px`` back by ``/ 1.35`` so packed identical
+        narrow characters (e.g. ``iiii``) do not collapse CTC blanks.
+        """
+        base = _prepare_rgb_crop(crop_rgb, min_side=1)
+        if base is None:
+            return "", 0.0, []
+
+        orig_h, orig_w = base.shape[:2]
+        pad_y = max(0, (12 - orig_h + 1) // 2)
+        pad_x = max(0, (12 - orig_w + 1) // 2)
+        if pad_y > 0 or pad_x > 0:
+            bg = int(np.median(base))
+            work = np.ascontiguousarray(
+                np.pad(base, ((pad_y, pad_y), (pad_x, pad_x), (0, 0)), mode="constant", constant_values=bg)
+            )
+        else:
+            work = base
+
+        # Mild horizontal stretch for narrow/dense crops prevents CTC blank
+        # collapse on packed identical narrow glyphs (e.g. "iiii" -> "iii").
+        x_stretch = 1.0
+        if work.shape[0] > 0:
+            aspect = float(work.shape[1]) / float(work.shape[0])
+            if aspect <= 4.0:
+                x_stretch = 1.50
+            elif aspect <= 6.5:
+                x_stretch = 1.35
+        if x_stretch > 1.0:
+            import cv2
+
+            stretched_w = max(1, int(round(work.shape[1] * x_stretch)))
+            work = cv2.resize(work, (stretched_w, work.shape[0]), interpolation=cv2.INTER_CUBIC)
+
+        engine = self._get_engine(use_det=False)
+        text_rec = getattr(engine, "text_rec", None)
+        if text_rec is None and hasattr(engine, "_load_rec_model"):
+            engine._load_rec_model()
+            text_rec = getattr(engine, "text_rec", None)
+        if text_rec is None:
+            txt, conf = self.recognize_crop(crop_rgb)
+            return txt, conf, []
+
+        work_h, work_w = work.shape[:2]
+        _img_c, img_h, img_w = text_rec.rec_image_shape[:3]
+        wh_ratio = float(work_w) / float(work_h)
+        max_wh_ratio = max(float(img_w) / float(img_h), wh_ratio)
+        norm_img = text_rec.resize_norm_img(work, max_wh_ratio)
+        batch_in = norm_img[np.newaxis, ...].astype(np.float32)
+
+        padded_w = int(norm_img.shape[2])
+        resized_w = min(int(img_h * max_wh_ratio), int(math.ceil(img_h * wh_ratio)))
+        resized_w = max(1, resized_w)
+
+        idx_batch, prob_batch = text_rec.session.infer_argmax(batch_in)
+        idxs = np.asarray(idx_batch[0]).reshape(-1)
+        probs = np.asarray(prob_batch[0]).reshape(-1)
+        num_frames = int(idxs.shape[0])
+        if num_frames <= 0:
+            return "", 0.0, []
+
+        # Exact stride = padded_w / num_frames (8.0 for PP-OCRv5 Mobile Rec)
+        stride = float(padded_w) / float(num_frames)
+        px_per_frame = stride * (float(work_w) / float(resized_w)) / x_stretch
+
+        post_op = text_rec.postprocess_op
+        ignored = set(post_op.get_ignored_tokens())
+        char_dict = post_op.character
+
+        chars_with_x: List[Tuple[str, float]] = []
+        raw_chars: List[str] = []
+        run_confs: List[float] = []
+
+        t = 0
+        while t < num_frames:
+            cid = int(idxs[t])
+            if cid in ignored or cid < 0 or cid >= len(char_dict):
+                t += 1
+                continue
+            t0 = t
+            frame_probs = [float(probs[t])]
+            while t + 1 < num_frames and int(idxs[t + 1]) == cid:
+                t += 1
+                frame_probs.append(float(probs[t]))
+            t1 = t + 1
+            ch = str(char_dict[cid])
+            raw_chars.append(ch)
+            run_confs.append(_clamp01(float(sum(frame_probs) / len(frame_probs))))
+            x_px = (0.5 * (t0 + t1) * px_per_frame) - float(pad_x)
+            x_px = max(0.0, min(float(orig_w), x_px))
+            chars_with_x.append((ch, float(x_px)))
+            t += 1
+
+        clean_text = _sanitize_ocr_text("".join(raw_chars))
+        if not clean_text:
+            return "", 0.0, []
+        mean_conf = _clamp01(float(sum(run_confs) / len(run_confs))) if run_confs else 0.0
+        return clean_text, mean_conf, chars_with_x
+
     def detect_and_recognize_page(
         self,
         image_rgb: np.ndarray,
@@ -741,6 +849,17 @@ class HybridOCRBackend:
             for crop in crops_rgb
         ]
 
+    def recognize_crop_with_char_x(
+        self,
+        crop_rgb: np.ndarray,
+    ) -> Tuple[str, float, List[Tuple[str, float]]]:
+        """Delegate direct CTC frame-x extraction to Tier-1 when supported."""
+        t1_fn = getattr(self.tier1, "recognize_crop_with_char_x", None)
+        if callable(t1_fn):
+            return t1_fn(crop_rgb)
+        txt, conf = self.tier1.recognize_crop(crop_rgb)
+        return txt, conf, []
+
     def detect_and_recognize_page(
         self,
         image_rgb: np.ndarray,
@@ -1025,6 +1144,226 @@ _RECOVERED_AFFIX_TO_BEKERN: Dict[str, Optional[str]] = {
     "end": "lyr-end",
 }
 _HYPHEN_AFFIX_TOKENS = frozenset({"lyr-beg", "lyr-mid", "lyr-end"})
+_LEADING_VERSE_NUM_RE = re.compile(r"^\d+[.)]\s*")
+
+
+def _fold_syllable_for_sim(text: str) -> str:
+    """Fold case and combining diacritics so 'Blüm' vs 'Blum' scores 1.0."""
+    decomp = unicodedata.normalize("NFKD", str(text or ""))
+    base = "".join(ch for ch in decomp if unicodedata.category(ch) != "Mn")
+    return base.lower().strip()
+
+
+def _syllable_similarity(a: str, b: str) -> float:
+    """Normalized Levenshtein similarity in ``[0.0, 1.0]`` between two syllable strings."""
+    sa = _fold_syllable_for_sim(a)
+    sb = _fold_syllable_for_sim(b)
+    if not sa or not sb:
+        return 0.0
+    if sa == sb:
+        return 1.0
+    la, lb = len(sa), len(sb)
+    prev = list(range(lb + 1))
+    for i, ca in enumerate(sa, start=1):
+        curr = [i] + [0] * lb
+        for j, cb in enumerate(sb, start=1):
+            cost = 0 if ca == cb else 1
+            curr[j] = min(prev[j] + 1, curr[j - 1] + 1, prev[j - 1] + cost)
+        prev = curr
+    return 1.0 - (float(prev[lb]) / float(max(la, lb)))
+
+
+def _minmax_normalize_coords(coords: Sequence[float]) -> List[float]:
+    if not coords:
+        return []
+    lo = min(coords)
+    hi = max(coords)
+    span = hi - lo
+    if span <= 1e-6:
+        return [float(x) for x in coords]
+    return [(float(x) - lo) / span for x in coords]
+
+
+def _extract_slot_x_norms(
+    text_slot_indices: Sequence[int],
+    slots: Sequence[Mapping[str, Any]],
+    musical_anchor: Optional[Mapping[str, Any]] = None,
+) -> List[float]:
+    """Resolve per-slot normalized x-positions from ``musical_anchor['syllables']``
+    or uniform fallback ``(j + 0.5) / N``.
+    """
+    n_slots = len(text_slot_indices)
+    if n_slots == 0:
+        return []
+    fallback = [(float(j) + 0.5) / float(n_slots) for j in range(n_slots)]
+    if not isinstance(musical_anchor, Mapping):
+        return fallback
+    anchor_syls = musical_anchor.get("syllables")
+    if not isinstance(anchor_syls, Sequence) or isinstance(anchor_syls, (str, bytes)):
+        return fallback
+
+    # Try note_index lookup first, then positional index
+    by_nidx: Dict[int, float] = {}
+    pos_xs: List[Optional[float]] = []
+    for entry in anchor_syls:
+        if not isinstance(entry, Mapping):
+            pos_xs.append(None)
+            continue
+        raw_x = entry.get("x_norm")
+        x_val: Optional[float] = None
+        if raw_x is not None:
+            try:
+                xf = float(raw_x)
+                if math.isfinite(xf):
+                    x_val = xf
+            except (TypeError, ValueError):
+                x_val = None
+        pos_xs.append(x_val)
+        raw_ni = entry.get("note_index")
+        if raw_ni is not None and x_val is not None:
+            try:
+                by_nidx[int(raw_ni)] = x_val
+            except (TypeError, ValueError):
+                pass
+
+    out: List[float] = []
+    for j, s_idx in enumerate(text_slot_indices):
+        anchor_tok = str(slots[s_idx].get("anchor", ""))
+        x_found: Optional[float] = None
+        if anchor_tok.startswith("@") and anchor_tok[1:].isdigit():
+            x_found = by_nidx.get(int(anchor_tok[1:]))
+        if x_found is None and j < len(pos_xs) and pos_xs[j] is not None:
+            x_found = pos_xs[j]
+        out.append(fallback[j] if x_found is None else float(x_found))
+    return out
+
+
+def _align_syllables_monotonic_dp(
+    ocr_syllables: Sequence[Tuple[str, float]],
+    omr_slots: Sequence[Tuple[str, float]],
+) -> Optional[Dict[int, str]]:
+    """Monotonic Needleman-Wunsch DP aligner for ``M != N`` lyric syllable recovery.
+
+    Inputs:
+      - ``ocr_syllables``: sequence of ``(ocr_text, x_ocr)``
+      - ``omr_slots``: sequence of ``(omr_draft, x_note)``
+
+    Returns ``{slot_j: ocr_text}`` for committed matched slots (leaving unmatched
+    slots to keep their OMR draft verbatim), or ``None`` if any anti-shift safety
+    guard aborts the line.
+    """
+    if not ocr_syllables or not omr_slots:
+        return None
+
+    ocr_items: List[Tuple[str, float]] = [
+        (_sanitize_ocr_text(str(txt)), float(x)) for txt, x in ocr_syllables
+    ]
+    # Strip leading verse numbers (e.g. "1.", "2)") from the first OCR token
+    if ocr_items:
+        stripped_first = _LEADING_VERSE_NUM_RE.sub("", ocr_items[0][0]).strip()
+        if stripped_first:
+            ocr_items[0] = (stripped_first, ocr_items[0][1])
+        else:
+            ocr_items = ocr_items[1:]
+    ocr_items = [(txt, x) for txt, x in ocr_items if txt]
+
+    m = len(ocr_items)
+    n = len(omr_slots)
+    if m == 0 or n == 0:
+        return None
+
+    # Anti-shift guard 1: reject excessive syllable-count divergence
+    if abs(m - n) > max(3, math.ceil(0.35 * n)):
+        return None
+
+    x_ocr = [float(x) for _, x in ocr_items]
+    x_note = [float(x) for _, x in omr_slots]
+    if min(m, n) >= 3:
+        x_ocr = _minmax_normalize_coords(x_ocr)
+        x_note = _minmax_normalize_coords(x_note)
+
+    # Precompute pair scores S(i, j) and |dx|
+    pair_scores: List[List[float]] = [[0.0] * n for _ in range(m)]
+    pair_dxs: List[List[float]] = [[0.0] * n for _ in range(m)]
+    for i in range(m):
+        txt_i = ocr_items[i][0]
+        xi = x_ocr[i]
+        for j in range(n):
+            dx = abs(xi - x_note[j])
+            sim = _syllable_similarity(txt_i, omr_slots[j][0])
+            pair_dxs[i][j] = dx
+            if dx > 0.25 and sim < 0.50:
+                pair_scores[i][j] = -math.inf
+            else:
+                pair_scores[i][j] = 0.55 * (1.0 - dx / 0.18) + 0.45 * sim
+
+    # Needleman-Wunsch DP with gap penalty -0.15
+    gap = -0.15
+    dp: List[List[float]] = [[0.0] * (n + 1) for _ in range(m + 1)]
+    bt: List[List[int]] = [[0] * (n + 1) for _ in range(m + 1)]  # 0=diag, 1=up, 2=left
+    for i in range(1, m + 1):
+        dp[i][0] = i * gap
+        bt[i][0] = 1
+    for j in range(1, n + 1):
+        dp[0][j] = j * gap
+        bt[0][j] = 2
+
+    for i in range(1, m + 1):
+        row_dp = dp[i]
+        prev_dp = dp[i - 1]
+        row_bt = bt[i]
+        row_sc = pair_scores[i - 1]
+        for j in range(1, n + 1):
+            best = prev_dp[j] + gap
+            move = 1
+            cand_left = row_dp[j - 1] + gap
+            if cand_left > best:
+                best = cand_left
+                move = 2
+            s_ij = row_sc[j - 1]
+            if math.isfinite(s_ij):
+                cand_diag = prev_dp[j - 1] + s_ij
+                if cand_diag >= best:
+                    best = cand_diag
+                    move = 0
+            row_dp[j] = best
+            row_bt[j] = move
+
+    # Backtrack matched pairs
+    matched: List[Tuple[int, int, float, float]] = []
+    ci, cj = m, n
+    while ci > 0 or cj > 0:
+        move = bt[ci][cj]
+        if move == 0 and ci > 0 and cj > 0:
+            matched.append((ci - 1, cj - 1, pair_scores[ci - 1][cj - 1], pair_dxs[ci - 1][cj - 1]))
+            ci -= 1
+            cj -= 1
+        elif move == 1 and ci > 0:
+            ci -= 1
+        elif cj > 0:
+            cj -= 1
+        else:
+            break
+    matched.reverse()
+
+    # Anti-shift guard 2: minimum matched fraction
+    if len(matched) < math.ceil(0.5 * min(m, n)):
+        return None
+
+    # Anti-shift guard 3: offset consistency around median_dx
+    signed_dxs = [x_ocr[i] - x_note[j] for i, j, _, _ in matched]
+    median_dx = float(statistics.median(signed_dxs))
+    n_viol = sum(1 for d in signed_dxs if abs(d - median_dx) > 0.16)
+    if (float(n_viol) / float(len(matched))) > 0.30:
+        return None
+
+    # Commit only confident/well-aligned matched pairs; unmatched slots stay OMR draft
+    committed: Dict[int, str] = {}
+    for i, j, score, dx in matched:
+        if score >= 0.35 or dx <= 0.12:
+            committed[j] = ocr_items[i][0]
+
+    return committed if committed else None
 
 
 def _parse_lyric_body_slots(
@@ -1112,13 +1451,15 @@ def _are_recovered_affixes_consistent(affixes: Sequence[str]) -> bool:
 def _replace_lyric_body_from_recovered(
     body_tokens: Sequence[str],
     recovered_syllables: Sequence[Any],
+    *,
+    musical_anchor: Optional[Mapping[str, Any]] = None,
 ) -> Optional[List[str]]:
     """Replace ``<sys_lyr>`` syllable payloads from ``lyric_ocr_stitch.RecoveredSyllable`` items.
 
-    Requires an exact 1-to-1 match with the span's text-bearing ``@nidx`` slots,
-    preserving every ``v=N`` verse marker, ``@nidx`` anchor, and existing ``lyr-*``
-    affix verbatim (and applying recovered ``lyr-beg``/``lyr-mid``/``lyr-end``
-    affixes when slots do not already carry them and the sequence is consistent).
+    Uses exact 1-to-1 replacement when ``M == N``, and falls back to the monotonic
+    Needleman-Wunsch DP aligner (``_align_syllables_monotonic_dp``) with anti-shift
+    guards when ``M != N``, preserving every ``v=N`` verse marker, ``@nidx`` anchor,
+    existing ``lyr-*`` affix, and unmatched ``omr_draft`` verbatim.
     """
     if not body_tokens or not recovered_syllables:
         return None
@@ -1127,23 +1468,60 @@ def _replace_lyric_body_from_recovered(
         return None
     prefix_tokens, slots, text_slot_indices = parsed
 
-    if len(recovered_syllables) != len(text_slot_indices):
-        return None
+    if len(recovered_syllables) == len(text_slot_indices):
+        cleaned_texts: List[str] = []
+        rec_affixes: List[str] = []
+        for rec in recovered_syllables:
+            clean_t = _sanitize_ocr_text(str(getattr(rec, "text", "")))
+            if not clean_t or not validate_ocr_text_for_tag("<sys_lyr>", clean_t):
+                return None
+            cleaned_texts.append(clean_t)
+            rec_affixes.append(str(getattr(rec, "affix", "single")))
 
-    cleaned_texts: List[str] = []
-    rec_affixes: List[str] = []
-    for rec in recovered_syllables:
-        clean_t = _sanitize_ocr_text(str(getattr(rec, "text", "")))
-        if not clean_t or not validate_ocr_text_for_tag("<sys_lyr>", clean_t):
+        affixes_ok = _are_recovered_affixes_consistent(rec_affixes)
+        slot_map: Dict[int, Tuple[str, Optional[str]]] = {
+            s_idx: (txt, afx if affixes_ok else None)
+            for s_idx, txt, afx in zip(text_slot_indices, cleaned_texts, rec_affixes)
+        }
+    else:
+        n_rec = len(recovered_syllables)
+        ocr_pairs: List[Tuple[str, float]] = []
+        for idx, rec in enumerate(recovered_syllables):
+            raw_t = _sanitize_ocr_text(str(getattr(rec, "text", "")))
+            raw_x = getattr(rec, "x_center_norm", None)
+            x_val = (float(idx) + 0.5) / float(n_rec)
+            if raw_x is not None:
+                try:
+                    xf = float(raw_x)
+                    if math.isfinite(xf):
+                        x_val = xf
+                except (TypeError, ValueError):
+                    pass
+            if raw_t:
+                ocr_pairs.append((raw_t, x_val))
+
+        slot_x_norms = _extract_slot_x_norms(text_slot_indices, slots, musical_anchor)
+        omr_pairs: List[Tuple[str, float]] = [
+            (
+                " ".join(
+                    t[4:] if t.startswith("txt_") else t
+                    for t in slots[s_idx]["text_toks"]
+                ),
+                slot_x_norms[j],
+            )
+            for j, s_idx in enumerate(text_slot_indices)
+        ]
+        committed = _align_syllables_monotonic_dp(ocr_pairs, omr_pairs)
+        if not committed:
             return None
-        cleaned_texts.append(clean_t)
-        rec_affixes.append(str(getattr(rec, "affix", "single")))
 
-    affixes_ok = _are_recovered_affixes_consistent(rec_affixes)
-    slot_map: Dict[int, Tuple[str, str]] = {
-        s_idx: (txt, afx)
-        for s_idx, txt, afx in zip(text_slot_indices, cleaned_texts, rec_affixes)
-    }
+        slot_map = {}
+        for j, txt in committed.items():
+            clean_t = _sanitize_ocr_text(txt)
+            if clean_t and validate_ocr_text_for_tag("<sys_lyr>", clean_t):
+                slot_map[text_slot_indices[j]] = (clean_t, None)
+        if not slot_map:
+            return None
 
     out: List[str] = list(prefix_tokens)
     for idx, s in enumerate(slots):
@@ -1160,7 +1538,7 @@ def _replace_lyric_body_from_recovered(
                 _HYPHEN_AFFIX_TOKENS.intersection(s["pre_affix"])
                 or _HYPHEN_AFFIX_TOKENS.intersection(post_affix)
             )
-            if not has_existing_hyphen and affixes_ok:
+            if not has_existing_hyphen and rec_afx is not None:
                 mapped_afx = _RECOVERED_AFFIX_TO_BEKERN.get(rec_afx)
                 if mapped_afx is not None:
                     post_affix.append(mapped_afx)
@@ -1201,11 +1579,19 @@ def _resolve_lyric_verse_number(
     return 1
 
 
-def _replace_lyric_body(body_tokens: Sequence[str], ocr_text: str) -> Optional[List[str]]:
+def _replace_lyric_body(
+    body_tokens: Sequence[str],
+    ocr_text: str,
+    *,
+    musical_anchor: Optional[Mapping[str, Any]] = None,
+    ocr_x_norms: Optional[Sequence[float]] = None,
+) -> Optional[List[str]]:
     """Safely refine ``<sys_lyr>`` syllable payloads while preserving every ``@nidx`` and ``lyr-*`` token.
 
-    Returns ``None`` if OCR syllables cannot be safely aligned 1-to-1 to syllable slots,
-    signaling the caller to retain the original OMR draft without corrupting onset alignment.
+    Uses exact 1-to-1 matching, word-group hyphen splitting, or monotonic
+    Needleman-Wunsch DP alignment (``_align_syllables_monotonic_dp``) with anti-shift
+    guards when ``M != N``. Returns ``None`` if alignment is unsafe, signaling the
+    caller to retain the original OMR draft without corrupting onset alignment.
     """
     if not body_tokens or not ocr_text.strip():
         return None
@@ -1215,10 +1601,12 @@ def _replace_lyric_body(body_tokens: Sequence[str], ocr_text: str) -> Optional[L
     prefix_tokens, slots, text_slot_indices = parsed
 
     ocr_syls = _split_ocr_syllables(ocr_text)
-    aligned_syls: Optional[List[str]] = None
+    slot_replacements: Optional[Dict[int, str]] = None
 
     if len(ocr_syls) == len(text_slot_indices):
-        aligned_syls = ocr_syls
+        slot_replacements = {
+            s_idx: syl for s_idx, syl in zip(text_slot_indices, ocr_syls)
+        }
     else:
         # Word-group fallback: group consecutive slots linked by lyr-beg / lyr-mid / lyr-end
         ocr_words = ocr_text.split()
@@ -1261,15 +1649,49 @@ def _replace_lyric_body(body_tokens: Sequence[str], ocr_text: str) -> Optional[L
                     ]
                     candidate.extend(_split_word_by_weights(clean_word, weights))
             if ok and len(candidate) == len(text_slot_indices):
-                aligned_syls = candidate
+                slot_replacements = {
+                    s_idx: syl for s_idx, syl in zip(text_slot_indices, candidate)
+                }
 
-    if aligned_syls is None:
+        # Monotonic NW DP fallback when M != N (requires either real ocr_x_norms,
+        # leading verse number, or min(M, N) >= 3 so tiny flat strings never shift)
+        if slot_replacements is None and ocr_syls:
+            has_leading_vnum = bool(_LEADING_VERSE_NUM_RE.match(ocr_syls[0]))
+            can_run_dp = (
+                (ocr_x_norms is not None and len(ocr_x_norms) == len(ocr_syls))
+                or has_leading_vnum
+                or min(len(ocr_syls), len(text_slot_indices)) >= 3
+            )
+            if can_run_dp:
+                if ocr_x_norms is not None and len(ocr_x_norms) == len(ocr_syls):
+                    ocr_xs = [float(x) for x in ocr_x_norms]
+                else:
+                    ocr_xs = [(float(i) + 0.5) / float(len(ocr_syls)) for i in range(len(ocr_syls))]
+                slot_xs = _extract_slot_x_norms(text_slot_indices, slots, musical_anchor)
+                omr_pairs = [
+                    (
+                        " ".join(
+                            t[4:] if t.startswith("txt_") else t
+                            for t in slots[s_idx]["text_toks"]
+                        ),
+                        slot_xs[j],
+                    )
+                    for j, s_idx in enumerate(text_slot_indices)
+                ]
+                committed = _align_syllables_monotonic_dp(list(zip(ocr_syls, ocr_xs)), omr_pairs)
+                if committed:
+                    filtered = {
+                        text_slot_indices[j]: txt
+                        for j, txt in committed.items()
+                        if validate_ocr_text_for_tag("<sys_lyr>", txt)
+                    }
+                    if filtered:
+                        slot_replacements = filtered
+
+    if not slot_replacements:
         return None
 
     # Rebuild lyric body preserving every verse marker, @nidx anchor, and lyr-* affix verbatim
-    slot_replacements: Dict[int, str] = {
-        s_idx: syl for s_idx, syl in zip(text_slot_indices, aligned_syls)
-    }
     out: List[str] = list(prefix_tokens)
     for idx, s in enumerate(slots):
         out.append(s["anchor"])
@@ -1760,11 +2182,24 @@ def refine_bekern_with_ocr(
                                 )
                             else:
                                 _rec_fn = backend.recognize_crop
+                            _char_x_fn = getattr(backend, "recognize_crop_with_char_x", None)
+                            if not callable(_char_x_fn):
+                                _char_x_fn = None
+                            corridor_kwargs: Dict[str, Any] = {
+                                "strip_hyphens": True,
+                                "conf_thresh": float(conf_thresh),
+                            }
+                            if _char_x_fn is not None:
+                                try:
+                                    _corr_sig = inspect.signature(_lyric_stitch.recognize_lyric_corridor)
+                                    if "recognize_char_x_fn" in _corr_sig.parameters:
+                                        corridor_kwargs["recognize_char_x_fn"] = _char_x_fn
+                                except (TypeError, ValueError):
+                                    pass
                             per_verse_syls, _corr_stats = _lyric_stitch.recognize_lyric_corridor(
                                 corr_arr,
                                 _rec_fn,
-                                strip_hyphens=True,
-                                conf_thresh=float(conf_thresh),
+                                **corridor_kwargs,
                             )
                             if per_verse_syls:
                                 verse_1idx = _resolve_lyric_verse_number(open_tok, body, reg)
@@ -1775,7 +2210,11 @@ def refine_bekern_with_ocr(
                                 else:
                                     chosen_syls = []
                                 if chosen_syls:
-                                    cand_body = _replace_lyric_body_from_recovered(body, chosen_syls)
+                                    cand_body = _replace_lyric_body_from_recovered(
+                                        body,
+                                        chosen_syls,
+                                        musical_anchor=reg.get("musical_anchor"),
+                                    )
                                     if cand_body is not None:
                                         refined_body = cand_body
                                         stats["ocr_spans_replaced"] += 1
@@ -1841,7 +2280,11 @@ def refine_bekern_with_ocr(
                                 stats["ocr_spans_rejected_validator"] += 1
                                 stats["ocr_spans_kept_omr"] += 1
                             elif _is_lyric_open_tag(open_tok):
-                                cand_body = _replace_lyric_body(body, clean_text)
+                                cand_body = _replace_lyric_body(
+                                    body,
+                                    clean_text,
+                                    musical_anchor=reg.get("musical_anchor"),
+                                )
                                 if cand_body is not None:
                                     refined_body = cand_body
                                     stats["ocr_spans_replaced"] += 1
