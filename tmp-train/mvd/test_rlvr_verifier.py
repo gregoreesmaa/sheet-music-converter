@@ -29,7 +29,10 @@ if str(_MVD_DIR) not in sys.path:
     sys.path.insert(0, str(_MVD_DIR))
 
 from rlvr_verifier import (  # noqa: E402
+    compute_dense_prm_token_rewards,
+    compute_expr_l3_f1,
     compute_multirest_double_emit_penalty,
+    compute_r_meter,
     compute_span_balance_penalty,
     compute_spine_collapse_penalty,
     compute_staff_count_consistency_penalty,
@@ -379,9 +382,12 @@ def test_score_bekern_rollout_end_to_end_penalties_and_metrics() -> None:
     )
     ref_ids, exact_ids, loop_eos_ids, loop_noeos_ids, mr_bad_ids, phantom_ids = encoded
 
-    # Exact match with matching sys_count_pred=2.0 -> 0 penalties, full 0.90 reward
+    # Exact match with matching sys_count_pred=2.0 -> 0 penalties, full 1.00 reward (0.90 + 0.10 r_meter)
     r_exact, m_exact = score_bekern_rollout(exact_ids, ref_ids, id2tok, sys_count_pred=2.0)
-    assert math.isclose(r_exact, 0.90, abs_tol=1e-6)
+    assert math.isclose(r_exact, 1.00, abs_tol=1e-6)
+    assert math.isclose(m_exact["r_meter"], 1.0, abs_tol=1e-6)
+    assert m_exact["has_ref_expr"] == 0.0
+    assert "s_play" not in m_exact
     assert m_exact["tail_bar_loop_penalty"] == 0.0
     assert m_exact["bar_loop_penalty"] == 0.0
     assert m_exact["bar_loop_excess_bars"] == 0.0
@@ -528,7 +534,10 @@ def test_score_bekern_rollout_span_balance_integration() -> None:
     ref_ids, exact_ids, bad_ids = encoded
 
     r_ok, m_ok = score_bekern_rollout(exact_ids, ref_ids, id2tok)
-    assert math.isclose(r_ok, 0.90, abs_tol=1e-6)
+    assert math.isclose(r_ok, 1.12, abs_tol=1e-6)  # 0.90 + 0.10 r_meter + 0.12 expr_l3_f1
+    assert math.isclose(m_ok["r_meter"], 1.0, abs_tol=1e-6)
+    assert math.isclose(m_ok["expr_l3_f1"], 1.0, abs_tol=1e-6)
+    assert m_ok["has_ref_expr"] == 1.0
     assert m_ok["span_balance_penalty"] == 0.0
     assert m_ok["unclosed_spans"] == 0.0
     assert m_ok["orphan_closers"] == 0.0
@@ -537,11 +546,13 @@ def test_score_bekern_rollout_span_balance_integration() -> None:
     assert m_bad["unclosed_spans"] == 2.0
     assert m_bad["orphan_closers"] == 1.0
     assert math.isclose(m_bad["span_balance_penalty"], 0.12, abs_tol=1e-6)
-    # Verify reward equals the exact formula including - span_balance_penalty
+    # Verify reward equals the exact formula including r_meter, expr_l3_f1, and - span_balance_penalty
     expected_reward = (
         0.45 * m_bad["tok_lcs"]
         + 0.30 * m_bad["bar_note_f1"]
         + 0.15 * m_bad["sys_completeness"]
+        + 0.10 * m_bad["r_meter"]
+        + 0.12 * m_bad["expr_l3_f1"]
         - 0.10 * m_bad["rbe_penalty"]
         - 0.15 * m_bad["staff_drop_penalty"]
         - m_bad["tail_bar_loop_penalty"]
@@ -720,7 +731,7 @@ def test_score_bekern_rollout_spine_collapse_and_consistency_integration() -> No
     ref_ids, exact_ids, empty_ids, drop_ids = encoded
 
     r_ok, m_ok = score_bekern_rollout(exact_ids, ref_ids, id2tok)
-    assert math.isclose(r_ok, 0.90, abs_tol=1e-6)
+    assert math.isclose(r_ok, 1.00, abs_tol=1e-6)
     assert m_ok["spine_collapse_penalty"] == 0.0
     assert m_ok["staff_count_consistency_penalty"] == 0.0
     assert m_ok["staff_count_drift"] == 0.0
@@ -741,6 +752,7 @@ def test_score_bekern_rollout_spine_collapse_and_consistency_integration() -> No
         0.45 * m_drop["tok_lcs"]
         + 0.30 * m_drop["bar_note_f1"]
         + 0.15 * m_drop["sys_completeness"]
+        + 0.10 * m_drop["r_meter"]
         - 0.10 * m_drop["rbe_penalty"]
         - 0.15 * m_drop["staff_drop_penalty"]
         - m_drop["tail_bar_loop_penalty"]
@@ -797,14 +809,149 @@ def test_span_balance_and_multirest_net_excess_against_ref_toks() -> None:
     net_mr_pen, net_mr_v = compute_multirest_double_emit_penalty(hyp_extra, ref_toks=ref_toks)
     assert net_mr_v == 1 and math.isclose(net_mr_pen, 0.25, abs_tol=1e-6)
 
-    # End-to-end score_bekern_rollout: exact-GT rollout MUST achieve 0.90 reward with 0.0 penalties
+    # End-to-end score_bekern_rollout: exact-GT rollout MUST achieve 1.12 (0.90 + 0.10 r_meter + 0.12 expr_l3_f1) with 0.0 penalties
     encoded, id2tok = _build_vocab_and_encode(ref_toks, ref_toks, hyp_extra)
     ref_ids, exact_ids, extra_ids = encoded
     r_exact, m_exact = score_bekern_rollout(exact_ids, ref_ids, id2tok)
-    assert math.isclose(r_exact, 0.90, abs_tol=1e-6)
+    assert math.isclose(r_exact, 1.12, abs_tol=1e-6)
     assert m_exact["span_balance_penalty"] == 0.0
     assert m_exact["multirest_double_emit_penalty"] == 0.0
 
     _, m_extra = score_bekern_rollout(extra_ids, ref_ids, id2tok)
     assert math.isclose(m_extra["span_balance_penalty"], 0.04, abs_tol=1e-6)
     assert math.isclose(m_extra["multirest_double_emit_penalty"], 0.25, abs_tol=1e-6)
+
+
+# ---------------------------------------------------------------------------
+# 7. Boundary-tolerant r_meter, expr_l3_f1, neg_control [-1, +1], and Dense PRM
+# ---------------------------------------------------------------------------
+
+
+def test_r_meter_boundary_tolerant_and_interior_violations() -> None:
+    hdr = ["clef-G-2", "key+0", "time-4-4"]
+    bar_4q = _pitched_bar("C", "D", "E", "F")
+    bar_pickup_1q = ["voice-1", "quarter", "G", "4", "bar"]
+    bar_tail_3q = ["voice-1", "quarter", "A", "4", "quarter", "B", "4", "quarter", "C", "5", "bar"]
+    bar_bad_5q = ["voice-1", "quarter", "C", "4", "quarter", "D", "4", "quarter", "E", "4", "quarter", "F", "4", "quarter", "G", "4", "bar"]
+    bar_bad_2q = ["voice-1", "quarter", "C", "4", "quarter", "D", "4", "bar"]
+    bar_triplet = [
+        "voice-1",
+        "tup-open", "3", "2", "eighth", "C", "4", "eighth", "D", "4", "eighth", "E", "4", "tup-close",
+        "quarter", "F", "4", "half", "G", "4", "bar",
+    ]
+    bar_chord = ["voice-1", "quarter", "C", "4", "chord", "E", "4", "chord", "G", "4", "half", "F", "4", "quarter", "A", "4", "bar"]
+
+    # Boundary-tolerant pickup + valid interior (including triplet & chord) + partial final bar -> 1.0
+    r_ok, n_v, n_c = compute_r_meter(hdr + bar_pickup_1q + bar_4q + bar_triplet + bar_chord + bar_tail_3q)
+    assert n_c == 5 and n_v == 5
+    assert math.isclose(r_ok, 1.0, abs_tol=1e-6)
+
+    # Interior overflow (5 beats) + interior underfill (2 beats) -> 2 of 4 bars invalid -> 0.50
+    r_bad, n_vb, n_cb = compute_r_meter(hdr + bar_4q + bar_bad_5q + bar_bad_2q + bar_4q)
+    assert n_cb == 4 and n_vb == 2
+    assert math.isclose(r_bad, 0.50, abs_tol=1e-6)
+
+    # Boundary overflow (5 beats in bar 0) is still rejected
+    r_ovf, n_vo, n_co = compute_r_meter(hdr + bar_bad_5q + bar_4q)
+    assert n_co == 2 and n_vo == 1
+    assert math.isclose(r_ovf, 0.50, abs_tol=1e-6)
+
+
+def test_expr_l3_f1_and_score_bekern_rollout_weighting() -> None:
+    hdr = ["clef-G-2", "key+0", "time-4-4"]
+    ref_expr = hdr + [
+        "voice-1", "dyn-f", "quarter", "C", "4", "stacc", "slur-start",
+        "quarter", "D", "4", "slur-stop", "quarter", "E", "4", "quarter", "F", "4", "bar",
+        "<dir>", "@0", "dolce", "</text_span>",
+    ]
+    hyp_no_expr = hdr + _pitched_bar("C", "D", "E", "F")
+    ref_plain = hdr + _pitched_bar("C", "D", "E", "F")
+
+    f1_exact, has_e = compute_expr_l3_f1(ref_expr, ref_expr)
+    assert has_e is True
+    assert math.isclose(f1_exact, 1.0, abs_tol=1e-6)
+
+    f1_drop, has_e2 = compute_expr_l3_f1(hyp_no_expr, ref_expr)
+    assert has_e2 is True
+    assert f1_drop == 0.0
+
+    f1_plain, has_plain = compute_expr_l3_f1(ref_plain, ref_plain)
+    assert has_plain is False
+    assert f1_plain == 0.0
+
+    encoded, id2tok = _build_vocab_and_encode(ref_expr, ref_expr, hyp_no_expr, ref_plain)
+    ref_e_ids, exact_e_ids, drop_e_ids, plain_ids = encoded
+
+    r_exact, m_exact = score_bekern_rollout(exact_e_ids, ref_e_ids, id2tok)
+    r_drop, m_drop = score_bekern_rollout(drop_e_ids, ref_e_ids, id2tok)
+    r_plain, m_plain = score_bekern_rollout(plain_ids, plain_ids, id2tok)
+
+    assert math.isclose(r_exact, 1.12, abs_tol=1e-6)
+    assert math.isclose(r_plain, 1.00, abs_tol=1e-6)
+    assert m_drop["has_ref_expr"] == 1.0 and m_drop["expr_l3_f1"] == 0.0
+    assert r_drop < r_exact - 0.12
+    assert "s_play" not in m_exact
+
+
+def test_neg_control_shaping_plus_one_vs_minus_one() -> None:
+    empty_ref: List[str] = []
+    schema_only_ref = ["<schema:full>"]
+    hallucinated = ["clef-G-2", "key+0", "time-4-4", "voice-1", "quarter", "C", "4", "bar"]
+
+    encoded, id2tok = _build_vocab_and_encode(empty_ref, schema_only_ref, empty_ref, hallucinated)
+    ref_empty_ids, ref_schema_ids, hyp_clean_ids, hyp_halluc_ids = encoded
+
+    # Clean abstention -> +1.0
+    r_ok1, m_ok1 = score_bekern_rollout(hyp_clean_ids, ref_empty_ids, id2tok)
+    assert math.isclose(r_ok1, 1.0, abs_tol=1e-6)
+    assert m_ok1["is_neg_control"] == 1.0
+    assert m_ok1["nc_fp_penalty"] == 0.0
+
+    r_ok2, _ = score_bekern_rollout(ref_schema_ids, ref_schema_ids, id2tok)
+    assert math.isclose(r_ok2, 1.0, abs_tol=1e-6)
+
+    # Hallucinated tokens on blank/prose negative control -> -1.0 (not 0.0!)
+    r_bad, m_bad = score_bekern_rollout(hyp_halluc_ids, ref_empty_ids, id2tok)
+    assert math.isclose(r_bad, -1.0, abs_tol=1e-6)
+    assert m_bad["is_neg_control"] == 1.0
+    assert m_bad["nc_fp_penalty"] == 1.0
+
+
+def test_dense_prm_localizes_bar_meter_and_loop_errors() -> None:
+    hdr = ["clef-G-2", "key+0", "time-4-4"]
+    b1 = _pitched_bar("C", "D", "E", "F")
+    b2 = _pitched_bar("G", "A", "B", "C")
+    b3 = _pitched_bar("D", "E", "F", "G")
+    b2_bad_meter = ["voice-1", "quarter", "G", "4", "quarter", "A", "4", "bar"]  # 2 beats in 4/4 interior
+
+    ref_toks = hdr + b1 + b2 + b3
+    hyp_meter_err = hdr + b1 + b2_bad_meter + b3
+    hyp_loop = hdr + b1 + b2 * 4  # 2 excess looped bars at tail
+
+    encoded, id2tok = _build_vocab_and_encode(
+        ref_toks, hyp_meter_err, hyp_loop, [],
+        wrap_bos_eos=[False, False, False, False],
+    )
+    eos_id = 2
+    ref_ids = [1] + encoded[0] + [eos_id]
+    hyp_m_ids = encoded[1] + [eos_id]
+    hyp_l_ids = encoded[2] + [eos_id]
+    nc_ref_ids = [1, eos_id]
+
+    r_m = compute_dense_prm_token_rewards(hyp_m_ids, ref_ids, id2tok, seq_len=len(hyp_m_ids), hit_eos=True)
+    # Bar 1 span (clean) must have strictly higher token reward than Bar 2 span (meter violation)
+    b1_start = len(hdr)
+    b2_start = b1_start + len(b1)
+    b3_start = b2_start + len(b2_bad_meter)
+    assert r_m[b1_start] > r_m[b2_start]
+    assert r_m[b3_start] > r_m[b2_start]
+    assert r_m[-1] > 0.0  # EOS gets positive mean span reward
+
+    # Tail-looped bar tokens get strictly lower reward than clean non-looped bar 1 tokens
+    r_l = compute_dense_prm_token_rewards(hyp_l_ids, ref_ids, id2tok, seq_len=len(hyp_l_ids), hit_eos=True)
+    last_bar_start = len(hdr) + len(b1) + 3 * len(b2)
+    assert r_l[b1_start] > r_l[last_bar_start]
+
+    # Negative control bypass returns all zeros
+    r_nc = compute_dense_prm_token_rewards(hyp_m_ids, nc_ref_ids, id2tok, seq_len=len(hyp_m_ids), hit_eos=True)
+    assert all(v == 0.0 for v in r_nc)

@@ -29,6 +29,7 @@ Strictly CPU-only (``CUDA_VISIBLE_DEVICES=""``).
 from __future__ import annotations
 
 import atexit
+import bisect
 import collections
 import ctypes
 import io
@@ -146,12 +147,161 @@ DEFAULT_MUSESCORE_BATCH_TIMEOUT_SEC: float = 90.0
 
 
 def normalize_jit_bucket(domain: str) -> Optional[str]:
-    """Map dataset domain name to an eligible JIT bucket ('printed' | 'hw_sim') or None."""
+    """Map dataset domain/bucket name to an eligible JIT queue key or None."""
     d = str(domain or "").strip().lower()
     if d == "printed":
         return "printed"
     if d == "hw_sim":
         return "hw_sim"
+    if d in ("printed_orch_8plus", "orchestral_8plus"):
+        return "printed_orch_8plus"
+    if d in ("printed_perc_tab", "printed_tails_perc_tab", "printed_tails"):
+        return "printed_perc_tab"
+    if d in ("hw_sim_8plus", "synth_hw_8plus"):
+        return "hw_sim_8plus"
+    return None
+
+
+def _normalize_var10_era_key(era: Any) -> str:
+    e = str(era or "").strip().lower()
+    if e in ("<=18c", "18c", "17c", "16c", "baroque", "classical"):
+        return "18c"
+    if e in ("19c", "romantic"):
+        return "19c"
+    if e in ("20c", "21c", "20c_21c", "modern"):
+        return "20c_21c"
+    return e
+
+
+def _build_var10_catalog_cdf(
+    pool: Sequence[Dict[str, Any]],
+    var10_weights: Optional[Dict[str, float]],
+) -> Optional[List[float]]:
+    """Build cumulative sampling weights over ``pool`` biased by ``var10_weights`` (era/tier/style)."""
+    if not pool or not var10_weights:
+        return None
+    w_map = {str(k).strip().lower(): max(0.0, float(v)) for k, v in var10_weights.items()}
+    if not any(v > 0.0 for v in w_map.values()):
+        return None
+
+    # Normalize era signals (accepting both era:<=18c and era:18c)
+    era_boost: Dict[str, float] = {}
+    for k, v in w_map.items():
+        if k.startswith("era:"):
+            ek = _normalize_var10_era_key(k.split(":", 1)[1])
+            era_boost[ek] = max(era_boost.get(ek, 0.0), v)
+    tier_boost: Dict[str, float] = {
+        k.split(":", 1)[1]: v for k, v in w_map.items() if k.startswith("tier:")
+    }
+    style_boost: Dict[str, float] = {
+        k.split(":", 1)[1]: v for k, v in w_map.items() if k.startswith("style:")
+    }
+    if not (era_boost or tier_boost or style_boost):
+        return None
+
+    cdf: List[float] = []
+    acc = 0.0
+    for row in pool:
+        w = 1.0
+        row_era = _normalize_var10_era_key(row.get("era", ""))
+        if row_era and row_era in era_boost:
+            w *= 1.0 + 3.0 * era_boost[row_era]
+
+        row_tier = str(row.get("tier", "")).strip().lower()
+        if not row_tier:
+            n_p = int(row.get("n_parts") or row.get("n_staves") or 0)
+            src_lo = str(row.get("source", "")).lower()
+            if n_p >= 8 or "orch" in src_lo or "symph" in src_lo:
+                row_tier = "t6_large_band_orch"
+            elif "choir" in src_lo or "vocal" in src_lo or "lieder" in src_lo:
+                row_tier = "t5_vocal_ensemble"
+            elif 4 <= n_p <= 7 or "quartet" in src_lo or "chorale" in src_lo:
+                row_tier = "t4_quartet_satb"
+            elif n_p == 2 or "piano" in src_lo or "keyboard" in src_lo:
+                row_tier = "t3_keyboard"
+        if row_tier and row_tier in tier_boost:
+            w *= 1.0 + 3.0 * tier_boost[row_tier]
+
+        row_style = str(row.get("style", "") or row.get("source", "")).strip().lower()
+        for sk, sv in style_boost.items():
+            if sk and sk in row_style:
+                w *= 1.0 + 2.5 * sv
+                break
+
+        acc += max(1e-6, w)
+        cdf.append(acc)
+    return cdf
+
+
+def _sample_pool_entry(
+    rng: random.Random,
+    pool: Sequence[Dict[str, Any]],
+    cdf: Optional[List[float]] = None,
+) -> Dict[str, Any]:
+    """Sample one entry from ``pool``, using weighted ``cdf`` when provided."""
+    if cdf is None or len(cdf) != len(pool) or cdf[-1] <= 0.0:
+        return pool[rng.randrange(len(pool))]
+    u = rng.random() * cdf[-1]
+    idx = bisect.bisect_right(cdf, u)
+    if idx >= len(pool):
+        idx = len(pool) - 1
+    return pool[idx]
+
+
+_MICRO_V6_SYM_KEYS = frozenset(
+    ("m3_dyn_style", "m4_mmrest_style", "m5_accidental", "m5_dbl_sharp", "m6_barline", "m8_harm")
+)
+_MICRO_V6_VIS_KEYS = frozenset(
+    ("m0_bracket", "m0_digit", "m1_beam_slope", "m1_french_beaming", "m2_slur_curve", "m10_page_size", "m10_mnum")
+)
+
+
+def _apply_micro_v6_weights(
+    micro_v6_weights: Optional[Dict[str, float]],
+    base_sym_perturb_prob: float,
+    base_enable_v64_perturb: bool,
+) -> Tuple[float, bool]:
+    """Translate ``micro_v6_weights`` into effective symbolic/visual perturbation knobs."""
+    eff_sym = float(max(0.0, min(1.0, base_sym_perturb_prob)))
+    eff_v64 = bool(base_enable_v64_perturb)
+    if not micro_v6_weights:
+        return eff_sym, eff_v64
+    sym_mass = sum(
+        max(0.0, float(v))
+        for k, v in micro_v6_weights.items()
+        if str(k).strip().lower() in _MICRO_V6_SYM_KEYS
+    )
+    vis_mass = sum(
+        max(0.0, float(v))
+        for k, v in micro_v6_weights.items()
+        if str(k).strip().lower() in _MICRO_V6_VIS_KEYS
+    )
+    if sym_mass > 0.0:
+        eff_sym = min(0.65, eff_sym + 0.15 * min(1.0, sym_mass))
+    if vis_mass > 0.0:
+        eff_v64 = True
+    return eff_sym, eff_v64
+
+
+def _classify_rendered_tail_subqueue(item: Dict[str, Any]) -> Optional[str]:
+    """Return specialized tail sub-queue name if ``item`` qualifies, else None."""
+    dom = str(item.get("domain", "")).strip().lower()
+    bek = str(item.get("bekern", "") or "")
+    bek_lo = bek.lower()
+    meta = item.get("meta") if isinstance(item.get("meta"), dict) else {}
+
+    if dom != "hw_sim" and any(
+        tok in bek_lo for tok in ("clef-p-", "clef-t-", "clef-perc", "clef-tab", "fret-")
+    ):
+        return "printed_perc_tab"
+
+    n_staves = int(meta.get("n_staves") or meta.get("n_parts") or 0)
+    if n_staves <= 0 and bek:
+        n_sd = bek.count("<staff-def>")
+        first_sys = bek.split("<sys>")[1] if "<sys>" in bek else bek
+        n_staves = max(n_sd, first_sys.count("<staff>"))
+    if n_staves >= 8:
+        return "hw_sim_8plus" if dom == "hw_sim" else "printed_orch_8plus"
     return None
 
 
@@ -703,9 +853,36 @@ def _sample_hwsim_era_and_style(
     rng: random.Random,
     era_styles: Dict[str, List[str]],
     modern_preset_names: Tuple[str, ...],
+    var10_weights: Optional[Dict[str, float]] = None,
 ) -> Tuple[str, str, bool]:
-    """VARIANCE.md v5 era mix: 57.5% 20c_21c (tablet_dark <= 3%), 25% 19c, 17.5% 18c."""
+    """VARIANCE.md v5 era mix: 57.5% 20c_21c (tablet_dark <= 3%), 25% 19c, 17.5% 18c (optionally biased by var10_weights)."""
     target_era = _ERA_CYCLE_40[draw_idx % len(_ERA_CYCLE_40)]
+    if var10_weights:
+        era_prior = {"18c": 0.175, "19c": 0.250, "20c_21c": 0.575}
+        era_boost = {"18c": 0.0, "19c": 0.0, "20c_21c": 0.0}
+        has_era_sig = False
+        for k, v in var10_weights.items():
+            kl = str(k).strip().lower()
+            if kl.startswith("era:") and float(v) > 0.0:
+                ek = _normalize_var10_era_key(kl.split(":", 1)[1])
+                if ek in era_boost:
+                    era_boost[ek] = max(era_boost[ek], float(v))
+                    has_era_sig = True
+        if has_era_sig:
+            weights_list = [
+                (e, era_prior[e] * (1.0 + 3.0 * era_boost[e]))
+                for e in ("18c", "19c", "20c_21c")
+                if era_styles.get(e) or (e == "20c_21c" and modern_preset_names)
+            ]
+            tot = sum(w for _, w in weights_list)
+            if tot > 0.0:
+                u = rng.random() * tot
+                acc = 0.0
+                for e, w in weights_list:
+                    acc += w
+                    if u <= acc:
+                        target_era = e
+                        break
     if target_era == "20c_21c":
         if rng.random() < 0.60 and modern_preset_names:
             non_tablet = [m for m in modern_preset_names if m != "modern_tablet_stylus"]
@@ -728,6 +905,7 @@ def render_hw_sim_page(
     aser_bin: Path = DEFAULT_ASER_BIN,
     timeout_sec: float = DEFAULT_HWSIM_TIMEOUT_SEC,
     raise_on_timeout: bool = False,
+    var10_weights: Optional[Dict[str, float]] = None,
 ) -> Optional[Dict[str, Any]]:
     """Render one randomized hw-score-sim clean_for_degrade page + exact canonical bekern + handoff_meta."""
     import bekern_canon as bc  # type: ignore
@@ -751,7 +929,7 @@ def render_hw_sim_page(
 
     rng = random.Random(int(seed))
     target_era, style_name, is_modern_preset = _sample_hwsim_era_and_style(
-        draw_idx, rng, era_styles, modern_preset_names
+        draw_idx, rng, era_styles, modern_preset_names, var10_weights=var10_weights
     )
 
     try:
@@ -761,7 +939,7 @@ def render_hw_sim_page(
         del parsed
     except Exception:
         return None
-    if n_parts == 0 or n_parts > 8 or n_measures < 2:
+    if n_parts == 0 or n_parts > 16 or n_measures < 2:
         return None
 
     is_land = rng.random() < 0.30
@@ -786,7 +964,7 @@ def render_hw_sim_page(
             page_h=page_h,
             export_train_dir=td_p / "strips",
             substrate_mode="clean_for_degrade",
-            max_parts=min(6, n_parts),
+            max_parts=min(16, n_parts),
             omit_continuation_clefs_keys=(rng.random() < 0.25),
             allow_decorative_overlays=False,
         )
@@ -1403,6 +1581,8 @@ def _dispatch_printed_item(
     sym_perturb_prob: float = 0.0,
     enable_v64_perturb: bool = False,
     timeout_events: Optional[List[str]] = None,
+    vrv_cdf: Optional[List[float]] = None,
+    ms_cdf: Optional[List[float]] = None,
 ) -> Tuple[Optional[Dict[str, Any]], bool]:
     """Dispatch one printed JIT render across verovio/lilypond/musescore with graceful fallback to verovio.
 
@@ -1424,7 +1604,7 @@ def _dispatch_printed_item(
     vrv_timeout = max(DEFAULT_VEROVIO_TIMEOUT_SEC, float(timeout_sec))
 
     if chosen == "lilypond":
-        entry = vrv_pool[rng.randrange(len(vrv_pool))]
+        entry = _sample_pool_entry(rng, vrv_pool, vrv_cdf)
         lp_kwargs: Dict[str, Any] = {}
         if track_timeouts:
             lp_kwargs["raise_on_timeout"] = True
@@ -1433,7 +1613,7 @@ def _dispatch_printed_item(
         lp_timed_out = False
         max_lp_tries = 2 if len(vrv_pool) > 1 else 1
         for lp_try in range(max_lp_tries):
-            cur_entry = entry if lp_try == 0 else vrv_pool[rng.randrange(len(vrv_pool))]
+            cur_entry = entry if lp_try == 0 else _sample_pool_entry(rng, vrv_pool, vrv_cdf)
             cur_seed = draw_seed if lp_try == 0 else (draw_seed ^ 0x4C5052)
             try:
                 item = render_lilypond_page(
@@ -1482,7 +1662,7 @@ def _dispatch_printed_item(
                 return cand, False
         if ms_pool and ms_bin is not None:
             b_sz = max(1, min(int(musescore_batch_size), len(ms_pool)))
-            batch_entries = [ms_pool[rng.randrange(len(ms_pool))] for _ in range(b_sz)]
+            batch_entries = [_sample_pool_entry(rng, ms_pool, ms_cdf) for _ in range(b_sz)]
             ms_kwargs: Dict[str, Any] = {}
             if track_timeouts:
                 ms_kwargs["raise_on_timeout"] = True
@@ -1509,7 +1689,7 @@ def _dispatch_printed_item(
         # Graceful fallback to jit_verovio when MuseScore is absent or fails
         if vrv_pool:
             used_fallback = True
-            entry = vrv_pool[rng.randrange(len(vrv_pool))]
+            entry = _sample_pool_entry(rng, vrv_pool, vrv_cdf)
             try:
                 item = render_verovio_page(
                     score_entry=entry,
@@ -1529,7 +1709,7 @@ def _dispatch_printed_item(
 
     # Default: verovio (jit_verovio.render_verovio_page_v2)
     if vrv_pool:
-        entry = vrv_pool[rng.randrange(len(vrv_pool))]
+        entry = _sample_pool_entry(rng, vrv_pool, vrv_cdf)
         try:
             item = render_verovio_page(
                 score_entry=entry,
@@ -1577,6 +1757,12 @@ def _worker_loop(
     sym_perturb_prob: float = 0.0,
     cutmix_prob: float = 0.0,
     enable_v64_perturb: bool = False,
+    var10_weights: Optional[Dict[str, float]] = None,
+    micro_v6_weights: Optional[Dict[str, float]] = None,
+    pin_lilypond: bool = False,
+    printed_orch_8plus_q: Any = None,
+    printed_perc_tab_q: Any = None,
+    hw_sim_8plus_q: Any = None,
 ) -> None:
     os.environ["CUDA_VISIBLE_DEVICES"] = ""
     _lower_process_priority()
@@ -1591,6 +1777,14 @@ def _worker_loop(
 
     vrv_pool, hw_pool = _load_stratified_catalog(catalog_path)
     ms_pool = hw_pool if hw_pool else vrv_pool
+    vrv_cdf = _build_var10_catalog_cdf(vrv_pool, var10_weights)
+    hw_cdf = _build_var10_catalog_cdf(hw_pool, var10_weights)
+    ms_cdf = _build_var10_catalog_cdf(ms_pool, var10_weights)
+    eff_sym_perturb_prob, eff_enable_v64_perturb = _apply_micro_v6_weights(
+        micro_v6_weights,
+        base_sym_perturb_prob=float(sym_perturb_prob),
+        base_enable_v64_perturb=bool(enable_v64_perturb),
+    )
 
     want_hw = ("hw_sim" in renderers) and bool(hw_pool)
     lp_tools = detect_lilypond_tools(probe_version=False) if ("lilypond" in renderers) else None
@@ -1611,6 +1805,12 @@ def _worker_loop(
         has_musescore=bool(ms_bin is not None and ms_pool),
         custom_weights=printed_weights_arg,
     )
+    is_pinned_lp = bool(pin_lilypond) and (lp_tools is not None) and bool(vrv_pool)
+    if is_pinned_lp:
+        if "verovio" in printed_weights:
+            printed_weights = {"lilypond": 0.90, "verovio": 0.10}
+        else:
+            printed_weights = {"lilypond": 1.0}
     want_pr = bool(printed_weights)
 
     if not (want_hw or want_pr):
@@ -1643,7 +1843,7 @@ def _worker_loop(
                     continue
                 if pr_full:
                     use_hw = True
-                elif hw_full:
+                elif hw_full or is_pinned_lp:
                     use_hw = False
                 else:
                     use_hw = rng.random() < hw_sim_prob
@@ -1667,7 +1867,7 @@ def _worker_loop(
             timeout_events: List[str] = []
             try:
                 if use_hw:
-                    entry = hw_pool[rng.randrange(len(hw_pool))]
+                    entry = _sample_pool_entry(rng, hw_pool, hw_cdf)
                     try:
                         item = render_hw_sim_page(
                             score_entry=entry,
@@ -1679,6 +1879,7 @@ def _worker_loop(
                             aser_bin=aser_bin,
                             timeout_sec=max(DEFAULT_HWSIM_TIMEOUT_SEC, float(timeout_sec)),
                             raise_on_timeout=True,
+                            var10_weights=var10_weights,
                         )
                     except (TimeoutError, subprocess.TimeoutExpired):
                         timeout_events.append("hw_sim")
@@ -1700,9 +1901,11 @@ def _worker_loop(
                         ms_bin=ms_bin,
                         musescore_batch_size=musescore_batch_size,
                         forced_verovio_fallback=forced_vrv_fb,
-                        sym_perturb_prob=float(sym_perturb_prob),
-                        enable_v64_perturb=bool(enable_v64_perturb),
+                        sym_perturb_prob=eff_sym_perturb_prob,
+                        enable_v64_perturb=eff_enable_v64_perturb,
                         timeout_events=timeout_events,
+                        vrv_cdf=vrv_cdf,
+                        ms_cdf=ms_cdf,
                     )
             except Exception:
                 item = None
@@ -1736,6 +1939,11 @@ def _worker_loop(
                 continue
 
             item = _attach_micro_v6(item)
+            if var10_weights or micro_v6_weights:
+                item.setdefault("meta", {})["deficit_weights_applied"] = {
+                    "var10": bool(var10_weights),
+                    "micro_v6": bool(micro_v6_weights),
+                }
 
             # Optional G4 System-Level CutMix when enabled and a donor page is buffered for this bucket
             if float(cutmix_prob) > 0.0:
@@ -1775,7 +1983,23 @@ def _worker_loop(
             item_png = Path(item["image_path"]) if item.get("image_path") else out_png
             target_q = hw_sim_q if item["domain"] == "hw_sim" else printed_q
             pushed = False
-            while not stop_event.is_set():
+            tail_subq_name = _classify_rendered_tail_subqueue(item)
+            sub_q = None
+            if tail_subq_name == "printed_orch_8plus":
+                sub_q = printed_orch_8plus_q
+            elif tail_subq_name == "printed_perc_tab":
+                sub_q = printed_perc_tab_q
+            elif tail_subq_name == "hw_sim_8plus":
+                sub_q = hw_sim_8plus_q
+            if sub_q is not None:
+                try:
+                    sub_q.put_nowait(item)
+                    pushed = True
+                except queue.Full:
+                    pushed = False
+                except Exception:
+                    pushed = False
+            while not pushed and not stop_event.is_set():
                 try:
                     target_q.put(item, timeout=0.25)
                     pushed = True
@@ -1853,6 +2077,7 @@ class AsyncJitRenderPool:
         micro_v6_weights: Optional[Dict[str, float]] = None,
         var10_weights: Optional[Dict[str, float]] = None,
         renderer_weights: Optional[Dict[str, float]] = None,
+        pinned_lilypond_workers: int = 1,
     ) -> None:
         self.catalog_path = Path(catalog_path)
         self.n_workers = max(0, int(n_workers))
@@ -1870,6 +2095,11 @@ class AsyncJitRenderPool:
         self.micro_v6_weights = dict(micro_v6_weights) if micro_v6_weights is not None else None
         self.var10_weights = dict(var10_weights) if var10_weights is not None else None
         self.renderer_weights = dict(renderer_weights) if renderer_weights is not None else None
+        self.pinned_lilypond_workers = (
+            min(max(0, int(pinned_lilypond_workers)), max(0, self.n_workers - 1))
+            if (self.n_workers >= 4 and "lilypond" in self.renderers)
+            else 0
+        )
         if self.printed_weights is None and self.renderer_weights is not None:
             pw = {k: float(v) for k, v in self.renderer_weights.items() if k in PRINTED_RENDERERS and float(v) > 0.0}
             if pw:
@@ -1898,6 +2128,10 @@ class AsyncJitRenderPool:
 
         self._printed_q: Any = self._ctx.Queue(maxsize=pr_cap)
         self._hw_sim_q: Any = self._ctx.Queue(maxsize=hw_cap)
+        sub_cap = max(2, self.max_queue_size // 4)
+        self._printed_orch_8plus_q: Any = self._ctx.Queue(maxsize=sub_cap)
+        self._printed_perc_tab_q: Any = self._ctx.Queue(maxsize=sub_cap)
+        self._hw_sim_8plus_q: Any = self._ctx.Queue(maxsize=sub_cap)
         self._stop_event: Any = self._ctx.Event()
         self._workers: List[Any] = []
         self._started = False
@@ -1934,6 +2168,10 @@ class AsyncJitRenderPool:
             raise FileNotFoundError(f"Symbolic score catalog not found: {self.catalog_path}")
 
         for wid in range(self.n_workers):
+            pin_lp = bool(
+                self.pinned_lilypond_workers > 0
+                and wid >= (self.n_workers - self.pinned_lilypond_workers)
+            )
             p = self._ctx.Process(
                 target=_worker_loop,
                 args=(
@@ -1966,6 +2204,14 @@ class AsyncJitRenderPool:
                     self.cutmix_prob,
                     self.enable_v64_perturb,
                 ),
+                kwargs={
+                    "var10_weights": self.var10_weights,
+                    "micro_v6_weights": self.micro_v6_weights,
+                    "pin_lilypond": pin_lp,
+                    "printed_orch_8plus_q": self._printed_orch_8plus_q,
+                    "printed_perc_tab_q": self._printed_perc_tab_q,
+                    "hw_sim_8plus_q": self._hw_sim_8plus_q,
+                },
                 daemon=True,
                 name=f"AsyncJitRenderWorker-{wid}",
             )
@@ -1974,13 +2220,20 @@ class AsyncJitRenderPool:
         return self
 
     def try_pop(self, bucket: str) -> Optional[Dict[str, Any]]:
-        """Non-blocking pop from ``bucket`` ('printed' | 'hw_sim'). Returns None immediately if empty."""
+        """Non-blocking pop from ``bucket`` ('printed' | 'hw_sim' | tail sub-queues). Returns None immediately if empty."""
         if self._closed:
             return None
         b = normalize_jit_bucket(bucket)
         if b is None:
             return None
-        target_q = self._hw_sim_q if b == "hw_sim" else self._printed_q
+        q_map = {
+            "hw_sim": self._hw_sim_q,
+            "printed": self._printed_q,
+            "printed_orch_8plus": self._printed_orch_8plus_q,
+            "printed_perc_tab": self._printed_perc_tab_q,
+            "hw_sim_8plus": self._hw_sim_8plus_q,
+        }
+        target_q = q_map.get(b, self._printed_q)
         try:
             item = target_q.get_nowait()
         except queue.Empty:
@@ -2068,7 +2321,14 @@ class AsyncJitRenderPool:
         self._stop_event.set()
 
         # Drain queues so workers blocked on put() unblock immediately and temp PNGs are cleaned up
-        for q in (self._printed_q, self._hw_sim_q):
+        all_queues = (
+            self._printed_q,
+            self._hw_sim_q,
+            self._printed_orch_8plus_q,
+            self._printed_perc_tab_q,
+            self._hw_sim_8plus_q,
+        )
+        for q in all_queues:
             while True:
                 try:
                     it = q.get_nowait()
@@ -2104,7 +2364,7 @@ class AsyncJitRenderPool:
                     pass
         self._workers.clear()
 
-        for q in (self._printed_q, self._hw_sim_q):
+        for q in all_queues:
             try:
                 q.close()
                 q.cancel_join_thread()

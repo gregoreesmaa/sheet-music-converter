@@ -675,3 +675,170 @@ def test_mtp4_speculative_bar_kv_rewind_bit_identical_and_fewer_forwards():
     assert rst_mtp["rewind_telemetry"]["verify_passes"] <= rst_single["rewind_telemetry"]["verify_passes"]
 
 
+def test_effective_max_bar_toks_scales_with_staff_count():
+    assert bar_kv_rewind.effective_max_bar_toks(64, 1) == 64
+    assert bar_kv_rewind.effective_max_bar_toks(64, 4) == 192
+    assert bar_kv_rewind.effective_max_bar_toks(64, 18) == 864
+    assert bar_kv_rewind.effective_max_bar_toks(64, 26) == 1248
+    assert bar_kv_rewind.effective_max_bar_toks(100, 1) == 100
+
+
+def test_cross_system_and_two_bar_loop_dice_trigger():
+    cfg = bar_kv_rewind.BarRewindConfig(enabled=True, loop_dice_thr=0.90, loop_min_toks=8)
+    mon = bar_kv_rewind.BarKvRewindController(vocab_size=bekern_full.FULL_VOCAB_SIZE, cfg=cfg)
+    t2i = bekern_full.FULL_TOKEN_TO_ID
+
+    def _feed_bar(toks):
+        ev = "normal"
+        for t in toks:
+            ev = mon.observe_token(t2i[t])
+        return ev
+
+    # 1. Multi-bar verbatim 2-bar loop (percussion/piano pattern repeated across bars 1-2 and 3-4)
+    for t in ("<schema:full>", "clef-G-2", "key+0", "time-4-4"):
+        mon.observe_token(t2i[t])
+    bar_a = ["quarter", "C", "4", "quarter", "D", "4", "quarter", "E", "4", "quarter", "F", "4", "bar"]
+    bar_b = ["quarter", "G", "4", "quarter", "A", "4", "quarter", "B", "4", "quarter", "C", "5", "bar"]
+
+    assert _feed_bar(bar_a) == "bar_close"
+    reason, _ = mon.evaluate_trigger_a("bar")
+    assert reason is None
+    mon.commit_bar_close("bar")
+
+    assert _feed_bar(bar_b) == "bar_close"
+    reason, _ = mon.evaluate_trigger_a("bar")
+    assert reason is None
+    mon.commit_bar_close("bar")
+
+    assert _feed_bar(bar_a) == "bar_close"
+    reason, _ = mon.evaluate_trigger_a("bar")
+    assert reason is None
+    mon.commit_bar_close("bar")
+
+    assert _feed_bar(bar_b) == "bar_close"
+    reason, errs = mon.evaluate_trigger_a("bar")
+    assert reason == "loop_2bar"
+    assert errs["loop_dice"] >= 0.90
+    mon.commit_bar_close("bar")
+
+    # 2. Cross-system verbatim loop: emit <sys> then repeat identical system tokens -> triggers cross_sys_loop
+    mon2 = bar_kv_rewind.BarKvRewindController(vocab_size=bekern_full.FULL_VOCAB_SIZE, cfg=cfg)
+    sys_toks = ["clef-G-2", "key+0", "time-4-4", "quarter", "C", "4", "quarter", "E", "4", "half", "G", "4", "bar"]
+    for t in sys_toks[:-1]:
+        mon2.observe_token(t2i[t])
+    assert mon2.observe_token(t2i["bar"]) == "bar_close"
+    mon2.commit_bar_close("bar")
+    assert mon2.observe_token(t2i["<sys>"]) == "sys"
+    assert mon2.last_sys_loop_flagged is False
+
+    # Repeat identical system
+    for t in sys_toks[:-1]:
+        mon2.observe_token(t2i[t])
+    assert mon2.observe_token(t2i["bar"]) == "bar_close"
+    reason2, errs2 = mon2.evaluate_trigger_a("bar")
+    assert reason2 == "cross_sys_loop"
+    assert errs2["loop_dice"] >= 0.90
+    mon2.commit_bar_close("bar")
+    assert mon2.observe_token(t2i["<sys>"]) == "sys"
+    assert mon2.last_sys_loop_flagged is True
+    assert mon2.last_sys_loop_dice >= 0.90
+
+    # 3. Legitimate consecutive bar-rest measures (no pitched/unpitched notes) must NOT false-trigger loop
+    mon3 = bar_kv_rewind.BarKvRewindController(vocab_size=bekern_full.FULL_VOCAB_SIZE, cfg=cfg)
+    for t in ("clef-G-2", "key+0", "time-4-4"):
+        mon3.observe_token(t2i[t])
+    rest_bar = ["bar-rest", "<staff>", "bar-rest", "<staff>", "bar-rest", "<staff>", "bar-rest", "bar"]
+    for _ in range(4):
+        assert _feed_bar_on(mon3, t2i, rest_bar) == "bar_close"
+        r3, _ = mon3.evaluate_trigger_a("bar")
+        assert r3 is None
+        mon3.commit_bar_close("bar")
+
+
+def _feed_bar_on(mon, t2i, toks):
+    ev = "normal"
+    for t in toks:
+        ev = mon.observe_token(t2i[t])
+    return ev
+
+
+def test_zero_bar_eos_trigger_and_rewind_recovery():
+    cfg = bar_kv_rewind.BarRewindConfig(enabled=True, beam_k=4, max_rewinds_per_page=2)
+    t2i = bekern_full.FULL_TOKEN_TO_ID
+
+    # Unit check on BarAnchorMonitor: blank/schema-only -> False, musical header + 0 bars -> True, after 1 bar -> False
+    mon = bar_kv_rewind.BarAnchorMonitor(vocab_size=bekern_full.FULL_VOCAB_SIZE, cfg=cfg)
+    assert mon.evaluate_zero_bar_eos() is False
+    mon.observe_token(t2i["<schema:full>"])
+    assert mon.evaluate_zero_bar_eos() is False
+    mon.observe_token(t2i["clef-G-2"])
+    mon.observe_token(t2i["time-4-4"])
+    assert mon.evaluate_zero_bar_eos() is True
+    mon.observe_token(t2i["whole"])
+    mon.observe_token(t2i["C"])
+    mon.observe_token(t2i["4"])
+    assert mon.observe_token(t2i["bar"]) == "bar_close"
+    mon.commit_bar_close("bar")
+    assert mon.evaluate_zero_bar_eos() is False
+
+    # End-to-end rewind recovery from header-only <eos> collapse
+    import types
+
+    class _HeaderOnlyCollapseModel:
+        def __init__(self):
+            self.cfg = types.SimpleNamespace(
+                vocab_size=bekern_full.FULL_VOCAB_SIZE,
+                bekern_full=True,
+                mode_gate_conf_thresh=0.5,
+                resolved_bos_id=lambda: bekern_full.BOS_ID,
+                resolved_eos_id=lambda: bekern_full.EOS_ID,
+            )
+            self.mtp_heads = None
+            self.tok_emb_text = None
+            self.lm_head_text = None
+            self.text_mode_gate = None
+            self.header = [t2i["<schema:full>"], t2i["clef-G-2"], t2i["key+0"], t2i["time-4-4"]]
+            self.recovery_bar = [t2i["whole"], t2i["C"], t2i["4"], t2i["bar"]]
+
+        def encode_image(self, images, return_aux=True):
+            return torch.zeros((1, 4, 8)), {}, {}
+
+        def precompute_cross_kv(self, mem, coord_feat=None):
+            return []
+
+        def _slice_music_prefix_kvs(self, past_kvs, start, end):
+            return list(past_kvs[start:end])
+
+        def _decode_tokens_impl(self, tok_ids, memory=None, return_mtp=False, return_aux=False, past_kvs=None, use_cache=True, apply_tok_dropout=False, out_extra=None):
+            hist = list(past_kvs or [])
+            seq = tok_ids[0].tolist()
+            logits = torch.full((1, len(seq), bekern_full.FULL_VOCAB_SIZE), -20.0)
+            for i, tid in enumerate(seq):
+                hist.append(tid)
+                # hist[0] is <bos>; header follows at hist[1..4]
+                n_emitted = len(hist) - 1
+                if n_emitted < len(self.header):
+                    logits[0, i, self.header[n_emitted]] = 10.0
+                elif n_emitted == len(self.header):
+                    # Greedily collapse to <eos>, with second choice `whole` for rewind recovery!
+                    logits[0, i, bekern_full.EOS_ID] = 10.0
+                    logits[0, i, t2i["whole"]] = 8.0
+                else:
+                    bar_pos = n_emitted - len(self.header)
+                    if bar_pos < len(self.recovery_bar):
+                        logits[0, i, self.recovery_bar[bar_pos]] = 10.0
+                    else:
+                        logits[0, i, bekern_full.EOS_ID] = 10.0
+            return logits, None, None, None, hist
+
+    img = torch.zeros((1, 3, 32, 32), dtype=torch.float32)
+    seq, stats = bar_kv_rewind.generate_with_bar_kv_rewind(
+        _HeaderOnlyCollapseModel(), img, max_len=24, cfg=cfg, use_grammar=False, use_mtp_spec=False
+    )
+    toks = [bekern_full.FULL_ID_TO_TOKEN[int(i)] for i in seq[0].tolist()]
+    assert "bar" in toks, f"Expected zero_bar_eos rewind to recover a valid bar, got {toks}"
+    assert stats["rewind_telemetry"]["trigger_reasons"]["zero_bar_eos"] == 1
+    assert stats["rewind_telemetry"]["n_accepted"] == 1
+
+
+

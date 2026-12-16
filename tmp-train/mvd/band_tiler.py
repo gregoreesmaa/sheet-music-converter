@@ -941,8 +941,17 @@ def plan_two_mode_bands(
     max_band_h: int = 1280,
     staves_per_band: int = 8,
     overlap_staves: int = 1,
+    est_sp_px: Optional[float] = None,
+    est_staves: Optional[int] = None,
 ) -> BandPlan:
-    """Plan gutter-partitioned Two-Mode bands (Mode-A tall systems, Mode-B whole systems)."""
+    """Plan gutter-partitioned Two-Mode bands (Mode-A tall systems, Mode-B whole systems).
+
+    Triggers Gear-2 band tiling whenever ``img_h > max_band_h``, OR when
+    ``est_sp_px is not None and est_sp_px < 10.0`` (small staff-space dense pages
+    such as Mozart T4 quartets), OR when ``est_staves is not None and est_staves >= 10``
+    (dense multi-stave orchestral pages such as 26-stave scores under ``max_band_h``).
+    Leaving ``est_sp_px=None`` and ``est_staves=None`` preserves legacy behavior.
+    """
     left_ink: Optional[Sequence[Optional[bool]]] = None
     gray_img: Optional[np.ndarray] = None
     if isinstance(image_meta, dict):
@@ -975,7 +984,11 @@ def plan_two_mode_bands(
         max_band_h=cap_h,
     )
 
-    if img_h <= cap_h or not systems:
+    force_gear2 = (est_sp_px is not None and float(est_sp_px) < 10.0) or (
+        est_staves is not None and int(est_staves) >= 10
+    )
+
+    if (img_h <= cap_h and not force_gear2) or not systems:
         sys_ids = tuple(s.sys_idx for s in systems)
         s_start = systems[0].staff_start if systems else 0
         s_end = systems[-1].staff_end if systems else 0
@@ -997,6 +1010,18 @@ def plan_two_mode_bands(
     ov_st = max(1, int(overlap_staves))
     max_st = max(2, int(staves_per_band))
     pad_px = max(int(round(4.5 * sp)), 24)
+
+    # When Gear-2 is forced on a dense short page (img_h <= cap_h), promote any
+    # dense system with > staves_per_band staves to Mode-A so it tiles internally.
+    if force_gear2:
+        systems = [
+            s._replace(mode="mode_a") if (s.mode == "mode_b" and (s.staff_end - s.staff_start) > max_st) else s
+            for s in systems
+        ]
+
+    # When Gear-2 is forced on a multi-system page with img_h <= cap_h, cap Mode-B
+    # band height so consecutive whole systems split into >= 2 overlapping bands.
+    mode_b_cap_h = min(cap_h, max(1, int(round(img_h * 0.70)))) if (force_gear2 and img_h <= cap_h) else cap_h
 
     idx = 0
     n_sys = len(systems)
@@ -1035,7 +1060,11 @@ def plan_two_mode_bands(
                 y0 = run[r_pos].y0
                 end_r = r_pos
                 for cand in range(r_pos, len(run)):
-                    if run[cand].y1 - y0 <= cap_h:
+                    cand_h = run[cand].y1 - y0
+                    cand_staves = run[cand].staff_end - run[r_pos].staff_start
+                    if cand == r_pos or (
+                        cand_h <= mode_b_cap_h and (not force_gear2 or cand_staves <= max_st)
+                    ):
                         end_r = cand
                     else:
                         break

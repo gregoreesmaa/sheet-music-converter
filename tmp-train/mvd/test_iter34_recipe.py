@@ -684,3 +684,65 @@ def test_iter35_notes_match_eos_25_and_teacher_drop_step_stripped_without_teache
         overrides=["--teacher-drop-step=4000"],
     )
     assert "--teacher-drop-step" in argv_with_teacher
+
+
+EXPECTED_ITER36_FLAGS: Dict[str, Any] = {
+    **EXPECTED_ITER35_FLAGS,
+    "--stratified-preset": "v14_iter30",
+    "--max-run-epochs-per-bucket": (
+        "real_hw_archival:12,pre_engraved:12,orchestral_8plus:10,"
+        "printed_tails_perc_tab:10,real_hw_pseudo:4,neg_control:6"
+    ),
+    "--online-jit-render-prob": 0.50,
+    "--post-sft-rlvr-steps": 600,
+}
+
+
+def test_iter36_recipe_resolves_and_all_flags_parse(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Fix 4: iter36 s2_full inherits iter35, adds NS >= 90 Phase 1 upgrades, and parses cleanly."""
+    assert "iter36" in iter_recipe.RECIPES
+    rec = iter_recipe.get_recipe("iter36")
+    assert rec.tag == "iter36"
+    assert rec.preset == "v3_rebalanced_140m"
+
+    st = rec.stage("s2_full")
+    assert st.steps == 32000
+    assert rec.stage("rlvr").steps == 600
+
+    for k, expected in EXPECTED_ITER36_FLAGS.items():
+        assert k in st.flags, f"missing expected iter36 flag {k}"
+        if isinstance(expected, float):
+            assert float(st.flags[k]) == pytest.approx(expected), f"mismatch for {k}: {st.flags[k]} != {expected}"
+        else:
+            assert st.flags[k] == expected, f"mismatch for {k}: {st.flags[k]!r} != {expected!r}"
+
+    parser = train_uni_v2.build_arg_parser()
+    for plat in ("local", "colab_a100_80"):
+        cmd, _warns = iter_recipe.build_train_cmd(
+            recipe=rec,
+            stage="s2_full",
+            platform=plat,
+            python_exe=sys.executable,
+            train_script=str(MVD_DIR / "train_uni_v2.py"),
+            out_dir=str(tmp_path / f"out_iter36_{plat}"),
+        )
+        parsed = parser.parse_args(cmd[3:])
+        assert parsed.stratified_preset == "v14_iter30"
+        assert parsed.max_run_epochs_per_bucket == (
+            "real_hw_archival:12,pre_engraved:12,orchestral_8plus:10,"
+            "printed_tails_perc_tab:10,real_hw_pseudo:4,neg_control:6"
+        )
+        assert parsed.online_jit_render_prob == pytest.approx(0.50)
+        assert parsed.post_sft_rlvr_steps == 600
+        assert parsed.eos_token_loss_weight == pytest.approx(2.5)
+        assert parsed.auto_post_sft_rlvr is True
+
+    rc = iter_recipe.main(["--recipe", "iter36", "--stage", "s2_full", "--print-cmd"])
+    assert rc == 0
+    out = capsys.readouterr().out
+    assert "--stratified-preset v14_iter30" in out
+    assert "--online-jit-render-prob 0.5" in out
+    assert "--post-sft-rlvr-steps 600" in out
+    assert "real_hw_archival:12,pre_engraved:12,orchestral_8plus:10,printed_tails_perc_tab:10,real_hw_pseudo:4,neg_control:6" in out

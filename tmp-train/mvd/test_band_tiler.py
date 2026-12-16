@@ -598,3 +598,61 @@ def test_mode_a_dp_1_to_2_bar_split_with_tie_split_i_remap():
     # Original @4 in Band 1 was G3 (index 4: A3=0, B3=1, C3=2, E3=3, G3=4) -> must remap to @7!
     assert "tail @7" in stitched
 
+
+def test_plan_two_mode_bands_gear2_trigger_est_sp_px_and_est_staves():
+    """plan_two_mode_bands triggers Gear-2 when est_sp_px < 10.0 or est_staves >= 10, keeping default None backward-compat."""
+    from band_tiler import plan_two_mode_bands
+
+    # 1. Mozart T4 quartet: img_h=800 <= max_band_h=1536, 3 systems x 4 staves = 12 staves, small sp_px=6.0
+    t4_centers = [
+        40, 80, 120, 160,       # sys 0 (4 staves)
+        310, 350, 390, 430,     # sys 1 (4 staves)
+        580, 620, 660, 700,     # sys 2 (4 staves)
+    ]
+    t4_ink = [True, True, True, False, True, True, True, False, True, True, True]
+
+    # Backward-compatible default (est_sp_px=None, est_staves=None) stays single pass
+    plan_default = plan_two_mode_bands(
+        {"height": 800, "width": 600, "left_barline_ink": t4_ink},
+        t4_centers,
+        sp_px=6.0,
+        max_band_h=1536,
+    )
+    assert len(plan_default.bands) == 1
+    assert plan_default.bands[0].mode == "single"
+
+    # est_sp_px=6.0 (< 10.0) triggers Gear-2 Mode-B tiling across the 3 systems
+    plan_t4 = plan_two_mode_bands(
+        {"height": 800, "width": 600, "left_barline_ink": t4_ink},
+        t4_centers,
+        sp_px=6.0,
+        max_band_h=1536,
+        staves_per_band=8,
+        est_sp_px=6.0,
+    )
+    assert len(plan_t4.bands) >= 2
+    assert all(b.mode == "mode_b" for b in plan_t4.bands)
+    covered_sys = {s_id for b in plan_t4.bands for s_id in b.sys_indices}
+    assert covered_sys == {0, 1, 2}
+    assert plan_t4.bands[-1].is_last is True
+
+    # 2. 26-stave orchestral enigma-variations: img_h=1195 <= max_band_h=1536, 1 system x 26 staves
+    orch_centers = [30.0 + i * 44.0 for i in range(26)]
+    orch_ink = [True] * 25
+    plan_orch = plan_two_mode_bands(
+        {"height": 1195, "width": 850, "left_barline_ink": orch_ink},
+        orch_centers,
+        sp_px=5.5,
+        max_band_h=1536,
+        staves_per_band=8,
+        overlap_staves=1,
+        est_staves=26,
+    )
+    assert len(plan_orch.bands) >= 3
+    assert all(b.mode == "mode_a" for b in plan_orch.bands)
+    assert all((b.staff_end - b.staff_start) <= 8 for b in plan_orch.bands)
+    assert plan_orch.bands[0].staff_start == 0
+    assert plan_orch.bands[-1].staff_end == 26
+    assert plan_orch.bands[-1].is_last is True
+
+

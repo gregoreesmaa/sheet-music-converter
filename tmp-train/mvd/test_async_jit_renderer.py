@@ -1442,3 +1442,256 @@ def test_clean_multirest_gt_inline_bekern_and_tmp_cleanup(tmp_path: Path) -> Non
     with pytest.raises(json.JSONDecodeError):
         cmg.clean_manifest_multirest_gt(bad_in, bad_out, sidecar_dir, verify=False)
     assert list(tmp_path.glob("bad_out.jsonl*.tmp")) == []
+
+
+def test_var10_and_micro_v6_weights_forwarded_and_consumed_and_pinned_lilypond(tmp_path: Path) -> None:
+    """Fix 1 & 3b: AsyncJitRenderPool forwards var10_weights, micro_v6_weights, and pin_lilypond into _worker_loop."""
+    cat_path = tmp_path / "cat.jsonl"
+    cat_path.write_text("", encoding="utf-8")
+
+    var10_w = {"era:20c_21c": 0.90, "tier:T6_large_band_orch": 0.85, "style:jazz": 0.70}
+    micro_w = {"m4_mmrest_style": 0.80, "m5_accidental": 0.60, "m1_beam_slope": 0.75}
+
+    pool = ajr.AsyncJitRenderPool(
+        catalog_path=cat_path,
+        n_workers=4,
+        max_queue_size=16,
+        seed=42,
+        var10_weights=var10_w,
+        micro_v6_weights=micro_w,
+        pinned_lilypond_workers=1,
+        temp_dir=tmp_path / "pool_v10",
+    )
+    assert pool.pinned_lilypond_workers == 1
+
+    captured_kwargs: List[Dict[str, Any]] = []
+
+    class _DummyProc:
+        def __init__(self, *args: Any, **kwargs: Any) -> None:
+            captured_kwargs.append(dict(kwargs.get("kwargs") or {}))
+
+        def start(self) -> None:
+            return None
+
+        def is_alive(self) -> bool:
+            return False
+
+        def join(self, timeout: float = 0.0) -> None:
+            return None
+
+    try:
+        with mock.patch.object(pool._ctx, "Process", side_effect=_DummyProc):
+            pool.start()
+        assert len(captured_kwargs) == 4
+        for kw in captured_kwargs:
+            assert kw["var10_weights"] == var10_w
+            assert kw["micro_v6_weights"] == micro_w
+            assert kw["printed_orch_8plus_q"] is pool._printed_orch_8plus_q
+            assert kw["printed_perc_tab_q"] is pool._printed_perc_tab_q
+            assert kw["hw_sim_8plus_q"] is pool._hw_sim_8plus_q
+        pin_flags = [bool(kw["pin_lilypond"]) for kw in captured_kwargs]
+        assert pin_flags == [False, False, False, True]
+    finally:
+        pool.close()
+
+    # When n_workers < 4, pinned_lilypond_workers defaults to 0
+    pool_small = ajr.AsyncJitRenderPool(
+        catalog_path=cat_path,
+        n_workers=2,
+        max_queue_size=8,
+        seed=42,
+        pinned_lilypond_workers=1,
+        temp_dir=tmp_path / "pool_small",
+    )
+    try:
+        assert pool_small.pinned_lilypond_workers == 0
+    finally:
+        pool_small.close()
+
+    # Verify _build_var10_catalog_cdf + _sample_pool_entry biases draws toward boosted era/tier
+    sample_pool = [
+        {"work_id": "folk_18c", "era": "18c", "n_parts": 1, "source": "folk"},
+        {"work_id": "orch_20c", "era": "20c_21c", "n_parts": 12, "source": "jazz_orch"},
+    ]
+    cdf = ajr._build_var10_catalog_cdf(sample_pool, var10_w)
+    assert cdf is not None and len(cdf) == 2
+    rng = random.Random(12345)
+    hits_orch = sum(1 for _ in range(400) if ajr._sample_pool_entry(rng, sample_pool, cdf)["work_id"] == "orch_20c")
+    assert hits_orch > 300, f"Expected var10_weights to strongly boost orch_20c, got {hits_orch}/400"
+
+    # Verify _sample_hwsim_era_and_style respects var10_weights era bias
+    era_styles = {"18c": ["s18"], "19c": ["s19"], "20c_21c": ["s20"]}
+    rng_era = random.Random(77)
+    era_19_draws = sum(
+        1
+        for i in range(400)
+        if ajr._sample_hwsim_era_and_style(i, rng_era, era_styles, (), var10_weights={"era:19c": 1.0})[0] == "19c"
+    )
+    assert era_19_draws > 150, f"Expected era:19c boost above baseline 25% (~100/400), got {era_19_draws}/400"
+
+    # Verify _apply_micro_v6_weights boosts sym_perturb_prob and enables v64 perturb
+    eff_sym, eff_v64 = ajr._apply_micro_v6_weights(micro_w, base_sym_perturb_prob=0.18, base_enable_v64_perturb=False)
+    assert eff_sym > 0.18
+    assert eff_v64 is True
+
+
+def test_render_hw_sim_page_supports_up_to_16_parts(tmp_path: Path) -> None:
+    """Fix 2: render_hw_sim_page lifts n_parts cap from 8/6 to 16/16 for orchestral/ensemble hw_sim."""
+    fake_score = tmp_path / "orch12.musicxml"
+    fake_score.write_text("<score-partwise/>", encoding="utf-8")
+
+    class _FakeParsed:
+        def __init__(self, n_parts: int, n_measures: int = 8) -> None:
+            self.parts = [object() for _ in range(n_parts)]
+            self.num_measures = n_measures
+
+    seen_max_parts: List[int] = []
+
+    def _fake_render_handwritten(**kwargs: Any) -> Dict[str, Any]:
+        seen_max_parts.append(int(kwargs["max_parts"]))
+        # Return empty systems so render_hw_sim_page exits cleanly right after capturing max_parts
+        Path(kwargs["out_png"]).write_bytes(b"x" * 4096)
+        return {"systems": []}
+
+    import hw_score_sim.musescore_compat as hw_mc  # type: ignore
+    import hw_score_sim.renderer as hw_ren  # type: ignore
+
+    era_styles = {"18c": ["s18"], "19c": ["s19"], "20c_21c": ["s20"]}
+    with (
+        mock.patch.object(hw_mc, "parse_score", return_value=_FakeParsed(12, 8)),
+        mock.patch.object(hw_ren, "render_score_handwritten", side_effect=_fake_render_handwritten),
+        mock.patch("hw_score_sim.styles.get_style", return_value="dummy_style"),
+    ):
+        ajr.render_hw_sim_page(
+            score_entry={"path": str(fake_score), "work_id": "orch12", "source": "test"},
+            out_png=tmp_path / "out12.png",
+            seed=99,
+            draw_idx=1,
+            era_styles=era_styles,
+            modern_preset_names=(),
+        )
+    assert seen_max_parts == [12], f"Expected max_parts=12 for 12-part score, got {seen_max_parts}"
+
+    # 17 parts still rejected (> 16)
+    seen_max_parts.clear()
+    with (
+        mock.patch.object(hw_mc, "parse_score", return_value=_FakeParsed(17, 8)),
+        mock.patch.object(hw_ren, "render_score_handwritten", side_effect=_fake_render_handwritten),
+        mock.patch("hw_score_sim.styles.get_style", return_value="dummy_style"),
+    ):
+        res17 = ajr.render_hw_sim_page(
+            score_entry={"path": str(fake_score), "work_id": "orch17", "source": "test"},
+            out_png=tmp_path / "out17.png",
+            seed=100,
+            draw_idx=1,
+            era_styles=era_styles,
+            modern_preset_names=(),
+        )
+    assert res17 is None
+    assert seen_max_parts == []
+
+
+def test_tail_buckets_never_diluted_by_generic_jit_pop(tmp_path: Path) -> None:
+    """Fix 3a: orchestral_8plus, printed_tails_perc_tab, and synth_hw_8plus never pop generic printed/hw_sim JIT."""
+    generic_pr_img = tmp_path / "generic_folk.png"
+    _make_clean_sheet(fill=250).save(generic_pr_img)
+    generic_hw_img = tmp_path / "generic_hw.png"
+    _make_clean_sheet(fill=250).save(generic_hw_img)
+
+    spy_jit = _SpyJitPool(
+        items_by_bucket={
+            "printed": [
+                {
+                    "image_path": str(generic_pr_img),
+                    "bekern": "<schema:full> clef-G-2 quarter C 4 bar",
+                    "domain": "printed",
+                    "renderer": "verovio",
+                    "work_id": "folk_1st",
+                }
+            ],
+            "hw_sim": [
+                {
+                    "image_path": str(generic_hw_img),
+                    "bekern": "<schema:full> clef-G-2 quarter C 4 bar",
+                    "domain": "hw_sim",
+                    "renderer": "hw_sim",
+                    "work_id": "hw_1st",
+                }
+            ],
+        }
+    )
+    rec_rust = _RecordingRustDegradePool()
+
+    # 1) orchestral_8plus (via 8-staff bekern on a domain='printed' row)
+    orch_img = tmp_path / "orch_disk.png"
+    _make_clean_sheet().save(orch_img)
+    orch_bek = _write_dummy_bekern(
+        tmp_path / "orch_disk-bekern.txt",
+        text="<schema:full> <sys> " + " ".join(["<staff> clef-G-2 quarter C 4 bar"] * 8),
+    )
+
+    # 2) printed_tails_perc_tab (via clef-T-6 TAB clef in bekern on a domain='printed' row)
+    perc_img = tmp_path / "perc_disk.png"
+    _make_clean_sheet().save(perc_img)
+    perc_bek = _write_dummy_bekern(
+        tmp_path / "perc_disk-bekern.txt",
+        text="<schema:full> <sys> <staff> clef-T-6 time-4-4 quarter C 4 bar",
+    )
+
+    # 3) synth_hw_8plus (via tier metadata on a domain='hw_sim' row)
+    hw8_img = tmp_path / "hw8_disk.png"
+    _make_clean_sheet().save(hw8_img)
+    hw8_bek = _write_dummy_bekern(tmp_path / "hw8_disk-bekern.txt")
+
+    ds = uni_omr.UniFullPageDataset(
+        pairs=[
+            {"image": orch_img, "bekerns": [orch_bek], "domain": "printed", "bekern_version": "full", "layer_mask": 15},
+            {"image": perc_img, "bekerns": [perc_bek], "domain": "printed", "bekern_version": "full", "layer_mask": 15},
+            {
+                "image": hw8_img,
+                "bekerns": [hw8_bek],
+                "domain": "hw_sim",
+                "tier": "T6_large_band_orch",
+                "bekern_version": "full",
+                "layer_mask": 15,
+            },
+        ],
+        fullpage_max_dim=256,
+        augment=True,
+        bekern_full=True,
+        online_rust_degrade=True,
+        online_rust_degrade_prob=1.0,
+        online_rust_degrade_pool=rec_rust,
+        online_rust_degrade_profile_mix="variance_v5",
+        online_jit_render_pool=spy_jit,
+        online_jit_render_prob=1.0,
+    )
+
+    for idx in range(3):
+        s = ds[idx]
+        assert not s["sample_id"].startswith("jit_"), f"Tail row {idx} was diluted by generic JIT: {s['sample_id']}"
+
+    # Must ONLY have probed specialized sub-queues, NEVER generic 'printed' or 'hw_sim'!
+    assert spy_jit.pop_calls == ["printed_orch_8plus", "printed_perc_tab", "hw_sim_8plus"]
+    assert "printed" not in spy_jit.pop_calls
+    assert "hw_sim" not in spy_jit.pop_calls
+    # All 3 kept specialized disk rows still flowed into online Rust photo-degrade!
+    degraded_names = {Path(c["clean_path"]).name for c in rec_rust.calls}
+    assert degraded_names == {"orch_disk.png", "perc_disk.png", "hw8_disk.png"}
+
+    # When a matching specialized sub-queue IS populated, it is popped cleanly
+    orch_jit_img = tmp_path / "jit_orch_10st.png"
+    _make_clean_sheet(fill=252).save(orch_jit_img)
+    spy_jit.items_by_bucket["printed_orch_8plus"] = [
+        {
+            "image_path": str(orch_jit_img),
+            "bekern": "<schema:full> <sys> " + " ".join(["<staff> clef-G-2 quarter C 4 bar"] * 10),
+            "bekern_version": "full",
+            "layer_mask": 15,
+            "domain": "printed",
+            "renderer": "verovio",
+            "work_id": "orch_jit_10st",
+        }
+    ]
+    s_orch = ds[0]
+    assert s_orch["sample_id"] == "jit_verovio_orch_jit_10st"

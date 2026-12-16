@@ -2363,5 +2363,99 @@ def test_opset19_webgpu_and_opset17_npu_graph_contracts(tmp_path):
             assert float(np.min(onnx.numpy_helper.to_array(init))) >= 6.11e-5
 
 
+def test_scale_id_onnx_opset17_and_opset19_parity(tmp_path):
+    """Verify scale_id=0 vs scale_id=1 parity in UniOMRv2EncoderONNX (opset 17 & 19) and backward-compat default."""
+    import onnx
+
+    _, cfg = exp.build_tiny_test_model(seed=77)
+    cfg.use_scale_id_emb = True
+    cfg.use_coordkey_ca = True
+    cfg.coord_feat_dim = 16
+    model = uni_omr_v2.UniOMRv2Net(cfg).eval()
+    assert model.encoder.scale_id_emb is not None
+    assert model.encoder.scale_id_coord_emb is not None
+
+    # Populate distinct non-zero embeddings for scale_id=0 vs scale_id=1
+    with torch.no_grad():
+        torch.manual_seed(99)
+        model.encoder.scale_id_emb.weight[0].fill_(0.25)
+        model.encoder.scale_id_emb.weight[1].fill_(-0.75)
+        model.encoder.scale_id_coord_emb.weight[0].fill_(0.35)
+        model.encoder.scale_id_coord_emb.weight[1].fill_(-0.65)
+
+    img = torch.rand(1, 3, 64, 64, dtype=torch.float32)
+    img_np = img.numpy()
+
+    # 1. PyTorch wrapper backward-compat: omitting scale_id matches scale_id=0 exactly
+    enc_wrapper = exp.UniOMRv2EncoderONNX(model, use_chunked_sdpa=False).eval()
+    with torch.no_grad():
+        out_default = enc_wrapper(img)
+        out_s0 = enc_wrapper(img, torch.tensor([0], dtype=torch.long))
+        out_s1 = enc_wrapper(img, torch.tensor([1], dtype=torch.long))
+    for a, b in zip(out_default, out_s0):
+        assert torch.allclose(a, b, atol=1e-6), "Omitting scale_id must equal scale_id=0"
+    assert max(float((a - b).abs().max()) for a, b in zip(out_s0, out_s1)) > 1e-2
+
+    # 2. Export opset-17 (CPU dynamic + NPU static) via export_all_targets
+    ckpt_path = tmp_path / "scale_id_ckpt.pt"
+    torch.save({"model": model.state_dict(), "config": cfg}, ckpt_path)
+    out_17 = tmp_path / "exp_opset17"
+    exp.export_all_targets(
+        model,
+        cfg,
+        out_17,
+        targets=("cpu", "npu"),
+        quantize=False,
+        opset=17,
+        dummy_hw=(64, 64),
+        npu_hw=(64, 64),
+        npu_k_mem=16,
+        npu_kv_max_len=32,
+        npu_dec_t=4,
+    )
+    for target_name in ("cpu", "npu"):
+        enc_path = out_17 / target_name / "uni_omr_v2_encoder.onnx"
+        onnx_model = onnx.load(str(enc_path))
+        in_names = [inp.name for inp in onnx_model.graph.input]
+        assert in_names == ["image", "scale_id"], f"{target_name} inputs={in_names}"
+        sess = ort.InferenceSession(str(enc_path), providers=["CPUExecutionProvider"])
+        ort_s0 = sess.run(None, {"image": img_np, "scale_id": np.array([0], dtype=np.int64)})
+        ort_s1 = sess.run(None, {"image": img_np, "scale_id": np.array([1], dtype=np.int64)})
+        # Compare against PyTorch (static NPU wrapper for npu, dynamic wrapper for cpu)
+        ref_wrap = (
+            exp.UniOMRv2EncoderONNX(model, use_chunked_sdpa=False, static_hw=(64, 64), static_k_mem=16).eval()
+            if target_name == "npu"
+            else enc_wrapper
+        )
+        with torch.no_grad():
+            ref_s0 = [t.numpy() for t in ref_wrap(img, torch.tensor([0], dtype=torch.long))]
+            ref_s1 = [t.numpy() for t in ref_wrap(img, torch.tensor([1], dtype=torch.long))]
+        for r, o in zip(ref_s0, ort_s0):
+            assert np.allclose(r, o, atol=1e-4), f"{target_name} scale_id=0 max_diff={np.max(np.abs(r - o))}"
+        for r, o in zip(ref_s1, ort_s1):
+            assert np.allclose(r, o, atol=1e-4), f"{target_name} scale_id=1 max_diff={np.max(np.abs(r - o))}"
+        diff_01 = max(float(np.max(np.abs(a - b))) for a, b in zip(ort_s0, ort_s1))
+        assert diff_01 > 1e-2, f"{target_name}: scale_id=0 and scale_id=1 produced identical outputs!"
+
+    # 3. Export opset-19 WebGPU via export_v2_bundle
+    out_19 = tmp_path / "exp_opset19"
+    manifest = exp.export_v2_bundle(
+        ckpt_path,
+        out_19,
+        targets=("webgpu",),
+        opset_webgpu=19,
+        dummy_hw=(64, 64),
+    )
+    wg_enc_path = out_19 / manifest["targets"]["webgpu"]["encoder_file"]
+    wg_onnx = onnx.load(str(wg_enc_path), load_external_data=False)
+    wg_in_names = [inp.name for inp in wg_onnx.graph.input]
+    assert wg_in_names == ["image", "scale_id"], f"webgpu opset-19 inputs={wg_in_names}"
+    wg_sess = ort.InferenceSession(str(wg_enc_path), providers=["CPUExecutionProvider"])
+    wg_s0 = wg_sess.run(None, {"image": img_np, "scale_id": np.array([0], dtype=np.int64)})
+    wg_s1 = wg_sess.run(None, {"image": img_np, "scale_id": np.array([1], dtype=np.int64)})
+    wg_diff_01 = max(float(np.max(np.abs(a - b))) for a, b in zip(wg_s0, wg_s1))
+    assert wg_diff_01 > 1e-2, f"webgpu opset-19: scale_id=0 vs scale_id=1 diff too small ({wg_diff_01})"
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

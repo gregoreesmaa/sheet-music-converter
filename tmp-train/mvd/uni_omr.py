@@ -6156,6 +6156,84 @@ def _is_neg_control_fullpage_entry(img_path: Any, domain: str) -> bool:
     )
 
 
+_TAIL_BUCKET_TO_JIT_SUBQUEUE: Dict[str, str] = {
+    "orchestral_8plus": "printed_orch_8plus",
+    "printed_tails_perc_tab": "printed_perc_tab",
+    "synth_hw_8plus": "hw_sim_8plus",
+}
+
+
+def _detect_specialized_tail_bucket(
+    img_path: Any,
+    domain: str,
+    entry_meta: Optional[Dict[str, Any]] = None,
+    bekern_paths: Sequence[Any] = (),
+) -> Optional[str]:
+    """Detect whether a disk row belongs to a specialized tail bucket that must NEVER be diluted by generic JIT."""
+    dom = str(domain or "").strip().lower()
+    p_str = str(img_path).replace("\\", "/").lower()
+    meta = entry_meta if isinstance(entry_meta, dict) else {}
+    bucket_meta = str(meta.get("bucket") or meta.get("stratified_bucket") or "").strip().lower()
+    tier_meta = str(meta.get("tier") or "").strip().lower()
+    try:
+        n_staves_meta = int(meta.get("n_staves") or meta.get("n_parts") or 0)
+    except Exception:
+        n_staves_meta = 0
+    is_hw_row = (dom in _ALL_HW_DOMAINS) or (dom == "synth_hw_8plus")
+
+    if not is_hw_row:
+        if (
+            dom in ("printed_tails", "printed_tails_perc_tab")
+            or bucket_meta in ("printed_tails", "printed_tails_perc_tab")
+            or bool(meta.get("has_perc_tab", False))
+            or "iter24_printed_tails" in p_str
+            or "printed_tails" in p_str
+            or "cutaway" in p_str
+        ):
+            return "printed_tails_perc_tab"
+        if (
+            dom == "orchestral_8plus"
+            or bucket_meta == "orchestral_8plus"
+            or tier_meta == "t6_large_band_orch"
+            or n_staves_meta >= 8
+            or "iter24_orchestral_boost" in p_str
+            or "orchestral_8plus" in p_str
+        ):
+            return "orchestral_8plus"
+    else:
+        if (
+            dom == "synth_hw_8plus"
+            or bucket_meta == "synth_hw_8plus"
+            or tier_meta == "t6_large_band_orch"
+            or n_staves_meta >= 8
+            or "synth_hw_8plus" in p_str
+            or "t6_large_band_orch" in p_str
+        ):
+            return "synth_hw_8plus"
+
+    # Lightweight header peek on bekern[0] for rows whose domain is generic 'printed' / 'hw_sim'
+    if dom in ("printed", "hw_sim") and bekern_paths:
+        first_bp = bekern_paths[0]
+        if first_bp:
+            try:
+                p_bp = Path(first_bp)
+                if p_bp.is_file():
+                    with p_bp.open("r", encoding="utf-8", errors="ignore") as f:
+                        head = f.read(8192)
+                    head_lo = head.lower()
+                    if not is_hw_row and any(
+                        tok in head_lo for tok in ("clef-p-", "clef-t-", "clef-perc", "clef-tab", "fret-")
+                    ):
+                        return "printed_tails_perc_tab"
+                    n_sd = head.count("<staff-def>")
+                    first_sys = head.split("<sys>")[1] if "<sys>" in head else head
+                    if max(n_sd, first_sys.count("<staff>")) >= 8:
+                        return "synth_hw_8plus" if is_hw_row else "orchestral_8plus"
+            except Exception:
+                pass
+    return None
+
+
 def filter_require_bekern_full_pairs(
     pairs: Sequence[Any],
     *,
@@ -6887,14 +6965,21 @@ class UniFullPageDataset(Dataset):
         jit_item: Optional[Dict[str, Any]] = None
         jit_bekern_text: Optional[str] = None
         jit_fallback_flag = False
+        _pre_entry_meta = _entry_meta_dict(entry)
+        _tail_bucket = _detect_specialized_tail_bucket(img_path, domain, _pre_entry_meta, bekern_paths)
+        _jit_pop_bucket: Optional[str] = None
+        if _tail_bucket is not None:
+            _jit_pop_bucket = _TAIL_BUCKET_TO_JIT_SUBQUEUE.get(_tail_bucket)
+        elif domain in ("printed", "hw_sim"):
+            _jit_pop_bucket = domain
         if (
             self.online_jit_render_pool is not None
             and self.online_jit_render_prob > 0.0
-            and domain in ("printed", "hw_sim")
+            and _jit_pop_bucket is not None
             and not _is_neg_control_fullpage_entry(img_path, domain)
             and random.random() < self.online_jit_render_prob
         ):
-            _cand_jit = self.online_jit_render_pool.try_pop(domain)
+            _cand_jit = self.online_jit_render_pool.try_pop(_jit_pop_bucket)
             if _cand_jit is not None:
                 jit_item = _cand_jit
                 if bool(jit_item.get("jit_fallback", False)):
@@ -6915,7 +7000,7 @@ class UniFullPageDataset(Dataset):
                 _jit_meta = dict(jit_item.get("meta") or {})
                 _jit_meta["is_already_aged"] = False
                 _jit_meta["jit_eligible"] = True
-                if domain == "hw_sim":
+                if domain == "hw_sim" or _tail_bucket == "synth_hw_8plus":
                     _jit_meta.setdefault("substrate_mode", "clean_for_degrade")
                 entry = {
                     "image": img_path,
@@ -6925,7 +7010,7 @@ class UniFullPageDataset(Dataset):
                     "layer_mask": row_layer_mask,
                     **_jit_meta,
                 }
-                is_hw = domain == "hw_sim"
+                is_hw = (domain == "hw_sim") or (_tail_bucket == "synth_hw_8plus")
             else:
                 jit_fallback_flag = True
 

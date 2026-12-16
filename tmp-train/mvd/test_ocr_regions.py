@@ -280,11 +280,11 @@ def test_sys_y_norms_fallback_bboxes_and_harm_span_index():
     assert reh0["bbox"][0] > tempo0["bbox"][0]
     assert reh0["bbox"][3] <= 0.22
 
-    # Span 4: <dir> at @2 of sys 0 -> below sys 0
+    # Span 4: <dir> at @2 of sys 0 -> bi-sided corridor covering BOTH above and below sys 0
     dir0 = by_span[4]
     assert dir0["cls"] == "verbal_directive_comment"
     assert dir0["musical_anchor"]["tag"] == "<dir>"
-    assert dir0["bbox"][1] >= 0.22
+    assert dir0["bbox"][1] < 0.22 < dir0["bbox"][3]
 
     # Span 5: <sys_lyr> on sys 0 -> strip [0.05, 0.96] below sys 0 with increasing syllable x_norms
     lyr0 = by_span[5]
@@ -301,7 +301,7 @@ def test_sys_y_norms_fallback_bboxes_and_harm_span_index():
     assert pn1["musical_anchor"]["system_index"] == 1
     assert pn1["bbox"][1] > 0.50
     assert dir1["musical_anchor"]["system_index"] == 1
-    assert dir1["bbox"][1] >= 0.68
+    assert dir1["bbox"][1] < 0.68 < dir1["bbox"][3]
 
     # 3. Tuple (y0, y1) sys_y_norms + fusion with ProseLayoutHead box
     sys_bands = [(0.16, 0.28), (0.62, 0.74)]
@@ -405,3 +405,57 @@ def test_multistaff_voice_piano_lyric_corridor_and_tempo_anchor():
     assert refreshed[0]["bbox"] == pytest.approx([0.35, 0.02, 0.65, 0.05])
     assert refreshed[1]["bbox"][0] <= 0.12
     assert refreshed[2]["bbox"][1] <= 0.498 and refreshed[2]["bbox"][3] >= 0.512
+
+
+def test_dir_corridor_bi_sided_covers_above_and_below_clamped():
+    """<dir> synthetic corridor must search BOTH above and below the system, clamped to
+    neighboring systems and [0, 1] page bounds (fixes 63.7% missed above-staff <dir> spans).
+    """
+    from ocr_regions import refresh_synthetic_l3_regions
+
+    tokens = [
+        "<schema:full>",
+        "<sys>",
+        "clef-G-2", "quarter", "C", "4", "bar",
+        "<dir>", "@0", "dolce", "</text_span>",
+        "<sys>",
+        "clef-G-2", "quarter", "D", "4", "bar",
+        "<dir>", "@0", "espressivo", "</text_span>",
+    ]
+    # System 0 near top edge, System 1 near bottom edge
+    sys_bands = [(0.02, 0.12), (0.86, 0.97)]
+    regs = emit_ocr_regions([], tokens=tokens, ca_xy_stats=None, sys_y_norms=sys_bands)
+    dirs = sorted(
+        [r for r in regs if r["cls"] == "verbal_directive_comment"],
+        key=lambda r: r["musical_anchor"]["system_index"],
+    )
+    assert len(dirs) == 2
+
+    # System 0: covers above y_top=0.02 (clamped to 0.0) AND below y_bot=0.12
+    d0 = dirs[0]["bbox"]
+    assert 0.0 <= d0[1] < 0.02
+    assert 0.12 < d0[3] <= 0.86
+
+    # System 1: covers above y_top=0.86 AND below y_bot=0.97 (clamped to 1.0)
+    d1 = dirs[1]["bbox"]
+    assert 0.12 <= d1[1] < 0.86
+    assert 0.97 < d1[3] <= 1.0
+
+    # Mid-page closely spaced systems: bi-sided corridor never bleeds into neighboring systems
+    tight_bands = [(0.30, 0.38), (0.42, 0.50)]
+    regs_tight = emit_ocr_regions([], tokens=tokens, ca_xy_stats=None, sys_y_norms=tight_bands)
+    dirs_tight = sorted(
+        [r for r in regs_tight if r["cls"] == "verbal_directive_comment"],
+        key=lambda r: r["musical_anchor"]["system_index"],
+    )
+    assert dirs_tight[0]["bbox"][1] < 0.30
+    assert 0.38 < dirs_tight[0]["bbox"][3] <= 0.42
+    assert 0.38 <= dirs_tight[1]["bbox"][1] < 0.42
+    assert dirs_tight[1]["bbox"][3] > 0.50
+
+    # refresh_synthetic_l3_regions upgrades stale below-only <dir> boxes to bi-sided corridors
+    stale = [dict(dirs_tight[0], bbox=[0.02, 0.38, 0.28, 0.42])]
+    refreshed = refresh_synthetic_l3_regions(stale, tokens, tight_bands)
+    assert refreshed[0]["bbox"][1] < 0.30
+    assert refreshed[0]["bbox"][3] > 0.38
+

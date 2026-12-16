@@ -681,6 +681,7 @@ class UniOMRv2EncoderONNX(nn.Module):
         self.scale_id_coord_emb: Optional[nn.Module] = getattr(enc, "scale_id_coord_emb", None) or getattr(
             model, "scale_id_coord_emb", None
         )
+        self.has_scale_id: bool = (self.scale_id_emb is not None) or (self.scale_id_coord_emb is not None)
 
         # DeepStack fusions + pre-projected decoder cross-attention K/V (compact n_kv_heads)
         self.deepstack_fusions = model.deepstack_fusions
@@ -1134,7 +1135,11 @@ class UniOMRv2EncoderONNX(nn.Module):
         x = x + layer.ffn.w_down(F.silu(gate) * up)
         return x
 
-    def forward(self, image: torch.Tensor) -> Tuple[torch.Tensor, ...]:
+    def forward(
+        self,
+        image: torch.Tensor,
+        scale_id: Optional[torch.Tensor] = None,
+    ) -> Tuple[torch.Tensor, ...]:
         need_p2 = getattr(self.patch_merger, "p2_proj", None) is not None
         p2_feat: Optional[torch.Tensor] = None
         if self.prose_layout_head is not None:
@@ -1187,7 +1192,11 @@ class UniOMRv2EncoderONNX(nn.Module):
 
         routed_tokens, routed_coords, kept_idx = self._route_v2_onnx(merged_2d, image, h_m_t, w_m_t)
         if self.scale_id_emb is not None:
-            routed_tokens = routed_tokens + self.scale_id_emb.weight[0].to(routed_tokens.dtype).view(1, 1, -1)
+            if scale_id is not None:
+                sid = scale_id.to(torch.long).reshape(1)
+                routed_tokens = routed_tokens + F.embedding(sid, self.scale_id_emb.weight).to(routed_tokens.dtype).view(1, 1, -1)
+            else:
+                routed_tokens = routed_tokens + self.scale_id_emb.weight[0].to(routed_tokens.dtype).view(1, 1, -1)
         mem_post_merger = routed_tokens
 
         # Shared Fourier coordinate features for CoordKey-CA (kept_idx path of
@@ -1224,7 +1233,11 @@ class UniOMRv2EncoderONNX(nn.Module):
             ).to(mem_post_merger.dtype)
             coord_feat = self.coord_mlp.fc2(F.silu(self.coord_mlp.fc1(feats)))
             if self.scale_id_coord_emb is not None:
-                coord_feat = coord_feat + self.scale_id_coord_emb.weight[0].to(coord_feat.dtype).view(1, 1, -1)
+                if scale_id is not None:
+                    sid_c = scale_id.to(torch.long).reshape(1)
+                    coord_feat = coord_feat + F.embedding(sid_c, self.scale_id_coord_emb.weight).to(coord_feat.dtype).view(1, 1, -1)
+                else:
+                    coord_feat = coord_feat + self.scale_id_coord_emb.weight[0].to(coord_feat.dtype).view(1, 1, -1)
 
         pos2d = self.pos2d_proj(self._sinusoidal_pos2d_onnx(routed_coords, y_denom, x_denom))
         cos2d, sin2d = self._rope2d_onnx(routed_coords, y_denom, x_denom)
@@ -3275,12 +3288,17 @@ def _export_dynamic_target(
             enc_dyn_axes["prose_boxes_norm"] = {1: "h8", 2: "w8"}
             enc_dyn_axes["prose_orient_logits"] = {1: "h8", 2: "w8"}
 
+        has_scale_id = bool(getattr(enc_wrapper, "has_scale_id", False))
+        enc_args: Tuple[torch.Tensor, ...] = (
+            (dummy_img, torch.zeros(1, dtype=torch.long)) if has_scale_id else (dummy_img,)
+        )
+        enc_in_names = ["image", "scale_id"] if has_scale_id else ["image"]
         with torch.no_grad():
             torch.onnx.export(
                 enc_wrapper,
-                (dummy_img,),
+                enc_args,
                 str(enc_fp32_path),
-                input_names=["image"],
+                input_names=enc_in_names,
                 output_names=enc_out_names,
                 dynamic_axes=enc_dyn_axes,
                 opset_version=opset,
@@ -3500,12 +3518,17 @@ def _export_npu_target(
             + (["sys_count_pred"] if has_sys_count_head else [])
             + (list(PROSE_LAYOUT_OUTPUT_NAMES) if has_prose_layout_head else [])
         )
+        has_scale_id_npu = bool(getattr(enc_wrapper, "has_scale_id", False))
+        enc_args_npu: Tuple[torch.Tensor, ...] = (
+            (dummy_img, torch.zeros(1, dtype=torch.long)) if has_scale_id_npu else (dummy_img,)
+        )
+        enc_in_names_npu = ["image", "scale_id"] if has_scale_id_npu else ["image"]
         with torch.no_grad():
             torch.onnx.export(
                 enc_wrapper,
-                (dummy_img,),
+                enc_args_npu,
                 str(enc_fp32_path),
-                input_names=["image"],
+                input_names=enc_in_names_npu,
                 output_names=enc_out_names,
                 dynamic_axes=None,
                 opset_version=opset,
@@ -4365,10 +4388,15 @@ def export_v2_bundle(
                     enc_dyn["prose_heatmap"] = {2: "h8", 3: "w8"}
                     enc_dyn["prose_boxes_norm"] = {1: "h8", 2: "w8"}
                     enc_dyn["prose_orient_logits"] = {1: "h8", 2: "w8"}
+                has_scale_id_wg = bool(getattr(enc_wrapper, "has_scale_id", False))
+                enc_args_wg: Tuple[torch.Tensor, ...] = (
+                    (dummy_img, torch.zeros(1, dtype=torch.long)) if has_scale_id_wg else (dummy_img,)
+                )
+                enc_in_names_wg = ["image", "scale_id"] if has_scale_id_wg else ["image"]
                 with torch.no_grad():
                     torch.onnx.export(
-                        enc_wrapper, (dummy_img,), str(enc_fp32),
-                        input_names=["image"], output_names=enc_out_names,
+                        enc_wrapper, enc_args_wg, str(enc_fp32),
+                        input_names=enc_in_names_wg, output_names=enc_out_names,
                         dynamic_axes=enc_dyn, opset_version=int(opset_webgpu),
                         do_constant_folding=True, dynamo=False,
                     )

@@ -12,6 +12,7 @@ import argparse
 import collections
 import concurrent.futures
 import contextlib
+import gc
 import inspect
 import json
 import math
@@ -57,7 +58,7 @@ DEFAULT_LANDSCAPE_MAX_SCALE = 1.45
 DEFAULT_EOS_RETRY_SCALE_FACTOR = 1.06
 DEFAULT_EOS_RETRY_BEAM_SIZE = 2
 EOS_RETRY_HARD_PENALTY = 1e9
-DEFAULT_PROSE_SCORE_THRESH = 0.72
+DEFAULT_PROSE_SCORE_THRESH = 0.35
 AUTO_SAVE_BEKERN_SENTINEL = "__AUTO__"
 
 _ABSTENTION_SPECIAL_TOKENS = frozenset(
@@ -1343,11 +1344,20 @@ def build_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
     )
     ap.add_argument(
         "--ocr-backend",
-        choices=("none", "rapidocr", "trocr", "hybrid"),
+        choices=("none", "rapidocr", "trocr", "paddleocr_vl", "hybrid"),
         default="none",
         help=(
             "Optional external OCR/HTR refinement backend for Layer-3 bekern text spans "
             "(default: none = 100%% backward-compatible bit-exact OMR-only decode)."
+        ),
+    )
+    ap.add_argument(
+        "--ocr-tier2",
+        choices=("trocr", "paddleocr_vl", "none"),
+        default="trocr",
+        help=(
+            "Tier-2 HTR/VLM escalation backend when --ocr-backend=hybrid "
+            "(default: trocr; paddleocr_vl runs in a decoupled post-decode pass after unloading UniOMR)."
         ),
     )
     ap.add_argument(
@@ -1630,6 +1640,59 @@ def _decode_view_candidate(
     }
 
 
+def _is_decoupled_ocr_backend(ocr_backend_name: str, ocr_tier2_name: str) -> bool:
+    """Return True when OCR uses a GPU VLM (PaddleOCR-VL) that must run after unloading UniOMR."""
+    b_norm = str(ocr_backend_name or "none").strip().lower()
+    t2_norm = str(ocr_tier2_name or "trocr").strip().lower()
+    return b_norm == "paddleocr_vl" or (b_norm == "hybrid" and t2_norm == "paddleocr_vl")
+
+
+def _build_ocr_backend_from_args(
+    args: argparse.Namespace,
+    *,
+    device_str: Optional[str] = None,
+) -> Optional[ocr_bridge.OCRBackend]:
+    """Build an ``ocr_bridge.OCRBackend`` from CLI args (forwarding ``--ocr-tier2`` & device)."""
+    ocr_backend_name = str(getattr(args, "ocr_backend", "none") or "none").strip().lower()
+    if ocr_backend_name == "none":
+        return None
+    ocr_tier2_name = str(getattr(args, "ocr_tier2", "trocr") or "trocr").strip().lower()
+    ocr_dev = str(device_str if device_str is not None else getattr(args, "device", "cpu") or "cpu")
+    if ocr_backend_name == "hybrid":
+        if ocr_tier2_name == "none":
+            return ocr_bridge.build_ocr_backend("hybrid", enable_tier2=False)
+        if ocr_tier2_name == "paddleocr_vl":
+            return ocr_bridge.build_ocr_backend(
+                "hybrid",
+                enable_tier2=True,
+                tier2_backend="paddleocr_vl",
+                paddleocr_vl_kwargs={"device": ocr_dev},
+            )
+        return ocr_bridge.build_ocr_backend(
+            "hybrid",
+            enable_tier2=True,
+            tier2_backend="trocr",
+            trocr_kwargs={"device": ocr_dev},
+        )
+    if ocr_backend_name in ("paddleocr_vl", "trocr"):
+        return ocr_bridge.build_ocr_backend(ocr_backend_name, device=ocr_dev)
+    return ocr_bridge.build_ocr_backend(ocr_backend_name)
+
+
+def _unload_ocr_backend(backend: Any) -> None:
+    """Best-effort unload of cached Tier-2 VLM weights after a decoupled OCR pass."""
+    if backend is None:
+        return
+    unload_fn = getattr(backend, "unload", None)
+    if callable(unload_fn):
+        unload_fn()
+        return
+    tier2 = getattr(backend, "tier2", None)
+    t2_unload = getattr(tier2, "unload", None) if tier2 is not None else None
+    if callable(t2_unload):
+        t2_unload()
+
+
 def _run_replay_ocr_from(
     args: argparse.Namespace,
     *,
@@ -1661,7 +1724,7 @@ def _run_replay_ocr_from(
 
     ocr_backend_name = str(getattr(args, "ocr_backend", "none") or "none").strip().lower()
     ocr_conf_thresh = float(getattr(args, "ocr_conf_thresh", 0.65))
-    ocr_backend = ocr_bridge.build_ocr_backend(ocr_backend_name) if ocr_backend_name != "none" else None
+    ocr_backend = _build_ocr_backend_from_args(args)
 
     has_any_ocr_regions = any(
         bekern_rows[pid].get("ocr_regions") is not None for pid in page_ids
@@ -2043,8 +2106,15 @@ def main() -> int:
     )
     emit_ocr_active = bool(getattr(args, "emit_ocr_regions", True)) and has_prose_layout_head(model)
     ocr_backend_name = str(getattr(args, "ocr_backend", "none") or "none").strip().lower()
+    ocr_tier2_name = str(getattr(args, "ocr_tier2", "trocr") or "trocr").strip().lower()
     ocr_conf_thresh = float(getattr(args, "ocr_conf_thresh", 0.65))
-    ocr_backend = ocr_bridge.build_ocr_backend(ocr_backend_name) if ocr_backend_name != "none" else None
+    ocr_requested = ocr_backend_name != "none"
+    decoupled_ocr_pass = _is_decoupled_ocr_backend(ocr_backend_name, ocr_tier2_name)
+    ocr_backend = (
+        None
+        if (not ocr_requested or decoupled_ocr_pass)
+        else _build_ocr_backend_from_args(args, device_str=str(device))
+    )
     print(
         f"[ns-infer] arch={meta['arch']} step={meta.get('step')} "
         f"vocab_size={int(cfg.vocab_size)} bekern_full={is_bekern_full} "
@@ -2054,7 +2124,8 @@ def main() -> int:
         f"mode_gate_thresh={mode_gate_thresh_override if mode_gate_thresh_override is not None else getattr(cfg, 'mode_gate_conf_thresh', None)} "
         f"router_eval_thr={_active_rthr} raw_decode={bool(getattr(args, 'raw_decode', False))} "
         f"prose_head={has_prose_layout_head(model)} emit_ocr_regions={emit_ocr_active} "
-        f"ocr_backend={ocr_backend_name} ocr_conf_thresh={ocr_conf_thresh} "
+        f"ocr_backend={ocr_backend_name} ocr_tier2={ocr_tier2_name} "
+        f"decoupled_ocr={decoupled_ocr_pass} ocr_conf_thresh={ocr_conf_thresh} "
         f"amp_dtype={amp_dtype} shard={shard_idx}/{num_shards}",
         flush=True,
     )
@@ -2219,6 +2290,7 @@ def main() -> int:
 
         completed_since_flush = 0
         export_futures: collections.deque[concurrent.futures.Future[Any]] = collections.deque()
+        deferred_ocr_pages: list[Dict[str, Any]] = []
 
         def _consume_export_result(
             res: Tuple[str, str, Dict[str, Any], Optional[list[Dict[str, Any]]]]
@@ -2559,7 +2631,7 @@ def main() -> int:
                     _bridge_regions: Optional[list[Dict[str, Any]]] = None
                     _page_sys_y: Optional[list[Any]] = None
                     _extracted_regions: Optional[list[Dict[str, Any]]] = None
-                    if emit_ocr_active or ocr_backend is not None or save_bekern_fh is not None:
+                    if emit_ocr_active or ocr_requested or save_bekern_fh is not None:
                         _page_sys_y = _coerce_sys_y_norms(
                             selected_cand.get("sys_y_norms")
                         ) or _coerce_sys_y_norms(selected_cand.get("sys_y"))
@@ -2598,52 +2670,67 @@ def main() -> int:
                         save_bekern_fh.write(json.dumps(_bekern_row, ensure_ascii=False) + "\n")
                         save_bekern_fh.flush()
 
-                    if ocr_backend is not None and not is_empty_abstention(toks_clean):
-                        # Inference must NEVER peek at benchmark manifest GT domain labels;
-                        # HybridOCRBackend escalates strictly on Tier-1 confidence/image signals.
-                        toks_clean, _ocr_bridge_stats = ocr_bridge.refine_bekern_with_ocr(
-                            toks_clean,
-                            np.asarray(page_work_rgb.convert("RGB")),
-                            _bridge_regions or [],
-                            ocr_backend,
-                            conf_thresh=ocr_conf_thresh,
-                            is_handwritten=False,
+                    if decoupled_ocr_pass:
+                        deferred_ocr_pages.append(
+                            {
+                                "i": i,
+                                "pid": pid,
+                                "image_path": rec["image_path"],
+                                "out_xml": out_xml,
+                                "toks_clean": list(toks_clean),
+                                "pf": dict(pf),
+                                "page_regions": _page_regions,
+                                "bridge_regions": list(_bridge_regions or []),
+                            }
                         )
-                        pf["ocr_bridge"] = _ocr_bridge_stats
-
-                    # Pass pre-stitched toks_clean (with <sys> intact) so _prepare_bekern_and_breaks
-                    # accurately injects <print new-system="yes"/> and preserves bekern-full <sys> anchors.
-                    if export_pool is not None:
-                        export_futures.append(
-                            export_pool.submit(
-                                _export_page_artifacts,
-                                pid=pid,
-                                toks_clean=toks_clean,
-                                out_xml=out_xml,
-                                pred_dir=pred_dir,
-                                rust_avail=rust_avail,
-                                allow_py_fallback=allow_py_fallback,
-                                pf=pf,
-                                emit_ocr_active=emit_ocr_active,
-                                page_regions=_page_regions,
-                            )
-                        )
-                        _drain_completed_exports(block=False)
-                        tag_disp = "queued-export"
+                        tag_disp = "deferred-ocr"
                     else:
-                        tag_disp = _consume_export_result(
-                            _export_page_artifacts(
-                                pid=pid,
-                                toks_clean=toks_clean,
-                                out_xml=out_xml,
-                                pred_dir=pred_dir,
-                                rust_avail=rust_avail,
-                                allow_py_fallback=allow_py_fallback,
-                                pf=pf,
-                                emit_ocr_active=emit_ocr_active,
-                                page_regions=_page_regions,
+                        if ocr_backend is not None and not is_empty_abstention(toks_clean):
+                            # Inference must NEVER peek at benchmark manifest GT domain labels;
+                            # HybridOCRBackend escalates strictly on Tier-1 confidence/image signals.
+                            toks_clean, _ocr_bridge_stats = ocr_bridge.refine_bekern_with_ocr(
+                                toks_clean,
+                                np.asarray(page_work_rgb.convert("RGB")),
+                                _bridge_regions or [],
+                                ocr_backend,
+                                conf_thresh=ocr_conf_thresh,
+                                is_handwritten=False,
                             )
-                        )
+                            pf["ocr_bridge"] = _ocr_bridge_stats
+
+                        # Pass pre-stitched toks_clean (with <sys> intact) so _prepare_bekern_and_breaks
+                        # accurately injects <print new-system="yes"/> and preserves bekern-full <sys> anchors.
+                        if export_pool is not None:
+                            export_futures.append(
+                                export_pool.submit(
+                                    _export_page_artifacts,
+                                    pid=pid,
+                                    toks_clean=toks_clean,
+                                    out_xml=out_xml,
+                                    pred_dir=pred_dir,
+                                    rust_avail=rust_avail,
+                                    allow_py_fallback=allow_py_fallback,
+                                    pf=pf,
+                                    emit_ocr_active=emit_ocr_active,
+                                    page_regions=_page_regions,
+                                )
+                            )
+                            _drain_completed_exports(block=False)
+                            tag_disp = "queued-export"
+                        else:
+                            tag_disp = _consume_export_result(
+                                _export_page_artifacts(
+                                    pid=pid,
+                                    toks_clean=toks_clean,
+                                    out_xml=out_xml,
+                                    pred_dir=pred_dir,
+                                    rust_avail=rust_avail,
+                                    allow_py_fallback=allow_py_fallback,
+                                    pf=pf,
+                                    emit_ocr_active=emit_ocr_active,
+                                    page_regions=_page_regions,
+                                )
+                            )
 
                     newly_decoded += 1
                     if device.type == "cuda" and (
@@ -2657,8 +2744,92 @@ def main() -> int:
                 if completed_since_flush > 0:
                     _flush_progress_files()
                     completed_since_flush = 0
+
+    # Release UniOMR model weights & VRAM before any decoupled post-decode OCR pass
+    # (e.g. --ocr-backend hybrid --ocr-tier2 paddleocr_vl) so models never co-reside in VRAM.
+    del model
+    mem_blank_cached = None
+    gc.collect()
     if device.type == "cuda":
         torch.cuda.empty_cache()
+
+    if decoupled_ocr_pass and deferred_ocr_pages:
+        print(
+            f"[ns-infer] decoupled post-decode OCR pass ({ocr_backend_name}/{ocr_tier2_name}): "
+            f"{len(deferred_ocr_pages)} pages after unloading UniOMR",
+            flush=True,
+        )
+        ocr_backend = _build_ocr_backend_from_args(args, device_str=str(device))
+        _pre_kwargs_ocr = dict(_pre_kwargs)
+        _pre_kwargs_ocr["pre_tensor"] = False
+        _ocr_export_pool_ctx = (
+            concurrent.futures.ThreadPoolExecutor(max_workers=export_workers)
+            if export_workers > 0 and len(deferred_ocr_pages) > 1
+            else contextlib.nullcontext(None)
+        )
+        try:
+            with _ocr_export_pool_ctx as ocr_export_pool:
+                for item in deferred_ocr_pages:
+                    d_i = item["i"]
+                    d_pid = item["pid"]
+                    d_toks = item["toks_clean"]
+                    d_pf = item["pf"]
+                    if ocr_backend is not None and not is_empty_abstention(d_toks):
+                        d_pre = _preprocess_page_image(item["image_path"], **_pre_kwargs_ocr)
+                        d_work_rgb = d_pre["page_work_rgb"]
+                        d_toks, _ocr_bridge_stats = ocr_bridge.refine_bekern_with_ocr(
+                            d_toks,
+                            np.asarray(d_work_rgb.convert("RGB")),
+                            item["bridge_regions"],
+                            ocr_backend,
+                            conf_thresh=ocr_conf_thresh,
+                            is_handwritten=False,
+                        )
+                        d_pf["ocr_bridge"] = _ocr_bridge_stats
+                    if ocr_export_pool is not None:
+                        export_futures.append(
+                            ocr_export_pool.submit(
+                                _export_page_artifacts,
+                                pid=d_pid,
+                                toks_clean=d_toks,
+                                out_xml=item["out_xml"],
+                                pred_dir=pred_dir,
+                                rust_avail=rust_avail,
+                                allow_py_fallback=allow_py_fallback,
+                                pf=d_pf,
+                                emit_ocr_active=emit_ocr_active,
+                                page_regions=item["page_regions"],
+                            )
+                        )
+                        _drain_completed_exports(block=False)
+                        d_tag_disp = "queued-export"
+                    else:
+                        d_tag_disp = _consume_export_result(
+                            _export_page_artifacts(
+                                pid=d_pid,
+                                toks_clean=d_toks,
+                                out_xml=item["out_xml"],
+                                pred_dir=pred_dir,
+                                rust_avail=rust_avail,
+                                allow_py_fallback=allow_py_fallback,
+                                pf=d_pf,
+                                emit_ocr_active=emit_ocr_active,
+                                page_regions=item["page_regions"],
+                            )
+                        )
+                    if d_i % 20 == 0 or d_i == len(pages):
+                        print(
+                            f"[ns-infer] post-decode OCR {d_i}/{len(pages)} ({d_pid}, {d_tag_disp})",
+                            flush=True,
+                        )
+        finally:
+            _drain_completed_exports(block=True)
+            if completed_since_flush > 0:
+                _flush_progress_files()
+                completed_since_flush = 0
+            _unload_ocr_backend(ocr_backend)
+            if device.type == "cuda":
+                torch.cuda.empty_cache()
     dt = time.perf_counter() - t0
     n_ok_rust, n_ok_empty, n_ok_py, n_fail = _count_export_tags(page_flags, page_ids)
     _scoped_flags = {k: page_flags[k] for k in page_ids if k in page_flags}

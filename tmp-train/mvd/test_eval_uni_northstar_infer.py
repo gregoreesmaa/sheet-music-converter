@@ -720,32 +720,34 @@ def _make_prose_layout_out(peaks: list[tuple[str, int, int, float]]) -> dict:
     return {"heatmap": hm, "boxes_norm": boxes, "orient_logits": orient}
 
 
-def test_prose_score_thresh_default_072_and_filters_uncalibrated_noise():
+def test_prose_score_thresh_default_035_and_recovers_all_classes():
     base = ["--ckpt", "m.pt", "--manifest", "man.json", "--pred-dir", "out"]
     args_def = nsi.build_args(base)
-    assert nsi.DEFAULT_PROSE_SCORE_THRESH == pytest.approx(0.72)
-    assert args_def.prose_score_thresh == pytest.approx(0.72)
+    assert nsi.DEFAULT_PROSE_SCORE_THRESH == pytest.approx(0.35)
+    assert args_def.prose_score_thresh == pytest.approx(0.35)
 
-    args_override = nsi.build_args(base + ["--prose-score-thresh", "0.45"])
-    assert args_override.prose_score_thresh == pytest.approx(0.45)
+    args_override = nsi.build_args(base + ["--prose-score-thresh", "0.75"])
+    assert args_override.prose_score_thresh == pytest.approx(0.75)
 
-    # logit 0.5 -> sigmoid ~0.622 (uncalibrated [0.50-0.70] noise peak)
-    # logit 3.0 -> sigmoid ~0.953 (true high-confidence prose peak)
+    # logit -1.5 -> sigmoid ~0.182 (low-confidence noise, below 0.35)
+    # logit  0.5 -> sigmoid ~0.622 (valid calibrated class peak, >= 0.35)
+    # logit  3.0 -> sigmoid ~0.953 (high-confidence prose peak, >= 0.35)
     p_out = _make_prose_layout_out([
+        ("page_number", 0, 1, -1.5),
         ("title", 1, 2, 0.5),
         ("composer", 2, 5, 3.0),
     ])
     toks = ["clef-G2", "4c"]
 
-    # Default 0.72 suppresses the 0.622 noise peak and retains the 0.953 peak.
+    # Default 0.35 suppresses the 0.182 noise peak and retains both 0.622 and 0.953 peaks.
     regs_def = nsi.extract_page_ocr_regions({"prose_layout_out": p_out}, tokens=toks)
-    assert [r["cls"] for r in regs_def] == ["composer"]
+    assert sorted(r["cls"] for r in regs_def) == ["composer", "title"]
 
-    # Explicit CLI-style lower threshold recovers the 0.622 peak.
-    regs_low = nsi.extract_page_ocr_regions(
-        {"prose_layout_out": p_out}, tokens=toks, score_thresh=0.50
+    # Explicit higher threshold (0.75) suppresses 0.622 and keeps only 0.953.
+    regs_high = nsi.extract_page_ocr_regions(
+        {"prose_layout_out": p_out}, tokens=toks, score_thresh=0.75
     )
-    assert sorted(r["cls"] for r in regs_low) == ["composer", "title"]
+    assert [r["cls"] for r in regs_high] == ["composer"]
 
 
 def test_prose_layout_regions_suppressed_on_nc_empty_abstain(tmp_path):
@@ -1906,6 +1908,162 @@ def test_replay_ocr_none_strips_cached_sys_lyr_words(tmp_path, monkeypatch):
         "<sys_lyr>", "v=1", "@0", "lyr-beg", "@1", "lyr-end", "</text_span>",
         "bar",
     ]
+
+
+def test_hybrid_paddleocr_vl_cli_and_decoupled_post_decode_pass(tmp_path, monkeypatch):
+    """--ocr-backend hybrid --ocr-tier2 paddleocr_vl parses cleanly, builds PaddleOCRVLBackend
+    lazy-loaded, and runs in a decoupled post-decode pass AFTER UniOMR model is deleted so
+    UniOMR and PaddleOCR-VL never co-reside in VRAM.
+    """
+    from types import SimpleNamespace
+    from PIL import Image, ImageDraw
+    import eval_uni_suite31 as E
+    import ocr_bridge
+
+    base = ["--ckpt", "m.pt", "--manifest", "man.json", "--pred-dir", "out"]
+    args_vl = nsi.build_args(base + ["--ocr-backend", "hybrid", "--ocr-tier2", "paddleocr_vl"])
+    assert args_vl.ocr_backend == "hybrid"
+    assert args_vl.ocr_tier2 == "paddleocr_vl"
+    assert nsi._is_decoupled_ocr_backend(args_vl.ocr_backend, args_vl.ocr_tier2) is True
+    assert nsi._is_decoupled_ocr_backend("hybrid", "trocr") is False
+    assert nsi._is_decoupled_ocr_backend("paddleocr_vl", "trocr") is True
+
+    built = nsi._build_ocr_backend_from_args(args_vl, device_str="cpu")
+    assert isinstance(built, ocr_bridge.HybridOCRBackend)
+    assert isinstance(built.tier2, ocr_bridge.PaddleOCRVLBackend)
+    assert built.tier2.device == "cpu"
+    assert len(ocr_bridge._PADDLEOCR_VL_MODELS) == 0
+
+    # End-to-end ordering test: decode ALL pages first, delete model, THEN build & run OCR + unload.
+    img1 = tmp_path / "p1.png"
+    img2 = tmp_path / "p2.png"
+    for p in (img1, img2):
+        im = Image.new("RGB", (400, 500), (255, 255, 255))
+        d = ImageDraw.Draw(im)
+        for k in range(5):
+            d.line([(30, 120 + k * 8), (370, 120 + k * 8)], fill=(15, 15, 15), width=2)
+        im.save(p)
+
+    manifest_path = tmp_path / "manifest.json"
+    manifest_path.write_text(
+        json.dumps(
+            {
+                "pages": [
+                    {"page_id": "p1", "domain": "HWM", "image_path": str(img1)},
+                    {"page_id": "p2", "domain": "CDR", "image_path": str(img2)},
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    events: list[str] = []
+
+    class _TrackedModel:
+        def __init__(self):
+            self.encoder = SimpleNamespace(prose_layout_head=None)
+            self.cfg = SimpleNamespace(vocab_size=265, max_mem_tokens=4096, mode_gate_conf_thresh=0.5)
+
+        def __del__(self):
+            events.append("model_deleted")
+
+    fake_cfg = SimpleNamespace(vocab_size=265, max_mem_tokens=4096, mode_gate_conf_thresh=0.5)
+    fake_meta = {"arch": "uni_omr_v2", "step": 100, "missing_keys": []}
+    fake_rust = tmp_path / "fake_rust.exe"
+    fake_rust.write_text("", encoding="utf-8")
+
+    monkeypatch.setattr(nsi, "find_assembly_serialize_bin", lambda: fake_rust)
+    monkeypatch.setattr(E, "load_uni_checkpoint", lambda ckpt, dev: (_TrackedModel(), fake_cfg, fake_meta))
+    monkeypatch.setattr(E, "apply_raw_decode_overrides", lambda args, model=None: None)
+    monkeypatch.setattr(E, "_get_model_router", lambda model: None)
+    monkeypatch.setattr(E, "override_router_eval_thr", lambda m, t: nsi.contextlib.nullcontext())
+    monkeypatch.setattr(E, "override_router_percentile_border_thr", lambda m, b: nsi.contextlib.nullcontext())
+    monkeypatch.setattr(nsi.preprocess_dewarp, "oemer_staffline_vertical_dewarp", lambda im, **kw: (im, {}))
+
+    decode_n = {"i": 0}
+
+    def _fake_decode(**_kw):
+        decode_n["i"] += 1
+        events.append(f"decode_{decode_n['i']}")
+        toks = ["<sys>", "clef-G-2", "<dir>", "@0", "dolc", "</text_span>", "4c", "bar"]
+        return {
+            "view": "orig",
+            "toks": toks,
+            "hyp_toks": toks,
+            "hit_eos": True,
+            "mean_logprob": -0.1,
+            "mtp_acc": None,
+            "sys_count_pred": 1.0,
+            "sys_y_norms": [0.28],
+            "rewind_telemetry": None,
+            "prose_layout_out": None,
+            "emitted_sys": 1,
+            "rest_bar_excess": 0,
+            "rest_bar_excess_unreferenced": True,
+            "pf": {"truncated": False, "no_eos": False, "rest_bar_hyp": 0, "rest_bar_excess": 0},
+        }
+
+    class _MockDecoupledVL(ocr_bridge.HybridOCRBackend):
+        def __init__(self):
+            self.name = "hybrid:rapidocr+paddleocr_vl"
+            self.tier2 = SimpleNamespace(unload=lambda: events.append("ocr_unloaded"))
+
+        def recognize_crop(self, crop_rgb, *, is_handwritten=None, multiline=False):
+            events.append("ocr_recognize")
+            return "dolce", 0.94
+
+    def _fake_build(name, **kw):
+        events.append(f"ocr_built:{name}:{kw.get('tier2_backend')}")
+        return _MockDecoupledVL()
+
+    exported: list[list[str]] = []
+
+    def _fake_export(toks, **_kw):
+        exported.append(list(toks))
+        return '<score-partwise version="3.1"><part id="P1"><measure number="1"/></part></score-partwise>'
+
+    monkeypatch.setattr(nsi, "_decode_view_candidate", _fake_decode)
+    monkeypatch.setattr(ocr_bridge, "build_ocr_backend", _fake_build)
+    monkeypatch.setattr(nsi, "bekern_to_musicxml", _fake_export)
+
+    pred_dir = tmp_path / "pred_decoupled_vl"
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "eval_uni_northstar_infer.py",
+            "--ckpt",
+            "dummy.pt",
+            "--manifest",
+            str(manifest_path),
+            "--pred-dir",
+            str(pred_dir),
+            "--device",
+            "cpu",
+            "--no-eos-retry",
+            "--prefetch-workers",
+            "0",
+            "--export-workers",
+            "0",
+            "--ocr-backend",
+            "hybrid",
+            "--ocr-tier2",
+            "paddleocr_vl",
+        ],
+    )
+    assert nsi.main() == 0
+
+    # Strict ordering: BOTH decodes finish & model is deleted BEFORE ocr_built / ocr_recognize!
+    assert events.index("decode_1") < events.index("decode_2")
+    assert events.index("decode_2") < events.index("model_deleted")
+    assert events.index("model_deleted") < events.index("ocr_built:hybrid:paddleocr_vl")
+    assert events.index("ocr_built:hybrid:paddleocr_vl") < events.index("ocr_recognize")
+    assert events[-1] == "ocr_unloaded"
+    assert len(exported) == 2
+    assert all("dolce" in t for t in exported)
+    flags = json.loads((pred_dir / "ns_infer_flags.json").read_text(encoding="utf-8"))
+    assert flags["ocr_bridge_spans_replaced"] == 2
+
 
 
 

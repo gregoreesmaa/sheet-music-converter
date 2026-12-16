@@ -558,15 +558,12 @@ def estimate_span_bboxes_from_sys_y(
             x_anchor = 0.06 + x_frac * 0.88
             x0 = _clamp01(max(0.02, x_anchor - 0.04))
             x1 = _clamp01(min(0.98, x_anchor + 0.22))
-            # Place below system s by default; fall back above if system sits right at bottom edge
-            if below_limit - y_bot >= 0.015:
-                y0 = _clamp01(max(y_top, y_bot - 0.08 * h_sys))
-                y1 = _clamp01(min(below_limit, y_bot + margin_below))
-            else:
-                y0 = _clamp01(max(above_limit, y_top - margin_above))
-                y1 = _clamp01(min(y_bot, y_top + 0.10 * h_sys))
+            # Bi-sided corridor covering BOTH above and below system s (bounded by neighboring systems)
+            y0 = _clamp01(max(above_limit, y_top - margin_above))
+            y1 = _clamp01(min(below_limit, y_bot + margin_below))
             if y1 - y0 < 0.015:
-                y1 = _clamp01(min(1.0, y0 + 0.025))
+                y0 = _clamp01(max(0.0, y_top - 0.025))
+                y1 = _clamp01(min(1.0, y_bot + 0.025))
             bbox = [x0, y0, x1, y1]
 
         else:  # "<sys_lyr>"

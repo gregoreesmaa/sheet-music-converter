@@ -4,6 +4,18 @@
 
 ---
 
+## NS >= 90 Master Roadmap (2026-12-17 13-Agent Audit)
+
+**Target:** `OMR-NorthStar v0.3` (`261p`, `24/24` NC) **`NS >= 90.0`** (projected **`~90.6`**) with zero regressions and full adherence to the Dec 2026 `0.00 CU` calendar rule.
+
+| Phase | Compute & Window | Core Deliverables | Projected NS | Kill Gate / Exit Criteria |
+|---|---|---|---|---|
+| **Phase 0** *(ACTIVE NOW)* | `0.00 CU` (CPU + Local 4080S) | Zero-vocab inference/compiler/harness fixes (`mscz-rs` deterministic TAB pitch-from-fret reconciliation + dynamic `xstaff-1..64`, decode/verifier/OCR-bridge/harness fixes) | **`~70.2`** | All unit tests green, `assembly-serialize.exe` rebuilt, `24/24` NC PASS |
+| **Phase 1** *(Dec 2026)* | `0.00 CU` (Local RTX 4080S + free Kaggle `2×T4`/CPU) | `iter35` completion + `VARIANCE.md v6.4+` expanded unique-work JIT data + HWM/20c–21c/LilyPond deficit targeting + mandatory HPO (`EXP-HPO-01..04`) + in-process post-SFT RLVR (`--auto-post-sft-rlvr`) | **`~76.5–79.8`** | **Kill Gate 1 (Dec 31):** **`HWM >= 70.0`**, **`HWM CF <= 1/20`**, `24/24` NC PASS |
+| **Phase 2–3** *(Jan 2027)* | `301.79 CU` (Colab H100 burst, unlocked `2027-01-01`) | `350–450M` native teacher training + Two-Gear `144M` KD distillation + full-scale post-SFT RLVR (`--rlvr-grpo`) + Safari W4A16 WebGPU / static NPU ONNX promotion | **`~90.6`** (`>= 90.0`) | **Kill Gate 2 (Mid-Jan):** **`HWM >= 80.5`**; final release gate **`NS >= 90.0`**, `24/24` NC PASS |
+
+---
+
 ## Active Plan of Record (`2026-12-13 PM Handoff — Practical On-Device Universal OMR & Score-Intelligence Engine`)
 
 ### Standing Handoff Rules

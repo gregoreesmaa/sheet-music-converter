@@ -95,6 +95,7 @@ from uni_omr import (  # noqa: E402
     StripDomainMixer,
     UniFullPageDataset,
     UniOMRConfig,
+    _extract_work_key,
     dedup_offline_photo_pairs,
     UniOMRNet,
     UniStripDataset,
@@ -136,6 +137,7 @@ from uni_omr_v2 import (  # noqa: E402
     warm_start_patch_merger_2x2_to_1x2,
 )
 from rlvr_verifier import (  # noqa: E402
+    compute_dense_prm_token_rewards,
     compute_grpo_advantages,
     score_bekern_rollout,
 )
@@ -5964,6 +5966,8 @@ def rlvr_grpo_step(
     kl_beta: float = 0.04,
     clip_eps: float = 0.20,
     max_len: Optional[int] = None,
+    dense_prm: bool = True,
+    dense_prm_alpha: float = 0.35,
     use_bf16: bool = False,
     device: Optional[torch.device] = None,
 ) -> Tuple[Dict[str, torch.Tensor], Dict[str, Any]]:
@@ -6122,6 +6126,8 @@ def rlvr_grpo_step(
         "tok_lcs": 0.0,
         "bar_note_f1": 0.0,
         "sys_completeness": 0.0,
+        "r_meter": 0.0,
+        "expr_l3_f1": 0.0,
         "rbe_penalty": 0.0,
         "staff_drop_penalty": 0.0,
         "tail_bar_loop_penalty": 0.0,
@@ -6133,6 +6139,7 @@ def rlvr_grpo_step(
         "hit_eos": 0.0,
     }
     group_stds: List[float] = []
+    batch_is_nc: List[bool] = []
     for b in range(B):
         ref_b = ref_cpu[b]
         sc_pred_b = (
@@ -6141,6 +6148,7 @@ def rlvr_grpo_step(
             else None
         )
         g_rewards: List[float] = []
+        is_nc_b = False
         for g in range(G):
             idx = b * G + g
             r_val, m_dict = score_bekern_rollout(
@@ -6150,10 +6158,13 @@ def rlvr_grpo_step(
                 sys_count_pred=sc_pred_b,
                 hit_eos=hit_eos_cpu[idx],
             )
+            if float(m_dict.get("is_neg_control", 0.0)) > 0.5:
+                is_nc_b = True
             g_rewards.append(r_val)
             all_rewards.append(r_val)
             for mk in metric_sums:
                 metric_sums[mk] += float(m_dict[mk])
+        batch_is_nc.append(is_nc_b)
         g_advs = compute_grpo_advantages(g_rewards)
         all_advs.extend(g_advs)
         g_mean = sum(g_rewards) / float(G)
@@ -6164,6 +6175,46 @@ def rlvr_grpo_step(
     tgt_in = rollout_ids[:, :-1]
     tgt_out = rollout_ids[:, 1:]
     valid_mask = (tgt_out != pad_id).to(dtype=torch.float32)  # (B*G, T_gen)
+
+    # --- 2b. Dense PRM localized bar-level token advantages (zero extra forward passes) ---
+    T_gen = int(tgt_out.shape[1])
+    eff_dense_alpha = float(max(0.0, min(1.0, dense_prm_alpha)))
+    use_dense_prm = bool(dense_prm) and (eff_dense_alpha > 0.0) and (T_gen > 0)
+    dense_prm_active_rows = 0
+    if use_dense_prm:
+        adv_bt = advantages.unsqueeze(1).expand(B * G, T_gen).clone()
+        for b in range(B):
+            if batch_is_nc[b]:
+                # Keep pure sequence-level [-1.0, +1.0] advantage on negative controls
+                continue
+            ref_b = ref_cpu[b]
+            sc_pred_b = (
+                sys_count_pred_cpu[b]
+                if (sys_count_pred_cpu is not None and b < len(sys_count_pred_cpu))
+                else None
+            )
+            r_tok_rows: List[List[float]] = []
+            for g in range(G):
+                idx = b * G + g
+                r_tok_rows.append(
+                    compute_dense_prm_token_rewards(
+                        rollout_cpu[idx][1:],
+                        ref_b,
+                        tok_map,
+                        seq_len=T_gen,
+                        hit_eos=hit_eos_cpu[idx],
+                        sys_count_pred=sc_pred_b,
+                    )
+                )
+            r_tok_b = torch.tensor(r_tok_rows, dtype=torch.float32, device=dev)  # (G, T_gen)
+            sl = slice(b * G, (b + 1) * G)
+            m_b = valid_mask[sl]
+            grp_mean = (r_tok_b * m_b).sum() / m_b.sum().clamp(min=1.0)
+            a_span_b = (r_tok_b - grp_mean) * m_b
+            adv_bt[sl] = (1.0 - eff_dense_alpha) * advantages[sl].unsqueeze(1) + eff_dense_alpha * a_span_b
+            dense_prm_active_rows += 1
+    else:
+        adv_bt = advantages.unsqueeze(1)
 
     # --- 3. Parallel teacher-forced log-prob pass: policy (with grad) & ref (no grad) ---
     # Compute logits_theta under model.eval() so dropout / MixStyle state matches
@@ -6246,7 +6297,6 @@ def rlvr_grpo_step(
         del mem_ref, mem_ref_rep, coord_ref, coord_ref_rep, logits_ref, logits_ref_f
 
     # --- 4. GRPO clipped surrogate + reverse KL penalty ---
-    adv_bt = advantages.unsqueeze(1)
     log_ratio = (logp_theta - old_log_probs.detach()).clamp(-20.0, 20.0)
     ratio = torch.exp(log_ratio)
     eps = float(max(0.0, clip_eps))
@@ -6275,6 +6325,9 @@ def rlvr_grpo_step(
         "tok_lcs_mean": float(metric_sums["tok_lcs"] / n_total),
         "bar_note_f1_mean": float(metric_sums["bar_note_f1"] / n_total),
         "sys_completeness_mean": float(metric_sums["sys_completeness"] / n_total),
+        "r_meter_mean": float(metric_sums["r_meter"] / n_total),
+        "expr_l3_f1_mean": float(metric_sums["expr_l3_f1"] / n_total),
+        "dense_prm_active": float(dense_prm_active_rows > 0),
         "rbe_penalty_mean": float(metric_sums["rbe_penalty"] / n_total),
         "staff_drop_penalty_mean": float(metric_sums["staff_drop_penalty"] / n_total),
         "tail_bar_loop_penalty_mean": float(metric_sums["tail_bar_loop_penalty"] / n_total),
@@ -6289,7 +6342,8 @@ def rlvr_grpo_step(
     return losses, stats
 
 
-DEFAULT_POST_SFT_RLVR_TAR = r"D:\tmp\rlvr_megacorp_unlabeled_10k.tar"
+DEFAULT_POST_SFT_RLVR_TAR = r"D:\tmp\mega_corpus_200gb\rlvr_megacorp_unlabeled_10k.tar"
+FALLBACK_POST_SFT_RLVR_TAR = r"D:\tmp\rlvr_megacorp_unlabeled_10k.tar"
 
 
 def should_run_auto_post_sft_rlvr(args: argparse.Namespace) -> bool:
@@ -6387,9 +6441,11 @@ def build_post_sft_rlvr_args(
         else:
             rlvr_args.fullpage_manifest = str(explicit_manifest)
     else:
-        default_jsonl = Path(DEFAULT_POST_SFT_RLVR_TAR).with_suffix(".jsonl")
-        if default_jsonl.is_file():
-            rlvr_args.fullpage_manifest = str(default_jsonl)
+        for _cand_tar in (DEFAULT_POST_SFT_RLVR_TAR, FALLBACK_POST_SFT_RLVR_TAR):
+            default_jsonl = Path(_cand_tar).with_suffix(".jsonl")
+            if default_jsonl.is_file():
+                rlvr_args.fullpage_manifest = str(default_jsonl)
+                break
 
     return rlvr_args
 
@@ -7207,6 +7263,7 @@ class ArchivalStratifiedFullPageSampler(StratifiedFullPageSampler):
         repeat_cap_exempt_buckets: Optional[Sequence[str]] = None,
         max_run_epochs_per_bucket: Optional[Any] = None,
         planned_total_samples: int = 0,
+        work_freq_alpha: float = 0.5,
     ) -> None:
         self.num_samples = len(pairs)
         preset_norm = str(preset or "v2").strip().lower()
@@ -7225,6 +7282,7 @@ class ArchivalStratifiedFullPageSampler(StratifiedFullPageSampler):
             max_run_epochs_per_bucket
         )
         self.planned_total_samples: int = max(0, int(planned_total_samples))
+        self.work_freq_alpha: float = max(0.0, float(work_freq_alpha))
         self.run_epoch_capped_buckets: Dict[str, Tuple[float, float]] = {}
         self._bucket_decks: Dict[str, List[int]] = {}
         self._bucket_cursors: Dict[str, int] = {}
@@ -7300,6 +7358,8 @@ class ArchivalStratifiedFullPageSampler(StratifiedFullPageSampler):
         self.split_iter30_buckets = bool(split_iter30)
         self.raw_weights: Dict[str, float] = dict(raw_weights)
         self.buckets: Dict[str, List[int]] = {k: [] for k in raw_weights}
+        self._row_work_keys: List[str] = []
+        work_counts: Dict[str, int] = {}
         for idx, entry in enumerate(pairs):
             if isinstance(entry, dict):
                 img_p = entry.get("image", "")
@@ -7335,6 +7395,16 @@ class ArchivalStratifiedFullPageSampler(StratifiedFullPageSampler):
                 tier=tier,
             )
             self.buckets.setdefault(bname, []).append(idx)
+            wkey = _extract_work_key(entry)
+            self._row_work_keys.append(wkey)
+            work_counts[wkey] = work_counts.get(wkey, 0) + 1
+        if self.work_freq_alpha > 0.0:
+            self._row_weights: List[float] = [
+                float(work_counts[wkey]) ** (-self.work_freq_alpha)
+                for wkey in self._row_work_keys
+            ]
+        else:
+            self._row_weights = [1.0] * len(pairs)
         active = {
             k: raw_weights.get(k, 0.0)
             for k, idxs in self.buckets.items()
@@ -10784,6 +10854,8 @@ def run_train_v2(args: argparse.Namespace) -> Dict[str, Any]:
                                 if args.dry_run
                                 else min(int(seq.shape[1]) + 256, int(args.max_seq_len))
                             ),
+                            dense_prm=bool(getattr(args, "rlvr_dense_prm", True)),
+                            dense_prm_alpha=float(getattr(args, "rlvr_dense_prm_alpha", 0.35)),
                             use_bf16=use_bf16,
                             device=device,
                         )
@@ -10811,6 +10883,9 @@ def run_train_v2(args: argparse.Namespace) -> Dict[str, Any]:
                             "rlvr_tok_lcs_mean": float(rlvr_stats["tok_lcs_mean"]),
                             "rlvr_bar_note_f1_mean": float(rlvr_stats["bar_note_f1_mean"]),
                             "rlvr_sys_completeness_mean": float(rlvr_stats["sys_completeness_mean"]),
+                            "rlvr_r_meter_mean": float(rlvr_stats["r_meter_mean"]),
+                            "rlvr_expr_l3_f1_mean": float(rlvr_stats["expr_l3_f1_mean"]),
+                            "rlvr_dense_prm_active": float(rlvr_stats["dense_prm_active"]),
                             "rlvr_rbe_penalty_mean": float(rlvr_stats["rbe_penalty_mean"]),
                             "rlvr_staff_drop_penalty_mean": float(rlvr_stats["staff_drop_penalty_mean"]),
                             "rlvr_tail_bar_loop_penalty_mean": float(rlvr_stats["tail_bar_loop_penalty_mean"]),
@@ -12696,6 +12771,25 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--rlvr-clip-eps", type=float, default=0.20, help="GRPO PPO-style clip epsilon (default 0.20)")
     p.add_argument("--rlvr-every", type=int, default=2, help="Run a GRPO step every N training steps (default 2)")
     p.add_argument(
+        "--rlvr-dense-prm",
+        dest="rlvr_dense_prm",
+        action="store_true",
+        default=True,
+        help="Enable bar-level Dense PRM token advantage shaping inside rlvr_grpo_step (default True)",
+    )
+    p.add_argument(
+        "--no-rlvr-dense-prm",
+        dest="rlvr_dense_prm",
+        action="store_false",
+        help="Disable bar-level Dense PRM token advantage shaping inside rlvr_grpo_step",
+    )
+    p.add_argument(
+        "--rlvr-dense-prm-alpha",
+        type=float,
+        default=0.35,
+        help="Blending weight alpha for bar-level Dense PRM token advantages (default 0.35)",
+    )
+    p.add_argument(
         "--rlvr-ref-ckpt",
         type=str,
         default=None,
@@ -12731,7 +12825,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "--post-sft-rlvr-manifest",
         type=str,
         default=None,
-        help="Optional manifest path for the automatic post-SFT RLVR stage (default None: companion JSONL of D:\\tmp\\rlvr_megacorp_unlabeled_10k.tar if present, else reuse --fullpage-manifest)",
+        help="Optional manifest path for the automatic post-SFT RLVR stage (default None: companion JSONL of D:\\tmp\\mega_corpus_200gb\\rlvr_megacorp_unlabeled_10k.tar, falling back to D:\\tmp\\rlvr_megacorp_unlabeled_10k.tar, else reuse --fullpage-manifest)",
     )
     # Online HPO Controller (100% opt-in, default 0 = off -> bit-identical)
     p.add_argument(

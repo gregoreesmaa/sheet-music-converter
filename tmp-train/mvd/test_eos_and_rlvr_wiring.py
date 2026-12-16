@@ -332,6 +332,9 @@ def test_rlvr_stats_persisted_to_train_log_jsonl(tmp_path: Path) -> None:
             "rlvr_kl_loss",
             "rlvr_reward_mean",
             "rlvr_reward_std",
+            "rlvr_r_meter_mean",
+            "rlvr_expr_l3_f1_mean",
+            "rlvr_dense_prm_active",
             "rlvr_tail_bar_loop_penalty_mean",
             "rlvr_multirest_double_emit_penalty_mean",
             "rlvr_sys_count_alignment_penalty_mean",
@@ -438,3 +441,171 @@ def test_online_hpo_val_slice_derives_split_iter30_buckets() -> None:
     assert tv2._resolve_hpo_split_iter30(s_v14, "v14_iter30") is True
     assert tv2._resolve_hpo_split_iter30(None, "v13_iter29") is False
     assert tv2._resolve_hpo_split_iter30(None, "v14_iter30") is True
+
+
+# ---------------------------------------------------------------------------
+# 4. Track-5 Phase-0 Fixes: DEFAULT_POST_SFT_RLVR_TAR, work_freq_alpha=0.5, Dense PRM
+# ---------------------------------------------------------------------------
+
+
+def test_default_post_sft_rlvr_tar_resolution_and_fallback(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """DEFAULT_POST_SFT_RLVR_TAR points to mega_corpus_200gb with fallback to D:\\tmp."""
+    assert tv2.DEFAULT_POST_SFT_RLVR_TAR == r"D:\tmp\mega_corpus_200gb\rlvr_megacorp_unlabeled_10k.tar"
+    assert tv2.FALLBACK_POST_SFT_RLVR_TAR == r"D:\tmp\rlvr_megacorp_unlabeled_10k.tar"
+
+    ap = tv2.build_arg_parser()
+    sft_manifest = tmp_path / "sft_train.jsonl"
+    sft_manifest.write_text("", encoding="utf-8")
+    sft_args = ap.parse_args(
+        [
+            "--preset", "v3_rebalanced_140m",
+            "--steps", "10000",
+            "--out-dir", str(tmp_path / "sft"),
+            "--fullpage-manifest", str(sft_manifest),
+        ]
+    )
+
+    primary_tar = tmp_path / "mega_corpus_200gb" / "rlvr_megacorp_unlabeled_10k.tar"
+    primary_jsonl = primary_tar.with_suffix(".jsonl")
+    fallback_tar = tmp_path / "rlvr_megacorp_unlabeled_10k.tar"
+    fallback_jsonl = fallback_tar.with_suffix(".jsonl")
+
+    monkeypatch.setattr(tv2, "DEFAULT_POST_SFT_RLVR_TAR", str(primary_tar))
+    monkeypatch.setattr(tv2, "FALLBACK_POST_SFT_RLVR_TAR", str(fallback_tar))
+
+    # 1. Neither exists -> falls back cleanly to --fullpage-manifest
+    out_none = tv2.build_post_sft_rlvr_args(sft_args, tmp_path / "sft" / "ema.pt")
+    assert out_none.fullpage_manifest == str(sft_manifest)
+
+    # 2. Only fallback exists -> resolves fallback JSONL
+    fallback_jsonl.write_text("{}\n", encoding="utf-8")
+    out_fb = tv2.build_post_sft_rlvr_args(sft_args, tmp_path / "sft" / "ema.pt")
+    assert out_fb.fullpage_manifest == str(fallback_jsonl)
+
+    # 3. Both exist -> prefers primary mega_corpus_200gb JSONL
+    primary_jsonl.parent.mkdir(parents=True, exist_ok=True)
+    primary_jsonl.write_text("{}\n", encoding="utf-8")
+    out_pri = tv2.build_post_sft_rlvr_args(sft_args, tmp_path / "sft" / "ema.pt")
+    assert out_pri.fullpage_manifest == str(primary_jsonl)
+
+
+def test_archival_stratified_sampler_work_freq_alpha_debiasing() -> None:
+    """ArchivalStratifiedFullPageSampler defaults to work_freq_alpha=0.5 (1 / sqrt(work_count))."""
+    import random
+
+    pairs = []
+    # 1 giant 100-page work
+    for i in range(100):
+        pairs.append(
+            {
+                "image": f"printed_giant_p{i:03d}.png",
+                "domain": "printed",
+                "piece_key": "giant_work",
+                "bekerns": ["clef-G-2"],
+            }
+        )
+    # 10 distinct 1-page works
+    for j in range(10):
+        pairs.append(
+            {
+                "image": f"printed_short_{j}.png",
+                "domain": "printed",
+                "piece_key": f"short_work_{j}",
+                "bekerns": ["clef-G-2"],
+            }
+        )
+
+    sampler_inv = tv2.ArchivalStratifiedFullPageSampler(pairs, epoch_size=220, preset="v14_iter30")
+    sampler_unif = tv2.ArchivalStratifiedFullPageSampler(
+        pairs, epoch_size=220, preset="v14_iter30", work_freq_alpha=0.0
+    )
+
+    assert math.isclose(sampler_inv.work_freq_alpha, 0.5, abs_tol=1e-6)
+    assert math.isclose(sampler_inv._row_weights[0], 100.0 ** -0.5, abs_tol=1e-6)
+    assert math.isclose(sampler_inv._row_weights[100], 1.0, abs_tol=1e-6)
+
+    # Across drawn indices, 1-page works must be sampled much more frequently under alpha=0.5 than alpha=0.0
+    rng_inv = random.Random(42)
+    rng_unif = random.Random(42)
+    draws_inv = sampler_inv._draw_from_deck(next(iter(sampler_inv.active_weights)), 220, rng_inv)
+    draws_unif = sampler_unif._draw_from_deck(next(iter(sampler_unif.active_weights)), 220, rng_unif)
+
+    short_inv = sum(1 for idx in draws_inv if idx >= 100)
+    short_unif = sum(1 for idx in draws_unif if idx >= 100)
+    assert short_inv > short_unif * 2
+
+
+def test_rlvr_dense_prm_cli_and_step_wiring() -> None:
+    """--rlvr-dense-prm defaults to True and wires compute_dense_prm_token_rewards into rlvr_grpo_step."""
+    ap = tv2.build_arg_parser()
+    defaults = ap.parse_args([])
+    assert defaults.rlvr_dense_prm is True
+    assert math.isclose(defaults.rlvr_dense_prm_alpha, 0.35, abs_tol=1e-6)
+    assert ap.parse_args(["--no-rlvr-dense-prm"]).rlvr_dense_prm is False
+
+    torch.manual_seed(23)
+    cfg = build_v2_config(
+        "tiny",
+        use_sys_count_aux=True,
+        use_sys_y_aux=False,
+        use_staff_seg_aux=False,
+        use_stroke_hog_head=False,
+    )
+    model = UniOMRv2Net(cfg)
+    ref_model = copy.deepcopy(model).eval()
+    for p in ref_model.parameters():
+        p.requires_grad_(False)
+
+    images = torch.rand(1, 3, 64, 64)
+    ref_toks = ["clef-G-2", "key+0", "time-4-4", "quarter", "C", "4", "bar"]
+    seq = torch.tensor(
+        [[tv2.BOS_ID] + [data.TOKEN_TO_ID[t] for t in ref_toks] + [tv2.EOS_ID]],
+        dtype=torch.long,
+    )
+
+    prm_calls = []
+    orig_prm = tv2.compute_dense_prm_token_rewards
+
+    def _spy_prm(*args, **kwargs):
+        prm_calls.append(dict(kwargs))
+        return orig_prm(*args, **kwargs)
+
+    with patch.object(tv2, "compute_dense_prm_token_rewards", side_effect=_spy_prm):
+        losses_on, stats_on = tv2.rlvr_grpo_step(
+            model,
+            ref_model,
+            images,
+            seq,
+            group_size=2,
+            temperature=0.85,
+            max_len=10,
+            dense_prm=True,
+            dense_prm_alpha=0.35,
+            use_bf16=False,
+            device=torch.device("cpu"),
+        )
+    assert len(prm_calls) == 2
+    assert stats_on["dense_prm_active"] == 1.0
+    assert math.isfinite(float(stats_on["r_meter_mean"]))
+    assert math.isfinite(float(stats_on["expr_l3_f1_mean"]))
+    assert torch.isfinite(losses_on["loss"])
+
+    prm_calls.clear()
+    with patch.object(tv2, "compute_dense_prm_token_rewards", side_effect=_spy_prm):
+        losses_off, stats_off = tv2.rlvr_grpo_step(
+            model,
+            ref_model,
+            images,
+            seq,
+            group_size=2,
+            temperature=0.85,
+            max_len=10,
+            dense_prm=False,
+            use_bf16=False,
+            device=torch.device("cpu"),
+        )
+    assert len(prm_calls) == 0
+    assert stats_off["dense_prm_active"] == 0.0
+    assert torch.isfinite(losses_off["loss"])

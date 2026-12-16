@@ -1519,3 +1519,120 @@ def test_refine_bekern_with_ocr_backend_none_strips_sys_lyr_words():
         "<sys_lyr>", "v=1", "@0", "@1", "lyr-end", "</text_span>",
         "bar",
     ]
+
+
+def test_metronome_preserving_tempo_preserves_note_unit_and_updates_bpm():
+    """Closed-set OMR metronome marks (quarter=120, half=80, eighth=144, quarter-dot=60)
+    must NEVER be overwritten with literal '= 120'; only BPM digits update when OCR
+    matches '=\\s*(\\d{2,3})' with conf >= 0.70 and 24 <= bpm <= 300.
+    """
+    img = np.full((200, 400, 3), 255, dtype=np.uint8)
+
+    class _SingleOCR:
+        name = "mock_tempo_ocr"
+
+        def __init__(self, text: str, conf: float):
+            self._text = text
+            self._conf = conf
+
+        def recognize_crop(self, _crop):
+            return self._text, self._conf
+
+        def recognize_batch(self, crops):
+            return [(self._text, self._conf) for _ in crops]
+
+    def _run_tempo(omr_body, ocr_text, ocr_conf, conf_thresh=0.65):
+        tokens = ["<sys>", "clef-G-2", "<tempo>", *omr_body, "</text_span>", "4c", "bar"]
+        regions = [
+            {
+                "cls": "tempo_prose",
+                "bbox": [0.10, 0.12, 0.35, 0.18],
+                "conf": 0.90,
+                "is_boilerplate": False,
+                "is_dummy_bbox": False,
+                "musical_anchor": {"span_index": 0, "system_index": 0, "tag": "<tempo>"},
+            }
+        ]
+        backend = _SingleOCR(ocr_text, ocr_conf)
+        return ob.refine_bekern_with_ocr(
+            tokens, img, regions, backend, conf_thresh=conf_thresh, use_page_det=False
+        )
+
+    # 1. OCR reads "= 120" -> preserves "quarter=120" verbatim (never drops note-unit glyph!)
+    out1, st1 = _run_tempo(["@0", "quarter=120"], "= 120", 0.95)
+    assert out1 == ["<sys>", "clef-G-2", "<tempo>", "@0", "quarter=120", "</text_span>", "4c", "bar"]
+    assert st1["ocr_spans_kept_omr"] == 1
+    assert st1["ocr_spans_replaced"] == 0
+
+    # 2. OCR reads "= 132" with high conf -> updates to "quarter=132" while keeping note-unit
+    out2, st2 = _run_tempo(["@0", "quarter=120"], "= 132", 0.92)
+    assert out2 == ["<sys>", "clef-G-2", "<tempo>", "@0", "quarter=132", "</text_span>", "4c", "bar"]
+    assert st2["ocr_spans_replaced"] == 1
+
+    # 3. Dotted beat unit "quarter-dot=60" updated to "quarter-dot=72"
+    out3, st3 = _run_tempo(["@0", "quarter-dot=60"], "= 72", 0.85)
+    assert out3 == ["<sys>", "clef-G-2", "<tempo>", "@0", "quarter-dot=72", "</text_span>", "4c", "bar"]
+    assert st3["ocr_spans_replaced"] == 1
+
+    # 4. Low confidence (< 0.70, even when global conf_thresh=0.65) -> preserves "half=80"
+    out4, st4 = _run_tempo(["@0", "half=80"], "= 96", 0.68, conf_thresh=0.65)
+    assert out4 == ["<sys>", "clef-G-2", "<tempo>", "@0", "half=80", "</text_span>", "4c", "bar"]
+    assert st4["ocr_spans_kept_omr"] == 1
+    assert st4["ocr_spans_replaced"] == 0
+
+    # 5. Out-of-range BPM (< 24 or > 300) or prose-only OCR -> preserves "eighth=144"
+    for bad_ocr in ("= 12", "= 999", "Allegro"):
+        out_bad, st_bad = _run_tempo(["@0", "eighth=144"], bad_ocr, 0.95)
+        assert out_bad == ["<sys>", "clef-G-2", "<tempo>", "@0", "eighth=144", "</text_span>", "4c", "bar"]
+        assert st_bad["ocr_spans_kept_omr"] == 1
+        assert st_bad["ocr_spans_replaced"] == 0
+
+    # 6. Plain prose <tempo> (no metronome mark) still refines normally via OCR
+    out6, st6 = _run_tempo(["@0", "Alegro"], "Allegro", 0.95)
+    assert out6 == ["<sys>", "clef-G-2", "<tempo>", "@0", "Allegro", "</text_span>", "4c", "bar"]
+    assert st6["ocr_spans_replaced"] == 1
+
+
+def test_dir_bi_sided_corridor_matches_above_and_below_page_det():
+    """Bi-sided <dir> corridor from ocr_regions matches BOTH above-staff and below-staff
+    page_det boxes cleanly in ocr_bridge.refine_bekern_with_ocr.
+    """
+    import ocr_regions
+
+    img = np.full((400, 400, 3), 255, dtype=np.uint8)
+    tokens = [
+        "<schema:full>",
+        "<sys>",
+        "clef-G-2", "quarter", "C", "4", "quarter", "D", "4", "bar",
+        "<dir>", "@0", "dolc", "</text_span>",
+        "<sys>",
+        "clef-G-2", "quarter", "E", "4", "quarter", "F", "4", "bar",
+        "<dir>", "@0", "cresc", "</text_span>",
+    ]
+    sys_bands = [(0.24, 0.32), (0.60, 0.68)]
+    regions = ocr_regions.emit_ocr_regions([], tokens=tokens, ca_xy_stats=None, sys_y_norms=sys_bands)
+
+    class _BiSidedPageDetBackend:
+        name = "mock_bisided_pagedet"
+
+        def detect_and_recognize_page(self, _img):
+            return [
+                # Above system 0 (y in [0.20, 0.23] < y_top=0.24)
+                {"bbox": [0.06, 0.20, 0.18, 0.23], "text": "dolce", "conf": 0.94},
+                # Below system 1 (y in [0.69, 0.72] > y_bot=0.68)
+                {"bbox": [0.06, 0.69, 0.18, 0.72], "text": "cresc.", "conf": 0.93},
+            ]
+
+        def recognize_crop(self, _crop):
+            return "", 0.0
+
+        def recognize_batch(self, crops):
+            return [("", 0.0) for _ in crops]
+
+    refined, stats = ob.refine_bekern_with_ocr(
+        tokens, img, regions, _BiSidedPageDetBackend(), conf_thresh=0.65, use_page_det=True
+    )
+    assert stats["ocr_spans_replaced"] == 2
+    assert "dolce" in refined
+    assert "cresc." in refined
+

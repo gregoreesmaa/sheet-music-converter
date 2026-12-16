@@ -77,6 +77,14 @@ _HARM_CHORD_RE = re.compile(
 )
 
 _METRONOME_RE = re.compile(r"=\s*\d{2,3}\b")
+_OCR_METRONOME_BPM_RE = re.compile(r"=\s*(\d{2,3})\b")
+_OMR_METRONOME_TOK_RE = re.compile(
+    r"^(txt_)?((?:dotted-)?(?:breve|whole|half|quarter|eighth|16th|sixteenth|32nd|thirty-second|64th)(?:-dot)*)=(\d{2,3})$",
+    re.IGNORECASE,
+)
+_METRONOME_BPM_MIN = 24
+_METRONOME_BPM_MAX = 300
+_METRONOME_BPM_CONF_THRESH = 0.70
 _SINGLE_CHAR_DYNAMICS = frozenset({"p", "f"})
 _LYRIC_SHORTHAND_RE = re.compile(r"^(?://\.?|bis\.?|etc\.?)$", re.IGNORECASE)
 _BOILERPLATE_RE = re.compile(
@@ -1265,6 +1273,51 @@ def _strip_lyric_text_tokens(body_tokens: Sequence[str]) -> List[str]:
         for tok in body_tokens
         if _VERSE_RE.match(tok) or _ANCHOR_RE.match(tok) or tok in LYRIC_AFFIX_TOKENS
     ]
+
+
+def _has_omr_metronome_token(body_tokens: Sequence[str]) -> bool:
+    """Return True if ``body_tokens`` contains a closed-set OMR metronome mark (e.g. ``quarter=120``)."""
+    return any(_OMR_METRONOME_TOK_RE.match(tok) is not None for tok in body_tokens)
+
+
+def _refine_metronome_tempo_body(
+    body_tokens: Sequence[str],
+    ocr_text: str,
+    ocr_conf: float,
+    *,
+    bpm_conf_thresh: float = _METRONOME_BPM_CONF_THRESH,
+) -> Optional[Tuple[List[str], bool]]:
+    """Preserve closed-set OMR metronome note-unit tokens (e.g. ``quarter=120``) in ``<tempo>``.
+
+    Never lets OCR overwrite ``quarter=120`` with literal ``= 120`` (which drops the note-unit
+    glyph). Only updates the numeric BPM digits when OCR matches ``=\\s*(\\d{2,3})`` with
+    confidence ``>= bpm_conf_thresh`` and ``24 <= bpm <= 300``.
+
+    Returns ``None`` if ``body_tokens`` does not contain a metronome token; otherwise returns
+    ``(updated_body, changed)``.
+    """
+    if not _has_omr_metronome_token(body_tokens):
+        return None
+    orig = list(body_tokens)
+    if float(ocr_conf) < float(bpm_conf_thresh):
+        return orig, False
+    m_bpm = _OCR_METRONOME_BPM_RE.search(str(ocr_text or ""))
+    if m_bpm is None:
+        return orig, False
+    bpm = int(m_bpm.group(1))
+    if not (_METRONOME_BPM_MIN <= bpm <= _METRONOME_BPM_MAX):
+        return orig, False
+
+    updated: List[str] = []
+    for tok in orig:
+        m_tok = _OMR_METRONOME_TOK_RE.match(tok)
+        if m_tok is not None:
+            prefix = m_tok.group(1) or ""
+            unit = m_tok.group(2)
+            updated.append(f"{prefix}{unit}={bpm}")
+        else:
+            updated.append(tok)
+    return updated, (updated != orig)
 
 
 def _replace_non_lyric_body(body_tokens: Sequence[str], ocr_text: str) -> List[str]:
@@ -2622,6 +2675,19 @@ def refine_bekern_with_ocr(
                                     refined_body = cand_body
                                     stats["ocr_spans_replaced"] += 1
                                     used_det_indices.update(claimed_dets)
+                            elif canon_tag == "<tempo>" and _has_omr_metronome_token(body):
+                                metro_res = _refine_metronome_tempo_body(
+                                    body,
+                                    clean_text,
+                                    float(ocr_conf),
+                                    bpm_conf_thresh=_METRONOME_BPM_CONF_THRESH,
+                                )
+                                if metro_res is not None and metro_res[1]:
+                                    refined_body = metro_res[0]
+                                    stats["ocr_spans_replaced"] += 1
+                                else:
+                                    stats["ocr_spans_kept_omr"] += 1
+                                used_det_indices.update(claimed_dets)
                             else:
                                 refined_body = _replace_non_lyric_body(body, clean_text)
                                 stats["ocr_spans_replaced"] += 1

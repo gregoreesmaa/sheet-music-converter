@@ -861,6 +861,47 @@ def recipe_iter35() -> Recipe:
     )
 
 
+def recipe_iter36() -> Recipe:
+    """Iter 36 (NS >= 90 Phase 1): inherits iter35 + v14_iter30 stratified preset, per-bucket run epoch caps, 50% online JIT render prob, and 600-step auto post-SFT RLVR."""
+    base = recipe_iter35()
+    s2 = copy.deepcopy(base.stage("s2_full"))
+    s2.notes = (
+        "Iter 36 (NS >= 90 Phase 1) 32k SFT + 600-step built-in automatic in-process post-SFT RLVR: "
+        "inherits iter35 root-cause fixes (EOS 2.5, 40s JIT timeouts, v6_r2 clean multirest manifest, "
+        "VARIANCE.md v6.4 stack) and upgrades to --stratified-preset v14_iter30 (neg_control=3%, "
+        "synth_hw_8plus split), --max-run-epochs-per-bucket "
+        "real_hw_archival:12,pre_engraved:12,orchestral_8plus:10,printed_tails_perc_tab:10,real_hw_pseudo:4,neg_control:6, "
+        "--online-jit-render-prob 0.50 (with tail-bucket non-dilution, DeficitJitController var10/micro_v6 wiring, "
+        "hw_sim 16-part cap lift, and pinned LilyPond worker), and --post-sft-rlvr-steps 600."
+    )
+    s2.flags.update(
+        {
+            "--stratified-preset": "v14_iter30",
+            "--max-run-epochs-per-bucket": (
+                "real_hw_archival:12,pre_engraved:12,orchestral_8plus:10,"
+                "printed_tails_perc_tab:10,real_hw_pseudo:4,neg_control:6"
+            ),
+            "--online-jit-render-prob": 0.50,
+            "--post-sft-rlvr-steps": 600,
+        }
+    )
+    return Recipe(
+        tag="iter36",
+        preset="v3_rebalanced_140m",
+        description=(
+            "Iter 36 (NS >= 90 Phase 1) Two-Gear UniOMR-144M (v3_rebalanced_140m): inherits iter35 and adds "
+            "v14_iter30 stratified preset (neg_control=3%, synth_hw_8plus), per-bucket run epoch caps, "
+            "--online-jit-render-prob 0.50, and --post-sft-rlvr-steps 600."
+        ),
+        stages=[
+            s2,
+            _make_rlvr_stage(preset="v3_rebalanced_140m", steps=600),
+            _make_prose_refresh_stage(preset="v3_rebalanced_140m", steps=2000),
+        ],
+        gates="iter16b",
+    )
+
+
 RECIPES = {
     "iter16a": recipe_iter16a,
     "iter16b": recipe_iter16b,
@@ -873,6 +914,7 @@ RECIPES = {
     "iter33": recipe_iter33,
     "iter34": recipe_iter34,
     "iter35": recipe_iter35,
+    "iter36": recipe_iter36,
 }
 
 
