@@ -12,7 +12,7 @@ All operations are strictly rank <= 4 for clean ONNX opset-17 / opset-19 export.
 
 from __future__ import annotations
 
-from typing import Dict, List, Optional, Tuple
+from typing import Dict, List, Optional, Sequence, Tuple, Union
 
 import torch
 import torch.nn as nn
@@ -35,6 +35,22 @@ PROSE_CLASS_TO_IDX: Dict[str, int] = {c: i for i, c in enumerate(PROSE_CLASSES)}
 ORIENTATION_CLASSES: Tuple[int, ...] = (0, 90, 270)
 ORIENTATION_TO_IDX: Dict[int, int] = {deg: i for i, deg in enumerate(ORIENTATION_CLASSES)}
 BOILERPLATE_CLASSES = frozenset({"page_number"})
+# Inverse-sqrt class balance weights (N_max / N_c)^0.5 clamped to [1.0, 2.5] across PROSE_CLASSES:
+# (title, subtitle, composer, lyricist_arranger, part_label, section_header,
+#  tempo_prose, verbal_directive_comment, copyright_footer, lyric_block, page_number)
+DEFAULT_PROSE_CLASS_WEIGHTS: Tuple[float, ...] = (
+    1.0,
+    1.62,
+    1.30,
+    1.54,
+    1.20,
+    1.89,
+    2.26,
+    1.69,
+    1.16,
+    2.42,
+    1.31,
+)
 
 
 class _ChannelLayerNorm2d(nn.Module):
@@ -251,43 +267,73 @@ def decode_prose_boxes(
     heatmap: torch.Tensor,
     boxes_norm: torch.Tensor,
     orient_logits: torch.Tensor,
-    score_thresh: float = 0.35,
+    score_thresh: Union[float, Sequence[float]] = 0.35,
     topk: int = 64,
+    nms_iou: float = 0.45,
 ) -> List[List[Dict[str, object]]]:
-    """Extract peak detections from `ProseLayoutHead` outputs via 3x3 max-pool peak picking."""
+    """Extract peak detections from `ProseLayoutHead` outputs via 3x3 max-pool peak picking + class-wise IoU NMS."""
     bsz, num_cls, h3, w3 = heatmap.shape
+    if isinstance(score_thresh, (int, float)):
+        per_cls_thresh = [float(score_thresh)] * num_cls
+    else:
+        per_cls_thresh = [float(v) for v in score_thresh]
+        if len(per_cls_thresh) != num_cls:
+            raise ValueError(
+                f"Expected score_thresh sequence of length {num_cls}, got {len(per_cls_thresh)}"
+            )
+    min_thresh = min(per_cls_thresh) if per_cls_thresh else 0.0
+    nms_iou_f = float(nms_iou)
+
     probs = torch.sigmoid(heatmap.float())
     # Mask out padded -1e4 cells explicitly (sigmoid(-1e4) == 0.0, kept exact)
     pooled = F.max_pool2d(probs, kernel_size=3, stride=1, padding=1)
     peaks = torch.where(probs == pooled, probs, torch.zeros_like(probs))
 
     results: List[List[Dict[str, object]]] = []
-    k = min(int(topk), num_cls * h3 * w3)
+    max_dets = max(0, int(topk))
+    k_cand = (
+        min(max(max_dets * 4, max_dets), num_cls * h3 * w3)
+        if nms_iou_f > 0.0
+        else min(max_dets, num_cls * h3 * w3)
+    )
+    hw = h3 * w3
     for b in range(bsz):
+        if max_dets == 0 or k_cand == 0:
+            results.append([])
+            continue
         flat = peaks[b].reshape(-1)
-        scores, indices = torch.topk(flat, k=k)
+        scores, indices = torch.topk(flat, k=k_cand)
         dets: List[Dict[str, object]] = []
-        hw = h3 * w3
+        kept_by_cls: Dict[int, List[List[float]]] = {}
         for sc, idx in zip(scores.tolist(), indices.tolist()):
-            if sc < score_thresh:
+            if sc < min_thresh:
                 break
             cls_idx = idx // hw
+            if sc < per_cls_thresh[cls_idx]:
+                continue
             rem = idx % hw
             cy = rem // w3
             cx = rem % w3
+            box = [float(v) for v in boxes_norm[b, cy, cx].float().tolist()]
+            if nms_iou_f > 0.0:
+                kept = kept_by_cls.get(cls_idx)
+                if kept and any(_box_iou_py(box, kb) >= nms_iou_f for kb in kept):
+                    continue
+                kept_by_cls.setdefault(cls_idx, []).append(box)
             cls_name = PROSE_CLASSES[cls_idx]
             orient_idx = int(torch.argmax(orient_logits[b, cy, cx]).item())
-            box = boxes_norm[b, cy, cx].float().tolist()
             dets.append(
                 {
                     "cls": cls_name,
                     "cls_idx": cls_idx,
                     "orientation_deg": ORIENTATION_CLASSES[orient_idx],
-                    "bbox": [float(v) for v in box],
+                    "bbox": box,
                     "conf": float(sc),
                     "is_boilerplate": cls_name in BOILERPLATE_CLASSES,
                 }
             )
+            if len(dets) >= max_dets:
+                break
         results.append(dets)
     return results
 
@@ -324,6 +370,7 @@ def compute_prose_layout_loss(
     orient_weight: float = 0.5,
     giou_weight: float = 1.0,
     l1_weight: float = 2.0,
+    class_weights: Optional[torch.Tensor] = None,
 ) -> Dict[str, torch.Tensor]:
     """CenterNet penalty-reduced focal loss + scale-invariant GIoU/L1 box loss + orientation CE loss."""
     heatmap = out["heatmap"].float()
@@ -344,6 +391,16 @@ def compute_prose_layout_loss(
     neg_weights = torch.pow(1.0 - gt_hm, 4.0)
 
     pos_loss = -torch.log(probs) * torch.pow(1.0 - probs, 2.0) * pos_inds
+    if class_weights is not None:
+        cw = class_weights.to(device=heatmap.device, dtype=torch.float32)
+        num_cls = int(heatmap.shape[1])
+        if cw.ndim == 1 and cw.numel() == num_cls:
+            cw = cw.view(1, num_cls, 1, 1)
+        elif not (cw.ndim == 4 and tuple(cw.shape) == (1, num_cls, 1, 1)):
+            raise ValueError(
+                f"Expected class_weights shape [{num_cls}] or [1, {num_cls}, 1, 1], got {tuple(cw.shape)}"
+            )
+        pos_loss = pos_loss * cw
     neg_loss = -torch.log(1.0 - probs) * torch.pow(probs, 2.0) * neg_weights * neg_inds
     num_pos = pos_inds.sum().clamp(min=1.0)
     hm_loss = (pos_loss.sum() + neg_loss.sum()) / num_pos
@@ -414,9 +471,17 @@ def compute_prose_recall_metrics(
     orient_ok = 0
     pn_gt = 0
     pn_to_comp = 0
+    nc_pages = 0
+    nc_fp_pages = 0
+    nc_fp_boxes = 0
 
     for preds, gts in zip(preds_batch, gt_batch):
         tot_pred += len(preds)
+        if len(gts) == 0:
+            nc_pages += 1
+            if len(preds) > 0:
+                nc_fp_pages += 1
+                nc_fp_boxes += len(preds)
         used_pred_agn = set()
         for gt in gts:
             cls_name = str(gt["cls"])
@@ -473,6 +538,9 @@ def compute_prose_recall_metrics(
         "orient_acc": round(orient_ok / max(1, orient_tot), 4) if orient_tot > 0 else 1.0,
         "pn_gt": pn_gt,
         "pn_to_comp": pn_to_comp,
+        "nc_pages": nc_pages,
+        "nc_fp_pages": nc_fp_pages,
+        "nc_fp_boxes": nc_fp_boxes,
         "per_class_gt": {c: per_cls_gt[c] for c in PROSE_CLASSES if per_cls_gt[c] > 0},
         "per_class_recall": per_class_recall,
         "per_class_agn_recall": per_class_agn_recall,

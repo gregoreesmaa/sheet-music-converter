@@ -12,6 +12,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 from prose_layout_head import (  # noqa: E402
     BOILERPLATE_CLASSES,
+    DEFAULT_PROSE_CLASS_WEIGHTS,
     ORIENTATION_CLASSES,
     PROSE_CLASS_TO_IDX,
     PROSE_CLASSES,
@@ -245,4 +246,178 @@ def test_prose_layout_head_tiny_synthetic_batch_converges_to_recall_1():
     assert metrics["class_agnostic_recall"] == 1.0
     assert metrics["orient_acc"] == 1.0
     assert metrics["pn_to_comp"] == 0
+    assert metrics["nc_pages"] == 0
+    assert metrics["nc_fp_pages"] == 0
+    assert metrics["nc_fp_boxes"] == 0
     assert metrics["per_class_recall"] == {"title": 1.0, "part_label": 1.0, "page_number": 1.0}
+
+
+def test_prose_layout_loss_class_weights():
+    assert len(DEFAULT_PROSE_CLASS_WEIGHTS) == len(PROSE_CLASSES) == 11
+    assert DEFAULT_PROSE_CLASS_WEIGHTS == pytest.approx(
+        (1.0, 1.62, 1.30, 1.54, 1.20, 1.89, 2.26, 1.69, 1.16, 2.42, 1.31)
+    )
+
+    torch.manual_seed(0)
+    head = ProseLayoutHead(in_channels=32, hidden_channels=32)
+    p3 = torch.randn(1, 32, 32, 32)
+    chw = torch.tensor([[256.0, 256.0]])
+    gt = extract_prose_gt_boxes(
+        [{"tag": "Lyrics", "bbox_px": [32, 120, 224, 180], "orientation_deg": 0}],
+        content_hw_px=(256.0, 256.0),
+    )
+    targets = build_centernet_targets([gt], h3=32, w3=32, content_hw_px=chw)
+    out = head(p3, content_hw_px=chw)
+
+    loss_none = compute_prose_layout_loss(out, targets, class_weights=None)
+    loss_ones = compute_prose_layout_loss(out, targets, class_weights=torch.ones(11))
+    assert torch.allclose(loss_none["heatmap_loss"], loss_ones["heatmap_loss"], atol=1e-6)
+
+    cw_1d = torch.tensor(DEFAULT_PROSE_CLASS_WEIGHTS, dtype=torch.float32)
+    cw_4d = cw_1d.view(1, 11, 1, 1)
+    loss_1d = compute_prose_layout_loss(out, targets, class_weights=cw_1d)
+    loss_4d = compute_prose_layout_loss(out, targets, class_weights=cw_4d)
+    assert torch.allclose(loss_1d["heatmap_loss"], loss_4d["heatmap_loss"], atol=1e-6)
+    # lyric_block weight is 2.42 > 1.0, so weighted positive focal loss must strictly exceed uniform loss
+    assert loss_1d["heatmap_loss"].item() > loss_none["heatmap_loss"].item()
+
+    with pytest.raises(ValueError):
+        compute_prose_layout_loss(out, targets, class_weights=torch.ones(5))
+
+
+def test_decode_prose_boxes_classwise_nms_and_per_class_thresh():
+    hm = torch.full((1, 11, 20, 20), -10.0)
+    boxes = torch.zeros(1, 20, 20, 4)
+    orient = torch.zeros(1, 20, 20, 3)
+
+    title_idx = PROSE_CLASS_TO_IDX["title"]
+    sub_idx = PROSE_CLASS_TO_IDX["subtitle"]
+
+    # Two separate 3x3 peaks for the SAME class ("title") with high-IoU overlapping boxes
+    hm[0, title_idx, 4, 4] = 3.0  # sigmoid ~ 0.953
+    boxes[0, 4, 4] = torch.tensor([0.10, 0.10, 0.60, 0.20])
+    hm[0, title_idx, 4, 8] = 1.5  # sigmoid ~ 0.818
+    boxes[0, 4, 8] = torch.tensor([0.12, 0.10, 0.62, 0.20])  # IoU ~ 0.92 >= 0.45
+
+    # Overlapping DIFFERENT class ("subtitle") at another peak with identical box -> must NOT be suppressed
+    hm[0, sub_idx, 8, 4] = 0.5  # sigmoid ~ 0.622
+    boxes[0, 8, 4] = torch.tensor([0.10, 0.10, 0.60, 0.20])
+
+    # With class-wise NMS enabled (default 0.45): duplicate title suppressed, subtitle kept
+    dets_nms = decode_prose_boxes(hm, boxes, orient, score_thresh=0.35, topk=16, nms_iou=0.45)[0]
+    assert len(dets_nms) == 2
+    assert [d["cls"] for d in dets_nms] == ["title", "subtitle"]
+    assert dets_nms[0]["conf"] > 0.95
+
+    # With NMS disabled (0.0): all 3 peaks kept
+    dets_no_nms = decode_prose_boxes(hm, boxes, orient, score_thresh=0.35, topk=16, nms_iou=0.0)[0]
+    assert len(dets_no_nms) == 3
+
+    # Per-class threshold: raise subtitle threshold above 0.622 so only title survives
+    per_cls = [0.35] * 11
+    per_cls[sub_idx] = 0.75
+    dets_per_cls = decode_prose_boxes(hm, boxes, orient, score_thresh=per_cls, topk=16, nms_iou=0.45)[0]
+    assert len(dets_per_cls) == 1
+    assert dets_per_cls[0]["cls"] == "title"
+
+    with pytest.raises(ValueError):
+        decode_prose_boxes(hm, boxes, orient, score_thresh=[0.35, 0.5], topk=16)
+
+
+def test_compute_prose_recall_metrics_nc_fp_tracking():
+    pos_gt = [{"cls": "title", "bbox": [0.1, 0.1, 0.9, 0.2], "orientation_deg": 0}]
+    pos_pred = [{"cls": "title", "bbox": [0.1, 0.1, 0.9, 0.2], "orientation_deg": 0, "conf": 0.9}]
+    fp_preds = [
+        {"cls": "composer", "bbox": [0.6, 0.1, 0.9, 0.15], "orientation_deg": 0, "conf": 0.5},
+        {"cls": "page_number", "bbox": [0.9, 0.02, 0.95, 0.06], "orientation_deg": 0, "conf": 0.4},
+    ]
+    # Page 0: positive hit; Page 1: clean NC (0 FP); Page 2: NC with 2 FP boxes
+    metrics = compute_prose_recall_metrics(
+        preds_batch=[pos_pred, [], fp_preds],
+        gt_batch=[pos_gt, [], []],
+        iou_thresh=0.5,
+    )
+    assert metrics["nc_pages"] == 2
+    assert metrics["nc_fp_pages"] == 1
+    assert metrics["nc_fp_boxes"] == 2
+    assert metrics["class_aware_recall"] == 1.0
+    assert metrics["class_agnostic_recall"] == 1.0
+
+
+def test_prose_head_only_keeps_backbone_eval_and_recipe_flags():
+    import iter_recipe as rec
+    import train_uni_v2 as tv2
+
+    # 1) CLI parser default & choices for --prose-class-weights
+    parser = tv2.build_arg_parser()
+    defaults = parser.parse_args([])
+    assert defaults.prose_class_weights == "none"
+    parsed_sw = parser.parse_args(["--prose-class-weights", "sqrt_inv"])
+    assert parsed_sw.prose_class_weights == "sqrt_inv"
+
+    # 2) prose_refresh recipe emits --augment, --val-count 439, --prose-class-weights sqrt_inv
+    r = rec.recipe_iter31_prose_refresh()
+    st = r.stage("prose_refresh")
+    assert st.flags["--augment"] is True
+    assert st.flags["--val-count"] == 439
+    assert st.flags["--prose-class-weights"] == "sqrt_inv"
+    cmd, _ = rec.build_train_cmd(
+        recipe=r,
+        stage="prose_refresh",
+        platform="local",
+        python_exe=sys.executable,
+        train_script="tmp-train/mvd/train_uni_v2.py",
+        out_dir="D:/tmp/prose_refresh_test",
+    )
+    ns = parser.parse_args(cmd[3:])
+    assert ns.augment is True
+    assert ns.val_count == 439
+    assert ns.prose_class_weights == "sqrt_inv"
+
+    # 3) forward_and_loss_v2(..., train_prose_head_only=True) forces backbone into eval() while keeping prose_head in train()
+    class _DummyBackbone(torch.nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.conv = torch.nn.Conv2d(1, 32, kernel_size=1)
+            self.saw_training = None
+
+        def forward(self, x: torch.Tensor, return_pyramid: bool = False):
+            self.saw_training = self.training
+            p3 = torch.nn.functional.avg_pool2d(self.conv(x), kernel_size=8, stride=8)
+            return p3, p3, p3
+
+    class _DummyEncoder(torch.nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.prose_layout_head = ProseLayoutHead(in_channels=32, hidden_channels=32)
+
+    class _DummyModel(torch.nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.backbone = _DummyBackbone()
+            self.encoder = _DummyEncoder()
+
+    m = _DummyModel()
+    m.train()  # simulate caller leaving full model in train()
+    imgs = torch.rand(1, 1, 64, 64)
+    seq = torch.zeros(1, 4, dtype=torch.long)
+    cw = torch.tensor(DEFAULT_PROSE_CLASS_WEIGHTS, dtype=torch.float32)
+    gt_boxes = extract_prose_gt_boxes(
+        [{"tag": "Title", "bbox_px": [8, 8, 56, 24], "orientation_deg": 0}],
+        content_hw_px=(64.0, 64.0),
+    )
+    losses, _ = tv2.forward_and_loss_v2(
+        m,
+        imgs,
+        seq,
+        prose_gt_boxes=[gt_boxes],
+        prose_class_weights=cw,
+        train_prose_head_only=True,
+        prose_photometric_aug=True,
+        device=torch.device("cpu"),
+    )
+    assert m.backbone.saw_training is False
+    assert m.backbone.training is False
+    assert m.encoder.prose_layout_head.training is True
+    assert torch.isfinite(losses["loss"])
+

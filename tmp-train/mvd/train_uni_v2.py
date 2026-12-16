@@ -4171,6 +4171,7 @@ def forward_and_loss_v2(
     close_prev_state_idx: Optional[torch.Tensor] = None,
     prose_gt_boxes: Optional[Sequence[Sequence[Dict[str, Any]]]] = None,
     prose_layout_loss_weight: float = 1.0,
+    prose_class_weights: Optional[torch.Tensor] = None,
     train_prose_head_only: bool = False,
     prose_photometric_aug: bool = False,
     amp_dtype: Optional[torch.dtype] = None,
@@ -4200,6 +4201,13 @@ def forward_and_loss_v2(
         prose_head = getattr(getattr(model, "encoder", None), "prose_layout_head", None)
         if prose_head is None:
             raise RuntimeError("--train-prose-head-only requires model.encoder.prose_layout_head to be initialized")
+        # Keep frozen backbone/encoder/decoder strictly in .eval() (disables backbone DropPath)
+        # while preserving prose_head.training state.
+        was_prose_training = bool(prose_head.training)
+        if model.training or (getattr(model, "backbone", None) is not None and model.backbone.training):
+            model.eval()
+            if was_prose_training:
+                prose_head.train()
         eff_amp_dtype = (
             amp_dtype
             if amp_dtype is not None
@@ -4211,7 +4219,7 @@ def forward_and_loss_v2(
             else contextlib.nullcontext()
         )
         in_imgs = images
-        if prose_photometric_aug and model.training:
+        if prose_photometric_aug and prose_head.training:
             # Geometry-preserving photometric jitter (zero pixel shift -> exact prose_gt_boxes alignment)
             with torch.no_grad():
                 x_aug = in_imgs.float()
@@ -4242,7 +4250,7 @@ def forward_and_loss_v2(
                 w3=int(p3.shape[3]),
                 content_hw_px=eff_content_hw_px,
             )
-            pl_losses = compute_prose_layout_loss(prose_out, pl_targets)
+            pl_losses = compute_prose_layout_loss(prose_out, pl_targets, class_weights=prose_class_weights)
         zero_s = pl_losses["total_loss"].new_zeros(())
         losses_pl: Dict[str, torch.Tensor] = {
             "loss": pl_losses["total_loss"] * float(prose_layout_loss_weight),
@@ -9285,6 +9293,12 @@ def run_train_v2(args: argparse.Namespace) -> Dict[str, Any]:
     train_prose_head_only = bool(getattr(args, "train_prose_head_only", False))
     prose_amp_dtype: Optional[torch.dtype] = None
     prose_grad_scaler: Optional[torch.amp.GradScaler] = None
+    prose_class_weights_mode = str(getattr(args, "prose_class_weights", "none") or "none")
+    prose_class_weights_t: Optional[torch.Tensor] = None
+    if prose_class_weights_mode == "sqrt_inv":
+        from prose_layout_head import DEFAULT_PROSE_CLASS_WEIGHTS  # type: ignore
+
+        prose_class_weights_t = torch.tensor(DEFAULT_PROSE_CLASS_WEIGHTS, dtype=torch.float32, device=device)
     if train_prose_head_only:
         from amp_utils import resolve_cuda_amp_dtype  # type: ignore
 
@@ -9306,9 +9320,10 @@ def run_train_v2(args: argparse.Namespace) -> Dict[str, Any]:
         n_pl_train = sum(p.numel() for p in prose_head.parameters() if p.requires_grad)
         n_pl_frozen = sum(p.numel() for p in model.parameters() if not p.requires_grad)
         print(
-            f"[UniOMRv2 prose-head-only] frozen backbone/encoder/decoder ({n_pl_frozen:,} params); "
+            f"[UniOMRv2 prose-head-only] frozen backbone/encoder/decoder ({n_pl_frozen:,} params, eval=True); "
             f"optimizing ONLY prose_layout_head ({n_pl_train:,} params) | "
-            f"amp_dtype={prose_amp_dtype} grad_scaler={prose_grad_scaler.is_enabled()}",
+            f"amp_dtype={prose_amp_dtype} grad_scaler={prose_grad_scaler.is_enabled()} "
+            f"class_weights={prose_class_weights_mode}",
             flush=True,
         )
     if args.channels_last:
@@ -9324,7 +9339,11 @@ def run_train_v2(args: argparse.Namespace) -> Dict[str, Any]:
             _sal = getattr(_rtr, "saliency_net", None) if _rtr is not None else None
             if _sal is not None:
                 _sal.to(memory_format=torch.channels_last)
-    model.train()
+    if train_prose_head_only:
+        model.eval()
+        model.encoder.prose_layout_head.train()
+    else:
+        model.train()
     _maybe_compile_v2_model(
         model,
         enabled=bool(getattr(args, "torch_compile", False)),
@@ -10011,6 +10030,7 @@ def run_train_v2(args: argparse.Namespace) -> Dict[str, Any]:
         if prose_head is None:
             raise RuntimeError("prose_layout_head is None during prose validation")
         was_training = model.training
+        was_prose_training = bool(prose_head.training)
         model.eval()
         loader = DataLoader(val_ds, batch_size=max(1, int(bs)), shuffle=False, num_workers=0, collate_fn=collate_uni_batch)
         all_preds: List[List[Dict[str, Any]]] = []
@@ -10047,7 +10067,7 @@ def run_train_v2(args: argparse.Namespace) -> Dict[str, Any]:
                         p_tgt = build_centernet_targets(
                             gt_boxes, h3=int(p3.shape[2]), w3=int(p3.shape[3]), content_hw_px=chw
                         )
-                        p_loss = compute_prose_layout_loss(p_out, p_tgt)
+                        p_loss = compute_prose_layout_loss(p_out, p_tgt, class_weights=prose_class_weights_t)
                     loss_sums["total"] += float(p_loss["total_loss"].item())
                     loss_sums["hm"] += float(p_loss["heatmap_loss"].item())
                     loss_sums["box"] += float(p_loss["box_loss"].item())
@@ -10060,7 +10080,11 @@ def run_train_v2(args: argparse.Namespace) -> Dict[str, Any]:
                     all_preds.extend(decoded)
                     all_gts.extend(list(gt_boxes))
         finally:
-            if was_training:
+            if train_prose_head_only:
+                model.eval()
+                if was_prose_training:
+                    prose_head.train()
+            elif was_training:
                 model.train()
         metrics = compute_prose_recall_metrics(all_preds, all_gts, iou_thresh=0.5)
         nb = max(1, n_batches)
@@ -10077,7 +10101,8 @@ def run_train_v2(args: argparse.Namespace) -> Dict[str, Any]:
             f"(hm={metrics['val_hm_loss']:.3f} giou={metrics['val_giou_loss']:.3f} orient={metrics['val_orient_loss']:.3f}) | "
             f"clsR@0.5={metrics['class_aware_recall']:.4f} agnR@0.5={metrics['class_agnostic_recall']:.4f} "
             f"P@0.5={metrics['precision']:.4f} orient={metrics['orient_acc']:.4f} "
-            f"pn->comp={metrics['pn_to_comp']}/{metrics['pn_gt']}",
+            f"pn->comp={metrics['pn_to_comp']}/{metrics['pn_gt']} "
+            f"nc_fp={metrics['nc_fp_pages']}/{metrics['nc_pages']} ({metrics['nc_fp_boxes']} boxes)",
             flush=True,
         )
         if per_cls_str:
@@ -10771,6 +10796,7 @@ def run_train_v2(args: argparse.Namespace) -> Dict[str, Any]:
                         pseudo_ref_ema=pseudo_ref_ema,
                         pseudo_rkl_damp_struct_ce=pseudo_rkl_damp_struct_ce,
                         prose_layout_loss_weight=float(getattr(args, "prose_layout_loss_weight", 1.0)),
+                        prose_class_weights=prose_class_weights_t,
                         train_prose_head_only=train_prose_head_only,
                         prose_photometric_aug=bool(train_prose_head_only and args.augment),
                         amp_dtype=prose_amp_dtype,
@@ -12525,6 +12551,13 @@ def build_arg_parser() -> argparse.ArgumentParser:
         type=float,
         default=1.0,
         help="Loss weight for 11-class ProseLayoutHead (default: 1.0)",
+    )
+    p.add_argument(
+        "--prose-class-weights",
+        type=str,
+        choices=("none", "sqrt_inv"),
+        default="none",
+        help="Per-class focal positive loss weights for ProseLayoutHead ('none'=uniform 1.0, 'sqrt_inv'=DEFAULT_PROSE_CLASS_WEIGHTS)",
     )
     p.add_argument(
         "--teacher-drop-step",
