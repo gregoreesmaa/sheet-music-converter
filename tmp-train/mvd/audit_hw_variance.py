@@ -1538,6 +1538,8 @@ def extract_bekern_structural_features(
 
     has_multirest_ge2 = False
     has_multirest_eq1 = False
+    multirest_inline_bar_rest = 0
+    multirest_uncollapsed_tail = 0
     multirest_buckets: Set[str] = set()
     if "multirest" in joined_bk:
         for m_mr in _V4_MULTIREST_RE.finditer(joined_bk):
@@ -1549,6 +1551,12 @@ def extract_bekern_structural_features(
                 elif n_mr >= 2:
                     has_multirest_ge2 = True
                     multirest_buckets.add(_multirest_bucket(n_mr))
+        if _bekern_canon is not None and hasattr(_bekern_canon, "detect_multirest_hygiene_violations"):
+            for _, sys_txt in resolved_sys:
+                if "multirest" in sys_txt:
+                    mv = _bekern_canon.detect_multirest_hygiene_violations(sys_txt)
+                    multirest_inline_bar_rest += int(mv.get("multirest_inline_bar_rest", 0))
+                    multirest_uncollapsed_tail += int(mv.get("multirest_uncollapsed_tail", 0))
 
     has_grace = bool(_V4_GRACE_RE.search(joined_bk))
     has_cue = bool(_V4_CUE_RE.search(joined_bk))
@@ -1593,6 +1601,8 @@ def extract_bekern_structural_features(
         "has_bend": has_bend,
         "has_multirest_ge2": has_multirest_ge2,
         "has_multirest_eq1": has_multirest_eq1,
+        "multirest_inline_bar_rest": multirest_inline_bar_rest,
+        "multirest_uncollapsed_tail": multirest_uncollapsed_tail,
         "multirest_buckets": multirest_buckets,
         "has_grace": has_grace,
         "has_cue": has_cue,
@@ -3530,6 +3540,10 @@ def audit_rows(
     jpeg_q_low_count = 0
     jpeg_q_total = 0
     bekern_pages_total = 0
+    multirest_inline_bar_rest_rows = 0
+    multirest_inline_bar_rest_samples: List[str] = []
+    multirest_uncollapsed_tail_rows = 0
+    multirest_uncollapsed_tail_samples: List[str] = []
 
     # Cross-split & strip overlap trackers
     group_splits: Dict[str, Set[str]] = defaultdict(set)
@@ -3879,6 +3893,20 @@ def audit_rows(
 
                 # Single-pass v4 structural & 14-primitive extraction (zero extra disk I/O)
                 row_feat = extract_bekern_structural_features(resolved_sys, joined_bk)
+
+                # Axis 5 P0 static multirest GT hygiene gate (always active regardless of joint_coverage_mode)
+                if row_feat.get("multirest_inline_bar_rest", 0) > 0:
+                    multirest_inline_bar_rest_rows += 1
+                    if len(multirest_inline_bar_rest_samples) < 10:
+                        multirest_inline_bar_rest_samples.append(
+                            f"row {idx}:{row.get('source_id') or row.get('work_id') or row.get('image') or 'multirest'}"
+                        )
+                if row_feat.get("multirest_uncollapsed_tail", 0) > 0:
+                    multirest_uncollapsed_tail_rows += 1
+                    if len(multirest_uncollapsed_tail_samples) < 10:
+                        multirest_uncollapsed_tail_samples.append(
+                            f"row {idx}:{row.get('source_id') or row.get('work_id') or row.get('image') or 'multirest'}"
+                        )
 
                 # P1 notation tails (decoupling `cue` from `grace`, keeping `grace_cue` for legacy compat)
                 if "voice-2" in joined_bk:
@@ -4426,6 +4454,20 @@ def audit_rows(
             "bekern_canon_non_idempotent",
             f"{canon_audit['non_idempotent_rows']}/{canon_audit['checked_rows']} sampled rows failed `bekern_canon` idempotency.",
             canon_audit["samples"],
+        )
+    if multirest_inline_bar_rest_rows > 0:
+        add_p0(
+            5,
+            "multirest_inline_bar_rest",
+            f"{multirest_inline_bar_rest_rows} rows contain `<multirest> multirest-N` measures with redundant inline `bar-rest` / pure-rest tokens.",
+            multirest_inline_bar_rest_samples,
+        )
+    if multirest_uncollapsed_tail_rows > 0:
+        add_p0(
+            5,
+            "multirest_uncollapsed_tail",
+            f"{multirest_uncollapsed_tail_rows} rows contain `<multirest> multirest-N` measures followed by uncollapsed trailing pure-rest measures.",
+            multirest_uncollapsed_tail_samples,
         )
     if pixel_audit["corrupt_count"] > 0:
         add_p0(5, "pixel_corrupt_image", f"{pixel_audit['corrupt_count']} corrupt/truncated images found in pixel spot-check.", pixel_audit["samples"])
@@ -4992,6 +5034,12 @@ def audit_rows(
             "script_counts": {sc: nonlatin_script_counts.get(sc, 0) for sc in NONLATIN_SCRIPTS},
         },
         "bekern_canon_audit": canon_audit,
+        "multirest_hygiene_audit": {
+            "inline_bar_rest_rows": multirest_inline_bar_rest_rows,
+            "uncollapsed_tail_rows": multirest_uncollapsed_tail_rows,
+            "inline_bar_rest_samples": multirest_inline_bar_rest_samples,
+            "uncollapsed_tail_samples": multirest_uncollapsed_tail_samples,
+        },
         "pixel_hygiene_audit": pixel_audit,
         "split_dedup_audit": {
             "group_leak_count": len(group_leak_keys),

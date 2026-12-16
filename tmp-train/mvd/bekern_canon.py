@@ -948,6 +948,406 @@ def _match_note_head(seg_tokens: list[str], pos: int) -> Optional[tuple[bool, st
     return None
 
 
+def _parse_multirest_at(tokens: list[str], idx: int) -> Optional[tuple[int, int]]:
+    """If `tokens[idx:]` starts with `<multirest> multirest-N`, `<multirest> N`, or `multirest-N`,
+    return `(N, consumed_len)`."""
+    n = len(tokens)
+    if idx >= n:
+        return None
+    tok = tokens[idx]
+    if tok == "<multirest>" and idx + 1 < n:
+        nxt = tokens[idx + 1]
+        if nxt.startswith("multirest-") and nxt[10:].isdigit():
+            return (int(nxt[10:]), 2)
+        if nxt.isdigit():
+            return (int(nxt), 2)
+    elif tok.startswith("multirest-") and tok[10:].isdigit():
+        return (int(tok[10:]), 1)
+    return None
+
+
+def _is_staff_marker_token(tok: str) -> bool:
+    return tok.startswith("staff-") and len(tok) > 6 and tok[6:].isdigit()
+
+
+def _is_strictly_pure_rest_staff_seg(seg: list[str]) -> bool:
+    """Return True iff `seg` contains >= 1 whole-measure rest and ONLY voice/staff markers,
+    `bar-rest`, or a single pure `rest <dur> [dot]*` per voice (no notes, cues, fermatas,
+    headers, attrs, multirest, or multi-rest subdivided measures like `rest half rest half`)."""
+    if not seg:
+        return False
+    n = len(seg)
+    i = 0
+    saw_rest = False
+    cur_voice_rests = 0
+    while i < n:
+        tok = seg[i]
+        if _is_voice_token(tok) is not None:
+            cur_voice_rests = 0
+            i += 1
+            continue
+        if _is_staff_marker_token(tok):
+            i += 1
+            continue
+        if tok == "bar-rest":
+            cur_voice_rests += 1
+            if cur_voice_rests > 1:
+                return False
+            saw_rest = True
+            i += 1
+            continue
+        if tok == "rest" and i + 1 < n and seg[i + 1] in DURATIONS:
+            cur_voice_rests += 1
+            if cur_voice_rests > 1:
+                return False
+            saw_rest = True
+            i += 2
+            while i < n and seg[i] == "dot":
+                i += 1
+            continue
+        return False
+    return saw_rest
+
+
+def _normalize_multirest_segment(seg_tokens: list[str]) -> list[str]:
+    """Normalize `<multirest>` inside a single staff segment:
+    1. Degenerate `multirest-1` -> `bar-rest` (or stripped if rest/notes already present).
+    2. For pure-rest `<multirest> multirest-N` (`N >= 2`, zero noteheads, no decorated rests),
+       strip redundant inline `bar-rest`, pure `rest <dur> [dot]*`, duplicate `<multirest> multirest-N`,
+       and empty `voice-K` tokens while preserving any opening measure/header attributes.
+    """
+    if "<multirest>" not in seg_tokens and not any(t.startswith("multirest-") for t in seg_tokens):
+        return seg_tokens
+
+    # Pass 1: Normalize degenerate multirest-1
+    has_mr1 = False
+    n = len(seg_tokens)
+    i = 0
+    while i < n:
+        parsed = _parse_multirest_at(seg_tokens, i)
+        if parsed is not None and parsed[0] <= 1:
+            has_mr1 = True
+            break
+        i += parsed[1] if parsed is not None else 1
+
+    if has_mr1:
+        has_other_event = (
+            _count_noteheads_in_tokens(seg_tokens) > 0
+            or "bar-rest" in seg_tokens
+            or "rest" in seg_tokens
+        )
+        out1: list[str] = []
+        emitted_bar_rest = False
+        i = 0
+        while i < n:
+            parsed = _parse_multirest_at(seg_tokens, i)
+            if parsed is not None and parsed[0] <= 1:
+                if not has_other_event and not emitted_bar_rest:
+                    out1.append("bar-rest")
+                    emitted_bar_rest = True
+                i += parsed[1]
+                continue
+            out1.append(seg_tokens[i])
+            i += 1
+        seg_tokens = out1
+        n = len(seg_tokens)
+
+    # Pass 2: Collapse inline bar-rest / pure-rest / duplicate multirest in pure-rest multirest-N (N >= 2)
+    mr_counts: list[int] = []
+    i = 0
+    while i < n:
+        parsed = _parse_multirest_at(seg_tokens, i)
+        if parsed is not None and parsed[0] >= 2:
+            mr_counts.append(parsed[0])
+            i += parsed[1]
+        else:
+            i += 1
+    if not mr_counts:
+        return seg_tokens
+    if _count_noteheads_in_tokens(seg_tokens) > 0:
+        return seg_tokens
+
+    # Abort inline collapse if any `rest <dur>` carries non-dot modifiers (e.g. fermata, cue)
+    i = 0
+    while i < n:
+        if seg_tokens[i] == "rest" and i + 1 < n and seg_tokens[i + 1] in DURATIONS:
+            j = i + 2
+            while j < n and _is_tail_token(seg_tokens[j], allow_ties=False):
+                if seg_tokens[j] != "dot":
+                    return seg_tokens
+                j += 1
+            i = j
+        else:
+            i += 1
+
+    # Strip bar-rest, pure `rest <dur> [dot]*`, duplicate `<multirest> multirest-N`, and voice-K markers
+    target_n = mr_counts[0]
+    out2: list[str] = []
+    emitted_mr = False
+    i = 0
+    while i < n:
+        tok = seg_tokens[i]
+        parsed = _parse_multirest_at(seg_tokens, i)
+        if parsed is not None and parsed[0] >= 2:
+            if not emitted_mr:
+                out2.extend(["<multirest>", f"multirest-{target_n}"])
+                emitted_mr = True
+            i += parsed[1]
+            continue
+        if tok == "bar-rest":
+            i += 1
+            continue
+        if tok == "rest" and i + 1 < n and seg_tokens[i + 1] in DURATIONS:
+            i += 2
+            while i < n and seg_tokens[i] == "dot":
+                i += 1
+            continue
+        if _is_voice_token(tok) is not None or _is_staff_marker_token(tok):
+            i += 1
+            continue
+        out2.append(tok)
+        i += 1
+    return out2
+
+
+def _extract_pure_rest_multirest_head(
+    staff_segs: list[list[str]],
+) -> Optional[tuple[int, bool]]:
+    """If `staff_segs` is a pure-rest multirest head measure (`N >= 2`), return `(N, can_merge_staves)`.
+
+    Returns `None` if any staff contains noteheads, non-rest musical events (like `<mrep>` or
+    decorated rests), or conflicting multirest counts across staves.
+    """
+    mr_vals: set[int] = set()
+    later_staff_has_non_rest_attr = False
+    for s_idx, seg in enumerate(staff_segs):
+        if _count_noteheads_in_tokens(seg) > 0:
+            return None
+        n = len(seg)
+        i = 0
+        while i < n:
+            tok = seg[i]
+            parsed = _parse_multirest_at(seg, i)
+            if parsed is not None:
+                if parsed[0] >= 2:
+                    mr_vals.add(parsed[0])
+                i += parsed[1]
+                continue
+            if tok == "bar-rest" or _is_voice_token(tok) is not None or _is_staff_marker_token(tok):
+                i += 1
+                continue
+            if tok == "rest" and i + 1 < n and seg[i + 1] in DURATIONS:
+                j = i + 2
+                while j < n and _is_tail_token(seg[j], allow_ties=False):
+                    if seg[j] != "dot":
+                        return None
+                    j += 1
+                i = j
+                continue
+            if tok == "<mrep>" or tok == "cue":
+                return None
+            # Any other token (e.g., opening barline, volta, clef/key/time, nav)
+            if s_idx > 0:
+                later_staff_has_non_rest_attr = True
+            i += 1
+    if len(mr_vals) != 1:
+        return None
+    mr_n = next(iter(mr_vals))
+    return (mr_n, not later_staff_has_non_rest_attr)
+
+
+def _is_strictly_pure_rest_trailing_measure(
+    staff_segs: list[list[str]],
+    barline: Optional[str],
+    expected_n_staves: int,
+) -> bool:
+    """Return True iff a trailing measure matches `expected_n_staves`, ends with a non-repeat
+    closing barline (`bar`, `bar-double`, `bar-light-heavy`), and every staff segment is strictly
+    pure-rest (zero notes, cues, header changes, attrs, fermatas, or multirest)."""
+    if barline not in ("bar", "bar-double", "bar-light-heavy"):
+        return False
+    if len(staff_segs) != expected_n_staves:
+        return False
+    return all(_is_strictly_pure_rest_staff_seg(seg) for seg in staff_segs)
+
+
+def _collapse_multirest_measures(
+    measures: list[tuple[list[list[str]], Optional[str]]],
+) -> list[tuple[list[list[str]], Optional[str]]]:
+    """Collapse W3C `<multirest> multirest-N` measures and up to `N-1` immediately-following
+    strictly pure-rest trailing measures into a single canonical `<multirest> multirest-N` measure."""
+    out: list[tuple[list[list[str]], Optional[str]]] = []
+    n_m = len(measures)
+    idx = 0
+    while idx < n_m:
+        staff_segs, barline = measures[idx]
+        head_info = _extract_pure_rest_multirest_head(staff_segs)
+        if head_info is None:
+            out.append((staff_segs, barline))
+            idx += 1
+            continue
+
+        mr_n, can_merge_staves = head_info
+        orig_n_staves = len(staff_segs)
+
+        # Canonicalize multi-staff pure-rest multirest head into single collapsed `<multirest> multirest-N`
+        # when all staves are pure-rest and no later staff carries mid-measure attrs (matches `mscz-rs/decode.rs`).
+        if orig_n_staves > 1 and can_merge_staves:
+            # Collect any non-rest/non-multirest leading attrs from staff 0
+            s0_attrs: list[str] = []
+            s0 = staff_segs[0]
+            j = 0
+            while j < len(s0):
+                parsed = _parse_multirest_at(s0, j)
+                if parsed is not None:
+                    j += parsed[1]
+                    continue
+                if s0[j] == "bar-rest" or _is_voice_token(s0[j]) is not None or _is_staff_marker_token(s0[j]):
+                    j += 1
+                    continue
+                if s0[j] == "rest" and j + 1 < len(s0) and s0[j + 1] in DURATIONS:
+                    j += 2
+                    while j < len(s0) and s0[j] == "dot":
+                        j += 1
+                    continue
+                s0_attrs.append(s0[j])
+                j += 1
+            new_staff_segs: list[list[str]] = [s0_attrs + ["<multirest>", f"multirest-{mr_n}"]]
+        else:
+            new_staff_segs = staff_segs
+
+        new_barline = barline
+        swallowed = 0
+        if barline == "bar" and mr_n >= 2:
+            max_swallow = mr_n - 1
+            while swallowed < max_swallow and idx + 1 + swallowed < n_m:
+                cand_segs, cand_bar = measures[idx + 1 + swallowed]
+                if not _is_strictly_pure_rest_trailing_measure(cand_segs, cand_bar, orig_n_staves):
+                    break
+                swallowed += 1
+                if cand_bar in ("bar-double", "bar-light-heavy"):
+                    new_barline = cand_bar
+                    break
+
+        out.append((new_staff_segs, new_barline))
+        idx += 1 + swallowed
+    return out
+
+
+def detect_multirest_hygiene_violations(stream: str | list[str]) -> dict[str, int]:
+    """Static P0 hygiene detector for multirest GT contamination.
+
+    Scans a `bekern` token list or whitespace-delimited string (single-system or `<sys>`-joined)
+    and returns counts of:
+      - `multirest_eq1`: degenerate `<multirest> multirest-1` occurrences
+      - `multirest_inline_bar_rest`: pure-rest `<multirest> multirest-N` measures containing
+        redundant inline `bar-rest`, pure `rest <dur> [dot]*`, duplicate `<multirest>`, or
+        redundant multi-staff `<staff>` rest expansions
+      - `multirest_uncollapsed_tail`: pure-rest `<multirest> multirest-N` (`N >= 2`) measures
+        immediately followed by >= 1 strictly pure-rest trailing measure
+    """
+    counts = {
+        "multirest_eq1": 0,
+        "multirest_inline_bar_rest": 0,
+        "multirest_uncollapsed_tail": 0,
+    }
+    if isinstance(stream, str):
+        if "multirest" not in stream:
+            return counts
+        tokens = stream.split()
+    else:
+        tokens = [t.strip() for t in stream if t and t.strip()]
+        if "<multirest>" not in tokens and not any(t.startswith("multirest-") for t in tokens):
+            return counts
+
+    _, rest, _ = _split_leading_stream_wrappers(tokens)
+    if not rest:
+        return counts
+
+    systems: list[list[str]] = []
+    cur_s: list[str] = []
+    for tok in rest:
+        if tok == "<sys>":
+            systems.append(cur_s)
+            cur_s = []
+        else:
+            cur_s.append(tok)
+    systems.append(cur_s)
+
+    for sys_toks in systems:
+        music_toks, _ = _extract_layer3_spans(sys_toks)
+        _, body = _split_leading_headers(music_toks)
+
+        # Split body into raw measures
+        measures: list[tuple[list[list[str]], Optional[str]]] = []
+        cur_m: list[str] = []
+        for tok in body:
+            if tok in CLOSING_BARLINES:
+                staff_segs: list[list[str]] = []
+                sc: list[str] = []
+                for t in cur_m:
+                    if t == "<staff>":
+                        staff_segs.append(sc)
+                        sc = []
+                    else:
+                        sc.append(t)
+                staff_segs.append(sc)
+                measures.append((staff_segs, tok))
+                cur_m = []
+            else:
+                cur_m.append(tok)
+        if cur_m:
+            staff_segs = []
+            sc = []
+            for t in cur_m:
+                if t == "<staff>":
+                    staff_segs.append(sc)
+                    sc = []
+                else:
+                    sc.append(t)
+            staff_segs.append(sc)
+            measures.append((staff_segs, None))
+
+        for m_idx, (staff_segs, barline) in enumerate(measures):
+            # Check degenerate multirest-1
+            for seg in staff_segs:
+                j = 0
+                while j < len(seg):
+                    parsed = _parse_multirest_at(seg, j)
+                    if parsed is not None:
+                        if parsed[0] <= 1:
+                            counts["multirest_eq1"] += 1
+                        j += parsed[1]
+                    else:
+                        j += 1
+
+            head_info = _extract_pure_rest_multirest_head(staff_segs)
+            if head_info is None:
+                continue
+            mr_n, can_merge_staves = head_info
+
+            # Check inline bar-rest / pure-rest / duplicate multirest / redundant multi-staff rest expansion
+            has_inline = False
+            if len(staff_segs) > 1 and can_merge_staves:
+                has_inline = True
+            else:
+                for seg in staff_segs:
+                    norm_seg = _normalize_multirest_segment(seg)
+                    if norm_seg != seg:
+                        has_inline = True
+                        break
+            if has_inline:
+                counts["multirest_inline_bar_rest"] += 1
+
+            # Check uncollapsed trailing pure-rest measures
+            if barline == "bar" and mr_n >= 2 and m_idx + 1 < len(measures):
+                next_segs, next_bar = measures[m_idx + 1]
+                if _is_strictly_pure_rest_trailing_measure(next_segs, next_bar, len(staff_segs)):
+                    counts["multirest_uncollapsed_tail"] += 1
+
+    return counts
+
+
 def _canonicalize_notes_and_chords_with_perm(
     seg_tokens: list[str],
     *,
@@ -960,18 +1360,14 @@ def _canonicalize_notes_and_chords_with_perm(
     `[chord|<chord>] [unpitched] DUR STEP OCT`. Returns `(out_tokens, perm_chord)`
     where `perm_chord[old_local_idx] = new_local_idx`.
     """
+    # Normalize degenerate `multirest-1` -> `bar-rest` and collapse inline `bar-rest`/pure-rest
+    # inside pure-rest `<multirest> multirest-N` (`N >= 2`) segments (regardless of `<schema:full>`).
+    seg_tokens = _normalize_multirest_segment(seg_tokens)
     n = len(seg_tokens)
     out: list[str] = []
     old_order_in_new: list[int] = []
     note_cursor = 0
     i = 0
-
-    # Collapse W3C `<multirest> multirest-N bar-rest` -> `<multirest> multirest-N`
-    # when `bar-rest` is the sole redundant rest in a `<schema:full>` multirest bar.
-    if is_full_schema and "<multirest>" in seg_tokens and "bar-rest" in seg_tokens:
-        if _count_noteheads_in_tokens(seg_tokens) == 0 and "rest" not in seg_tokens:
-            seg_tokens = [t for t in seg_tokens if t != "bar-rest"]
-            n = len(seg_tokens)
 
     while i < n:
         tok = seg_tokens[i]
@@ -1167,6 +1563,7 @@ def _canonicalize_single_system(
     cur_m: list[str] = []
     sys_perm: list[int] = []
     cum_offset = 0
+    canon_measures: list[tuple[list[list[str]], Optional[str]]] = []
 
     def flush_measure(m_toks: list[str], barline: Optional[str]) -> None:
         nonlocal cum_offset, active_barlen
@@ -1180,9 +1577,8 @@ def _canonicalize_single_system(
                 sc.append(t)
         staff_segs.append(sc)
 
-        for s_idx, seg in enumerate(staff_segs):
-            if s_idx > 0:
-                out.append("<staff>")
+        canon_staff_segs: list[list[str]] = []
+        for seg in staff_segs:
             # Update active barlen if a mid-measure `time-*` appears
             for t in seg:
                 bl = _parse_time_barlen(t)
@@ -1206,10 +1602,9 @@ def _canonicalize_single_system(
                 for old_local in range(n_seg):
                     sys_perm.append(cum_offset + old_local)
             cum_offset += n_seg
-            out.extend(seg3)
+            canon_staff_segs.append(seg3)
 
-        if barline is not None:
-            out.append(barline)
+        canon_measures.append((canon_staff_segs, barline))
 
     for tok in body:
         if tok in CLOSING_BARLINES:
@@ -1219,6 +1614,18 @@ def _canonicalize_single_system(
             cur_m.append(tok)
     if cur_m:
         flush_measure(cur_m, None)
+
+    # 3b. Collapse W3C `<multirest> multirest-N` measures and up to `N-1` trailing pure-rest bars.
+    #     (Swallowed measures have zero noteheads, so `sys_perm` for Layer-3 `@i` is unaffected.)
+    canon_measures = _collapse_multirest_measures(canon_measures)
+
+    for canon_staff_segs, barline in canon_measures:
+        for s_idx, seg3 in enumerate(canon_staff_segs):
+            if s_idx > 0:
+                out.append("<staff>")
+            out.extend(seg3)
+        if barline is not None:
+            out.append(barline)
 
     # 4. Remap Layer-3 `@i` anchors with composed system-wide cumulative permutation
     for span in layer3_spans:
