@@ -209,7 +209,7 @@ def test_extract_and_summarize_ocr_regions_gear1_and_gear2(tmp_path):
                 {"y_range_norm": [0.5, 1.0], "prose_layout_out": {"heatmap": b1_hm, "boxes_norm": b1_box, "orient_logits": b1_ori}},
             ]
         },
-        tokens=[],
+        tokens=["<sys>", "clef-G-2", "4c4"],
     )
     assert len(g2_regions) == 1
     assert g2_regions[0]["cls"] == "lyric_block"
@@ -221,7 +221,7 @@ def test_build_args_emit_ocr_regions_flags():
     base = ["--ckpt", "m.pt", "--manifest", "man.json", "--pred-dir", "out"]
     a_def = nsi.build_args(base)
     assert a_def.emit_ocr_regions is True
-    assert a_def.prose_score_thresh == pytest.approx(0.35)
+    assert a_def.prose_score_thresh == pytest.approx(0.72)
     assert a_def.prose_topk == 64
 
     a_off = nsi.build_args(base + ["--no-emit-ocr-regions"])
@@ -340,11 +340,11 @@ def test_eval_uni_northstar_infer_main_ocr_handoff_and_graceful_skip(
         assert (pred_dir / "ocr_regions_summary.json").is_file()
         telem = flags_data["ocr_regions_telemetry"]
         assert telem["n_pages"] == 2
-        assert telem["total_regions"] == 6  # 3 regions/page * 2 pages
-        assert telem["rotated_region_count"] == 2
-        assert telem["per_class_counts"]["title"] == 2
-        assert telem["per_class_counts"]["part_label"] == 2
-        assert telem["per_class_counts"]["page_number"] == 2
+        assert telem["total_regions"] == 3  # 3 regions on p_music; p_nc suppressed on empty_abstain
+        assert telem["rotated_region_count"] == 1
+        assert telem["per_class_counts"]["title"] == 1
+        assert telem["per_class_counts"]["part_label"] == 1
+        assert telem["per_class_counts"]["page_number"] == 1
     else:
         assert "ocr_regions_telemetry" not in flags_data
         assert not (pred_dir / "ocr_regions_summary.json").exists()

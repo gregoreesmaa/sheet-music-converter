@@ -703,3 +703,99 @@ def test_eval_northstar_runner_parallel_workers_bit_exact_parity(tmp_path):
     assert json.dumps(rows_seq, sort_keys=True) == json.dumps(rows_par, sort_keys=True)
     assert sc_seq == sc_par
 
+
+def _make_prose_layout_out(peaks: list[tuple[str, int, int, float]]) -> dict:
+    """Build a synthetic ProseLayoutHead output tensor dict with specified (cls, y, x, logit) peaks."""
+    import torch
+    import prose_layout_head as plh
+
+    hm = torch.full((1, len(plh.PROSE_CLASSES), 8, 8), -10.0)
+    boxes = torch.zeros((1, 8, 8, 4))
+    orient = torch.zeros((1, 8, 8, 3))
+    orient[..., 0] = 5.0
+    for cls_name, y, x, logit in peaks:
+        c_idx = plh.PROSE_CLASS_TO_IDX[cls_name]
+        hm[0, c_idx, y, x] = float(logit)
+        boxes[0, y, x] = torch.tensor([0.1, 0.1, 0.5, 0.25])
+    return {"heatmap": hm, "boxes_norm": boxes, "orient_logits": orient}
+
+
+def test_prose_score_thresh_default_072_and_filters_uncalibrated_noise():
+    base = ["--ckpt", "m.pt", "--manifest", "man.json", "--pred-dir", "out"]
+    args_def = nsi.build_args(base)
+    assert nsi.DEFAULT_PROSE_SCORE_THRESH == pytest.approx(0.72)
+    assert args_def.prose_score_thresh == pytest.approx(0.72)
+
+    args_override = nsi.build_args(base + ["--prose-score-thresh", "0.45"])
+    assert args_override.prose_score_thresh == pytest.approx(0.45)
+
+    # logit 0.5 -> sigmoid ~0.622 (uncalibrated [0.50-0.70] noise peak)
+    # logit 3.0 -> sigmoid ~0.953 (true high-confidence prose peak)
+    p_out = _make_prose_layout_out([
+        ("title", 1, 2, 0.5),
+        ("composer", 2, 5, 3.0),
+    ])
+    toks = ["clef-G2", "4c"]
+
+    # Default 0.72 suppresses the 0.622 noise peak and retains the 0.953 peak.
+    regs_def = nsi.extract_page_ocr_regions({"prose_layout_out": p_out}, tokens=toks)
+    assert [r["cls"] for r in regs_def] == ["composer"]
+
+    # Explicit CLI-style lower threshold recovers the 0.622 peak.
+    regs_low = nsi.extract_page_ocr_regions(
+        {"prose_layout_out": p_out}, tokens=toks, score_thresh=0.50
+    )
+    assert sorted(r["cls"] for r in regs_low) == ["composer", "title"]
+
+
+def test_prose_layout_regions_suppressed_on_nc_empty_abstain(tmp_path):
+    # Strong >0.95 peak that would otherwise emit a false-positive box on an NC page.
+    p_out = _make_prose_layout_out([("title", 1, 2, 4.0)])
+
+    # Gear-1: suppressed on empty / special-only abstention tokens
+    assert nsi.extract_page_ocr_regions({"prose_layout_out": p_out}, tokens=[]) == []
+    assert (
+        nsi.extract_page_ocr_regions(
+            {"prose_layout_out": p_out}, tokens=["<bos>", "<sys>", "<eos>"]
+        )
+        == []
+    )
+
+    # Gear-2: suppressed on empty abstention tokens
+    gear2_cand = {
+        "prose_bands": [
+            {"y_range_norm": [0.0, 1.0], "prose_layout_out": p_out},
+        ]
+    }
+    assert nsi.extract_page_ocr_regions(gear2_cand, tokens=[]) == []
+
+    # Musical page with the same head outputs still emits the box.
+    music_regs = nsi.extract_page_ocr_regions(
+        {"prose_layout_out": p_out}, tokens=["clef-G2", "4c"]
+    )
+    assert [r["cls"] for r in music_regs] == ["title"]
+    music_regs_g2 = nsi.extract_page_ocr_regions(gear2_cand, tokens=["clef-G2", "4c"])
+    assert [r["cls"] for r in music_regs_g2] == ["title"]
+
+    # _export_page_artifacts defense-in-depth: ok-empty-abstain clears any pre-supplied regions
+    pid, tag, pf_out, eff_regions = nsi._export_page_artifacts(
+        pid="nc-prose-01",
+        toks_clean=[],
+        out_xml=tmp_path / "nc-prose-01.musicxml",
+        pred_dir=tmp_path,
+        rust_avail=True,
+        allow_py_fallback=False,
+        pf={},
+        emit_ocr_active=True,
+        page_regions=[{"cls": "title", "orientation_deg": 0}],
+    )
+    assert pid == "nc-prose-01"
+    assert tag == "ok-empty-abstain"
+    assert eff_regions == []
+    assert pf_out["ocr_region_count"] == 0
+    assert pf_out["ocr_rotated_count"] == 0
+    sidecar = json.loads((tmp_path / "ocr_regions" / "nc-prose-01.ocr.json").read_text(encoding="utf-8"))
+    assert sidecar["n_regions"] == 0
+    assert sidecar["ocr_regions"] == []
+
+

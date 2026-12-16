@@ -54,6 +54,7 @@ DEFAULT_LANDSCAPE_MAX_SCALE = 1.45
 DEFAULT_EOS_RETRY_SCALE_FACTOR = 1.06
 DEFAULT_EOS_RETRY_BEAM_SIZE = 2
 EOS_RETRY_HARD_PENALTY = 1e9
+DEFAULT_PROSE_SCORE_THRESH = 0.72
 
 _ABSTENTION_SPECIAL_TOKENS = frozenset(
     {
@@ -127,14 +128,21 @@ def extract_page_ocr_regions(
     cand: Mapping[str, Any],
     *,
     tokens: Sequence[str],
-    score_thresh: float = 0.35,
+    score_thresh: float = DEFAULT_PROSE_SCORE_THRESH,
     topk: int = 64,
+    suppress_on_empty_abstain: bool = True,
 ) -> list[Dict[str, Any]]:
     """Decode ``ProseLayoutHead`` outputs captured during encoding into ``ocr_regions[]``.
 
     Supports both Gear-1 single-pass (``cand["prose_layout_out"]``) and Gear-2
     multi-band (``cand["prose_bands"]``) outputs with zero extra backbone passes.
+
+    When ``suppress_on_empty_abstain`` is True (default) and ``is_empty_abstention(tokens)``
+    holds (no musical content / NC-abstained page), suppresses unanchored
+    ``ProseLayoutHead`` boxes and returns ``[]``.
     """
+    if suppress_on_empty_abstain and is_empty_abstention(tokens):
+        return []
     prose_bands = cand.get("prose_bands")
     if isinstance(prose_bands, list) and prose_bands:
         band_entries: list[Dict[str, Any]] = []
@@ -1029,8 +1037,8 @@ def build_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
     ap.add_argument(
         "--prose-score-thresh",
         type=float,
-        default=0.35,
-        help="Heatmap peak score threshold for decode_prose_boxes (default: 0.35).",
+        default=DEFAULT_PROSE_SCORE_THRESH,
+        help=f"Heatmap peak score threshold for decode_prose_boxes (default: {DEFAULT_PROSE_SCORE_THRESH}).",
     )
     ap.add_argument(
         "--prose-topk",
@@ -1192,11 +1200,13 @@ def _export_page_artifacts(
         exp_info.get("rust_empty_after_lenient", False)
     )
     if emit_ocr_active and page_regions is not None:
-        write_page_ocr_regions(pred_dir, pid, page_regions)
-        pf_out["ocr_region_count"] = len(page_regions)
+        effective_regions = [] if tag == "ok-empty-abstain" else page_regions
+        write_page_ocr_regions(pred_dir, pid, effective_regions)
+        pf_out["ocr_region_count"] = len(effective_regions)
         pf_out["ocr_rotated_count"] = sum(
-            1 for r in page_regions if int(r.get("orientation_deg", 0) or 0) in (90, 270)
+            1 for r in effective_regions if int(r.get("orientation_deg", 0) or 0) in (90, 270)
         )
+        page_regions = effective_regions
     return pid, tag, pf_out, page_regions
 
 
@@ -1875,7 +1885,9 @@ def main() -> int:
                         _page_regions = extract_page_ocr_regions(
                             selected_cand,
                             tokens=toks_clean,
-                            score_thresh=float(getattr(args, "prose_score_thresh", 0.35)),
+                            score_thresh=float(
+                                getattr(args, "prose_score_thresh", DEFAULT_PROSE_SCORE_THRESH)
+                            ),
                             topk=int(getattr(args, "prose_topk", 64)),
                         )
 

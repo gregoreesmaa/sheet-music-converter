@@ -10,6 +10,8 @@ Covers:
     degenerate multirest-1) vs clean collapsed multirests.
   - Smooth encoder sys_count_pred alignment (exact match, phantom extra systems
     weighted > dropped systems, caps, None/invalid backward-compatible no-op).
+  - Span balance penalty (balanced sequences = 0.0, unclosed spans, orphan
+    closers, multi-staff/voice/system boundaries, cap at 0.20).
   - Full score_bekern_rollout reward & telemetry breakdown integration.
 """
 
@@ -28,6 +30,7 @@ if str(_MVD_DIR) not in sys.path:
 
 from rlvr_verifier import (  # noqa: E402
     compute_multirest_double_emit_penalty,
+    compute_span_balance_penalty,
     compute_sys_count_alignment_penalty,
     compute_tail_bar_loop_penalty,
     score_bekern_rollout,
@@ -385,6 +388,9 @@ def test_score_bekern_rollout_end_to_end_penalties_and_metrics() -> None:
     assert m_exact["multirest_double_emit_penalty"] == 0.0
     assert m_exact["multirest_violations"] == 0.0
     assert m_exact["sys_count_alignment_penalty"] == 0.0
+    assert m_exact["span_balance_penalty"] == 0.0
+    assert m_exact["unclosed_spans"] == 0.0
+    assert m_exact["orphan_closers"] == 0.0
 
     # Unpitched percussion loop with EOS vs without EOS (max_len truncation)
     r_loop_eos, m_loop_eos = score_bekern_rollout(loop_eos_ids, ref_ids, id2tok, sys_count_pred=2.0)
@@ -409,3 +415,137 @@ def test_score_bekern_rollout_end_to_end_penalties_and_metrics() -> None:
     r_ph_none, m_ph_none = score_bekern_rollout(phantom_ids, ref_ids, id2tok)
     assert m_ph_none["sys_count_alignment_penalty"] == 0.0
     assert math.isclose(r_ph_none - r_ph, 0.32, abs_tol=1e-6)
+
+
+# ---------------------------------------------------------------------------
+# 5. Span balance penalty tests (unclosed_spans & orphan_closers)
+# ---------------------------------------------------------------------------
+
+
+def test_span_balance_clean_balanced_zero_penalty() -> None:
+    assert compute_span_balance_penalty([]) == (0.0, 0, 0)
+
+    balanced = [
+        "<part_name>", "Piano", "</text_span>",
+        "clef-G-2", "key+0", "time-4-4",
+        # Bar 1: cross-bar slur, tuplet, hairpin, <txt>, pedal with pedal-change, cross-sys ottava & trill-line
+        "voice-1", "<txt>", "Allegro", "</txt>",
+        "hairpin-cresc-start", "ottava-8va", "pedal-start", "trill-line-open",
+        "tup-open", "3", "2", "eighth", "C", "4", "slur-start", "eighth", "D", "4", "eighth", "E", "4", "tup-close",
+        "quarter", "F", "4", "slur-start", "slur-stop",  # phrase-chained slur
+        "quarter", "G", "4", "tie-start", "beam-start",  # note-level tie/beam must not false-trigger
+        "<staff>",
+        "voice-1", "hairpin-1-dim", "quarter", "C", "3", "slur-1-open", "pedal-sost-open",
+        "quarter", "D", "3", "pedal-change", "bar",
+        # Bar 2: close cross-bar slur, hairpin, numbered slur/hairpin, pedal-sost
+        "voice-1", "quarter", "A", "4", "slur-stop", "hairpin-stop", "pedal-stop",
+        "tup-open-3-2", "eighth", "B", "4", "eighth", "C", "5", "eighth", "D", "5", "tup-close",
+        "<staff>",
+        "voice-1", "quarter", "E", "3", "slur-1-close", "hairpin-1-close", "pedal-sost-close", "bar",
+        "<dir>", "@0", "dolce", "</text_span>",
+        "<sys>",
+        # System 2: close cross-system ottava and trill-line + balanced 8va/beam/tie/gliss/15ma
+        "voice-1", "15ma-open", "gliss-open", "8va-open", "beam-open", "tie-open",
+        "quarter", "C", "5", "ottava-stop", "trill-line-close",
+        "quarter", "D", "5", "15ma-close", "gliss-close", "8va-close", "beam-close", "tie-close",
+        "bar-light-heavy",
+    ]
+    pen, unclosed, orphan = compute_span_balance_penalty(balanced)
+    assert pen == 0.0
+    assert unclosed == 0
+    assert orphan == 0
+
+
+def test_span_balance_unclosed_spans_and_boundaries() -> None:
+    # Mirrors mscz-rs lenient_decode test: <txt> at bar (1) + tup-open at bar (1)
+    # + slur-start at <sys> (1) + hairpin-cresc-start at <sys> (1) = 4 unclosed -> 0.16
+    unclosed_seq = [
+        "clef-G-2", "key+0", "time-4-4", "voice-1", "<txt>", "Allegro", "bar",
+        "voice-1", "tup-open", "3", "2", "eighth", "C", "4", "eighth", "D", "4", "bar",
+        "voice-1", "hairpin-cresc-start", "quarter", "E", "4", "slur-start", "<sys>",
+        "voice-1", "quarter", "F", "4",
+    ]
+    pen, unclosed, orphan = compute_span_balance_penalty(unclosed_seq)
+    assert unclosed == 4
+    assert orphan == 0
+    assert math.isclose(pen, 0.16, abs_tol=1e-6)
+
+    # Re-opening hairpin on same staff without closing prior + unclosed Layer-3 + unclosed page spans at EOF
+    extra_unclosed = [
+        "<part_name>", "Violin", "bar",  # 1: unclosed <part_name> at bar
+        "voice-1", "hairpin-cresc-start", "quarter", "C", "4",
+        "hairpin-dim-start", "quarter", "D", "4", "hairpin-stop",  # 2: prior cresc overwritten
+        "trill-line-open", "pedal-open", "8va-open", "quarter", "E", "4", "bar",  # 3, 4, 5 at EOF
+        "<dir>", "@0", "espressivo",  # 6 at EOF
+    ]
+    pen2, unclosed2, orphan2 = compute_span_balance_penalty(extra_unclosed)
+    assert unclosed2 == 6
+    assert orphan2 == 0
+    assert math.isclose(pen2, 0.20, abs_tol=1e-6)  # capped at 0.20
+
+
+def test_span_balance_orphan_closers_and_cap() -> None:
+    # 4 orphan closers -> 0.16
+    orphans_4 = [
+        "clef-G-2", "key+0", "time-4-4", "</txt>", "tup-close", "hairpin-stop",
+        "voice-1", "quarter", "G", "4", "slur-stop", "bar",
+    ]
+    pen4, unclosed4, orphan4 = compute_span_balance_penalty(orphans_4)
+    assert unclosed4 == 0
+    assert orphan4 == 4
+    assert math.isclose(pen4, 0.16, abs_tol=1e-6)
+
+    # Mixed orphan closers across families (7 total -> capped at 0.20)
+    orphans_7 = [
+        "</text_span>", "slur-2-close", "hairpin-1-close", "tuplet-stop",
+        "trill-line-close", "pedal-close", "custom-span-close",
+    ]
+    pen7, unclosed7, orphan7 = compute_span_balance_penalty(orphans_7)
+    assert unclosed7 == 0
+    assert orphan7 == 7
+    assert math.isclose(pen7, 0.20, abs_tol=1e-6)
+
+
+def test_score_bekern_rollout_span_balance_integration() -> None:
+    ref_toks = [
+        "clef-G-2", "key+0", "time-4-4",
+        "voice-1", "hairpin-cresc-start",
+        "quarter", "C", "4", "slur-start",
+        "quarter", "D", "4", "slur-stop", "hairpin-stop",
+        "quarter", "E", "4", "quarter", "F", "4", "bar",
+    ]
+    # 1 unclosed slur-start + 1 unclosed hairpin-cresc-start + 1 orphan tup-close = 3 issues -> 0.12
+    hyp_unbalanced = [
+        "clef-G-2", "key+0", "time-4-4",
+        "voice-1", "hairpin-cresc-start",
+        "quarter", "C", "4", "slur-start",
+        "quarter", "D", "4", "tup-close",
+        "quarter", "E", "4", "quarter", "F", "4", "bar",
+    ]
+    encoded, id2tok = _build_vocab_and_encode(ref_toks, ref_toks, hyp_unbalanced)
+    ref_ids, exact_ids, bad_ids = encoded
+
+    r_ok, m_ok = score_bekern_rollout(exact_ids, ref_ids, id2tok)
+    assert math.isclose(r_ok, 0.90, abs_tol=1e-6)
+    assert m_ok["span_balance_penalty"] == 0.0
+    assert m_ok["unclosed_spans"] == 0.0
+    assert m_ok["orphan_closers"] == 0.0
+
+    r_bad, m_bad = score_bekern_rollout(bad_ids, ref_ids, id2tok)
+    assert m_bad["unclosed_spans"] == 2.0
+    assert m_bad["orphan_closers"] == 1.0
+    assert math.isclose(m_bad["span_balance_penalty"], 0.12, abs_tol=1e-6)
+    # Verify reward equals the exact formula including - span_balance_penalty
+    expected_reward = (
+        0.45 * m_bad["tok_lcs"]
+        + 0.30 * m_bad["bar_note_f1"]
+        + 0.15 * m_bad["sys_completeness"]
+        - 0.10 * m_bad["rbe_penalty"]
+        - 0.15 * m_bad["staff_drop_penalty"]
+        - m_bad["tail_bar_loop_penalty"]
+        - m_bad["multirest_double_emit_penalty"]
+        - m_bad["sys_count_alignment_penalty"]
+        - m_bad["span_balance_penalty"]
+    )
+    assert math.isclose(r_bad, expected_reward, abs_tol=1e-6)
+    assert r_bad < r_ok - 0.12

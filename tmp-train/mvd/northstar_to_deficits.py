@@ -59,6 +59,36 @@ AXIS_ROUTING: Dict[str, Dict[str, Dict[str, float]]] = {
         },
         "var10": {"style:romantic": 0.5, "style:jazz": 0.4},
     },
+    "s_expr_text_nonempty": {
+        "renderers": {"musescore": 0.65, "verovio": 0.55, "lilypond": 0.45},
+        "micro_v6": {
+            "m9_lyric_font": 1.0,
+            "m8_harm": 0.85,
+            "m3_dyn_style": 0.6,
+            "m10_mnum": 0.5,
+        },
+        "var10": {"tier:T5_vocal_ensemble": 0.9, "style:jazz": 0.7, "style:romantic": 0.5},
+    },
+    "s_expr_text": {
+        "renderers": {"musescore": 0.6, "verovio": 0.5, "lilypond": 0.45},
+        "micro_v6": {
+            "m9_lyric_font": 0.95,
+            "m8_harm": 0.8,
+            "m3_dyn_style": 0.55,
+            "m10_mnum": 0.45,
+        },
+        "var10": {"tier:T5_vocal_ensemble": 0.85, "style:jazz": 0.65, "style:romantic": 0.45},
+    },
+    "s_expr_music": {
+        "renderers": {"musescore": 0.5, "lilypond": 0.55, "verovio": 0.4, "hw_sim": 0.25},
+        "micro_v6": {
+            "m2_slur_curve": 0.95,
+            "m3_dyn_style": 0.9,
+            "m3_hairpin": 0.8,
+            "m7_articulation": 0.8,
+        },
+        "var10": {"style:romantic": 0.7, "domain:hw_sim": 0.35},
+    },
     "s_note": {
         "renderers": {"verovio": 0.45, "lilypond": 0.45, "hw_sim": 0.45},
         "micro_v6": {"m5_dbl_sharp": 0.8, "m1_beam_slope": 0.7, "m0_bracket": 0.6},
@@ -222,10 +252,16 @@ def _norm_01_score(val: float) -> float:
     return max(0.0, min(1.0, v))
 
 
-def _norm_01_error(val: float) -> float:
-    """Normalize an error rate/percentage that may be in [0, 1] or [0, 100] into [0, 1]."""
+def _norm_01_error(val: float, *, is_pct: bool = False) -> float:
+    """Normalize an error rate/percentage into [0, 1].
+
+    When `is_pct=True` (e.g. `*_pct` keys in `layer3_error_taxonomy`, which are
+    always on the `[0, 100]` scale summing to 100.0), ALWAYS divide by `100.0`
+    so sub-1% values like `0.1683` normalize to `0.001683` instead of being
+    inflated 100x to `0.1683`.
+    """
     v = float(val)
-    if v > 1.0:
+    if is_pct or v > 1.0:
         v = v / 100.0
     return max(0.0, min(1.0, v))
 
@@ -352,10 +388,10 @@ def build_deficits_from_northstar(
         for tk, raw_pct in tax.items():
             if raw_pct is None:
                 continue
-            err = _norm_01_error(float(raw_pct))
+            tk_l = str(tk).strip().lower()
+            err = _norm_01_error(float(raw_pct), is_pct=tk_l.endswith("_pct"))
             if err <= 0.0:
                 continue
-            tk_l = str(tk).strip().lower()
             route = PRIMITIVE_AND_TAXONOMY_ROUTING.get(tk_l, {"renderers": {}, "micro_v6": {}, "var10": {}})
             deficits.append({
                 "id": f"error_taxonomy:{tk_l}",

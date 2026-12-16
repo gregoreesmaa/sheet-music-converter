@@ -11,6 +11,7 @@ from token IDs (zero subprocesses, zero torch dependency):
                 - tail_bar_loop_penalty
                 - multirest_double_emit_penalty
                 - sys_count_alignment_penalty
+                - span_balance_penalty
 
 where:
   - ``tok_lcs``: exact bit-parallel F1-normalized Longest Common Subsequence
@@ -34,6 +35,10 @@ where:
   - ``sys_count_alignment_penalty``: when optional ``sys_count_pred >= 0.5`` is
     provided, ``min(0.40, 0.16 * excess_sys)`` for phantom extra systems or
     ``min(0.40, 0.12 * missing_sys)`` for dropped systems.
+  - ``span_balance_penalty``: ``min(0.20, 0.04 * (unclosed_spans + orphan_closers))``
+    for mismatched or unclosed beKern open/close span pairs (tuplets, slurs,
+    hairpins, ``<txt>`` / Layer-3 ``</text_span>`` text blocks, ottavas/15ma,
+    pedals, trill-lines, glissandi, and generic ``*-open`` / ``*-close`` pairs).
 """
 
 from __future__ import annotations
@@ -48,6 +53,7 @@ __all__ = [
     "compute_tail_bar_loop_penalty",
     "compute_multirest_double_emit_penalty",
     "compute_sys_count_alignment_penalty",
+    "compute_span_balance_penalty",
 ]
 
 Id2Tok = Union[Mapping[int, str], Sequence[str]]
@@ -83,6 +89,53 @@ _MULTIREST_CAP = 0.50
 _SYS_COUNT_PHANTOM_WEIGHT = 0.16
 _SYS_COUNT_MISSING_WEIGHT = 0.12
 _SYS_COUNT_CAP = 0.40
+
+_SPAN_BALANCE_PER_ISSUE = 0.04
+_SPAN_BALANCE_CAP = 0.20
+
+_LAYER3_TEXT_OPENS = frozenset(
+    ("<part_name>", "<sys_lyr>", "<sys_lyr", "<harm>", "<tempo>", "<dir>", "<reh>", "<fb>")
+)
+_LAYER3_BOUNDARY_EXACT = frozenset(
+    ("<part>", "<staff-def>", "<group>", "<staff>", "<transpose>")
+)
+_HAIRPIN_UNNUM_OPENS = frozenset(
+    ("hairpin-cresc-start", "hairpin-dim-start", "hairpin-cresc-open", "hairpin-dim-open")
+)
+_HAIRPIN_UNNUM_CLOSES = frozenset(("hairpin-stop", "hairpin-close"))
+
+# Page-scoped paired spans (may legitimately cross <sys>, flushed at end of sequence):
+# Maps token -> (family_key, is_open)
+_PAGE_SPAN_TOKENS: Dict[str, Tuple[str, bool]] = {
+    "trill-line-open": ("trill-line", True),
+    "trill-line-close": ("trill-line", False),
+    "gliss-open": ("gliss", True),
+    "gliss-close": ("gliss", False),
+    "ottava-8va": ("ottava", True),
+    "ottava-8vb": ("ottava", True),
+    "ottava-stop": ("ottava", False),
+    "8va-open": ("ottava", True),
+    "8vb-open": ("ottava", True),
+    "8va-close": ("ottava", False),
+    "8vb-close": ("ottava", False),
+    "15ma-open": ("ottava-15", True),
+    "15mb-open": ("ottava-15", True),
+    "15ma-close": ("ottava-15", False),
+    "15mb-close": ("ottava-15", False),
+    "15-stop": ("ottava-15", False),
+    "pedal-start": ("pedal", True),
+    "pedal-open": ("pedal", True),
+    "pedal-stop": ("pedal", False),
+    "pedal-close": ("pedal", False),
+    "pedal-sost-open": ("pedal-sost", True),
+    "pedal-sost-close": ("pedal-sost", False),
+    "pedal-uc-open": ("pedal-uc", True),
+    "pedal-uc-close": ("pedal-uc", False),
+    "beam-open": ("beam", True),
+    "beam-close": ("beam", False),
+    "tie-open": ("tie", True),
+    "tie-close": ("tie", False),
+}
 
 
 def _lookup_tok(tid: int, id2tok: Id2Tok) -> str:
@@ -709,6 +762,267 @@ def compute_sys_count_alignment_penalty(
     return float(min(_SYS_COUNT_CAP, _SYS_COUNT_MISSING_WEIGHT * float(-diff)))
 
 
+def _is_l3_text_open(tok: str) -> bool:
+    return tok in _LAYER3_TEXT_OPENS or tok.startswith("<sys_lyr:")
+
+
+def compute_span_balance_penalty(
+    toks: Sequence[str],
+) -> Tuple[float, int, int]:
+    """Count unclosed spans and orphan closers in a cleaned beKern token stream.
+
+    Mirrors ``mscz-rs`` lenient-decode span tracking in O(T) pure Python:
+      - Tuplets (``tup-open`` / ``tup-open-*`` / ``tuplet-start*`` vs
+        ``tup-close`` / ``tuplet-stop``): scoped per ``(staff, voice)`` within
+        a measure (auto-closed at barline, ``<staff>``, ``<sys>``, or EOF).
+      - Slurs (``slur-start`` / ``slur-open`` vs ``slur-stop`` / ``slur-close``,
+        and numbered ``slur-N-open`` / ``slur-N-close``): scoped per
+        ``(staff, voice)`` within a system (auto-closed at ``<sys>`` or EOF).
+      - Hairpins (``hairpin-cresc-start`` / ``hairpin-dim-start`` / ``*-open``
+        vs ``hairpin-stop`` / ``hairpin-close``, and numbered
+        ``hairpin-N-cresc`` / ``hairpin-N-dim`` vs ``hairpin-N-close`` / ``-stop``):
+        scoped per ``staff`` within a system (re-opening while open counts the
+        prior span as unclosed; auto-closed at ``<sys>`` or EOF).
+      - Text blocks: ``<txt>`` / ``</txt>`` (auto-closed at barline, ``<staff>``,
+        ``<sys>``, or EOF) and Layer-3 text spans (``<part_name>``, ``<sys_lyr>``,
+        ``<harm>``, ``<tempo>``, ``<dir>``, ``<reh>``, ``<fb>`` vs ``</text_span>``).
+      - Page-scoped paired spans (``trill-line-open``/``-close``,
+        ``gliss-open``/``-close``, ``ottava-8va``/``8vb``/``-stop``,
+        ``8va-open``/``-close``, ``15ma-open``/``-close``, ``pedal-*``,
+        ``beam-open``/``-close``, ``tie-open``/``-close``, and any other
+        ``*-open`` / ``*-close`` pair): scoped per ``staff`` across the page
+        (auto-closed at EOF).
+
+    Returns ``(penalty, unclosed_spans, orphan_closers)`` with
+    ``penalty = min(0.20, 0.04 * (unclosed_spans + orphan_closers))``.
+    """
+    if not toks:
+        return 0.0, 0, 0
+
+    unclosed_spans = 0
+    orphan_closers = 0
+    cur_staff = 1
+    cur_voice = 1
+    in_txt = False
+    in_l3_span: Optional[str] = None
+
+    open_tups: Dict[Tuple[int, int], int] = {}
+    open_slurs: Dict[Tuple[int, int, str], int] = {}
+    open_hairpins: Dict[Tuple[int, str], bool] = {}
+    open_page_spans: Dict[Tuple[int, str], int] = {}
+
+    for tok in toks:
+        if in_txt:
+            if tok == "</txt>":
+                in_txt = False
+                continue
+            if tok in _SYS_TOKENS or tok == _STAFF_SEP or _is_barline(tok):
+                in_txt = False
+                unclosed_spans += 1
+                # Fall through to process boundary token
+            else:
+                continue
+
+        if in_l3_span is not None:
+            if tok == "</text_span>":
+                in_l3_span = None
+                continue
+            is_l3_boundary = (
+                tok in _SYS_TOKENS
+                or _is_l3_text_open(tok)
+                or tok in _LAYER3_BOUNDARY_EXACT
+                or tok.startswith("<schema:")
+                or (in_l3_span == "part_name" and _is_barline(tok))
+            )
+            if is_l3_boundary:
+                in_l3_span = None
+                unclosed_spans += 1
+                # Fall through to process boundary token
+            else:
+                continue
+
+        if tok == "<txt>":
+            in_txt = True
+            continue
+        if tok == "</txt>":
+            orphan_closers += 1
+            continue
+        if _is_l3_text_open(tok):
+            in_l3_span = "part_name" if tok == "<part_name>" else "other"
+            continue
+        if tok == "</text_span>":
+            orphan_closers += 1
+            continue
+
+        if tok in _SYS_TOKENS:
+            if open_tups:
+                unclosed_spans += sum(open_tups.values())
+                open_tups.clear()
+            if open_slurs:
+                unclosed_spans += sum(open_slurs.values())
+                open_slurs.clear()
+            if open_hairpins:
+                unclosed_spans += sum(1 for is_open in open_hairpins.values() if is_open)
+                open_hairpins.clear()
+            cur_staff = 1
+            cur_voice = 1
+            continue
+
+        if _is_barline(tok):
+            if open_tups:
+                unclosed_spans += sum(open_tups.values())
+                open_tups.clear()
+            cur_staff = 1
+            cur_voice = 1
+            continue
+
+        if tok == _STAFF_SEP:
+            if open_tups:
+                unclosed_spans += sum(open_tups.values())
+                open_tups.clear()
+            cur_staff += 1
+            cur_voice = 1
+            continue
+
+        v_idx = _parse_voice_idx(tok)
+        if v_idx > 0:
+            cur_voice = v_idx
+            continue
+
+        # Tuplets
+        if (
+            tok == "tup-open"
+            or tok == "tuplet-start"
+            or tok.startswith("tup-open-")
+            or tok.startswith("tuplet-start-")
+        ):
+            tkey = (cur_staff, cur_voice)
+            open_tups[tkey] = open_tups.get(tkey, 0) + 1
+            continue
+        if tok == "tup-close" or tok == "tuplet-stop":
+            tkey = (cur_staff, cur_voice)
+            cnt = open_tups.get(tkey, 0)
+            if cnt > 0:
+                open_tups[tkey] = cnt - 1
+            else:
+                orphan_closers += 1
+            continue
+
+        # Slurs (unnumbered and numbered slur-N-open / slur-N-close)
+        if tok == "slur-start" or tok == "slur-open":
+            skey = (cur_staff, cur_voice, "")
+            open_slurs[skey] = open_slurs.get(skey, 0) + 1
+            continue
+        if tok == "slur-stop" or tok == "slur-close":
+            skey = (cur_staff, cur_voice, "")
+            cnt = open_slurs.get(skey, 0)
+            if cnt > 0:
+                open_slurs[skey] = cnt - 1
+            else:
+                orphan_closers += 1
+            continue
+        if tok.startswith("slur-"):
+            if tok.endswith("-open"):
+                num_s = tok[5:-5]
+                if num_s.isdigit():
+                    skey = (cur_staff, cur_voice, num_s)
+                    open_slurs[skey] = open_slurs.get(skey, 0) + 1
+                    continue
+            elif tok.endswith("-close"):
+                num_s = tok[5:-6]
+                if num_s.isdigit():
+                    skey = (cur_staff, cur_voice, num_s)
+                    cnt = open_slurs.get(skey, 0)
+                    if cnt > 0:
+                        open_slurs[skey] = cnt - 1
+                    else:
+                        orphan_closers += 1
+                    continue
+
+        # Hairpins (unnumbered and numbered hairpin-N-cresc/dim/close/stop)
+        if tok.startswith("hairpin-"):
+            if tok in _HAIRPIN_UNNUM_OPENS:
+                hkey = (cur_staff, "")
+                if open_hairpins.get(hkey, False):
+                    unclosed_spans += 1
+                open_hairpins[hkey] = True
+                continue
+            if tok in _HAIRPIN_UNNUM_CLOSES:
+                hkey = (cur_staff, "")
+                if open_hairpins.get(hkey, False):
+                    open_hairpins[hkey] = False
+                else:
+                    orphan_closers += 1
+                continue
+            rest_hp = tok[8:]
+            dash_idx = rest_hp.find("-")
+            if dash_idx > 0:
+                num_h = rest_hp[:dash_idx]
+                kind_h = rest_hp[dash_idx + 1 :]
+                if num_h.isdigit():
+                    hkey = (cur_staff, num_h)
+                    if kind_h in ("cresc", "dim"):
+                        if open_hairpins.get(hkey, False):
+                            unclosed_spans += 1
+                        open_hairpins[hkey] = True
+                        continue
+                    if kind_h in ("close", "stop"):
+                        if open_hairpins.get(hkey, False):
+                            open_hairpins[hkey] = False
+                        else:
+                            orphan_closers += 1
+                        continue
+
+        # Known page-scoped paired spans
+        spec = _PAGE_SPAN_TOKENS.get(tok)
+        if spec is not None:
+            fam, is_open = spec
+            pkey = (cur_staff, fam)
+            if is_open:
+                open_page_spans[pkey] = open_page_spans.get(pkey, 0) + 1
+            else:
+                cnt = open_page_spans.get(pkey, 0)
+                if cnt > 0:
+                    open_page_spans[pkey] = cnt - 1
+                else:
+                    orphan_closers += 1
+            continue
+
+        # Generic fallback for any other *-open / *-close span pair
+        if tok.endswith("-open") and len(tok) > 5:
+            pkey = (cur_staff, tok[:-5])
+            open_page_spans[pkey] = open_page_spans.get(pkey, 0) + 1
+            continue
+        if tok.endswith("-close") and len(tok) > 6:
+            pkey = (cur_staff, tok[:-6])
+            cnt = open_page_spans.get(pkey, 0)
+            if cnt > 0:
+                open_page_spans[pkey] = cnt - 1
+            else:
+                orphan_closers += 1
+            continue
+
+    # End-of-sequence flush
+    if in_txt:
+        unclosed_spans += 1
+    if in_l3_span is not None:
+        unclosed_spans += 1
+    if open_tups:
+        unclosed_spans += sum(open_tups.values())
+    if open_slurs:
+        unclosed_spans += sum(open_slurs.values())
+    if open_hairpins:
+        unclosed_spans += sum(1 for is_open in open_hairpins.values() if is_open)
+    if open_page_spans:
+        unclosed_spans += sum(open_page_spans.values())
+
+    penalty = min(
+        _SPAN_BALANCE_CAP,
+        _SPAN_BALANCE_PER_ISSUE * float(unclosed_spans + orphan_closers),
+    )
+    return float(penalty), int(unclosed_spans), int(orphan_closers)
+
+
 def score_bekern_rollout(
     hyp_ids: Sequence[int],
     ref_ids: Sequence[int],
@@ -722,7 +1036,7 @@ def score_bekern_rollout(
       ``reward = 0.45*tok_lcs + 0.30*bar_note_f1 + 0.15*sys_completeness
                  - 0.10*rbe_penalty - 0.15*staff_drop_penalty
                  - tail_bar_loop_penalty - multirest_double_emit_penalty
-                 - sys_count_alignment_penalty``
+                 - sys_count_alignment_penalty - span_balance_penalty``
     """
     hyp_clean_ids, hyp_toks, inferred_eos = _clean_sequence_with_eos(hyp_ids, id2tok)
     ref_clean_ids, ref_toks, _ = _clean_sequence_with_eos(ref_ids, id2tok)
@@ -781,6 +1095,11 @@ def score_bekern_rollout(
         n_sys_hyp, sys_count_pred=sys_count_pred
     )
 
+    # 10. Span balance penalty (unclosed spans & orphan closers)
+    span_balance_penalty, unclosed_spans, orphan_closers = (
+        compute_span_balance_penalty(hyp_toks)
+    )
+
     reward = (
         0.45 * tok_lcs
         + 0.30 * bar_note_f1
@@ -790,6 +1109,7 @@ def score_bekern_rollout(
         - tail_bar_loop_penalty
         - multirest_double_emit_penalty
         - sys_count_alignment_penalty
+        - span_balance_penalty
     )
 
     metrics: Dict[str, float] = {
@@ -807,6 +1127,9 @@ def score_bekern_rollout(
         "multirest_double_emit_penalty": float(multirest_double_emit_penalty),
         "multirest_violations": float(multirest_violations),
         "sys_count_alignment_penalty": float(sys_count_alignment_penalty),
+        "span_balance_penalty": float(span_balance_penalty),
+        "unclosed_spans": float(unclosed_spans),
+        "orphan_closers": float(orphan_closers),
         "n_sys_hyp": float(n_sys_hyp),
         "n_sys_ref": float(n_sys_ref),
         "m_hyp": float(m_hyp),
