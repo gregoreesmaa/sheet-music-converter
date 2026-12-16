@@ -104,10 +104,24 @@ def test_build_ocr_backend_factory():
     # Must be strictly lazy-loaded (zero models downloaded/loaded at init)
     assert len(ob._TROCR_MODELS) == 0
 
+    p = ob.build_ocr_backend("paddleocr_vl")
+    assert isinstance(p, ob.PaddleOCRVLBackend)
+    assert isinstance(p, ob.OCRBackend)
+    assert p.model_id == "PaddlePaddle/PaddleOCR-VL"
+    assert len(ob._PADDLEOCR_VL_MODELS) == 0
+
     h = ob.build_ocr_backend("hybrid", enable_tier2=True, escalate_thresh=0.72)
     assert isinstance(h, ob.HybridOCRBackend)
     assert isinstance(h, ob.OCRBackend)
     assert h.escalate_thresh == pytest.approx(0.72)
+    assert isinstance(h.tier2, ob.TrOCRHTRBackend)
+    assert h.name == "hybrid:rapidocr+trocr"
+
+    h_vl = ob.build_ocr_backend("hybrid", enable_tier2=True, tier2_backend="paddleocr_vl")
+    assert isinstance(h_vl, ob.HybridOCRBackend)
+    assert isinstance(h_vl.tier2, ob.PaddleOCRVLBackend)
+    assert h_vl.name == "hybrid:rapidocr+paddleocr_vl"
+    assert len(ob._PADDLEOCR_VL_MODELS) == 0
 
     with pytest.raises(ValueError):
         ob.build_ocr_backend("nonexistent_engine")
@@ -655,206 +669,82 @@ def test_hybrid_backend_page_det_escalation_and_fallback():
 
 
 # ---------------------------------------------------------------------------
-# Canonical Musical Term Protection Guard Tests
+# One-Way OMR -> OCR Handoff & Stitched Lyric Corridor Tests
 # ---------------------------------------------------------------------------
 
 
-def test_is_canonical_musical_term_vocabulary_and_negatives():
-    # Canonical single & multi-word Italian/German/French/English terms, dynamics & metronome marks
-    positives = [
-        "Allegro",
-        "allegro",
-        "ALLEGRO",
-        "Andante",
-        "Adagio",
-        "Moderato",
-        "Presto",
-        "Largo",
-        "Vivace",
-        "Maestoso",
-        "Grave",
-        "Lento",
-        "Allegretto",
-        "Andantino",
-        "Allegro ma non troppo",
-        "Da Capo",
-        "Da Capo al Fine",
-        "D.C.",
-        "D.C. al Fine",
-        "D.S.",
-        "D.S. al Coda",
-        "al Fine",
-        "al Coda",
-        "Fine",
-        "rit.",
-        "ritard.",
-        "rall.",
-        "accel.",
-        "a tempo",
-        "pizz.",
-        "arco",
-        "legato",
-        "staccato",
-        "dolce",
-        "espressivo",
-        "cantabile",
-        "marcato",
-        "sforzando",
-        "cresc.",
-        "dim.",
-        "morendo",
-        "subito",
-        "molto",
-        "poco",
-        "poco a poco cresc.",
-        "con fuoco",
-        "con brio",
-        "con moto",
-        "ma non troppo",
-        "sempre",
-        "tutti",
-        "solo",
-        "div.",
-        "unis.",
-        "tacet",
-        "volti subito",
-        "V.S.",
-        "q=120",
-        "♩=120",
-        "♩ = 96",
-        "Allegro ♩=120",
-        "Andante (q=80)",
-        "p",
-        "pp",
-        "f",
-        "ff",
-        "mf",
-        "mp",
-        "sfz",
-        "fp",
-        "rfz",
-        "Sehr langsam",
-        "Très expressif",
-        "Modéré",
+def test_one_way_handoff_no_route_back_wordlist():
+    """Enforce strict one-way OMR -> OCR handoff with zero route-back wordlists."""
+    assert not hasattr(ob, "is_canonical_musical_term")
+
+    img = np.full((200, 400, 3), 255, dtype=np.uint8)
+    tokens = [
+        "<sys>", "clef-G2",
+        "<tempo>", "@0", "Allegro", "</text_span>",
+        "<dir>", "@1", "dolce", "</text_span>",
+        "4c", "bar",
     ]
-    for term in positives:
-        assert ob.is_canonical_musical_term(term) is True, f"Expected True for {term!r}"
-
-    # Garbled OMR drafts, open-vocab prose, bare modifiers, and punctuation -> False
-    negatives = [
-        "",
-        "   ",
-        ".",
-        "4",
-        "120",
-        "Al1egr0",
-        "Alegro",
-        "dolc",
-        "Th3me Sw1ng",
-        "Slowly, as if remembering",
-        "Slowly with feeling",
-        "Blumlen",
-        "Jeannie with the light",
-        "a",
-        "ma",
-        "con",
-        "non",
-        "with feeling",
+    regions = [
+        {"span_idx": 0, "cls": "tempo_prose", "bbox": [0.10, 0.12, 0.45, 0.22]},
+        {"span_idx": 1, "cls": "verbal_directive_comment", "bbox": [0.10, 0.30, 0.45, 0.40]},
     ]
-    for term in negatives:
-        assert ob.is_canonical_musical_term(term) is False, f"Expected False for {term!r}"
-
-
-def test_refine_bekern_protects_canonical_musical_terms_and_refines_garbled_or_prose():
-    img = np.full((240, 480, 3), 255, dtype=np.uint8)
-    protected_cases = [
-        ("<tempo>", ["Allegro"]),
-        ("<tempo>", ["Allegro", "ma", "non", "troppo"]),
-        ("<dir>", ["Da", "Capo"]),
-        ("<dir>", ["D.C.", "al", "Fine"]),
-        ("<dir>", ["rit."]),
-        ("<tempo>", ["a", "tempo"]),
-        ("<dir>", ["pizz."]),
-        ("<dir>", ["mf"]),
-        ("<tempo>", ["q=120"]),
-        ("<tempo>", ["♩=120"]),
-    ]
-    tokens: List[str] = ["<sys>", "clef-G2"]
-    regions: List[Dict[str, object]] = []
-    for idx, (tag, words) in enumerate(protected_cases):
-        tokens.extend([tag, f"@{idx}", *words, "</text_span>"])
-        cls_name = "tempo_prose" if tag == "<tempo>" else "verbal_directive_comment"
-        regions.append(
-            {
-                "span_idx": idx,
-                "cls": cls_name,
-                "bbox": [0.10, 0.12 + 0.06 * idx, 0.45, 0.16 + 0.06 * idx],
-            }
-        )
-
-    # Add two non-canonical spans (garbled OMR + open-vocab prose) that MUST still be refined
-    garbled_idx = len(protected_cases)
-    prose_idx = garbled_idx + 1
-    tokens.extend(["<tempo>", f"@{garbled_idx}", "Al1egr0", "</text_span>"])
-    regions.append(
-        {"span_idx": garbled_idx, "cls": "tempo_prose", "bbox": [0.55, 0.15, 0.85, 0.22]}
-    )
-    tokens.extend(["<dir>", f"@{prose_idx}", "Slowly", "with", "feeling", "</text_span>"])
-    regions.append(
-        {"span_idx": prose_idx, "cls": "verbal_directive_comment", "bbox": [0.55, 0.30, 0.90, 0.38]}
-    )
-    tokens.extend(["4c", "bar"])
-
-    # Backend returns high-confidence replacements; should ONLY be called for the 2 non-canonical spans
-    backend = MockOCRBackend(
-        [
-            ("Allegro", 0.99),
-            ("Slowly, with warm feeling", 0.96),
-        ]
-    )
+    backend = MockOCRBackend([("Allegro ma non troppo", 0.96), ("molto espressivo", 0.94)])
 
     refined, stats = ob.refine_bekern_with_ocr(tokens, img, regions, backend, conf_thresh=0.65)
-
     assert backend.calls == 2
-    assert stats["ocr_spans_kept_canonical_music"] == len(protected_cases)
+    assert refined == [
+        "<sys>", "clef-G2",
+        "<tempo>", "@0", "Allegro", "ma", "non", "troppo", "</text_span>",
+        "<dir>", "@1", "molto", "espressivo", "</text_span>",
+        "4c", "bar",
+    ]
     assert stats["ocr_spans_replaced"] == 2
-    assert stats["ocr_spans_kept_omr"] == len(protected_cases)
-    assert stats["ocr_regions_cropped"] == 2
+    assert "ocr_spans_kept_canonical_music" not in stats
 
-    # Every protected canonical term must remain verbatim (never overwritten by OCR)
-    for idx, (tag, words) in enumerate(protected_cases):
-        seq = [tag, f"@{idx}", *words, "</text_span>"]
-        assert any(
-            refined[k : k + len(seq)] == seq for k in range(len(refined) - len(seq) + 1)
-        ), f"Protected span {seq} was unexpectedly modified in {refined}"
 
-    # Garbled draft and open-vocab prose MUST be refined by OCR
-    assert ["<tempo>", f"@{garbled_idx}", "Allegro", "</text_span>"] == refined[
-        refined.index(f"@{garbled_idx}") - 1 : refined.index(f"@{garbled_idx}") + 3
+def test_end_to_end_refine_sys_lyr_widely_spaced_hyphenated_with_real_rapidocr():
+    """End-to-end CPU test: refine_bekern_with_ocr with real RapidOCRBackend on a synthetic
+    sheet image containing widely-spaced hyphenated lyrics ('Blüm   -   lein     blüht')
+    replaces garbled OMR draft ('Xxx'/'Yyy'/'Zzz') with exact ['Blüm', 'lein', 'blüht']
+    while preserving @0, @1, @2, v=1, lyr-beg, lyr-end, and </text_span>.
+    """
+    H, W = 360, 1000
+    page = np.full((H, W, 3), 255, dtype=np.uint8)
+    pil_page = Image.fromarray(page)
+    draw = ImageDraw.Draw(pil_page)
+    font = _load_font(36)
+
+    # Render widely-spaced hyphenated lyrics on a single horizontal baseline inside the corridor
+    baseline_y = 170
+    draw.text((90, baseline_y), "Blüm", fill=(18, 18, 18), font=font)
+    draw.text((275, baseline_y), "-", fill=(18, 18, 18), font=font)
+    draw.text((400, baseline_y), "lein", fill=(18, 18, 18), font=font)
+    draw.text((660, baseline_y), "blüht", fill=(18, 18, 18), font=font)
+    page = np.asarray(pil_page, dtype=np.uint8)
+
+    tokens = [
+        "<sys>", "clef-G2", "4c", "4d", "4e",
+        "<sys_lyr>", "v=1", "@0", "Xxx", "lyr-beg", "@1", "Yyy", "lyr-end", "@2", "Zzz", "</text_span>",
+        "bar",
     ]
-    prose_pos = refined.index(f"@{prose_idx}")
-    assert refined[prose_pos - 1 : prose_pos + 6] == [
-        "<dir>",
-        f"@{prose_idx}",
-        "Slowly,",
-        "with",
-        "warm",
-        "feeling",
-        "</text_span>",
+    regions = [
+        {
+            "span_idx": 0,
+            "cls": "lyric_block",
+            "bbox": [0.05, 0.40, 0.90, 0.65],
+            "musical_anchor": {"system_index": 1, "verse": 1},
+        }
     ]
+    backend = ob.RapidOCRBackend(lang="LATIN", ocr_version="PPOCRV5", use_det=False)
 
-    # Opt-out flag protect_canonical_music=False allows OCR overwrite of canonical terms
-    opt_out_tokens = ["<tempo>", "@0", "Allegro", "</text_span>"]
-    opt_out_regions = [{"span_idx": 0, "cls": "tempo_prose", "bbox": [0.10, 0.20, 0.40, 0.28]}]
-    opt_out_backend = MockOCRBackend([("Presto", 0.99)])
-    refined_opt_out, stats_opt_out = ob.refine_bekern_with_ocr(
-        opt_out_tokens,
-        img,
-        opt_out_regions,
-        opt_out_backend,
-        conf_thresh=0.65,
-        protect_canonical_music=False,
-    )
-    assert refined_opt_out == ["<tempo>", "@0", "Presto", "</text_span>"]
-    assert stats_opt_out["ocr_spans_kept_canonical_music"] == 0
-    assert stats_opt_out["ocr_spans_replaced"] == 1
+    refined, stats = ob.refine_bekern_with_ocr(tokens, page, regions, backend, conf_thresh=0.70)
+
+    assert refined == [
+        "<sys>", "clef-G2", "4c", "4d", "4e",
+        "<sys_lyr>", "v=1", "@0", "Blüm", "lyr-beg", "@1", "lein", "lyr-end", "@2", "blüht", "</text_span>",
+        "bar",
+    ]
+    assert stats["ocr_lyric_strips_stitched"] == 1
+    assert stats["ocr_lyric_syllables_recovered"] == 3
+    assert stats["ocr_spans_replaced"] == 1
+    assert stats["ocr_spans_kept_omr"] == 0

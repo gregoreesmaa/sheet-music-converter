@@ -6,16 +6,21 @@ Provides:
     explicit PP-OCRv4 Det, supporting full-page ``detect_and_recognize_page`` ONCE per
     page plus direct rec-only crop fallback)
   - ``TrOCRHTRBackend`` (Apache-2.0/MIT HuggingFace ``transformers`` TrOCR HTR backend,
-    strictly lazy-loaded on demand)
+    strictly lazy-loaded on demand; note ``Kansallisarkisto/multicentury-htr-model`` is
+    Finnish/Swedish-only)
+  - ``PaddleOCRVLBackend`` (Apache-2.0 ``PaddlePaddle/PaddleOCR-VL`` 0.9B VLM backend,
+    strictly lazy-loaded via ``transformers`` on demand; recommended GPU Tier-2 backend
+    for 18c–21c multilingual EU cursive, with Kraken Party recommended on CPU)
   - ``HybridOCRBackend`` (2-tier router: fast Tier-1 RapidOCR with confidence/handwritten
-    escalation to Tier-2 TrOCR and graceful fallback to Tier-1, supporting both
-    full-page ``detect_and_recognize_page`` and crop-level recognition)
-  - ``validate_ocr_text_for_tag`` strict tag-specific precision validators
+    escalation to Tier-2 TrOCR or PaddleOCR-VL and graceful fallback to Tier-1, supporting
+    both full-page ``detect_and_recognize_page`` and crop-level recognition)
+  - ``validate_ocr_text_for_tag`` strict structural tag-specific precision validators
   - ``build_ocr_backend`` factory
   - ``refine_bekern_with_ocr`` upstream Layer-3 text-span refinement using full-page
-    ``det+rec`` + tight spatial matching + per-staff subdivision, preserving every
-    opening tag, ``@nidx`` anchor, ``v=N`` verse marker, ``lyr-beg``/``lyr-mid``/
-    ``lyr-end``/``lyr-ext`` affix, and ``</text_span>`` delimiter verbatim.
+    ``det+rec`` + tight spatial matching + per-staff subdivision + ``lyric_ocr_stitch``
+    corridor stitching for ``<sys_lyr>`` spans, preserving every opening tag, ``@nidx``
+    anchor, ``v=N`` verse marker, ``lyr-beg``/``lyr-mid``/``lyr-end``/``lyr-ext`` affix,
+    and ``</text_span>`` delimiter verbatim.
 """
 
 from __future__ import annotations
@@ -79,148 +84,6 @@ _BOILERPLATE_RE = re.compile(
     r"\b1[5-9]\d{2}\s*[-–—]\s*[12]\d{3}\b)",
     re.IGNORECASE,
 )
-
-# Canonical musical vocabulary for <tempo> and <dir> OMR preservation guard.
-# Core terms may stand alone or combine with modifiers; modifier words require
-# at least one core term (or a metronome marking) in the same span.
-_METRONOME_EXPR_RE = re.compile(
-    r"(?:\(\s*)?"
-    r"(?:M\.?\s*M\.?\s*)?"
-    r"(?:[whqesWHQES]|[\u2669-\u266c\U0001d15d-\U0001d164])\.?"
-    r"\s*=\s*"
-    r"(?:(?:c\.|ca\.|circa)\s*)?"
-    r"\d{2,3}(?:\s*[-–—]\s*\d{2,3})?"
-    r"(?:\s*\))?",
-)
-
-_CANONICAL_MUSIC_CORE_WORDS: frozenset = frozenset(
-    {
-        # Italian tempo & character terms
-        "adagietto", "adagio", "affettuoso", "agitato", "allegretto", "allegro",
-        "amabile", "amoroso", "andante", "andantino", "animato", "appassionato",
-        "arietta", "arioso", "brillante", "brio", "calando", "cantabile",
-        "cantando", "comodo", "commodo", "deciso", "delicato", "dolce",
-        "dolcissimo", "dolente", "doloroso", "energico", "eroico", "espressivo",
-        "espr.", "espress.", "feroce", "festoso", "flebile", "fuoco", "furioso",
-        "giocoso", "giusto", "grandioso", "grave", "grazioso", "imperioso",
-        "impetuoso", "inquieto", "lacrimoso", "lamentoso", "larghetto",
-        "larghissimo", "largo", "leggero", "leggiero", "lentamente", "lento",
-        "lugubre", "lusingando", "maestoso", "mancando", "marziale", "mesto",
-        "misterioso", "moderato", "morendo", "mosso", "moto", "nobile",
-        "parlando", "passionato", "pastorale", "patetico", "perdendosi",
-        "pesante", "piacevole", "piangevole", "placido", "pomposo", "precipitato",
-        "prestissimo", "presto", "religioso", "risoluto", "rubato", "scherzando",
-        "scherzoso", "sciolto", "semplice", "sentito", "serioso", "smorzando",
-        "smorz.", "soave", "solenne", "sonoro", "sospirando", "sostenuto",
-        "sost.", "spiritoso", "stentato", "strepitoso", "stringendo", "tempo",
-        "teneramente", "tenuto", "ten.", "tranquillo", "triste", "veloce",
-        "vigoroso", "vivace", "vivacissimo", "vivo",
-        # Tempo modification & navigation
-        "accel.", "accelerando", "attacca", "bis", "capo", "coda", "d.c.",
-        "d.s.", "fine", "rall.", "rallent.", "rallentando", "rit.", "ritard.",
-        "ritardando", "riten.", "ritenuto", "segno", "slentando", "subito",
-        "v.s.", "volti", "troppo", "molto", "poco", "sempre", "simile", "sim.",
-        # Articulation, technique, ensemble & octave
-        "arco", "col", "corde", "corda", "div.", "divisi", "gliss.", "glissando",
-        "leg.", "legato", "legatissimo", "loco", "marc.", "marcato", "m.d.",
-        "m.s.", "l.h.", "r.h.", "l.v.", "ossia", "ped.", "pizz.", "pizzicato",
-        "ponticello", "portamento", "portato", "solo", "soli", "sord.",
-        "sordino", "sordini", "sotto", "voce", "spiccato", "stacc.", "staccato",
-        "staccatissimo", "tacet", "tasto", "trem.", "tremolo", "tutti", "unis.",
-        "unisono", "vib.", "vibrato", "8va", "8vb", "15ma", "15mb",
-        # Dynamics
-        "cresc.", "crescendo", "decresc.", "decrescendo", "dim.", "diminuendo",
-        "f", "ff", "fff", "ffff", "ffz", "forte", "fortissimo", "forzando",
-        "fp", "fz", "mf", "mezzoforte", "mezzopiano", "mp", "p", "pf", "piano",
-        "pianissimo", "pp", "ppp", "pppp", "rf", "rfz", "rinforzando", "sf",
-        "sffz", "sfp", "sfpp", "sfz", "sforzando", "sforzato",
-        # Standard German musical terms
-        "ausdruck", "bewegt", "breit", "feierlich", "fließend", "fliessend",
-        "gemächlich", "gemaechlich", "geteilt", "get.", "immer", "kräftig",
-        "kraeftig", "langsam", "langsamer", "laut", "lebhaft", "leise", "mäßig",
-        "maessig", "munter", "rasch", "ruhig", "schnell", "schneller", "schwach",
-        "stark", "zart", "zeitmaß", "zeitmass", "zurückhaltend", "zurueckhaltend",
-        # Standard French musical terms
-        "animé", "anime", "cédez", "cedez", "chaleur", "chanté", "chante",
-        "divisé", "divise", "douce", "doux", "expressif", "expressive", "grâce",
-        "grace", "léger", "leger", "légèrement", "legerement", "lent", "lente",
-        "modéré", "modere", "mouv.", "mouvement", "mvt.", "presser", "pressez",
-        "ral.", "ralent.", "ralentir", "retenu", "serrant", "sourdine",
-        "toujours", "vif", "vive",
-        # Standard English musical markings
-        "ballad", "broadly", "freely", "groove", "lively", "march", "moderately",
-        "mute", "muted", "open", "shuffle", "straight", "swing", "waltz",
-    }
-)
-
-_CANONICAL_MUSIC_MODIFIER_WORDS: frozenset = frozenset(
-    {
-        # Italian / Latin connectors & qualifiers
-        "a", "ad", "al", "all'", "alla", "alle", "assai", "ben", "bene", "come",
-        "con", "da", "dal", "dall'", "dalla", "del", "dell'", "della", "di",
-        "e", "ed", "il", "in", "la", "le", "lib.", "libitum", "lo", "ma", "meno",
-        "non", "per", "piu", "più", "poi", "prima", "quasi", "senza", "sopra",
-        "sul", "sulla", "tra", "tre", "un", "una", "l'istesso", "istesso",
-        # German connectors & qualifiers
-        "etwas", "im", "mit", "nicht", "sehr", "und", "vorher", "wie", "wieder",
-        "zu",
-        # French connectors & qualifiers
-        "à", "au", "aux", "avec", "bien", "de", "des", "du", "en", "et", "les",
-        "moins", "par", "peu", "plus", "sans", "sur", "tres", "très",
-        # Metronome qualifiers
-        "approx.", "c.", "ca.", "circa", "m.m.", "mm",
-    }
-)
-
-_CANONICAL_MUSIC_ALL_WORDS: frozenset = _CANONICAL_MUSIC_CORE_WORDS | _CANONICAL_MUSIC_MODIFIER_WORDS
-_CANONICAL_STRIP_PUNCT = "()[]{}<>\"'`,;:!?"
-
-
-def is_canonical_musical_term(text: str) -> bool:
-    """Return True if ``text`` is a clean canonical musical marking (tempo, dynamic,
-    navigation, articulation, expression, or metronome mark) that should be
-    preserved from ``UniOMR`` ``bekern`` without OCR overwrite.
-
-    Multi-word phrases composed entirely of canonical musical vocabulary (with at
-    least one core musical term or metronome mark) return ``True`` (e.g.
-    ``"Allegro ma non troppo"``, ``"Da Capo al Fine"``, ``"D.C. al Fine"``,
-    ``"a tempo"``, ``"q=120"``). Garbled drafts (``"Al1egr0"``, ``"Alegro"``,
-    ``"Th3me Sw1ng"``) and open-vocabulary prose (``"Slowly, as if remembering"``,
-    ``"Slowly with feeling"``) return ``False`` so OCR can still refine them.
-    """
-    clean = _sanitize_ocr_text(text)
-    if not clean:
-        return False
-
-    has_metronome = bool(_METRONOME_EXPR_RE.search(clean))
-    remainder = _METRONOME_EXPR_RE.sub(" ", clean)
-    remainder = _WS_RE.sub(" ", remainder).strip()
-
-    if not remainder:
-        return has_metronome
-
-    raw_tokens = [t for t in re.split(r"[\s/–—-]+", remainder) if t]
-    if not raw_tokens:
-        return has_metronome
-
-    has_core = has_metronome
-    checked_any = False
-    for raw_tok in raw_tokens:
-        tok = raw_tok.strip(_CANONICAL_STRIP_PUNCT).lower()
-        if not tok:
-            continue
-        checked_any = True
-        tok_no_dot = tok.rstrip(".")
-        if tok in _CANONICAL_MUSIC_ALL_WORDS:
-            if tok in _CANONICAL_MUSIC_CORE_WORDS:
-                has_core = True
-        elif tok_no_dot and tok_no_dot in _CANONICAL_MUSIC_ALL_WORDS:
-            if tok_no_dot in _CANONICAL_MUSIC_CORE_WORDS:
-                has_core = True
-        else:
-            return False
-
-    return checked_any and has_core
 
 
 def validate_ocr_text_for_tag(tag: str, text: str) -> bool:
@@ -616,9 +479,13 @@ def _get_or_create_trocr(model_id: str, device: str) -> Tuple[Any, Any]:
 class TrOCRHTRBackend:
     """Lazy-loaded HuggingFace TrOCR backend for historical/handwritten HTR.
 
-    Default model ``Kansallisarkisto/multicentury-htr-model`` is Apache-2.0;
-    ``microsoft/trocr-base-handwritten`` is MIT. Strictly lazy-loaded on first
-    recognition call so unused Tier-2 backends incur zero download/RAM cost.
+    Note: ``Kansallisarkisto/multicentury-htr-model`` (Apache-2.0) is
+    **Finnish/Swedish-only**; ``microsoft/trocr-base-handwritten`` (MIT) is
+    English-focused. For 18c–21c multilingual European cursive/handwritten
+    text, prefer ``PaddleOCRVLBackend`` (``PaddlePaddle/PaddleOCR-VL``, 0.9B,
+    Apache-2.0) on GPU or ``Kraken Party`` (Apache-2.0) on CPU. Strictly
+    lazy-loaded on first recognition call so unused Tier-2 backends incur zero
+    download/RAM cost.
     """
 
     def __init__(
@@ -673,12 +540,122 @@ class TrOCRHTRBackend:
 
 
 # ---------------------------------------------------------------------------
-# HybridOCRBackend (2-Tier Router: Tier-1 RapidOCR -> Tier-2 TrOCR)
+# PaddleOCRVLBackend (Apache-2.0 PaddlePaddle/PaddleOCR-VL, lazy-loaded)
+# ---------------------------------------------------------------------------
+
+_PADDLEOCR_VL_SINGLETON_LOCK = threading.Lock()
+_PADDLEOCR_VL_MODELS: Dict[Tuple[str, str], Tuple[Any, Any]] = {}
+
+
+def _get_or_create_paddleocr_vl(model_id: str, device: str) -> Tuple[Any, Any]:
+    key = (model_id, device)
+    with _PADDLEOCR_VL_SINGLETON_LOCK:
+        cached = _PADDLEOCR_VL_MODELS.get(key)
+        if cached is not None:
+            return cached
+
+        import transformers
+
+        processor = transformers.AutoProcessor.from_pretrained(model_id, trust_remote_code=True)
+        model_cls = getattr(transformers, "AutoModelForImageTextToText", None) or getattr(
+            transformers, "AutoModelForCausalLM"
+        )
+        model = model_cls.from_pretrained(model_id, trust_remote_code=True)
+        model.eval()
+        if device and device != "cpu":
+            model.to(device)
+        pair = (processor, model)
+        _PADDLEOCR_VL_MODELS[key] = pair
+        return pair
+
+
+class PaddleOCRVLBackend:
+    """Lazy-loaded HuggingFace ``PaddlePaddle/PaddleOCR-VL`` (0.9B, Apache-2.0) VLM backend.
+
+    Recommended Tier-2 GPU backend for 18c–21c multilingual European cursive/handwritten
+    text (for CPU-only multilingual historical HTR, consider ``Kraken Party``, Apache-2.0).
+    Strictly lazy-loaded via ``transformers`` on first recognition call when explicitly
+    requested so unused Tier-2 backends incur zero download/RAM cost.
+    """
+
+    def __init__(
+        self,
+        *,
+        model_id: str = "PaddlePaddle/PaddleOCR-VL",
+        device: str = "cpu",
+        max_new_tokens: int = 64,
+        prompt: str = "OCR:",
+    ) -> None:
+        self.model_id = str(model_id)
+        self.device = str(device)
+        self.max_new_tokens = int(max_new_tokens)
+        self.prompt = str(prompt)
+        self.name = f"paddleocr_vl:{self.model_id}"
+
+    def recognize_crop(self, crop_rgb: np.ndarray) -> Tuple[str, float]:
+        arr = _prepare_rgb_crop(crop_rgb)
+        if arr is None:
+            return "", 0.0
+
+        import torch
+        from PIL import Image
+
+        processor, model = _get_or_create_paddleocr_vl(self.model_id, self.device)
+        pil_img = Image.fromarray(arr, mode="RGB")
+        messages = [
+            {
+                "role": "user",
+                "content": [
+                    {"type": "image", "image": pil_img},
+                    {"type": "text", "text": self.prompt},
+                ],
+            }
+        ]
+        if hasattr(processor, "apply_chat_template"):
+            prompt_text = processor.apply_chat_template(
+                messages, tokenize=False, add_generation_prompt=True
+            )
+            inputs = processor(text=[prompt_text], images=[pil_img], return_tensors="pt")
+        else:
+            inputs = processor(text=self.prompt, images=pil_img, return_tensors="pt")
+
+        if self.device and self.device != "cpu":
+            inputs = {k: v.to(self.device) if hasattr(v, "to") else v for k, v in inputs.items()}
+
+        with torch.no_grad():
+            outputs = model.generate(
+                **inputs,
+                max_new_tokens=self.max_new_tokens,
+                return_dict_in_generate=True,
+                output_scores=True,
+            )
+
+        in_len = int(inputs["input_ids"].shape[1]) if "input_ids" in inputs else 0
+        gen_ids = outputs.sequences[:, in_len:] if in_len > 0 else outputs.sequences
+        text = processor.batch_decode(gen_ids, skip_special_tokens=True)[0]
+        clean_text = _sanitize_ocr_text(text)
+        if not clean_text:
+            return "", 0.0
+
+        step_probs: List[float] = []
+        for logits in (outputs.scores or ()):
+            probs = torch.softmax(logits[0].float(), dim=-1)
+            step_probs.append(float(probs.max().item()))
+        conf = float(sum(step_probs) / len(step_probs)) if step_probs else 0.80
+        return clean_text, _clamp01(conf)
+
+    def recognize_batch(self, crops_rgb: Sequence[np.ndarray]) -> List[Tuple[str, float]]:
+        return [self.recognize_crop(crop) for crop in crops_rgb]
+
+
+# ---------------------------------------------------------------------------
+# HybridOCRBackend (2-Tier Router: Tier-1 RapidOCR -> Tier-2 TrOCR / PaddleOCR-VL)
 # ---------------------------------------------------------------------------
 
 
 class HybridOCRBackend:
-    """2-tier OCR/HTR router: fast Tier-1 RapidOCR with optional Tier-2 TrOCR escalation."""
+    """2-tier OCR/HTR router: fast Tier-1 RapidOCR with optional Tier-2 escalation
+    (``TrOCRHTRBackend`` or ``PaddleOCRVLBackend``)."""
 
     def __init__(
         self,
@@ -686,21 +663,37 @@ class HybridOCRBackend:
         tier1: Optional[OCRBackend] = None,
         tier2: Optional[OCRBackend] = None,
         enable_tier2: bool = True,
+        tier2_backend: str = "trocr",
         escalate_thresh: float = 0.70,
         is_handwritten: bool = False,
         rapidocr_kwargs: Optional[Dict[str, Any]] = None,
         trocr_kwargs: Optional[Dict[str, Any]] = None,
+        paddleocr_vl_kwargs: Optional[Dict[str, Any]] = None,
     ) -> None:
         self.tier1: OCRBackend = tier1 if tier1 is not None else RapidOCRBackend(**(rapidocr_kwargs or {}))
         self.enable_tier2 = bool(enable_tier2)
-        self.tier2: Optional[OCRBackend] = (
-            tier2
-            if tier2 is not None
-            else (TrOCRHTRBackend(**(trocr_kwargs or {})) if self.enable_tier2 else None)
-        )
+        if tier2 is not None:
+            self.tier2: Optional[OCRBackend] = tier2
+        elif self.enable_tier2:
+            t2_kind = str(tier2_backend or "trocr").strip().lower()
+            if t2_kind in ("paddleocr_vl", "paddleocr-vl", "paddle_vl"):
+                self.tier2 = PaddleOCRVLBackend(**(paddleocr_vl_kwargs or {}))
+            elif t2_kind == "trocr":
+                self.tier2 = TrOCRHTRBackend(**(trocr_kwargs or {}))
+            else:
+                raise ValueError(
+                    f"Unknown tier2_backend {tier2_backend!r}; expected 'trocr' or 'paddleocr_vl'."
+                )
+        else:
+            self.tier2 = None
         self.escalate_thresh = float(escalate_thresh)
         self.is_handwritten = bool(is_handwritten)
-        self.name = "hybrid:rapidocr+trocr" if self.tier2 is not None else "hybrid:rapidocr"
+        if self.tier2 is None:
+            self.name = "hybrid:rapidocr"
+        elif isinstance(self.tier2, PaddleOCRVLBackend):
+            self.name = "hybrid:rapidocr+paddleocr_vl"
+        else:
+            self.name = "hybrid:rapidocr+trocr"
         self.tier2_escalations: int = 0
         self.tier2_fallbacks: int = 0
 
@@ -807,7 +800,7 @@ class HybridOCRBackend:
 
 
 def build_ocr_backend(name: Optional[str], **kwargs: Any) -> Optional[OCRBackend]:
-    """Instantiate an OCR backend by name (``'none'``, ``'rapidocr'``, ``'trocr'``, ``'hybrid'``)."""
+    """Instantiate an OCR backend by name (``'none'``, ``'rapidocr'``, ``'trocr'``, ``'paddleocr_vl'``, ``'hybrid'``)."""
     if name is None:
         return None
     norm = str(name).strip().lower()
@@ -817,9 +810,13 @@ def build_ocr_backend(name: Optional[str], **kwargs: Any) -> Optional[OCRBackend
         return RapidOCRBackend(**kwargs)
     if norm == "trocr":
         return TrOCRHTRBackend(**kwargs)
+    if norm in ("paddleocr_vl", "paddleocr-vl", "paddle_vl"):
+        return PaddleOCRVLBackend(**kwargs)
     if norm == "hybrid":
         return HybridOCRBackend(**kwargs)
-    raise ValueError(f"Unknown OCR backend {name!r}; expected one of 'none', 'rapidocr', 'trocr', 'hybrid'.")
+    raise ValueError(
+        f"Unknown OCR backend {name!r}; expected one of 'none', 'rapidocr', 'trocr', 'paddleocr_vl', 'hybrid'."
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -1021,13 +1018,20 @@ def _split_word_by_weights(word: str, weights: Sequence[int]) -> List[str]:
     return cuts
 
 
-def _replace_lyric_body(body_tokens: Sequence[str], ocr_text: str) -> Optional[List[str]]:
-    """Safely refine ``<sys_lyr>`` syllable payloads while preserving every ``@nidx`` and ``lyr-*`` token.
+_RECOVERED_AFFIX_TO_BEKERN: Dict[str, Optional[str]] = {
+    "single": None,
+    "begin": "lyr-beg",
+    "middle": "lyr-mid",
+    "end": "lyr-end",
+}
+_HYPHEN_AFFIX_TOKENS = frozenset({"lyr-beg", "lyr-mid", "lyr-end"})
 
-    Returns ``None`` if OCR syllables cannot be safely aligned 1-to-1 to syllable slots,
-    signaling the caller to retain the original OMR draft without corrupting onset alignment.
-    """
-    if not body_tokens or not ocr_text.strip():
+
+def _parse_lyric_body_slots(
+    body_tokens: Sequence[str],
+) -> Optional[Tuple[List[str], List[Dict[str, Any]], List[int]]]:
+    """Parse a ``<sys_lyr>`` body into ``(prefix_tokens, slots, text_slot_indices)``."""
+    if not body_tokens:
         return None
 
     prefix_tokens: List[str] = []
@@ -1079,6 +1083,136 @@ def _replace_lyric_body(body_tokens: Sequence[str], ocr_text: str) -> Optional[L
     ]
     if not text_slot_indices:
         return None
+    return prefix_tokens, slots, text_slot_indices
+
+
+def _are_recovered_affixes_consistent(affixes: Sequence[str]) -> bool:
+    """Return True if a sequence of ``single``/``begin``/``middle``/``end`` affixes is well-formed."""
+    in_word = False
+    for afx in affixes:
+        if afx == "single":
+            if in_word:
+                return False
+        elif afx == "begin":
+            if in_word:
+                return False
+            in_word = True
+        elif afx == "middle":
+            if not in_word:
+                return False
+        elif afx == "end":
+            if not in_word:
+                return False
+            in_word = False
+        else:
+            return False
+    return not in_word
+
+
+def _replace_lyric_body_from_recovered(
+    body_tokens: Sequence[str],
+    recovered_syllables: Sequence[Any],
+) -> Optional[List[str]]:
+    """Replace ``<sys_lyr>`` syllable payloads from ``lyric_ocr_stitch.RecoveredSyllable`` items.
+
+    Requires an exact 1-to-1 match with the span's text-bearing ``@nidx`` slots,
+    preserving every ``v=N`` verse marker, ``@nidx`` anchor, and existing ``lyr-*``
+    affix verbatim (and applying recovered ``lyr-beg``/``lyr-mid``/``lyr-end``
+    affixes when slots do not already carry them and the sequence is consistent).
+    """
+    if not body_tokens or not recovered_syllables:
+        return None
+    parsed = _parse_lyric_body_slots(body_tokens)
+    if parsed is None:
+        return None
+    prefix_tokens, slots, text_slot_indices = parsed
+
+    if len(recovered_syllables) != len(text_slot_indices):
+        return None
+
+    cleaned_texts: List[str] = []
+    rec_affixes: List[str] = []
+    for rec in recovered_syllables:
+        clean_t = _sanitize_ocr_text(str(getattr(rec, "text", "")))
+        if not clean_t or not validate_ocr_text_for_tag("<sys_lyr>", clean_t):
+            return None
+        cleaned_texts.append(clean_t)
+        rec_affixes.append(str(getattr(rec, "affix", "single")))
+
+    affixes_ok = _are_recovered_affixes_consistent(rec_affixes)
+    slot_map: Dict[int, Tuple[str, str]] = {
+        s_idx: (txt, afx)
+        for s_idx, txt, afx in zip(text_slot_indices, cleaned_texts, rec_affixes)
+    }
+
+    out: List[str] = list(prefix_tokens)
+    for idx, s in enumerate(slots):
+        out.append(s["anchor"])
+        out.extend(s["pre_affix"])
+        if idx in slot_map:
+            new_text, rec_afx = slot_map[idx]
+            orig_toks = s["text_toks"]
+            use_txt_prefix = bool(orig_toks) and all(t.startswith("txt_") for t in orig_toks)
+            new_tok = f"txt_{new_text}" if use_txt_prefix else new_text
+            out.append(new_tok)
+            post_affix = list(s["post_affix"])
+            has_existing_hyphen = bool(
+                _HYPHEN_AFFIX_TOKENS.intersection(s["pre_affix"])
+                or _HYPHEN_AFFIX_TOKENS.intersection(post_affix)
+            )
+            if not has_existing_hyphen and affixes_ok:
+                mapped_afx = _RECOVERED_AFFIX_TO_BEKERN.get(rec_afx)
+                if mapped_afx is not None:
+                    post_affix.append(mapped_afx)
+            out.extend(post_affix)
+        else:
+            out.extend(s["text_toks"])
+            out.extend(s["post_affix"])
+    return out
+
+
+def _resolve_lyric_verse_number(
+    open_tok: str,
+    body_tokens: Sequence[str],
+    reg: Mapping[str, Any],
+) -> int:
+    """Resolve 1-indexed verse number from ``musical_anchor.verse``, tag, or ``v=N`` token."""
+    anchor = reg.get("musical_anchor") or {}
+    raw_v = anchor.get("verse")
+    if raw_v is not None:
+        try:
+            v_int = int(raw_v)
+            if v_int >= 1:
+                return v_int
+        except (TypeError, ValueError):
+            pass
+    if open_tok.startswith("<sys_lyr:") and open_tok.endswith(">"):
+        inner = open_tok[len("<sys_lyr:") : -1].strip()
+        if inner.isdigit() and int(inner) >= 1:
+            return int(inner)
+    for tok in body_tokens:
+        if _VERSE_RE.match(tok):
+            digits = tok[2:] if tok.startswith("v=") else tok[1:]
+            if digits.isdigit() and int(digits) >= 1:
+                return int(digits)
+            break
+        if _ANCHOR_RE.match(tok):
+            break
+    return 1
+
+
+def _replace_lyric_body(body_tokens: Sequence[str], ocr_text: str) -> Optional[List[str]]:
+    """Safely refine ``<sys_lyr>`` syllable payloads while preserving every ``@nidx`` and ``lyr-*`` token.
+
+    Returns ``None`` if OCR syllables cannot be safely aligned 1-to-1 to syllable slots,
+    signaling the caller to retain the original OMR draft without corrupting onset alignment.
+    """
+    if not body_tokens or not ocr_text.strip():
+        return None
+    parsed = _parse_lyric_body_slots(body_tokens)
+    if parsed is None:
+        return None
+    prefix_tokens, slots, text_slot_indices = parsed
 
     ocr_syls = _split_ocr_syllables(ocr_text)
     aligned_syls: Optional[List[str]] = None
@@ -1470,16 +1604,6 @@ def _match_page_det_for_span(
 # ---------------------------------------------------------------------------
 
 
-def _extract_span_draft_text(body_tokens: Sequence[str]) -> str:
-    """Extract the plain OMR draft text from a Layer-3 span body (stripping anchors/affixes)."""
-    draft_words = [
-        t[4:] if t.startswith("txt_") else t
-        for t in body_tokens
-        if not _ANCHOR_RE.match(t) and not _VERSE_RE.match(t) and t not in LYRIC_AFFIX_TOKENS
-    ]
-    return " ".join(draft_words).strip()
-
-
 def refine_bekern_with_ocr(
     tokens: Sequence[str],
     image_rgb: np.ndarray,
@@ -1490,20 +1614,21 @@ def refine_bekern_with_ocr(
     is_handwritten: bool = False,
     extract_crop_fn: Optional[Callable[..., np.ndarray]] = None,
     use_page_det: bool = True,
-    protect_canonical_music: bool = True,
 ) -> Tuple[List[str], Dict[str, Any]]:
     """Refine Layer-3 ``bekern`` text spans in-place using an ``OCRBackend``.
 
     Walks ``<dir>``, ``<tempo>``, ``<reh>``, ``<part_name>``, ``<harm>``, and
     ``<sys_lyr>`` / ``<sys_lyr:*>`` spans delimited by ``</text_span>``.
+    Enforces a strict one-way OMR -> OCR handoff with zero route-back wordlists.
+    For ``<sys_lyr>`` spans with a valid non-dummy bbox, first runs
+    ``lyric_ocr_stitch.recognize_lyric_corridor`` (1-verse slicing -> dash-free
+    compacted stitching -> OCR -> advance-weighted syllable splitting) and falls
+    back cleanly to ``page_det`` / ``crop_rec`` if the corridor yields no aligned
+    syllables.
     When ``use_page_det=True`` and ``backend`` supports ``detect_and_recognize_page``,
     runs full-page ``det+rec`` ONCE per page and performs tight spatial matching,
     per-staff ``<part_name>`` subdivision, page-top header exclusion, and strict
-    tag-specific validation. Falls back cleanly to direct ``recognize_crop`` for
-    custom/mock backends without ``detect_and_recognize_page``.
-    When ``protect_canonical_music=True`` (default), ``<tempo>`` and ``<dir>``
-    spans whose existing ``bekern`` OMR draft is already a canonical musical term
-    (per ``is_canonical_musical_term``) are kept verbatim without OCR overwrite.
+    structural tag-specific validation.
     """
     t0 = time.perf_counter()
     backend_name = str(getattr(backend, "name", type(backend).__name__))
@@ -1512,9 +1637,10 @@ def refine_bekern_with_ocr(
         "ocr_regions_cropped": 0,
         "ocr_spans_replaced": 0,
         "ocr_spans_kept_omr": 0,
-        "ocr_spans_kept_canonical_music": 0,
         "ocr_dummy_bbox_skipped": 0,
         "ocr_spans_rejected_validator": 0,
+        "ocr_lyric_strips_stitched": 0,
+        "ocr_lyric_syllables_recovered": 0,
         "ocr_spans_total": 0,
         "ocr_page_det_boxes": 0,
         "ocr_mode": "page_det" if page_det_active else "crop_rec",
@@ -1613,83 +1739,121 @@ def refine_bekern_with_ocr(
                 if reg.get("is_dummy_bbox") or is_dummy_bbox(reg.get("bbox")):
                     stats["ocr_dummy_bbox_skipped"] += 1
                     stats["ocr_spans_kept_omr"] += 1
-                elif (
-                    protect_canonical_music
-                    and canon_tag in ("<tempo>", "<dir>")
-                    and is_canonical_musical_term(_extract_span_draft_text(body))
-                ):
-                    stats["ocr_spans_kept_canonical_music"] += 1
-                    stats["ocr_spans_kept_omr"] += 1
                 else:
                     stats["ocr_regions_cropped"] += 1
-                    clean_text = ""
-                    ocr_conf = 0.0
-                    claimed_dets: List[int] = []
+                    handled_by_lyric_stitch = False
 
-                    if page_det_active:
-                        r_anchor = reg.get("musical_anchor") or {}
-                        eff_sys = int(r_anchor.get("system_index", sys_idx))
-                        inferred_staves = staves_per_sys.get(
-                            sys_idx,
-                            staves_per_sys.get(1, 1) if sys_idx == 0 else 1,
-                        )
-                        if sys_idx == 0 and inferred_staves == 1 and 1 in staves_per_sys:
-                            inferred_staves = staves_per_sys[1]
-                        n_staves_raw = r_anchor.get("staff_count", r_anchor.get("n_staves"))
-                        part_n_staves = (
-                            max(1, int(n_staves_raw))
-                            if n_staves_raw is not None
-                            else max(1, inferred_staves, part_names_per_sys.get(sys_idx, 1))
-                        )
-                        staff_idx_raw = r_anchor.get("staff_index")
-                        part_staff_idx = int(staff_idx_raw) if staff_idx_raw is not None else part_ord
-                        sib_boxes = part_bboxes_by_sys.get(eff_sys) or part_bboxes_by_sys.get(0, ())
+                    # For <sys_lyr> spans, attempt dash-free compacted corridor stitching first
+                    if _is_lyric_open_tag(open_tok):
+                        try:
+                            import lyric_ocr_stitch as _lyric_stitch
 
-                        det_match = _match_page_det_for_span(
-                            open_tok,
-                            reg,
-                            page_dets,
-                            sys_idx=sys_idx,
-                            conf_thresh=float(conf_thresh),
-                            used_det_indices=used_det_indices,
-                            part_staff_idx=part_staff_idx,
-                            part_n_staves=part_n_staves,
-                            sibling_part_bboxes=sib_boxes,
-                        )
-                        if det_match is not None:
-                            clean_text, ocr_conf, claimed_dets = det_match
-                    else:
-                        raw_crop = cropper(image_rgb, reg)
-                        crop_arr = (
-                            np.asarray(raw_crop.image) if hasattr(raw_crop, "image") else np.asarray(raw_crop)
-                        )
-                        if isinstance(backend, HybridOCRBackend):
-                            ocr_text, ocr_conf = backend.recognize_crop(
-                                crop_arr,
-                                is_handwritten=is_handwritten,
+                            raw_corr = cropper(image_rgb, reg)
+                            corr_arr = (
+                                np.asarray(raw_corr.image)
+                                if hasattr(raw_corr, "image")
+                                else np.asarray(raw_corr)
                             )
-                        else:
-                            ocr_text, ocr_conf = backend.recognize_crop(crop_arr)
-                        clean_text = _sanitize_ocr_text(ocr_text)
+                            if isinstance(backend, HybridOCRBackend):
+                                _rec_fn = lambda c: backend.recognize_crop(
+                                    c, is_handwritten=is_handwritten
+                                )
+                            else:
+                                _rec_fn = backend.recognize_crop
+                            per_verse_syls, _corr_stats = _lyric_stitch.recognize_lyric_corridor(
+                                corr_arr,
+                                _rec_fn,
+                                strip_hyphens=True,
+                                conf_thresh=float(conf_thresh),
+                            )
+                            if per_verse_syls:
+                                verse_1idx = _resolve_lyric_verse_number(open_tok, body, reg)
+                                if len(per_verse_syls) == 1:
+                                    chosen_syls = per_verse_syls[0]
+                                elif 1 <= verse_1idx <= len(per_verse_syls):
+                                    chosen_syls = per_verse_syls[verse_1idx - 1]
+                                else:
+                                    chosen_syls = []
+                                if chosen_syls:
+                                    cand_body = _replace_lyric_body_from_recovered(body, chosen_syls)
+                                    if cand_body is not None:
+                                        refined_body = cand_body
+                                        stats["ocr_spans_replaced"] += 1
+                                        stats["ocr_lyric_strips_stitched"] += 1
+                                        stats["ocr_lyric_syllables_recovered"] += len(chosen_syls)
+                                        handled_by_lyric_stitch = True
+                        except Exception as exc:
+                            logger.debug("Lyric corridor stitch fallback for %s: %s", open_tok, exc)
 
-                    if clean_text and float(ocr_conf) >= float(conf_thresh):
-                        if not validate_ocr_text_for_tag(open_tok, clean_text):
-                            stats["ocr_spans_rejected_validator"] += 1
-                            stats["ocr_spans_kept_omr"] += 1
-                        elif _is_lyric_open_tag(open_tok):
-                            cand_body = _replace_lyric_body(body, clean_text)
-                            if cand_body is not None:
-                                refined_body = cand_body
+                    if not handled_by_lyric_stitch:
+                        clean_text = ""
+                        ocr_conf = 0.0
+                        claimed_dets: List[int] = []
+
+                        if page_det_active:
+                            r_anchor = reg.get("musical_anchor") or {}
+                            eff_sys = int(r_anchor.get("system_index", sys_idx))
+                            inferred_staves = staves_per_sys.get(
+                                sys_idx,
+                                staves_per_sys.get(1, 1) if sys_idx == 0 else 1,
+                            )
+                            if sys_idx == 0 and inferred_staves == 1 and 1 in staves_per_sys:
+                                inferred_staves = staves_per_sys[1]
+                            n_staves_raw = r_anchor.get("staff_count", r_anchor.get("n_staves"))
+                            part_n_staves = (
+                                max(1, int(n_staves_raw))
+                                if n_staves_raw is not None
+                                else max(1, inferred_staves, part_names_per_sys.get(sys_idx, 1))
+                            )
+                            staff_idx_raw = r_anchor.get("staff_index")
+                            part_staff_idx = int(staff_idx_raw) if staff_idx_raw is not None else part_ord
+                            sib_boxes = part_bboxes_by_sys.get(eff_sys) or part_bboxes_by_sys.get(0, ())
+
+                            det_match = _match_page_det_for_span(
+                                open_tok,
+                                reg,
+                                page_dets,
+                                sys_idx=sys_idx,
+                                conf_thresh=float(conf_thresh),
+                                used_det_indices=used_det_indices,
+                                part_staff_idx=part_staff_idx,
+                                part_n_staves=part_n_staves,
+                                sibling_part_bboxes=sib_boxes,
+                            )
+                            if det_match is not None:
+                                clean_text, ocr_conf, claimed_dets = det_match
+                        else:
+                            raw_crop = cropper(image_rgb, reg)
+                            crop_arr = (
+                                np.asarray(raw_crop.image) if hasattr(raw_crop, "image") else np.asarray(raw_crop)
+                            )
+                            if isinstance(backend, HybridOCRBackend):
+                                ocr_text, ocr_conf = backend.recognize_crop(
+                                    crop_arr,
+                                    is_handwritten=is_handwritten,
+                                )
+                            else:
+                                ocr_text, ocr_conf = backend.recognize_crop(crop_arr)
+                            clean_text = _sanitize_ocr_text(ocr_text)
+
+                        if clean_text and float(ocr_conf) >= float(conf_thresh):
+                            if not validate_ocr_text_for_tag(open_tok, clean_text):
+                                stats["ocr_spans_rejected_validator"] += 1
+                                stats["ocr_spans_kept_omr"] += 1
+                            elif _is_lyric_open_tag(open_tok):
+                                cand_body = _replace_lyric_body(body, clean_text)
+                                if cand_body is not None:
+                                    refined_body = cand_body
+                                    stats["ocr_spans_replaced"] += 1
+                                    used_det_indices.update(claimed_dets)
+                                else:
+                                    stats["ocr_spans_kept_omr"] += 1
+                            else:
+                                refined_body = _replace_non_lyric_body(body, clean_text)
                                 stats["ocr_spans_replaced"] += 1
                                 used_det_indices.update(claimed_dets)
-                            else:
-                                stats["ocr_spans_kept_omr"] += 1
                         else:
-                            refined_body = _replace_non_lyric_body(body, clean_text)
-                            stats["ocr_spans_replaced"] += 1
-                            used_det_indices.update(claimed_dets)
-                    else:
-                        stats["ocr_spans_kept_omr"] += 1
+                            stats["ocr_spans_kept_omr"] += 1
 
             out_tokens.append(open_tok)
             out_tokens.extend(refined_body if refined_body is not None else body)
@@ -1708,10 +1872,10 @@ __all__ = [
     "OCRBackend",
     "RapidOCRBackend",
     "TrOCRHTRBackend",
+    "PaddleOCRVLBackend",
     "HybridOCRBackend",
     "build_ocr_backend",
     "is_dummy_bbox",
-    "is_canonical_musical_term",
     "validate_ocr_text_for_tag",
     "refine_bekern_with_ocr",
 ]
