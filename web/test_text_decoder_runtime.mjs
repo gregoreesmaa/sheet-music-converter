@@ -13,6 +13,8 @@ import {
   isTextSpanOpenToken,
   resolveTextSpanMaxLen,
   Utf8ByteFsm,
+  SysLyrStructuralFsm,
+  stripSysLyrText,
   decodeTextSpanBytes,
   sanitizeDecodedTextSpan,
   dedupOnsetSpanText,
@@ -353,6 +355,7 @@ describe('runTextSpanDecodeLoop (browser runtime integration)', () => {
       crossK,
       crossV,
       stepPos: 7,
+      lyricsFreeSysLyr: false,
     });
 
     assert.equal(res.hitEos, true);
@@ -469,5 +472,68 @@ describe('runTextSpanDecodeLoop (browser runtime integration)', () => {
       assert.equal(res.stoppedByLoopGuard, false, `must not false-abort "${phrase}"`);
       assert.equal(res.text, phrase);
     }
+  });
+
+  it('enforces SysLyrStructuralFsm on <sys_lyr> by default (Lyrics-Free Always-OCR)', async () => {
+    const fsm = new SysLyrStructuralFsm();
+    const valid = 'v=1 @0 lyr-beg @1 lyr-end @2 lyr-ext';
+    // Before any @<digits>, 'l' must be forbidden, 'C'/'o'/'ä' lead byte forbidden.
+    assert.equal(fsm.isAllowed(0x6c), false); // 'l'
+    assert.equal(fsm.isAllowed(0x43), false); // 'C'
+    assert.equal(fsm.isAllowed(0x6f), false); // 'o'
+    assert.equal(fsm.isAllowed(0xc3), false); // 'ä' UTF-8 lead
+    assert.equal(fsm.isAllowed(TEXT_EOS_ID), true);
+
+    for (const b of new TextEncoder().encode(valid)) {
+      assert.equal(fsm.isAllowed(b), true, `expected byte 0x${b.toString(16)} allowed`);
+      assert.equal(fsm.isAllowed(0x43), false); // 'C'
+      assert.equal(fsm.isAllowed(0x6f), false); // 'o'
+      assert.equal(fsm.isAllowed(0xc3), false); // 'ä'
+      fsm.step(b);
+    }
+    assert.equal(fsm.isAllowed(TEXT_EOS_ID), true);
+
+    // stripSysLyrText & formatTextSpanForBekern
+    assert.equal(
+      stripSysLyrText('v=1 @0 Come lyr-beg @1 all lyr-end @2 ä lyr-ext'),
+      'v=1 @0 lyr-beg @1 lyr-end @2 lyr-ext',
+    );
+    assert.equal(
+      formatTextSpanForBekern('<sys_lyr>', 'v=1 @0 Come lyr-beg @1 all'),
+      '<sys_lyr> v=1 @0 lyr-beg @1 </text_span>',
+    );
+    assert.equal(
+      formatTextSpanForBekern('<dir>', 'Come allegro ä'),
+      '<dir> Come allegro ä </text_span>',
+    );
+
+    // runTextSpanDecodeLoop with default lyricsFreeSysLyr=true blocks 'C'/'o'/'ä' even with logit +100
+    const targetBytes = [...new TextEncoder().encode(valid)];
+    const script = targetBytes.map((b) => {
+      const logits = new Float32Array(TEXT_VOCAB_SIZE).fill(-10.0);
+      logits[0x43] = 100.0; // 'C'
+      logits[0x6f] = 95.0;  // 'o'
+      logits[0xc3] = 90.0;  // 'ä'
+      logits[b] = 5.0;
+      return logits;
+    });
+    const eosLogits = new Float32Array(TEXT_VOCAB_SIZE).fill(-10.0);
+    eosLogits[0x43] = 100.0;
+    eosLogits[TEXT_EOS_ID] = 5.0;
+    script.push(eosLogits);
+
+    const { ort } = makeMockOrt();
+    const { session } = makeScriptedTextSession(script, { nLayers: 2 });
+    const kvs = makeCallerKvs(2, 4);
+    const res = await runTextSpanDecodeLoop({
+      ort,
+      textDecoderSession: session,
+      openToken: '<sys_lyr>',
+      ...kvs,
+      stepPos: 4,
+    });
+    assert.equal(res.hitEos, true);
+    assert.equal(res.text, valid);
+    assert.equal(res.formatted, `<sys_lyr> ${valid} </text_span>`);
   });
 });

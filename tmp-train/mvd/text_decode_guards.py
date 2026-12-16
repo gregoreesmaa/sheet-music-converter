@@ -37,6 +37,119 @@ DEFAULT_TEXT_VOCAB_SIZE: int = 259
 _ONSET_TOKEN_RE = re.compile(r"^@\d+(?:\.\d+)?$")
 _VERSE_MARKER_RE = re.compile(r"^v=\d+$")
 
+_SYS_LYR_ONSET_RE = re.compile(r"^@\d+$")
+_SYS_LYR_VERSE_RE = re.compile(r"^v=?\d+$")
+_SYS_LYR_LITERALS: Tuple[bytes, ...] = (b"lyr-beg", b"lyr-mid", b"lyr-end", b"lyr-ext")
+
+
+def _sys_lyr_has_onset_anchor(body: Sequence[int]) -> bool:
+    """Return True if ``body`` already contains at least one completed ``@<digits>`` token."""
+    tok_start = 0
+    n = len(body)
+    for idx in range(n + 1):
+        if idx == n or body[idx] == 0x20:
+            tok_len = idx - tok_start
+            if tok_len >= 2 and body[tok_start] == 0x40:  # '@'
+                if all(0x30 <= body[j] <= 0x39 for j in range(tok_start + 1, idx)):
+                    return True
+            tok_start = idx + 1
+    return False
+
+
+def sys_lyr_structural_next_byte_mask(
+    emitted_bytes: Sequence[int],
+    vocab_size: int = DEFAULT_TEXT_VOCAB_SIZE,
+    eos_id: int = DEFAULT_TEXT_EOS_ID,
+) -> List[bool]:
+    """Return a boolean mask of length ``vocab_size`` permitting only Lyrics-Free ``<sys_lyr>`` structural bytes.
+
+    Exact byte-level FSA over the current partial token (after the last ``0x20`` space):
+    - Token start (empty or right after ``' '``): allow ``'v'``, ``'@'``, ``'l'`` (only if at
+      least one ``@<digits>`` anchor was already emitted in ``emitted_bytes``), and ``eos_id``
+      (only if ``emitted_bytes`` has no raw bytes or does not end with ``' '``).
+    - After ``'v'``: allow ``'='`` or ``'0'..'9'``.
+    - After ``'v='``: allow ``'0'..'9'``.
+    - After ``'v<digits>'`` or ``'v=<digits>'``: allow ``'0'..'9'``, ``' '``, ``eos_id``.
+    - After ``'@'``: allow ``'0'..'9'``.
+    - After ``'@<digits>'``: allow ``'0'..'9'``, ``' '``, ``eos_id``.
+    - Prefix of ``lyr-beg``, ``lyr-mid``, ``lyr-end``, ``lyr-ext``: allow only the exact next
+      byte(s) of those 4 literals; once complete, allow ``' '`` or ``eos_id``.
+    - Every other byte (lyric letters, punctuation, non-ASCII UTF-8, BOS/PAD) is ``False``.
+    """
+    v = max(0, int(vocab_size))
+    mask = [False] * v
+    eos = int(eos_id)
+
+    def _allow(b: int) -> None:
+        if 0 <= b < v:
+            mask[b] = True
+
+    def _allow_digits() -> None:
+        for d in range(0x30, min(0x3A, v)):
+            mask[d] = True
+
+    body = [int(b) for b in emitted_bytes if 0 <= int(b) < 256]
+    last_sp = -1
+    for i in range(len(body) - 1, -1, -1):
+        if body[i] == 0x20:
+            last_sp = i
+            break
+    cur_tok = bytes(body[last_sp + 1 :])
+
+    # 1. Token start (empty or right after space).
+    if not cur_tok:
+        _allow(0x76)  # 'v'
+        _allow(0x40)  # '@'
+        if _sys_lyr_has_onset_anchor(body):
+            _allow(0x6C)  # 'l'
+        if not body or body[-1] != 0x20:
+            _allow(eos)
+        return mask
+
+    # 2. Verse marker: 'v', 'v=', 'v<digits>', 'v=<digits>'.
+    if cur_tok == b"v":
+        _allow(0x3D)  # '='
+        _allow_digits()
+        return mask
+    if cur_tok == b"v=":
+        _allow_digits()
+        return mask
+    if cur_tok[0] == 0x76:  # 'v'
+        digits_part = cur_tok[2:] if len(cur_tok) >= 2 and cur_tok[1] == 0x3D else cur_tok[1:]
+        if digits_part and all(0x30 <= b <= 0x39 for b in digits_part):
+            _allow_digits()
+            _allow(0x20)  # ' '
+            _allow(eos)
+            return mask
+
+    # 3. Onset anchor: '@', '@<digits>'.
+    if cur_tok == b"@":
+        _allow_digits()
+        return mask
+    if cur_tok[0] == 0x40 and len(cur_tok) >= 2 and all(0x30 <= b <= 0x39 for b in cur_tok[1:]):
+        _allow_digits()
+        _allow(0x20)  # ' '
+        _allow(eos)
+        return mask
+
+    # 4. Syllable-boundary literals: lyr-beg, lyr-mid, lyr-end, lyr-ext.
+    if cur_tok in _SYS_LYR_LITERALS:
+        _allow(0x20)  # ' '
+        _allow(eos)
+        return mask
+    matched_prefix = False
+    tok_len = len(cur_tok)
+    for lit in _SYS_LYR_LITERALS:
+        if len(lit) > tok_len and lit.startswith(cur_tok):
+            _allow(lit[tok_len])
+            matched_prefix = True
+    if matched_prefix:
+        return mask
+
+    # Defensive fallback for corrupted unmasked history: only allow EOS.
+    _allow(eos)
+    return mask
+
 
 def _utf8_automaton_state(emitted_bytes: Sequence[int]) -> Tuple[int, int, int]:
     """Return ``(remaining_cont_bytes, next_lo, next_hi)`` after scanning ``emitted_bytes``.

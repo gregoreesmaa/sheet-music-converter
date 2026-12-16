@@ -36,7 +36,8 @@ Canonicalization passes (applied per `<sys>` system):
 
 from __future__ import annotations
 
-from typing import Optional
+import re
+from typing import Optional, Sequence
 
 DURATIONS = frozenset(
     {
@@ -1632,6 +1633,78 @@ def _canonicalize_single_system(
         out.extend(_remap_layer3_span_anchors(span, sys_perm))
 
     return out, active_barlen
+
+
+def _is_sys_lyr_open_token(tok: str) -> bool:
+    return tok == "<sys_lyr>" or (tok.startswith("<sys_lyr:") and tok.endswith(">"))
+
+
+_LYR_VERSE_RE = re.compile(r"^v=?(\d+)$")
+_LYR_ANCHOR_RE = re.compile(r"^@\d+$")
+_LYR_AFFIX_TOKENS = frozenset({"lyr-beg", "lyr-mid", "lyr-end", "lyr-ext"})
+
+
+def strip_sys_lyr_span_body(body_tokens: Sequence[str]) -> list[str]:
+    """Strip lyric text words from a ``<sys_lyr>`` span body, keeping only structural tokens.
+
+    Retains:
+      - verse markers matching ``^v=?\\d+$`` (normalized to ``v=<N>``),
+      - notehead anchors matching ``^@\\d+$``,
+      - lyric affix markers in ``{"lyr-beg", "lyr-mid", "lyr-end", "lyr-ext"}``.
+    Drops all other tokens (open-vocabulary lyric words/syllables).
+    """
+    out: list[str] = []
+    for tok in body_tokens:
+        m_v = _LYR_VERSE_RE.match(tok)
+        if m_v is not None:
+            out.append(f"v={m_v.group(1)}")
+        elif _LYR_ANCHOR_RE.match(tok) is not None or tok in _LYR_AFFIX_TOKENS:
+            out.append(tok)
+    return out
+
+
+def strip_sys_lyr_text_tokens(tokens: Sequence[str]) -> list[str]:
+    """Strip lyric words inside ``<sys_lyr>`` / ``<sys_lyr:*>`` ... ``</text_span>`` spans.
+
+    Leaves ``<harm>``, ``<tempo>``, ``<dir>``, ``<reh>``, ``<fb>``, ``<part_name>``,
+    and all closed-set musical symbols (``dyn-*``, ``hairpin-*``, ``nav-*``,
+    ``D.C.``, ``D.S.``, ``Fine``, ``Coda``, ``Segno``, articulations) untouched.
+    """
+    out: list[str] = []
+    n = len(tokens)
+    i = 0
+    while i < n:
+        tok = tokens[i]
+        if _is_sys_lyr_open_token(tok):
+            out.append(tok)
+            i += 1
+            body: list[str] = []
+            closed = False
+            while i < n:
+                t = tokens[i]
+                if t == _TEXT_SPAN_CLOSE:
+                    closed = True
+                    i += 1
+                    break
+                body.append(t)
+                i += 1
+            out.extend(strip_sys_lyr_span_body(body))
+            if closed:
+                out.append(_TEXT_SPAN_CLOSE)
+            continue
+        if tok in _LAYER3_SPAN_OPENS or tok == "<part_name>":
+            out.append(tok)
+            i += 1
+            while i < n:
+                t = tokens[i]
+                out.append(t)
+                i += 1
+                if t == _TEXT_SPAN_CLOSE:
+                    break
+            continue
+        out.append(tok)
+        i += 1
+    return out
 
 
 def canonicalize_bekern_tokens(tokens: list[str]) -> list[str]:

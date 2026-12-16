@@ -217,6 +217,251 @@ export class Utf8ByteFsm {
 }
 
 // ---------------------------------------------------------------------------
+// 1b. Lyrics-Free `<sys_lyr>` Structural Byte-Level FSM (exact mirror of
+//     `text_decode_guards.sys_lyr_structural_next_byte_mask`)
+// ---------------------------------------------------------------------------
+
+const _SYS_LYR_LITERALS_BYTES = [
+  [0x6c, 0x79, 0x72, 0x2d, 0x62, 0x65, 0x67], // lyr-beg
+  [0x6c, 0x79, 0x72, 0x2d, 0x6d, 0x69, 0x64], // lyr-mid
+  [0x6c, 0x79, 0x72, 0x2d, 0x65, 0x6e, 0x64], // lyr-end
+  [0x6c, 0x79, 0x72, 0x2d, 0x65, 0x78, 0x74], // lyr-ext
+];
+const _SYS_LYR_STRUCT_VERSE_RE = /^v=?\d+$/;
+const _SYS_LYR_STRUCT_ONSET_RE = /^@\d+$/;
+const _SYS_LYR_STRUCT_LITERALS = new Set(['lyr-beg', 'lyr-mid', 'lyr-end', 'lyr-ext']);
+
+function _isAsciiDigit(b) {
+  return b >= 0x30 && b <= 0x39;
+}
+
+function _sysLyrBytesHasOnsetAnchor(body) {
+  let tokStart = 0;
+  const n = body.length;
+  for (let idx = 0; idx <= n; idx++) {
+    if (idx === n || body[idx] === 0x20) {
+      const tokLen = idx - tokStart;
+      if (tokLen >= 2 && body[tokStart] === 0x40) {
+        let allDigits = true;
+        for (let j = tokStart + 1; j < idx; j++) {
+          if (!_isAsciiDigit(body[j])) {
+            allDigits = false;
+            break;
+          }
+        }
+        if (allDigits) return true;
+      }
+      tokStart = idx + 1;
+    }
+  }
+  return false;
+}
+
+/**
+ * Strip any non-structural tokens from a `<sys_lyr>` text span, keeping only
+ * verse markers (`v=N` / `vN`), onset anchors (`@N`), and syllable-boundary
+ * structural tokens (`lyr-beg`, `lyr-mid`, `lyr-end`, `lyr-ext`).
+ */
+export function stripSysLyrText(text) {
+  const words = String(text ?? '').trim().split(/\s+/).filter(Boolean);
+  const kept = [];
+  for (let i = 0; i < words.length; i++) {
+    const w = words[i];
+    if (
+      _SYS_LYR_STRUCT_LITERALS.has(w) ||
+      _SYS_LYR_STRUCT_VERSE_RE.test(w) ||
+      _SYS_LYR_STRUCT_ONSET_RE.test(w)
+    ) {
+      kept.push(w);
+    }
+  }
+  return kept.join(' ');
+}
+
+/**
+ * Exact JS mirror of `text_decode_guards.sys_lyr_structural_next_byte_mask`.
+ * Constrains `<sys_lyr>` byte-level decoding strictly to `v=N` / `vN`, `@N`,
+ * and `lyr-{beg,mid,end,ext}` structural markers — zero lyric text characters
+ * can ever be emitted.
+ */
+export class SysLyrStructuralFsm {
+  constructor() {
+    this.reset();
+  }
+
+  reset() {
+    this.emittedBytes = [];
+  }
+
+  isAtCharBoundary() {
+    return true;
+  }
+
+  allowedMask(vocabSize = TEXT_VOCAB_SIZE, eosId = TEXT_EOS_ID) {
+    const v = Math.max(0, vocabSize | 0);
+    const mask = new Uint8Array(v);
+    const eos = eosId | 0;
+
+    const allow = (b) => {
+      if (b >= 0 && b < v) mask[b] = 1;
+    };
+    const allowDigits = () => {
+      const hi = Math.min(0x3a, v);
+      for (let d = 0x30; d < hi; d++) mask[d] = 1;
+    };
+
+    const body = this.emittedBytes;
+    let lastSp = -1;
+    for (let i = body.length - 1; i >= 0; i--) {
+      if (body[i] === 0x20) {
+        lastSp = i;
+        break;
+      }
+    }
+    const curTok = body.slice(lastSp + 1);
+    const tokLen = curTok.length;
+
+    // 1. Token start (empty or right after ' ').
+    if (tokLen === 0) {
+      allow(0x76); // 'v'
+      allow(0x40); // '@'
+      if (_sysLyrBytesHasOnsetAnchor(body)) {
+        allow(0x6c); // 'l'
+      }
+      if (body.length === 0 || body[body.length - 1] !== 0x20) {
+        allow(eos);
+      }
+      return mask;
+    }
+
+    // 2. Verse marker: 'v', 'v=', 'v<digits>', 'v=<digits>'.
+    if (tokLen === 1 && curTok[0] === 0x76) {
+      allow(0x3d); // '='
+      allowDigits();
+      return mask;
+    }
+    if (tokLen === 2 && curTok[0] === 0x76 && curTok[1] === 0x3d) {
+      allowDigits();
+      return mask;
+    }
+    if (curTok[0] === 0x76) {
+      const digitStart = tokLen >= 2 && curTok[1] === 0x3d ? 2 : 1;
+      if (tokLen > digitStart) {
+        let allDigits = true;
+        for (let i = digitStart; i < tokLen; i++) {
+          if (!_isAsciiDigit(curTok[i])) {
+            allDigits = false;
+            break;
+          }
+        }
+        if (allDigits) {
+          allowDigits();
+          allow(0x20); // ' '
+          allow(eos);
+          return mask;
+        }
+      }
+    }
+
+    // 3. Onset anchor: '@', '@<digits>'.
+    if (tokLen === 1 && curTok[0] === 0x40) {
+      allowDigits();
+      return mask;
+    }
+    if (curTok[0] === 0x40 && tokLen >= 2) {
+      let allDigits = true;
+      for (let i = 1; i < tokLen; i++) {
+        if (!_isAsciiDigit(curTok[i])) {
+          allDigits = false;
+          break;
+        }
+      }
+      if (allDigits) {
+        allowDigits();
+        allow(0x20); // ' '
+        allow(eos);
+        return mask;
+      }
+    }
+
+    // 4. Syllable-boundary literals: lyr-beg, lyr-mid, lyr-end, lyr-ext.
+    for (let li = 0; li < _SYS_LYR_LITERALS_BYTES.length; li++) {
+      const lit = _SYS_LYR_LITERALS_BYTES[li];
+      if (lit.length === tokLen) {
+        let eq = true;
+        for (let i = 0; i < tokLen; i++) {
+          if (lit[i] !== curTok[i]) {
+            eq = false;
+            break;
+          }
+        }
+        if (eq) {
+          allow(0x20); // ' '
+          allow(eos);
+          return mask;
+        }
+      }
+    }
+
+    let matchedPrefix = false;
+    for (let li = 0; li < _SYS_LYR_LITERALS_BYTES.length; li++) {
+      const lit = _SYS_LYR_LITERALS_BYTES[li];
+      if (lit.length > tokLen) {
+        let pref = true;
+        for (let i = 0; i < tokLen; i++) {
+          if (lit[i] !== curTok[i]) {
+            pref = false;
+            break;
+          }
+        }
+        if (pref) {
+          allow(lit[tokLen]);
+          matchedPrefix = true;
+        }
+      }
+    }
+    if (matchedPrefix) {
+      return mask;
+    }
+
+    // Defensive fallback for corrupted unmasked history: only allow EOS.
+    allow(eos);
+    return mask;
+  }
+
+  isAllowed(tokId, vocabSize = TEXT_VOCAB_SIZE, eosId = TEXT_EOS_ID) {
+    if (tokId < 0 || tokId >= vocabSize) return false;
+    return this.allowedMask(vocabSize, eosId)[tokId] === 1;
+  }
+
+  selectNextToken(logits, offset = 0, vocabSize = TEXT_VOCAB_SIZE, eosId = TEXT_EOS_ID) {
+    const mask = this.allowedMask(vocabSize, eosId);
+    let bestId = -1;
+    let bestScore = -Infinity;
+    for (let b = 0; b < vocabSize; b++) {
+      if (mask[b] === 1) {
+        const v = logits[offset + b];
+        if (v > bestScore) {
+          bestScore = v;
+          bestId = b;
+        }
+      }
+    }
+    return bestId >= 0 ? bestId : eosId;
+  }
+
+  step(tokId) {
+    if (tokId === TEXT_EOS_ID || tokId === TEXT_BOS_ID || tokId === TEXT_PAD_ID) {
+      this.reset();
+      return;
+    }
+    if (tokId >= 0 && tokId < 256) {
+      this.emittedBytes.push(tokId | 0);
+    }
+  }
+}
+
+// ---------------------------------------------------------------------------
 // 2. UTF-8 Decoding & Control-Token Sanitization (mirrors bekern_full.py)
 // ---------------------------------------------------------------------------
 
@@ -511,8 +756,11 @@ function _disposeTensorSafe(t) {
 /**
  * Format a decoded Layer-3 text span for splicing into a `bekern-full` stream.
  */
-export function formatTextSpanForBekern(openToken, text) {
-  const clean = sanitizeDecodedTextSpan(text);
+export function formatTextSpanForBekern(openToken, text, { lyricsFreeSysLyr = true } = {}) {
+  let clean = sanitizeDecodedTextSpan(text);
+  if (openToken === '<sys_lyr>' && lyricsFreeSysLyr) {
+    clean = stripSysLyrText(clean);
+  }
   return clean.length > 0 ? `${openToken} ${clean} ${TEXT_SPAN_CLOSE_TOKEN}` : `${openToken} ${TEXT_SPAN_CLOSE_TOKEN}`;
 }
 
@@ -535,6 +783,7 @@ export async function runTextSpanDecodeLoop({
   stepPos,
   maxLen = null,
   enableUtf8Mask = true,
+  lyricsFreeSysLyr = true,
   enableLoopGuard = true,
   maxOnsetRepeats = 2,
   dedupOnsetsOnFinalize = true,
@@ -546,7 +795,8 @@ export async function runTextSpanDecodeLoop({
     maxLen != null ? Number(maxLen) : resolveTextSpanMaxLen(openToken),
   );
 
-  const fsm = new Utf8ByteFsm();
+  const useSysLyrStructFsm = openToken === '<sys_lyr>' && Boolean(lyricsFreeSysLyr);
+  const fsm = useSysLyrStructFsm ? new SysLyrStructuralFsm() : new Utf8ByteFsm();
   let outBytes = [TEXT_BOS_ID];
   let curTok = TEXT_BOS_ID;
   let curPos = Number(stepPos);
@@ -693,13 +943,16 @@ export async function runTextSpanDecodeLoop({
   if (dedupOnsetsOnFinalize) {
     cleanText = dedupOnsetSpanText(cleanText);
   }
+  if (useSysLyrStructFsm) {
+    cleanText = stripSysLyrText(cleanText);
+  }
 
   return {
     openToken,
     byteIds: outBytes,
     rawText,
     text: cleanText,
-    formatted: formatTextSpanForBekern(openToken, cleanText),
+    formatted: formatTextSpanForBekern(openToken, cleanText, { lyricsFreeSysLyr }),
     steps,
     hitEos,
     cancelled,

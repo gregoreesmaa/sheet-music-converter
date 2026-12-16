@@ -147,7 +147,13 @@ resolves to the WSL stub and fails. Each crate also runs standalone —
   deterministic wordlists or post-hoc heuristics to route it back to OMR** —
   there is no deterministic check better than the OMR/OCR boundary itself, so
   fix routing errors upstream in the model/boundary rather than layering
-  route-back filters. High-confidence literal printed rhythmic errata MUST be
+  route-back filters. **Lyrics-Free OMR (`Always-OCR`):** OMR NEVER trains on
+  or outputs lyric words — it emits only closed-set musical symbols plus
+  structural `<sys_lyr>` note-anchors (`v=N @k lyr-*`); lyrics are ALWAYS
+  supplied by OCR, and if OCR finds nothing or fails alignment, the lyric span
+  is cleanly omitted (retaining only structural anchors so `mscz-rs` emits zero
+  `<lyric>` elements) rather than falling back to OMR lyric drafts.
+  High-confidence literal printed rhythmic errata MUST be
   preserved verbatim inside isolated numbered `actual_beats` measures and
   flagged `"printed_meter_mismatch"` (never shifting downstream measure numbers
   or injecting visible rests into sibling staves).

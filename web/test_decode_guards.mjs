@@ -7,6 +7,7 @@ import {
   isBarlineToken,
   filterAllRestSystems,
   truncateDuplicateTrailingSystems,
+  stripSysLyrTextTokens,
   morph1DHorizontal,
 } from './decode_guards.js';
 
@@ -379,4 +380,21 @@ test('S6 #7 parity: nTokens===0 step-0 EOS suppression & closing-barline semanti
   assert.equal(isBarlineToken('bar-repeat-left'), false);
   assert.equal(isBarlineToken('bar-repeat-right'), true);
   assert.equal(isBarlineToken('bar-rest'), false);
+});
+
+test('Lyrics-Free Always-OCR: stripSysLyrTextTokens keeps structural markers and preserves other spans', () => {
+  const input = [
+    '<schema:full>', '<part>', 'clef-G-2',
+    '<dir>', 'Allegro', 'ma', 'non', 'troppo', '</text_span>',
+    '<sys_lyr>', 'v=1', '@0', 'Come', 'lyr-beg', '@1', 'all', 'lyr-end', '@2', 'ä', 'lyr-ext', '</text_span>',
+    '<harm>', '@0', 'Cmaj7', '</text_span>',
+    'bar',
+  ];
+  assert.deepEqual(stripSysLyrTextTokens(input), [
+    '<schema:full>', '<part>', 'clef-G-2',
+    '<dir>', 'Allegro', 'ma', 'non', 'troppo', '</text_span>',
+    '<sys_lyr>', 'v=1', '@0', 'lyr-beg', '@1', 'lyr-end', '@2', 'lyr-ext', '</text_span>',
+    '<harm>', '@0', 'Cmaj7', '</text_span>',
+    'bar',
+  ]);
 });

@@ -28,6 +28,7 @@ import heapq
 import json
 import math
 import os
+import re
 import statistics
 import subprocess
 import sys
@@ -153,6 +154,35 @@ def _make_grammar_state(
     )
 
 
+_SYS_LYR_STRUCT_VERSE_RE = re.compile(r"^v=?\d+$")
+_SYS_LYR_STRUCT_ONSET_RE = re.compile(r"^@\d+$")
+_SYS_LYR_STRUCT_LITERALS = frozenset({"lyr-beg", "lyr-mid", "lyr-end", "lyr-ext"})
+
+
+def _strip_sys_lyr_tokens_inline(toks: Sequence[str]) -> List[str]:
+    """Strip any non-structural lyric tokens inside ``<sys_lyr> ... </text_span>`` spans."""
+    out: List[str] = []
+    in_sys_lyr = False
+    for tok in toks:
+        if tok == "<sys_lyr>":
+            in_sys_lyr = True
+            out.append(tok)
+            continue
+        if in_sys_lyr:
+            if tok == bekern_full.TEXT_SPAN_CLOSE_TOKEN or tok == uni_omr.SYS_TOKEN:
+                in_sys_lyr = False
+                out.append(tok)
+            elif (
+                tok in _SYS_LYR_STRUCT_LITERALS
+                or _SYS_LYR_STRUCT_VERSE_RE.match(tok) is not None
+                or _SYS_LYR_STRUCT_ONSET_RE.match(tok) is not None
+            ):
+                out.append(tok)
+            continue
+        out.append(tok)
+    return out
+
+
 def decode_uni_compat(
     ids: Sequence[int],
     vocab_size: Optional[int] = None,
@@ -165,7 +195,7 @@ def decode_uni_compat(
         seq_str = bekern_full.decode_bekern_full_sequence(
             ids, text_spans=text_spans, skip_special=skip_special
         )
-        return seq_str.split() if seq_str else []
+        return _strip_sys_lyr_tokens_inline(seq_str.split()) if seq_str else []
     pad_id, bos_id, eos_id, _, _, id_to_tok = _vocab_spec(vsz)
     out: List[str] = []
     for idx in ids:

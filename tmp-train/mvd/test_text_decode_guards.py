@@ -24,8 +24,10 @@ from text_decode_guards import (  # noqa: E402
     detect_and_trim_text_loop,
     should_break_text_loop,
     strip_incomplete_utf8_tail,
+    sys_lyr_structural_next_byte_mask,
     utf8_valid_next_byte_mask,
 )
+import eval_uni_suite31  # noqa: E402
 import uni_omr_v2  # noqa: E402
 
 
@@ -315,3 +317,238 @@ def test_uni_omr_v2_decode_utf8_span_breaks_chord_and_phrase_loops() -> None:
     )
     assert bekern_full.decode_text_span_utf8(out_phrase) == "in the beams"
     assert host_phrase._step < len(phrase_bytes), "should break early on 3rd repetition"
+
+
+# ---------------------------------------------------------------------------
+# 4. Lyrics-Free OMR (`Always-OCR`) <sys_lyr> Structural Byte-Level FSA Tests
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "valid_span",
+    [
+        "v=1 @0 lyr-beg @1 lyr-end @2 lyr-ext",
+        "v=1 @0 lyr-beg @1 lyr-mid @2 lyr-end v=2 @0 @10 lyr-ext",
+        "v1 @0 lyr-beg @12 lyr-end",
+        "@0 @1 @2",
+    ],
+)
+def test_sys_lyr_structural_next_byte_mask_valid_sequences_and_blocks_lyrics(
+    valid_span: str,
+) -> None:
+    emitted: List[int] = [DEFAULT_TEXT_BOS_ID]
+    forbidden_sample = [ord("C"), ord("o"), ord("m"), ord("e"), 0xC3, 0xA4, DEFAULT_TEXT_BOS_ID, DEFAULT_TEXT_PAD_ID]
+    for b in valid_span.encode("utf-8"):
+        mask = sys_lyr_structural_next_byte_mask(emitted)
+        assert mask[b] is True, f"expected byte {chr(b)!r} allowed after {bytes(emitted[1:])!r}"
+        # 'C', 'o', and UTF-8 multi-byte bytes ('ä' = 0xC3 0xA4) are NEVER allowed anywhere.
+        assert mask[ord("C")] is False
+        assert mask[ord("o")] is False
+        assert mask[0xC3] is False
+        assert mask[0xA4] is False
+        assert mask[DEFAULT_TEXT_BOS_ID] is False
+        assert mask[DEFAULT_TEXT_PAD_ID] is False
+        emitted.append(b)
+    end_mask = sys_lyr_structural_next_byte_mask(emitted)
+    assert end_mask[DEFAULT_TEXT_EOS_ID] is True
+    for bad in forbidden_sample:
+        assert end_mask[bad] is False
+
+
+def test_sys_lyr_structural_next_byte_mask_onset_gate_and_eos_rules() -> None:
+    # Empty: allow 'v', '@', EOS; forbid 'l', ' ', lyric letters.
+    m0 = sys_lyr_structural_next_byte_mask([DEFAULT_TEXT_BOS_ID])
+    assert m0[ord("v")] is True
+    assert m0[ord("@")] is True
+    assert m0[DEFAULT_TEXT_EOS_ID] is True
+    assert m0[ord("l")] is False
+    assert m0[ord(" ")] is False
+    assert m0[ord("C")] is False
+
+    # After "v=1 ": no @<digits> yet -> 'l' still False, EOS False (trailing space).
+    m_v1_sp = sys_lyr_structural_next_byte_mask([DEFAULT_TEXT_BOS_ID, *b"v=1 "])
+    assert m_v1_sp[ord("v")] is True
+    assert m_v1_sp[ord("@")] is True
+    assert m_v1_sp[ord("l")] is False
+    assert m_v1_sp[DEFAULT_TEXT_EOS_ID] is False
+
+    # After "v=1 @0 ": @0 emitted -> 'l' is now True, EOS still False (trailing space).
+    m_after_onset = sys_lyr_structural_next_byte_mask([DEFAULT_TEXT_BOS_ID, *b"v=1 @0 "])
+    assert m_after_onset[ord("l")] is True
+    assert m_after_onset[ord("@")] is True
+    assert m_after_onset[ord("v")] is True
+    assert m_after_onset[DEFAULT_TEXT_EOS_ID] is False
+    assert m_after_onset[ord("C")] is False
+
+    # Mid-token prefixes forbid EOS and space.
+    for prefix, expected_next in [
+        (b"v", {ord("="), *(ord(str(d)) for d in range(10))}),
+        (b"v=", {*(ord(str(d)) for d in range(10))}),
+        (b"v=1 @", {*(ord(str(d)) for d in range(10))}),
+        (b"v=1 @0 l", {ord("y")}),
+        (b"v=1 @0 ly", {ord("r")}),
+        (b"v=1 @0 lyr", {ord("-")}),
+        (b"v=1 @0 lyr-", {ord("b"), ord("m"), ord("e")}),
+        (b"v=1 @0 lyr-e", {ord("n"), ord("x")}),
+    ]:
+        m = sys_lyr_structural_next_byte_mask([DEFAULT_TEXT_BOS_ID, *prefix])
+        allowed = {i for i, ok in enumerate(m) if ok}
+        assert allowed == expected_next, f"mismatch for prefix {prefix!r}: {allowed} != {expected_next}"
+
+
+def test_uni_omr_v2_decode_utf8_span_sys_lyr_structural_mask_and_override() -> None:
+    sys_lyr_id = bekern_full.FULL_TOKEN_TO_ID["<sys_lyr>"]
+    dir_id = bekern_full.FULL_TOKEN_TO_ID["<dir>"]
+    dummy_mem = torch.zeros((1, 1, 4))
+
+    # Model strongly prefers lyric letters 'C','o','m','e' (+100) over structural bytes (+5),
+    # yet default lyrics_free_sys_lyr=True MUST mask them out and emit "v=1 @0 lyr-beg".
+    target = b"v=1 @0 lyr-beg"
+    scripted = [
+        _make_logits([(ord("C"), 100.0), (ord("o"), 90.0), (0xC3, 80.0), (b, 5.0)])
+        for b in target
+    ] + [_make_logits([(ord("C"), 100.0), (DEFAULT_TEXT_EOS_ID, 5.0)])]
+    host = _ScriptedTextDecoderHost(scripted)
+    out_ids = uni_omr_v2.UniOMRv2Net._decode_utf8_text_span(
+        host, dummy_mem, None, max_len=32, open_tok_id=sys_lyr_id
+    )
+    assert bekern_full.decode_text_span_utf8(out_ids) == "v=1 @0 lyr-beg"
+
+    # Overriding via self._lyrics_free_sys_lyr = False restores normal UTF-8 decoding.
+    scripted_utf8 = [_make_logits([(b, 10.0)]) for b in "Come".encode("utf-8")] + [
+        _make_logits([(DEFAULT_TEXT_EOS_ID, 10.0)])
+    ]
+    host_override = _ScriptedTextDecoderHost(scripted_utf8)
+    host_override._lyrics_free_sys_lyr = False
+    out_override = uni_omr_v2.UniOMRv2Net._decode_utf8_text_span(
+        host_override, dummy_mem, None, max_len=32, open_tok_id=sys_lyr_id
+    )
+    assert bekern_full.decode_text_span_utf8(out_override) == "Come"
+
+    # Non-<sys_lyr> spans (e.g. <dir>) MUST keep normal UTF-8 mask by default.
+    scripted_dir = [_make_logits([(b, 10.0)]) for b in "Über".encode("utf-8")] + [
+        _make_logits([(DEFAULT_TEXT_EOS_ID, 10.0)])
+    ]
+    host_dir = _ScriptedTextDecoderHost(scripted_dir)
+    out_dir = uni_omr_v2.UniOMRv2Net._decode_utf8_text_span(
+        host_dir, dummy_mem, None, max_len=32, open_tok_id=dir_id
+    )
+    assert bekern_full.decode_text_span_utf8(out_dir) == "Über"
+
+
+def test_eval_uni_suite31_strip_sys_lyr_tokens_inline() -> None:
+    toks = [
+        "<schema:full>",
+        "<part>",
+        "clef-G-2",
+        "<dir>",
+        "Allegro",
+        "</text_span>",
+        "<sys_lyr>",
+        "v=1",
+        "@0",
+        "Come",
+        "lyr-beg",
+        "@1",
+        "all",
+        "lyr-end",
+        "@2",
+        "ä",
+        "lyr-ext",
+        "</text_span>",
+        "<harm>",
+        "@0",
+        "Cmaj7",
+        "</text_span>",
+        "bar",
+    ]
+    stripped = eval_uni_suite31._strip_sys_lyr_tokens_inline(toks)
+    assert stripped == [
+        "<schema:full>",
+        "<part>",
+        "clef-G-2",
+        "<dir>",
+        "Allegro",
+        "</text_span>",
+        "<sys_lyr>",
+        "v=1",
+        "@0",
+        "lyr-beg",
+        "@1",
+        "lyr-end",
+        "@2",
+        "lyr-ext",
+        "</text_span>",
+        "<harm>",
+        "@0",
+        "Cmaj7",
+        "</text_span>",
+        "bar",
+    ]
+
+
+def test_python_js_sys_lyr_fsa_exact_parity() -> None:
+    import json
+    import shutil
+    import subprocess
+
+    node_bin = shutil.which("node")
+    if not node_bin:
+        pytest.skip("node not found on PATH")
+
+    prefixes = [
+        b"",
+        b"v",
+        b"v=",
+        b"v=1",
+        b"v=1 ",
+        b"v1",
+        b"v1 ",
+        b"@",
+        b"@0",
+        b"@0 ",
+        b"v=1 @",
+        b"v=1 @0",
+        b"v=1 @0 ",
+        b"v=1 @0 l",
+        b"v=1 @0 ly",
+        b"v=1 @0 lyr",
+        b"v=1 @0 lyr-",
+        b"v=1 @0 lyr-b",
+        b"v=1 @0 lyr-be",
+        b"v=1 @0 lyr-beg",
+        b"v=1 @0 lyr-beg ",
+        b"v=1 @0 lyr-m",
+        b"v=1 @0 lyr-mi",
+        b"v=1 @0 lyr-mid",
+        b"v=1 @0 lyr-e",
+        b"v=1 @0 lyr-en",
+        b"v=1 @0 lyr-end",
+        b"v=1 @0 lyr-ex",
+        b"v=1 @0 lyr-ext",
+        b"Come",
+    ]
+    repo_root = _THIS_DIR.parent.parent
+    js_path = (repo_root / "web" / "text_decoder_runtime.js").as_uri()
+    payload = [[int(b) for b in p] for p in prefixes]
+    js_script = (
+        f"import {{ SysLyrStructuralFsm }} from {json.dumps(js_path)};\n"
+        f"const prefixes = {json.dumps(payload)};\n"
+        "const out = prefixes.map((seq) => {\n"
+        "  const fsm = new SysLyrStructuralFsm();\n"
+        "  for (const b of seq) fsm.step(b);\n"
+        "  return Array.from(fsm.allowedMask());\n"
+        "});\n"
+        "process.stdout.write(JSON.stringify(out));\n"
+    )
+    proc = subprocess.run(
+        [node_bin, "--input-type=module", "-e", js_script],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    js_masks = json.loads(proc.stdout)
+    assert len(js_masks) == len(prefixes)
+    for pref, js_mask in zip(prefixes, js_masks):
+        py_mask = [1 if ok else 0 for ok in sys_lyr_structural_next_byte_mask(pref)]
+        assert py_mask == js_mask, f"Python/JS FSA mismatch for prefix {pref!r}"

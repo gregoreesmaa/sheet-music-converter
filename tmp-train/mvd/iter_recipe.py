@@ -842,6 +842,7 @@ def recipe_iter35() -> Recipe:
             "--online-jit-deficit-json": r"D:\tmp\iter34_8k_northstar_deficits.json",
             "--online-rust-degrade-prob": 0.45,
             "--online-rust-degrade-real-prob": 0.40,
+            "--lyrics-free-omr": True,
         }
     )
     return Recipe(

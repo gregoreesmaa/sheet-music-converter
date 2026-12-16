@@ -1116,3 +1116,47 @@ export function verticalStaffDewarpGrayscale(
     colDy,
   };
 }
+
+const _SYS_LYR_STRUCT_VERSE_RE = /^v=?\d+$/;
+const _SYS_LYR_STRUCT_ONSET_RE = /^@\d+$/;
+const _SYS_LYR_STRUCT_LITERALS = new Set(['lyr-beg', 'lyr-mid', 'lyr-end', 'lyr-ext']);
+
+/**
+ * Token-stream defense-in-depth for Lyrics-Free OMR (`Always-OCR`).
+ * Strips any non-structural tokens inside `<sys_lyr> ... </text_span>` spans,
+ * preserving only verse markers (`v=N`/`vN`), onset anchors (`@N`), and
+ * syllable-boundary tokens (`lyr-beg`, `lyr-mid`, `lyr-end`, `lyr-ext`).
+ * Non-`<sys_lyr>` spans (`<harm>`, `<tempo>`, `<dir>`, `<reh>`, `<part_name>`, `<fb>`)
+ * and all music tokens are preserved untouched.
+ *
+ * @param {readonly string[]} tokens
+ * @returns {string[]}
+ */
+export function stripSysLyrTextTokens(tokens) {
+  if (!tokens || tokens.length === 0) return [];
+  const out = [];
+  let inSysLyr = false;
+  for (let i = 0; i < tokens.length; i++) {
+    const tok = tokens[i];
+    if (tok === '<sys_lyr>') {
+      inSysLyr = true;
+      out.push(tok);
+      continue;
+    }
+    if (inSysLyr) {
+      if (tok === TEXT_SPAN_CLOSE || tok === '<sys>') {
+        inSysLyr = false;
+        out.push(tok);
+      } else if (
+        _SYS_LYR_STRUCT_LITERALS.has(tok) ||
+        _SYS_LYR_STRUCT_VERSE_RE.test(tok) ||
+        _SYS_LYR_STRUCT_ONSET_RE.test(tok)
+      ) {
+        out.push(tok);
+      }
+      continue;
+    }
+    out.push(tok);
+  }
+  return out;
+}

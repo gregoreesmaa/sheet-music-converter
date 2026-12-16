@@ -235,21 +235,25 @@ def test_refine_sys_lyr_preserves_anchors_verses_and_affixes():
     assert stats["ocr_spans_kept_omr"] == 0
 
 
-def test_refine_sys_lyr_keeps_omr_when_syllable_alignment_unsafe():
+def test_refine_sys_lyr_omits_lyric_words_when_syllable_alignment_unsafe():
     img = np.full((200, 400, 3), 255, dtype=np.uint8)
     tokens = [
         "<sys>", "clef-G2",
         "<sys_lyr>", "v=1", "@0", "Ein", "@1", "zwei", "@2", "drei", "</text_span>",
     ]
     regions = [{"span_idx": 0, "cls": "lyric_block", "bbox": [0.10, 0.40, 0.85, 0.50]}]
-    # Only 2 unrelated words for 3 non-hyphenated slots -> MUST keep OMR intact!
+    # Only 2 unrelated words for 3 non-hyphenated slots -> Always-OCR omits OMR lyric words!
     backend = MockOCRBackend([("Eins zwei", 0.98)])
 
     refined, stats = ob.refine_bekern_with_ocr(tokens, img, regions, backend, conf_thresh=0.65)
-    assert refined == tokens
+    assert refined == [
+        "<sys>", "clef-G2",
+        "<sys_lyr>", "v=1", "@0", "@1", "@2", "</text_span>",
+    ]
     assert stats["ocr_regions_cropped"] == 1
     assert stats["ocr_spans_replaced"] == 0
-    assert stats["ocr_spans_kept_omr"] == 1
+    assert stats["ocr_spans_kept_omr"] == 0
+    assert stats["ocr_lyric_spans_omitted"] == 1
 
 
 def test_dummy_bbox_skip_and_low_conf_fallback():
@@ -960,7 +964,7 @@ def test_replace_lyric_body_from_recovered_m_neq_n_preserves_unmatched_and_affix
         "@0", "Blüm", "lyr-beg",
         "@1", "lein", "lyr-end",
         "@2", "blüht",
-        "@3", "im",  # unmatched slot preserved verbatim!
+        "@3",  # Always-OCR: unmatched slot omits OMR lyric draft!
         "@4", "Mai", "lyr-beg",
         "@5", "en", "lyr-end",
     ]
@@ -1001,7 +1005,7 @@ def test_replace_lyric_body_aborts_dp_without_ocr_x_norms_and_page_det_passes_re
     res_none = ob._replace_lyric_body(body, "Blüm-lein blüht Mai-en", musical_anchor=anchor, ocr_x_norms=None)
     assert res_none is None
 
-    # 2. With real ocr_x_norms (e.g. from page_det boxes), DP aligns cleanly and preserves dropped '@3 im'
+    # 2. With real ocr_x_norms (e.g. from page_det boxes), DP aligns cleanly and omits dropped '@3' text
     real_xs = [0.10, 0.26, 0.42, 0.74, 0.90]
     res_ok = ob._replace_lyric_body(body, "Blüm-lein blüht Mai-en", musical_anchor=anchor, ocr_x_norms=real_xs)
     assert res_ok == [
@@ -1009,7 +1013,7 @@ def test_replace_lyric_body_aborts_dp_without_ocr_x_norms_and_page_det_passes_re
         "@0", "Blüm", "lyr-beg",
         "@1", "lein", "lyr-end",
         "@2", "blüht",
-        "@3", "im",
+        "@3",
         "@4", "Mai", "lyr-beg",
         "@5", "en", "lyr-end",
     ]
@@ -1074,10 +1078,15 @@ def test_verse_gt_1_never_overwritten_when_corridor_has_single_verse():
     backend = ob.RapidOCRBackend(lang="LATIN", ocr_version="PPOCRV5", use_det=False)
     refined, stats = ob.refine_bekern_with_ocr(tokens, page, regions, backend, conf_thresh=0.70)
 
-    # Verse 2 OMR draft MUST remain untouched (never overwritten with verse 1 "Blüm"/"lein"/"blüht"!)
-    assert refined == tokens
+    # Verse 2 MUST NEVER be overwritten with verse 1 AND Always-OCR strips OMR lyric words!
+    assert refined == [
+        "<sys>", "clef-G2", "4c", "4d", "4e",
+        "<sys_lyr>", "v=2", "@0", "lyr-beg", "@1", "lyr-end", "@2", "</text_span>",
+        "bar",
+    ]
     assert stats["ocr_spans_replaced"] == 0
-    assert stats["ocr_spans_kept_omr"] == 1
+    assert stats["ocr_spans_kept_omr"] == 0
+    assert stats["ocr_lyric_spans_omitted"] == 1
 
 
 def test_has_ink_guard_vlm_loop_guard_and_paddleocr_vl_bf16_defaults():
@@ -1249,7 +1258,7 @@ def test_a2_dp_no_shift_by_1_with_missing_first_syllable_and_corridor_mapping():
         musical_anchor=anchor,
         corridor_bbox=[0.10, 0.40, 0.90, 0.48],
     )
-    assert out == ["v=1", "@0", "so", "@1", "la", "@2", "ti", "@3", "do"]
+    assert out == ["v=1", "@0", "@1", "la", "@2", "ti", "@3", "do"]
 
 
 def test_a2_resolve_verse_number_and_sanitize_and_tier2_char_x():
@@ -1368,3 +1377,122 @@ def test_dir_tempo_margin_and_lyric_corridor_isolation():
         lyric_corridor_bboxes=lyric_corridors,
     )
     assert m2 is None
+
+
+# ---------------------------------------------------------------------------
+# Always-OCR Lyrics-Free Policy Tests (Part C)
+# ---------------------------------------------------------------------------
+
+
+def test_always_ocr_zero_text_anchors_and_lyr_ext_populated_cleanly():
+    """(a) Lyrics-free OMR structural anchors (`@k` and `@k lyr-ext` with zero text)
+    are populated cleanly by OCR, including single-syllable `@k lyr-ext` extenders.
+    """
+    import lyric_ocr_stitch as los
+
+    img = np.full((200, 400, 3), 255, dtype=np.uint8)
+    tokens = [
+        "<sys>", "clef-G2", "4c", "4d", "4e",
+        "<sys_lyr>", "v=1", "@0", "lyr-beg", "@1", "lyr-end", "@2", "lyr-ext", "</text_span>",
+        "bar",
+    ]
+    regions = [
+        {
+            "span_idx": 0,
+            "cls": "lyric_block",
+            "bbox": [0.10, 0.40, 0.85, 0.50],
+            "musical_anchor": {"system_index": 1, "verse": 1},
+        }
+    ]
+    backend = MockOCRBackend([("Blüm-lein blüht", 0.96)])
+
+    refined, stats = ob.refine_bekern_with_ocr(tokens, img, regions, backend, conf_thresh=0.65)
+    assert refined == [
+        "<sys>", "clef-G2", "4c", "4d", "4e",
+        "<sys_lyr>", "v=1", "@0", "lyr-beg", "Blüm", "@1", "lyr-end", "lein", "@2", "lyr-ext", "blüht", "</text_span>",
+        "bar",
+    ]
+    assert stats["ocr_spans_replaced"] == 1
+    assert stats["ocr_spans_kept_omr"] == 0
+    assert stats["ocr_lyric_spans_omitted"] == 0
+
+    # Also verify _replace_lyric_body_from_recovered populates zero-text `@k lyr-ext`
+    body_zero = ["v=1", "@0", "@1", "lyr-ext"]
+    recovered = [
+        los.RecoveredSyllable("A", "single", 0.20, False),
+        los.RecoveredSyllable("men", "single", 0.65, False),
+    ]
+    out = ob._replace_lyric_body_from_recovered(body_zero, recovered)
+    assert out == ["v=1", "@0", "A", "@1", "lyr-ext", "men"]
+
+
+@pytest.mark.parametrize(
+    "backend_factory",
+    [
+        lambda: MockOCRBackend([("", 0.0)], name="empty_ocr"),
+        lambda: MockOCRBackend([("Blüm-lein blüht", 0.30)], name="low_conf_ocr"),
+        lambda: FailingOCRBackend(),
+    ],
+)
+def test_always_ocr_empty_low_conf_or_failing_omits_lyric_words(backend_factory):
+    """(b) Empty, low-confidence, or failing OCR on a <sys_lyr> span emits zero OMR
+    lyric words (retaining only structural anchors) and increments
+    ocr_lyric_spans_omitted == 1 while keeping ocr_spans_kept_omr == 0.
+    """
+    img = np.full((200, 400, 3), 255, dtype=np.uint8)
+    tokens = [
+        "<sys>", "clef-G2", "4c", "4d", "4e",
+        "<sys_lyr>", "v=1", "@0", "DraftA", "lyr-beg", "@1", "DraftB", "lyr-end", "@2", "DraftC", "lyr-ext", "</text_span>",
+        "bar",
+    ]
+    regions = [
+        {
+            "span_idx": 0,
+            "cls": "lyric_block",
+            "bbox": [0.10, 0.40, 0.85, 0.50],
+            "musical_anchor": {"system_index": 1, "verse": 1},
+        }
+    ]
+    refined, stats = ob.refine_bekern_with_ocr(tokens, img, regions, backend_factory(), conf_thresh=0.65)
+    assert refined == [
+        "<sys>", "clef-G2", "4c", "4d", "4e",
+        "<sys_lyr>", "v=1", "@0", "lyr-beg", "@1", "lyr-end", "@2", "lyr-ext", "</text_span>",
+        "bar",
+    ]
+    assert stats["ocr_spans_replaced"] == 0
+    assert stats["ocr_spans_kept_omr"] == 0
+    assert stats["ocr_lyric_spans_omitted"] == 1
+
+
+def test_always_ocr_dp_aligner_commits_geometrically_when_omr_draft_empty():
+    """(c) _align_syllables_monotonic_dp uses pure geometric scoring when all omr_slots
+    have omr_draft == '' and commits well-aligned syllables cleanly.
+    """
+    omr_anchors_only = [
+        ("", 0.10),
+        ("", 0.28),
+        ("", 0.46),
+        ("", 0.64),
+        ("", 0.82),
+    ]
+    # 4 OCR syllables (slot 2 at x=0.46 dropped by OCR), with slight realistic x-jitter (~0.02..0.11)
+    ocr_syls = [
+        ("Blüm", 0.11),
+        ("lein", 0.30),
+        ("Mai", 0.66),
+        ("en", 0.84),
+    ]
+    committed = ob._align_syllables_monotonic_dp(ocr_syls, omr_anchors_only)
+    assert committed == {0: "Blüm", 1: "lein", 3: "Mai", 4: "en"}
+
+    # Even with dx = 0.115 (which would fail 0.55*(1 - 0.115/0.18) = 0.199 < 0.35 if diluted),
+    # pure geometric score 1.0 - 0.115/0.18 = 0.361 >= 0.35 commits cleanly!
+    omr_3 = [("", 0.15), ("", 0.50), ("", 0.85)]
+    ocr_3 = [("Do", 0.26), ("Re", 0.61), ("Mi", 0.96)]
+    committed_3 = ob._align_syllables_monotonic_dp(ocr_3, omr_3)
+    assert committed_3 == {0: "Do", 1: "Re", 2: "Mi"}
+
+    # dx > 0.25 must still be rejected (-inf)
+    ocr_far = [("Far", 0.95)]
+    omr_far = [("", 0.10), ("", 0.20)]
+    assert ob._align_syllables_monotonic_dp(ocr_far, omr_far) is None

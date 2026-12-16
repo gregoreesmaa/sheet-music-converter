@@ -1252,6 +1252,15 @@ def _match_region_for_span(
     return None
 
 
+def _strip_lyric_text_tokens(body_tokens: Sequence[str]) -> List[str]:
+    """Retain ONLY structural lyric tokens (verse markers, ``@nidx`` anchors, and ``lyr-*`` affixes)."""
+    return [
+        tok
+        for tok in body_tokens
+        if _VERSE_RE.match(tok) or _ANCHOR_RE.match(tok) or tok in LYRIC_AFFIX_TOKENS
+    ]
+
+
 def _replace_non_lyric_body(body_tokens: Sequence[str], ocr_text: str) -> List[str]:
     """Replace only UTF-8 payload tokens in a non-lyric span, preserving ``@nidx`` anchors."""
     words = ocr_text.split()
@@ -1484,6 +1493,8 @@ def _align_syllables_monotonic_dp(
         x_ocr = _minmax_normalize_coords(x_ocr)
         x_note = _minmax_normalize_coords(x_note)
 
+    anchor_only = all(not str(t or "").strip() for t, _ in omr_slots)
+
     # Precompute pair scores S(i, j) and |dx|
     pair_scores: List[List[float]] = [[0.0] * n for _ in range(m)]
     pair_dxs: List[List[float]] = [[0.0] * n for _ in range(m)]
@@ -1492,12 +1503,18 @@ def _align_syllables_monotonic_dp(
         xi = x_ocr[i]
         for j in range(n):
             dx = abs(xi - x_note[j])
-            sim = _syllable_similarity(txt_i, omr_slots[j][0])
             pair_dxs[i][j] = dx
-            if dx > 0.25 and sim < 0.50:
-                pair_scores[i][j] = -math.inf
+            if anchor_only:
+                if dx > 0.25:
+                    pair_scores[i][j] = -math.inf
+                else:
+                    pair_scores[i][j] = 1.0 - dx / 0.18
             else:
-                pair_scores[i][j] = 0.55 * (1.0 - dx / 0.18) + 0.45 * sim
+                sim = _syllable_similarity(txt_i, omr_slots[j][0])
+                if dx > 0.25 and sim < 0.50:
+                    pair_scores[i][j] = -math.inf
+                else:
+                    pair_scores[i][j] = 0.55 * (1.0 - dx / 0.18) + 0.45 * sim
 
     # Needleman-Wunsch DP with gap penalty -0.15
     gap = -0.15
@@ -1616,12 +1633,17 @@ def _parse_lyric_body_slots(
     if not slots:
         return None
 
-    # Pure melisma slots (`lyr-ext` with no text) do not consume OCR syllables
-    text_slot_indices = [
-        idx
-        for idx, s in enumerate(slots)
-        if s["text_toks"] or not (set(s["pre_affix"] + s["post_affix"]) == {"lyr-ext"})
-    ]
+    if all(not s["text_toks"] for s in slots):
+        # Lyrics-free OMR structural anchors: every slot (including `@k lyr-ext`
+        # single-syllable extenders) receives OCR text.
+        text_slot_indices = list(range(len(slots)))
+    else:
+        # Pure melisma slots (`lyr-ext` with no text) do not consume OCR syllables
+        text_slot_indices = [
+            idx
+            for idx, s in enumerate(slots)
+            if s["text_toks"] or not (set(s["pre_affix"] + s["post_affix"]) == {"lyr-ext"})
+        ]
     if not text_slot_indices:
         return None
     return prefix_tokens, slots, text_slot_indices
@@ -1761,7 +1783,7 @@ def _replace_lyric_body_from_recovered(
                     post_affix.append(mapped_afx)
             out.extend(post_affix)
         else:
-            out.extend(s["text_toks"])
+            # Always-OCR policy: never leak OMR lyric text on unmatched slots.
             out.extend(s["post_affix"])
     return out
 
@@ -1919,8 +1941,7 @@ def _replace_lyric_body(
             use_txt_prefix = bool(orig_toks) and all(t.startswith("txt_") for t in orig_toks)
             new_tok = f"txt_{slot_replacements[idx]}" if use_txt_prefix else slot_replacements[idx]
             out.append(new_tok)
-        else:
-            out.extend(s["text_toks"])
+        # Always-OCR policy: never emit s["text_toks"] on unmatched slots.
         out.extend(s["post_affix"])
     return out
 
@@ -2340,6 +2361,7 @@ def refine_bekern_with_ocr(
         "ocr_regions_cropped": 0,
         "ocr_spans_replaced": 0,
         "ocr_spans_kept_omr": 0,
+        "ocr_lyric_spans_omitted": 0,
         "ocr_dummy_bbox_skipped": 0,
         "ocr_spans_rejected_validator": 0,
         "ocr_lyric_strips_stitched": 0,
@@ -2443,22 +2465,25 @@ def refine_bekern_with_ocr(
                 used_region_indices,
             )
 
+            is_lyric = _is_lyric_open_tag(open_tok)
             refined_body: Optional[List[str]] = None
             if matched is None:
-                stats["ocr_spans_kept_omr"] += 1
+                if not is_lyric:
+                    stats["ocr_spans_kept_omr"] += 1
             else:
                 r_idx, reg = matched
                 used_region_indices.add(r_idx)
                 canon_tag = _canonical_open_tag(open_tok)
                 if reg.get("is_dummy_bbox") or is_dummy_bbox(reg.get("bbox")):
                     stats["ocr_dummy_bbox_skipped"] += 1
-                    stats["ocr_spans_kept_omr"] += 1
+                    if not is_lyric:
+                        stats["ocr_spans_kept_omr"] += 1
                 else:
                     stats["ocr_regions_cropped"] += 1
                     handled_by_lyric_stitch = False
 
                     # For <sys_lyr> spans, attempt dash-free compacted corridor stitching first
-                    if _is_lyric_open_tag(open_tok):
+                    if is_lyric:
                         try:
                             import lyric_ocr_stitch as _lyric_stitch
 
@@ -2508,7 +2533,6 @@ def refine_bekern_with_ocr(
                                     # Never assign verse 1 (per_verse_syls[0]) to verse 2+ when
                                     # the corridor yielded fewer verse strips than verse_1idx.
                                     chosen_syls = []
-                                    stats["ocr_spans_kept_omr"] += 1
                                     handled_by_lyric_stitch = True
                                 if chosen_syls:
                                     cand_body = _replace_lyric_body_from_recovered(
@@ -2569,20 +2593,26 @@ def refine_bekern_with_ocr(
                             crop_arr = (
                                 np.asarray(raw_crop.image) if hasattr(raw_crop, "image") else np.asarray(raw_crop)
                             )
-                            if isinstance(backend, HybridOCRBackend):
-                                ocr_text, ocr_conf = backend.recognize_crop(
-                                    crop_arr,
-                                    is_handwritten=is_handwritten,
-                                )
-                            else:
-                                ocr_text, ocr_conf = backend.recognize_crop(crop_arr)
-                            clean_text = _sanitize_ocr_text(ocr_text)
+                            try:
+                                if isinstance(backend, HybridOCRBackend):
+                                    ocr_text, ocr_conf = backend.recognize_crop(
+                                        crop_arr,
+                                        is_handwritten=is_handwritten,
+                                    )
+                                else:
+                                    ocr_text, ocr_conf = backend.recognize_crop(crop_arr)
+                                clean_text = _sanitize_ocr_text(ocr_text)
+                            except Exception as exc:
+                                logger.debug("Crop OCR fallback error for %s: %s", open_tok, exc)
+                                clean_text = ""
+                                ocr_conf = 0.0
 
                         if clean_text and float(ocr_conf) >= float(conf_thresh):
                             if not validate_ocr_text_for_tag(open_tok, clean_text):
                                 stats["ocr_spans_rejected_validator"] += 1
-                                stats["ocr_spans_kept_omr"] += 1
-                            elif _is_lyric_open_tag(open_tok):
+                                if not is_lyric:
+                                    stats["ocr_spans_kept_omr"] += 1
+                            elif is_lyric:
                                 lyric_ocr_x_norms = (
                                     _extract_page_det_lyric_x_norms(page_dets, claimed_dets)
                                     if page_det_active and claimed_dets
@@ -2598,17 +2628,22 @@ def refine_bekern_with_ocr(
                                     refined_body = cand_body
                                     stats["ocr_spans_replaced"] += 1
                                     used_det_indices.update(claimed_dets)
-                                else:
-                                    stats["ocr_spans_kept_omr"] += 1
                             else:
                                 refined_body = _replace_non_lyric_body(body, clean_text)
                                 stats["ocr_spans_replaced"] += 1
                                 used_det_indices.update(claimed_dets)
                         else:
-                            stats["ocr_spans_kept_omr"] += 1
+                            if not is_lyric:
+                                stats["ocr_spans_kept_omr"] += 1
 
             out_tokens.append(open_tok)
-            out_tokens.extend(refined_body if refined_body is not None else body)
+            if refined_body is not None:
+                out_tokens.extend(refined_body)
+            elif is_lyric:
+                out_tokens.extend(_strip_lyric_text_tokens(body))
+                stats["ocr_lyric_spans_omitted"] += 1
+            else:
+                out_tokens.extend(body)
             if has_close:
                 out_tokens.append(TEXT_SPAN_CLOSE_TOKEN)
             continue
