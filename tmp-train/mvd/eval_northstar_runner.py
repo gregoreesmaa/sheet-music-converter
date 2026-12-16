@@ -29,6 +29,7 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import concurrent.futures
 import dataclasses
 import json
 import os
@@ -205,6 +206,197 @@ def backfill_legacy_manifest_metadata(manifest: dict[str, Any]) -> int:
     return n_filled
 
 
+_WORKER_NS: tuple[Any, ...] | None = None
+
+
+def _init_scoring_worker(northstar_root_str: str) -> None:
+    """ProcessPoolExecutor initializer: import ``omr_northstar`` once per worker."""
+    global _WORKER_NS
+    _WORKER_NS = _import_northstar(pathlib.Path(northstar_root_str))
+
+
+def _score_single_page(
+    rec: Mapping[str, Any],
+    pred_dir: pathlib.Path | None,
+    oracle: bool,
+    lat: float | None,
+    cer: Any,
+    scoring: Any,
+    stress: Any,
+) -> tuple[Any, dict[str, Any], dict[str, Any] | None, bool]:
+    """Score one manifest page record and return ``(pm, row, neg_result, is_missing)``."""
+    pid = str(rec["page_id"])
+    wid = str(rec["work_id"])
+    dom = str(rec["domain"])
+    tier = str(rec["complexity_tier"])
+    anchor = rec.get("paired_anchor_id")
+    is_neg = bool(rec.get("is_negative_control", False))
+    neg_type = str(rec.get("negative_control_type", "non_music"))
+    prov = rec.get("provenance") if isinstance(rec.get("provenance"), Mapping) else {}
+    engraver = prov.get("engraver_or_publisher") or rec.get("engraver")
+    source_type = prov.get("source_type") or rec.get("source_type")
+    visual_severity = rec.get("visual_severity")
+    era = str(rec["era"]).strip() if isinstance(rec.get("era"), str) and rec["era"].strip() else None
+    raw_ca = rec.get("capture_artifacts")
+    capture_artifacts = (
+        [str(x).strip() for x in raw_ca if isinstance(x, str) and x.strip()]
+        if isinstance(raw_ca, Sequence) and not isinstance(raw_ca, (str, bytes))
+        else []
+    )
+
+    gt_path = pathlib.Path(rec["gt_musicxml"])
+    gt_xml = read_musicxml_file(gt_path)
+
+    pred_source = "oracle-gt"
+    is_missing = False
+    if oracle:
+        pred_xml = gt_xml
+    else:
+        assert pred_dir is not None
+        pred_file = find_prediction_file(pred_dir, pid)
+        if pred_file is not None:
+            pred_source = str(pred_file)
+            try:
+                pred_xml = read_musicxml_file(pred_file)
+            except Exception:  # noqa: BLE001
+                pred_xml = ""
+        else:
+            # If a system wrote an explicit `.abstain` marker on a negative control,
+            # treat it as a valid empty MusicXML (0 hallucinated notes).
+            if is_neg and (pred_dir / f"{pid}.abstain").is_file():
+                pred_xml = EMPTY_VALID_MUSICXML
+                pred_source = "abstain-marker"
+            else:
+                is_missing = True
+                pred_source = "missing"
+                pred_xml = ""
+
+    pm = cer.score_musicxml_pair(
+        pred_xml,
+        gt_xml,
+        page_id=pid,
+        work_id=wid,
+        domain=dom,
+        tier=tier,
+        paired_anchor_id=str(anchor) if anchor else None,
+        engraver=str(engraver) if engraver else None,
+        latency_s=lat,
+        is_negative_control=is_neg,
+    )
+    if hasattr(pm, "source_type") and hasattr(pm, "visual_severity"):
+        _rep_kwargs: dict[str, Any] = {
+            "source_type": str(source_type) if source_type else None,
+            "visual_severity": str(visual_severity) if visual_severity else None,
+        }
+        if hasattr(pm, "is_negative_control"):
+            _rep_kwargs["is_negative_control"] = is_neg
+        pm = dataclasses.replace(pm, **_rep_kwargs)
+    pq = scoring.compute_page_quality(pm)
+
+    s_expr_music = getattr(pm, "s_expr_music", None)
+    s_expr_text = getattr(pm, "s_expr_text", None)
+
+    row: dict[str, Any] = {
+        "page_id": pid,
+        "work_id": wid,
+        "domain": dom,
+        "tier": tier,
+        "era": era,
+        "capture_artifacts": capture_artifacts,
+        "visual_severity": str(visual_severity) if visual_severity else None,
+        "source_type": str(source_type) if source_type else None,
+        "is_negative_control": is_neg,
+        "pred_source": pred_source,
+        "parseable": pm.parseable,
+        "q_score": round(pq.q_score, 4),
+        "s_note": round(pm.s_note, 4),
+        "s_struct": round(pm.s_struct, 4),
+        "s_expr": round(pm.s_expr, 4),
+        "s_expr_music": round(float(s_expr_music), 4) if s_expr_music is not None else None,
+        "s_expr_text": round(float(s_expr_text), 4) if s_expr_text is not None else None,
+        "s_play": round(pm.s_play, 4),
+        "wfpp": round(pq.effective_wfpp, 4),
+        "ntsr": round(pq.ntsr, 4),
+        "n_gt": pm.n_gt,
+        "n_pred": pm.n_pred,
+        "m_gt": pm.m_gt,
+        "m_pred": pm.m_pred,
+        "bsvr": round(pm.bsvr, 4),
+        "catastrophic_failure": pq.catastrophic_failure,
+        "cf_reasons": list(pq.cf_reasons),
+        "latency_s": lat,
+    }
+
+    neg_result: dict[str, Any] | None = None
+    if is_neg:
+        if pred_source == "missing":
+            # Unified missing-NC policy (matches omr_northstar/scoring.py):
+            # missing NC predictions count as failures while still recording
+            # missing_prediction and n_missing.
+            row["negative_control_passed"] = False
+            row["negative_control_failures"] = ["missing_prediction"]
+            neg_result = {
+                "page_id": pid,
+                "page_type": neg_type,
+                "pred_note_count": None,
+                "passed": False,
+                "inconclusive": False,
+                "missing_prediction": True,
+                "gate_failures": ["missing_prediction"],
+            }
+        else:
+            # Match omr_northstar/scoring.py nc_gate 100%: fail whenever
+            # (not pm.parseable) or pm.n_pred != 0 or pm.m_pred != 0.
+            nc = stress.score_negative_control(pred_note_count=max(0, pm.n_pred), page_type=neg_type)
+            gate_failures = list(nc.gate_failures)
+            if not pm.parseable:
+                gate_failures.append(f"unparseable_output on {neg_type}")
+            if pm.n_pred < 0:
+                gate_failures.append(f"negative_note_count={pm.n_pred} on {neg_type}")
+            if pm.m_pred != 0:
+                gate_failures.append(f"hallucinated_measures={pm.m_pred} on {neg_type}")
+            nc_passed = bool(pm.parseable and pm.n_pred == 0 and pm.m_pred == 0)
+            row["negative_control_passed"] = nc_passed
+            row["negative_control_failures"] = gate_failures
+            neg_result = {
+                "page_id": pid,
+                "page_type": neg_type,
+                "parseable": bool(pm.parseable),
+                "pred_note_count": pm.n_pred,
+                "pred_measure_count": pm.m_pred,
+                "passed": nc_passed,
+                "inconclusive": False,
+                "missing_prediction": False,
+                "gate_failures": gate_failures,
+            }
+
+    return pm, row, neg_result, is_missing
+
+
+def _score_page_worker(
+    task: tuple[Mapping[str, Any], str | None, bool, float | None],
+) -> tuple[Any, dict[str, Any], dict[str, Any] | None, bool]:
+    """Top-level picklable worker entry point for parallel page scoring."""
+    assert _WORKER_NS is not None
+    cer, _cli, scoring, stress, _validate = _WORKER_NS
+    rec, pred_dir_str, oracle, lat = task
+    pred_dir = pathlib.Path(pred_dir_str) if pred_dir_str is not None else None
+    return _score_single_page(rec, pred_dir, oracle, lat, cer, scoring, stress)
+
+
+def _resolve_scoring_workers(workers: int, n_pages: int) -> int:
+    """Resolve effective CPU worker count for page scoring."""
+    req = int(workers)
+    if req == 1 or n_pages <= 1:
+        return 1
+    if req <= 0:
+        # Auto mode: avoid Windows process-spawn overhead on tiny manifests/tests.
+        if n_pages < 16:
+            return 1
+        return max(1, min(8, os.cpu_count() or 1, n_pages))
+    return max(1, min(req, n_pages))
+
+
 def evaluate_manifest(
     *,
     manifest_path: pathlib.Path,
@@ -216,6 +408,7 @@ def evaluate_manifest(
     strict_validate: bool = True,
     n_boot: int = 1000,
     bootstrap_seed: int = 42,
+    workers: int = 0,
 ) -> tuple[dict[str, Any], list[dict[str, Any]], str]:
     """Run full OMR-NorthStar evaluation and return `(report, per_page_rows, scorecard_text)`."""
     cer, cli, scoring, stress, validate = _import_northstar(northstar_root)
@@ -249,156 +442,40 @@ def evaluate_manifest(
     neg_results: list[dict[str, Any]] = []
     missing_preds = 0
 
-    for rec in pages_spec:
-        pid = str(rec["page_id"])
-        wid = str(rec["work_id"])
-        dom = str(rec["domain"])
-        tier = str(rec["complexity_tier"])
-        anchor = rec.get("paired_anchor_id")
-        is_neg = bool(rec.get("is_negative_control", False))
-        neg_type = str(rec.get("negative_control_type", "non_music"))
-        prov = rec.get("provenance") if isinstance(rec.get("provenance"), Mapping) else {}
-        engraver = prov.get("engraver_or_publisher") or rec.get("engraver")
-        source_type = prov.get("source_type") or rec.get("source_type")
-        visual_severity = rec.get("visual_severity")
-        era = str(rec["era"]).strip() if isinstance(rec.get("era"), str) and rec["era"].strip() else None
-        raw_ca = rec.get("capture_artifacts")
-        capture_artifacts = (
-            [str(x).strip() for x in raw_ca if isinstance(x, str) and x.strip()]
-            if isinstance(raw_ca, Sequence) and not isinstance(raw_ca, (str, bytes))
-            else []
-        )
+    eff_workers = _resolve_scoring_workers(workers, len(pages_spec))
+    if eff_workers > 1:
+        pred_dir_str = str(pred_dir) if pred_dir is not None else None
+        tasks = [
+            (rec, pred_dir_str, oracle, timing_by_page.get(str(rec["page_id"])))
+            for rec in pages_spec
+        ]
+        chunksize = max(1, len(tasks) // (eff_workers * 4))
+        with concurrent.futures.ProcessPoolExecutor(
+            max_workers=eff_workers,
+            initializer=_init_scoring_worker,
+            initargs=(str(northstar_root.resolve()),),
+        ) as pool:
+            scored_iter = list(pool.map(_score_page_worker, tasks, chunksize=chunksize))
+    else:
+        scored_iter = [
+            _score_single_page(
+                rec,
+                pred_dir,
+                oracle,
+                timing_by_page.get(str(rec["page_id"])),
+                cer,
+                scoring,
+                stress,
+            )
+            for rec in pages_spec
+        ]
 
-        gt_path = pathlib.Path(rec["gt_musicxml"])
-        gt_xml = read_musicxml_file(gt_path)
-
-        pred_source = "oracle-gt"
-        if oracle:
-            pred_xml = gt_xml
-        else:
-            assert pred_dir is not None
-            pred_file = find_prediction_file(pred_dir, pid)
-            if pred_file is not None:
-                pred_source = str(pred_file)
-                try:
-                    pred_xml = read_musicxml_file(pred_file)
-                except Exception:  # noqa: BLE001
-                    pred_xml = ""
-            else:
-                # If a system wrote an explicit `.abstain` marker on a negative control,
-                # treat it as a valid empty MusicXML (0 hallucinated notes).
-                if is_neg and (pred_dir / f"{pid}.abstain").is_file():
-                    pred_xml = EMPTY_VALID_MUSICXML
-                    pred_source = "abstain-marker"
-                else:
-                    missing_preds += 1
-                    pred_source = "missing"
-                    pred_xml = ""
-
-        lat = timing_by_page.get(pid)
-        pm = cer.score_musicxml_pair(
-            pred_xml,
-            gt_xml,
-            page_id=pid,
-            work_id=wid,
-            domain=dom,
-            tier=tier,
-            paired_anchor_id=str(anchor) if anchor else None,
-            engraver=str(engraver) if engraver else None,
-            latency_s=lat,
-            is_negative_control=is_neg,
-        )
-        if hasattr(pm, "source_type") and hasattr(pm, "visual_severity"):
-            _rep_kwargs: dict[str, Any] = {
-                "source_type": str(source_type) if source_type else None,
-                "visual_severity": str(visual_severity) if visual_severity else None,
-            }
-            if hasattr(pm, "is_negative_control"):
-                _rep_kwargs["is_negative_control"] = is_neg
-            pm = dataclasses.replace(pm, **_rep_kwargs)
+    for pm, row, neg_res, is_missing in scored_iter:
+        if is_missing:
+            missing_preds += 1
         page_metrics_list.append(pm)
-        pq = scoring.compute_page_quality(pm)
-
-        s_expr_music = getattr(pm, "s_expr_music", None)
-        s_expr_text = getattr(pm, "s_expr_text", None)
-
-        row: dict[str, Any] = {
-            "page_id": pid,
-            "work_id": wid,
-            "domain": dom,
-            "tier": tier,
-            "era": era,
-            "capture_artifacts": capture_artifacts,
-            "visual_severity": str(visual_severity) if visual_severity else None,
-            "source_type": str(source_type) if source_type else None,
-            "is_negative_control": is_neg,
-            "pred_source": pred_source,
-            "parseable": pm.parseable,
-            "q_score": round(pq.q_score, 4),
-            "s_note": round(pm.s_note, 4),
-            "s_struct": round(pm.s_struct, 4),
-            "s_expr": round(pm.s_expr, 4),
-            "s_expr_music": round(float(s_expr_music), 4) if s_expr_music is not None else None,
-            "s_expr_text": round(float(s_expr_text), 4) if s_expr_text is not None else None,
-            "s_play": round(pm.s_play, 4),
-            "wfpp": round(pq.effective_wfpp, 4),
-            "ntsr": round(pq.ntsr, 4),
-            "n_gt": pm.n_gt,
-            "n_pred": pm.n_pred,
-            "m_gt": pm.m_gt,
-            "m_pred": pm.m_pred,
-            "bsvr": round(pm.bsvr, 4),
-            "catastrophic_failure": pq.catastrophic_failure,
-            "cf_reasons": list(pq.cf_reasons),
-            "latency_s": lat,
-        }
-
-        if is_neg:
-            if pred_source == "missing":
-                # Unified missing-NC policy (matches omr_northstar/scoring.py):
-                # missing NC predictions count as failures while still recording
-                # missing_prediction and n_missing.
-                row["negative_control_passed"] = False
-                row["negative_control_failures"] = ["missing_prediction"]
-                neg_results.append(
-                    {
-                        "page_id": pid,
-                        "page_type": neg_type,
-                        "pred_note_count": None,
-                        "passed": False,
-                        "inconclusive": False,
-                        "missing_prediction": True,
-                        "gate_failures": ["missing_prediction"],
-                    }
-                )
-            else:
-                # Match omr_northstar/scoring.py nc_gate 100%: fail whenever
-                # (not pm.parseable) or pm.n_pred != 0 or pm.m_pred != 0.
-                nc = stress.score_negative_control(pred_note_count=max(0, pm.n_pred), page_type=neg_type)
-                gate_failures = list(nc.gate_failures)
-                if not pm.parseable:
-                    gate_failures.append(f"unparseable_output on {neg_type}")
-                if pm.n_pred < 0:
-                    gate_failures.append(f"negative_note_count={pm.n_pred} on {neg_type}")
-                if pm.m_pred != 0:
-                    gate_failures.append(f"hallucinated_measures={pm.m_pred} on {neg_type}")
-                nc_passed = bool(pm.parseable and pm.n_pred == 0 and pm.m_pred == 0)
-                row["negative_control_passed"] = nc_passed
-                row["negative_control_failures"] = gate_failures
-                neg_results.append(
-                    {
-                        "page_id": pid,
-                        "page_type": neg_type,
-                        "parseable": bool(pm.parseable),
-                        "pred_note_count": pm.n_pred,
-                        "pred_measure_count": pm.m_pred,
-                        "passed": nc_passed,
-                        "inconclusive": False,
-                        "missing_prediction": False,
-                        "gate_failures": gate_failures,
-                    }
-                )
-
+        if neg_res is not None:
+            neg_results.append(neg_res)
         per_page_rows.append(row)
 
     adversarial: dict[str, Any] = {}
@@ -464,6 +541,12 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--no-strict-validate", action="store_true")
     parser.add_argument("--n-boot", type=int, default=1000)
     parser.add_argument("--bootstrap-seed", type=int, default=42)
+    parser.add_argument(
+        "--workers",
+        type=int,
+        default=0,
+        help="Parallel CPU worker processes for page CER scoring (0=auto, 1=sequential).",
+    )
     args = parser.parse_args(argv)
 
     if not args.oracle and args.pred_dir is None:
@@ -479,6 +562,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         strict_validate=not args.no_strict_validate,
         n_boot=args.n_boot,
         bootstrap_seed=args.bootstrap_seed,
+        workers=args.workers,
     )
 
     _atomic_write_json(args.out, report)

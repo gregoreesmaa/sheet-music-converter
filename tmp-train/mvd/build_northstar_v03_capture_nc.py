@@ -130,6 +130,383 @@ WINDOWS_FONT_CANDIDATES = [
     r"C:\Windows\Fonts\courbd.ttf",
 ]
 
+# ---------------------------------------------------------------------------
+# Universal, model-agnostic VARIANCE.md v5/v6.4 multi-renderer & degradation helpers
+# ---------------------------------------------------------------------------
+
+VALID_DEGRADATION_SCHEMES: Tuple[str, ...] = ("legacy", "variance_v5")
+MULTI_RENDERER_BACKENDS: Tuple[str, ...] = ("verovio", "lilypond", "musescore4")
+
+# 4 canonical DPI buckets (VARIANCE.md §4.1: dpi_115_145 strictly restricted to <=4 staves)
+VARIANCE_DPI_BUCKETS: Tuple[Tuple[str, int, int, int], ...] = (
+    ("dpi_115_145", 115, 145, 130),
+    ("dpi_150_185", 150, 185, 170),
+    ("dpi_190_240", 190, 240, 210),
+    ("dpi_250_300", 250, 300, 275),
+)
+
+VEROVIO_EVAL_FONTS: Tuple[str, ...] = (
+    "Leipzig",
+    "Bravura",
+    "Petaluma",
+    "Gootville",
+    "Leland",
+)
+
+MUSESCORE_EVAL_FONTS: Tuple[str, ...] = (
+    "Leland",
+    "Bravura",
+    "Edwin",
+    "Gootville",
+    "Finale Maestro",
+    "MuseJazz",
+    "Gonville",
+    "Sebastiano",
+    "Finale Broadway",
+    "Petaluma",
+)
+
+MUSESCORE_EVAL_TEXT_FONTS: Tuple[str, ...] = (
+    "Edwin",
+    "Georgia",
+    "Times New Roman",
+    "Palatino Linotype",
+    "Arial",
+    "Calibri",
+    "Cambria",
+    "Garamond",
+)
+
+LILYPOND_EVAL_FONTS: Tuple[str, ...] = ("Emmentaler",)
+
+# Challenging, model-agnostic v6.4 engraving-layer style presets (M0-M10 / E1-E10 / G1-G7)
+# Designed to stress-test ANY OMR system with OOD engraving/layout/print-tech geometry.
+V64_OOD_STYLE_PRESETS: Tuple[Dict[str, Any], ...] = (
+    {
+        "preset_id": "compact_pocket_urtext",
+        "v64_style_tags": (
+            "E1_rastral_compact",
+            "G2_cramped_spacing",
+            "M1_beam_damped",
+            "M10_mnum_every_bar",
+            "G7_print_tech_photolitho_pocket",
+        ),
+        "svg_print_tech": "photolitho_pocket_reduce",
+        "verovio_opts": {
+            "beamMaxSlope": 10,
+            "spacingLinear": 0.22,
+            "spacingNonLinear": 0.52,
+            "tupletNumHead": False,
+            "tupletAngledOnBeams": True,
+            "mnumInterval": 1,
+            "staffLineWidth": 0.14,
+            "stemWidth": 0.11,
+        },
+        "lilypond_staff_size": 13.5,
+        "lilypond_layout_overrides": (
+            "\\override Beam.damping = #2.2",
+            "\\override Score.BarNumber.break-visibility = ##(#f #t #t)",
+        ),
+        "musescore_page_size": "a5",
+        "musescore_text_font": "Georgia",
+    },
+    {
+        "preset_id": "heavy_copyist_jazz",
+        "v64_style_tags": (
+            "E1_stroke_heavy",
+            "M0_tuplet_curved_arc",
+            "M1_beam_steep",
+            "M3_meter_tall",
+            "G7_print_tech_studio_copyist",
+        ),
+        "svg_print_tech": "studio_copyist_heavy",
+        "verovio_opts": {
+            "beamMaxSlope": 20,
+            "spacingLinear": 0.30,
+            "tupletNumHead": True,
+            "tupletAngledOnBeams": True,
+            "staccatoCenter": True,
+            "staffLineWidth": 0.18,
+            "stemWidth": 0.15,
+        },
+        "lilypond_staff_size": 19.0,
+        "lilypond_layout_overrides": (
+            "\\override Beam.beam-thickness = #0.58",
+            "\\override Stem.thickness = #1.5",
+        ),
+        "musescore_page_size": "a4_land",
+        "musescore_text_font": "Arial",
+    },
+    {
+        "preset_id": "vintage_plate_narrow",
+        "v64_style_tags": (
+            "E3_slur_high_shoulder",
+            "M1_french_beaming",
+            "M4_qrest_classical",
+            "M10_divider_left_right",
+            "G7_print_tech_intaglio_plate",
+        ),
+        "svg_print_tech": "intaglio_plate",
+        "verovio_opts": {
+            "beamMaxSlope": 14,
+            "slurCurveFactor": 1.35,
+            "systemDivider": "left-right",
+            "octaveAlternativeSymbols": True,
+            "staffLineWidth": 0.13,
+            "stemWidth": 0.13,
+        },
+        "lilypond_staff_size": 16.0,
+        "lilypond_layout_overrides": (
+            "\\override Beam.french-beaming = ##t",
+            "\\override Rest.style = #'classical",
+        ),
+        "musescore_page_size": "b4",
+        "musescore_text_font": "Times New Roman",
+    },
+    {
+        "preset_id": "breitkopf_mosaic_classic",
+        "v64_style_tags": (
+            "E5_header_tight",
+            "M3_numeric_meter",
+            "M6_artic_toward_stem",
+            "G7_print_tech_breitkopf_mosaic",
+        ),
+        "svg_print_tech": "breitkopf_mosaic_type",
+        "verovio_opts": {
+            "beamMaxSlope": 12,
+            "spacingLinear": 0.25,
+            "staccatoCenter": False,
+            "mnumInterval": 5,
+            "staffLineWidth": 0.15,
+            "stemWidth": 0.12,
+        },
+        "lilypond_staff_size": 17.5,
+        "lilypond_layout_overrides": (
+            "\\numericTimeSignature",
+            "\\override Beam.damping = #1.5",
+        ),
+        "musescore_page_size": "folio",
+        "musescore_text_font": "Palatino Linotype",
+    },
+    {
+        "preset_id": "crowded_romantic_dome",
+        "v64_style_tags": (
+            "G3_crowded_touching",
+            "E3_slur_dome",
+            "M1_beam_flat",
+            "G7_print_tech_offset_litho",
+        ),
+        "svg_print_tech": "offset_litho",
+        "verovio_opts": {
+            "beamMaxSlope": 4,
+            "spacingLinear": 0.20,
+            "spacingStaff": 8,
+            "spacingSystem": 6,
+            "slurCurveFactor": 0.85,
+            "staffLineWidth": 0.16,
+        },
+        "lilypond_staff_size": 15.0,
+        "lilypond_layout_overrides": (
+            "\\override Beam.damping = #100000",
+        ),
+        "musescore_page_size": "a4",
+        "musescore_text_font": "Cambria",
+    },
+    {
+        "preset_id": "letterpress_wide_modern",
+        "v64_style_tags": (
+            "G2_stretched_spacing",
+            "M0_tuplet_bracket_forced",
+            "M6_ottava_alt",
+            "G7_print_tech_letterpress_punch",
+        ),
+        "svg_print_tech": "letterpress_punch",
+        "verovio_opts": {
+            "beamMaxSlope": 16,
+            "spacingLinear": 0.36,
+            "tupletNumHead": True,
+            "octaveAlternativeSymbols": True,
+            "staffLineWidth": 0.15,
+            "stemWidth": 0.12,
+        },
+        "lilypond_staff_size": 18.0,
+        "lilypond_layout_overrides": (
+            "\\override TupletBracket.bracket-visibility = ##t",
+        ),
+        "musescore_page_size": "a4",
+        "musescore_text_font": "Calibri",
+    },
+)
+
+# Strictly forbidden Verovio options that could alter GT staves/systems
+_FORBIDDEN_VEROVIO_OPTS = frozenset({"hideEmptyStaves", "condense"})
+
+
+def _deterministic_rng(seed: int, namespace: str, key: str) -> random.Random:
+    digest = hashlib.sha256(f"{seed}:{namespace}:{key}".encode("utf-8")).digest()
+    return random.Random(int.from_bytes(digest[:8], "big"))
+
+
+def classify_dpi_bucket(dpi: int) -> str:
+    """Map an integer DPI to one of the 4 canonical VARIANCE.md DPI buckets."""
+    d = int(dpi)
+    if d <= 145:
+        return "dpi_115_145"
+    if d <= 185:
+        return "dpi_150_185"
+    if d <= 240:
+        return "dpi_190_240"
+    return "dpi_250_300"
+
+
+def select_dpi_for_work(seed: int, key: str, n_staves: int = 2) -> Tuple[int, str]:
+    """Deterministically select (dpi, dpi_bucket) honoring VARIANCE.md <=4 staves guard on dpi_115_145."""
+    rng = _deterministic_rng(seed, "dpi", key)
+    if int(n_staves) <= 4:
+        # Target weights: 15% low, 30% mid-low, 35% mid-high, 20% high
+        weights = (0.15, 0.30, 0.35, 0.20)
+        pool = VARIANCE_DPI_BUCKETS
+    else:
+        # Strictly exclude dpi_115_145 when n_staves > 4 (VARIANCE.md §4.1)
+        weights = (0.35, 0.40, 0.25)
+        pool = VARIANCE_DPI_BUCKETS[1:]
+    bucket_name, lo, hi, _mid = rng.choices(pool, weights=weights, k=1)[0]
+    dpi_val = rng.randint(lo, hi)
+    return dpi_val, bucket_name
+
+
+def select_v64_style_preset(seed: int, key: str) -> Dict[str, Any]:
+    """Deterministically select an OOD v6.4 engraving-layer style preset."""
+    rng = _deterministic_rng(seed, "v64_style", key)
+    preset = rng.choice(V64_OOD_STYLE_PRESETS)
+    return dict(preset)
+
+
+def plan_clean_degraded_split(n_items: int, clean_ratio: float, seed: int) -> List[bool]:
+    """Deterministically assign True (clean) vs False (degraded) for n_items."""
+    if not (0.0 <= float(clean_ratio) <= 1.0):
+        raise ValueError(f"clean_ratio must be in [0.0, 1.0], got {clean_ratio!r}")
+    n_clean = int(round(n_items * float(clean_ratio)))
+    n_clean = max(0, min(n_items, n_clean))
+    flags = [True] * n_clean + [False] * (n_items - n_clean)
+    rng = _deterministic_rng(seed, "clean_split", str(n_items))
+    rng.shuffle(flags)
+    return flags
+
+
+def select_multi_renderer_plan(
+    seed: int,
+    key: str,
+    *,
+    n_staves: int = 2,
+    has_tab: bool = False,
+    has_perc: bool = False,
+    enable_v64_style: bool = False,
+    dpi_variance: bool = False,
+    allowed_backends: Sequence[str] = MULTI_RENDERER_BACKENDS,
+) -> Dict[str, Any]:
+    """Deterministically pick (engraver_backend, font, text_font, dpi, dpi_bucket, v64_preset, v64_style_tags)."""
+    backends = tuple(allowed_backends) if allowed_backends else MULTI_RENDERER_BACKENDS
+    rng = _deterministic_rng(seed, "multi_renderer", key)
+    backend = rng.choice(backends)
+
+    if backend == "verovio":
+        font = rng.choice(VEROVIO_EVAL_FONTS)
+        text_font = rng.choice(MUSESCORE_EVAL_TEXT_FONTS)
+    elif backend == "lilypond":
+        font = rng.choice(LILYPOND_EVAL_FONTS)
+        text_font = rng.choice(("Georgia", "Times New Roman", "Arial", "Cambria"))
+    elif backend == "musescore4":
+        font = rng.choice(MUSESCORE_EVAL_FONTS)
+        text_font = rng.choice(MUSESCORE_EVAL_TEXT_FONTS)
+    else:
+        font = "Bravura"
+        text_font = "Georgia"
+
+    if dpi_variance:
+        dpi, dpi_bucket = select_dpi_for_work(seed, key, n_staves=n_staves)
+    else:
+        dpi, dpi_bucket = 200, "dpi_190_240"
+
+    v64_preset: Optional[Dict[str, Any]] = None
+    v64_tags: List[str] = []
+    if enable_v64_style:
+        v64_preset = select_v64_style_preset(seed, key)
+        v64_tags = list(v64_preset["v64_style_tags"])
+        if dpi_bucket == "dpi_115_145":
+            v64_tags.append("D7_low_dpi_pocket")
+        elif dpi_bucket == "dpi_250_300":
+            v64_tags.append("D7_high_dpi_master")
+
+    return {
+        "engraver_backend": backend,
+        "font": font,
+        "text_font": text_font,
+        "dpi": dpi,
+        "dpi_bucket": dpi_bucket,
+        "v64_preset": v64_preset,
+        "v64_style_tags": v64_tags,
+        "has_tab": bool(has_tab),
+        "has_perc": bool(has_perc),
+    }
+
+
+def build_photo_degrade_cmd(
+    src_img: pathlib.Path,
+    work_dir: pathlib.Path,
+    *,
+    profile: Optional[str],
+    seed: int,
+    strength: float,
+    jpeg_quality: int,
+    scale_min: Optional[float] = 0.85,
+    max_width: int = 2200,
+    suffix: str = "_deg",
+    profile_mix: Optional[str] = None,
+    variance_v3_artifacts: bool = False,
+    enforce_camera_only: bool = False,
+    exe_path: Optional[pathlib.Path] = None,
+) -> List[str]:
+    """Build deterministic photo-degrade.exe --cpu CLI invocation.
+
+    Enforces:
+      - ``enforce_camera_only=True``: forces ``--profile camera-only`` (skip_paper_aging +
+        skip_ink_degrade) for real-HW / hw-score-sim pages so ink is NEVER double-degraded.
+      - ``profile_mix="variance_v5"`` (when not camera-only): uses ``--profile-mix variance_v5``
+        for full doc-photo-degrade v5 multi-profile capture variance.
+      - Default/legacy mode: passes ``--profile <profile>`` identically to v0.3.
+    """
+    if not (40 <= int(jpeg_quality) <= 92):
+        raise ValueError(f"JPEG quality {jpeg_quality} outside [40, 92]")
+    cmd: List[str] = [
+        str(exe_path or PHOTO_DEGRADE_EXE),
+        "--input", str(src_img),
+        "--out-dir", str(work_dir),
+    ]
+    if enforce_camera_only:
+        cmd.extend(["--profile", "camera-only"])
+    elif profile_mix and profile_mix != "single":
+        cmd.extend(["--profile-mix", str(profile_mix)])
+    else:
+        cmd.extend(["--profile", str(profile or "phone-photo")])
+
+    cmd.extend([
+        "--cpu",
+        "--format", "jpeg",
+        "--jpeg-quality", str(int(jpeg_quality)),
+        "--strength", f"{float(strength):.3f}",
+    ])
+    if scale_min is not None:
+        cmd.extend(["--scale-min", f"{float(scale_min):.3f}"])
+    cmd.extend([
+        "--max-width", str(int(max_width)),
+        "--seed", str(int(seed)),
+        "--suffix", str(suffix),
+    ])
+    if variance_v3_artifacts:
+        cmd.append("--variance-v3")
+    return cmd
+
 
 def _subproc_env(extra: Optional[Dict[str, str]] = None) -> Dict[str, str]:
     env = os.environ.copy()
@@ -400,6 +777,24 @@ def extract_capture_artifacts(
         if str(params.get("frame_mode", "")) in ("inset", "detached"):
             tags.add("desk_border")
 
+        cap_prof = str(params.get("capture_profile") or "").strip().lower()
+        if cap_prof == "camera-only":
+            tags.add("camera_only")
+        elif cap_prof == "library-overhead":
+            tags.add("overhead_capture")
+        elif cap_prof == "archival-flatbed-scan":
+            tags.add("flatbed_scan")
+        elif cap_prof == "photocopy-xerox":
+            tags.add("xerox")
+        elif cap_prof == "book-gutter-bend":
+            tags.add("gutter")
+
+        bind_mode = str(params.get("binding_mode") or "").strip().lower()
+        if bind_mode in ("spiral", "wire_o", "wire-o", "3ring", "3-ring", "comb"):
+            tags.add("spiral_binding")
+        elif bind_mode in ("gutter", "book_gutter", "spine"):
+            tags.add("gutter")
+
     return sorted(tags)
 
 
@@ -408,31 +803,34 @@ def run_photo_degrade(
     dst_img: pathlib.Path,
     dst_params: pathlib.Path,
     *,
-    profile: str,
+    profile: Optional[str],
     seed: int,
     strength: float,
     jpeg_quality: int,
     scale_min: float = 0.85,
     max_width: int = 2200,
+    profile_mix: Optional[str] = None,
+    variance_v3_artifacts: bool = False,
+    enforce_camera_only: bool = False,
 ) -> Dict[str, Any]:
     """Run photo-degrade.exe --cpu --format jpeg and move outputs atomically."""
     assert 40 <= jpeg_quality <= 92, f"JPEG quality {jpeg_quality} outside [40, 92]"
     work_dir = pathlib.Path(tempfile.mkdtemp(prefix="ns03_pd_", dir=TEMP_ROOT))
     try:
-        cmd = [
-            str(PHOTO_DEGRADE_EXE),
-            "--input", str(src_img),
-            "--out-dir", str(work_dir),
-            "--profile", profile,
-            "--cpu",
-            "--format", "jpeg",
-            "--jpeg-quality", str(jpeg_quality),
-            "--strength", f"{strength:.3f}",
-            "--scale-min", f"{scale_min:.3f}",
-            "--max-width", str(max_width),
-            "--seed", str(seed),
-            "--suffix", "_deg",
-        ]
+        cmd = build_photo_degrade_cmd(
+            src_img,
+            work_dir,
+            profile=profile,
+            seed=seed,
+            strength=strength,
+            jpeg_quality=jpeg_quality,
+            scale_min=scale_min,
+            max_width=max_width,
+            suffix="_deg",
+            profile_mix=profile_mix,
+            variance_v3_artifacts=variance_v3_artifacts,
+            enforce_camera_only=enforce_camera_only,
+        )
         res = subprocess.run(cmd, env=_subproc_env(), capture_output=True, text=True, timeout=120)
         if res.returncode != 0:
             raise RuntimeError(f"photo-degrade failed ({res.returncode}): {res.stderr}\n{res.stdout}")
@@ -716,8 +1114,14 @@ def build_nc_v03(
     out_dir: pathlib.Path,
     empty_gt_path: pathlib.Path,
     seed: int = 20261203,
+    *,
+    degradation_scheme: str = "legacy",
+    clean_ratio: Optional[float] = None,
+    variance_v3_artifacts: bool = False,
 ) -> List[Dict[str, Any]]:
-    """Build 20 NC-v0.3 pages: 50/50 clean/photo, 40% landscape, 30% blank, 30% prose, 40% hard confounders."""
+    """Build 20 NC-v0.3 pages: 50/50 clean/photo (or configurable clean_ratio), 40% landscape, 30% blank, 30% prose, 40% hard confounders."""
+    if degradation_scheme not in VALID_DEGRADATION_SCHEMES:
+        raise ValueError(f"Unsupported degradation_scheme: {degradation_scheme!r}")
     rng = random.Random(seed)
     np_rng = np.random.default_rng(seed)
     fonts = _discover_fonts()
@@ -752,9 +1156,16 @@ def build_nc_v03(
         ("nc03-hard-glareblur-01", "hard_confounder_unreadable_glare_blur", True, True, 42, "phone-photo", 0.80),
     ]
 
+    clean_override: Optional[List[bool]] = None
+    if clean_ratio is not None:
+        clean_override = plan_clean_degraded_split(len(specs), clean_ratio, seed=seed + 77)
+
     records: List[Dict[str, Any]] = []
     try:
-        for idx, (slug, nc_type, is_photo, is_land, jq, prof, strength) in enumerate(specs):
+        for idx, (slug, nc_type, is_photo_default, is_land, jq, prof, strength) in enumerate(specs):
+            is_photo = (not clean_override[idx]) if clean_override is not None else is_photo_default
+            eff_jq = int(jq or (52 + (idx * 17) % 38))
+            eff_strength = float(strength if strength > 0.0 else (0.52 + (idx % 5) * 0.06))
             w, h = (2100, 1485) if is_land else (1485, 2100)
             if nc_type == "blank_staff":
                 img = _draw_blank_staves(w, h, rng, np_rng, aged=(idx % 2 == 1), hand_ruled=False)
@@ -777,6 +1188,7 @@ def build_nc_v03(
             extra_tags: List[str] = []
             if nc_type == "hard_confounder_unreadable_glare_blur":
                 extra_tags.extend(["glare", "blur", "unreadable"])
+            use_mix = "variance_v5" if (is_photo and degradation_scheme == "variance_v5") else None
             if is_photo:
                 raw_png = tmp_dir / f"{slug}_clean.png"
                 img.convert("RGB").save(raw_png, format="PNG")
@@ -786,10 +1198,12 @@ def build_nc_v03(
                     raw_png,
                     dst_img,
                     dst_prm,
-                    profile=prof or "phone-photo",
+                    profile=None if use_mix else (prof or "phone-photo"),
+                    profile_mix=use_mix,
+                    variance_v3_artifacts=variance_v3_artifacts,
                     seed=seed + 1000 + idx * 37,
-                    strength=strength,
-                    jpeg_quality=int(jq or 75),
+                    strength=eff_strength,
+                    jpeg_quality=eff_jq,
                     scale_min=0.82,
                     max_width=2100,
                 )
@@ -832,8 +1246,13 @@ def build_nc_v03(
                 "photometry": phot,
                 "optics_codec": opt,
                 "capture_artifacts": cap_tags,
+                "engraver_backend": "synthetic_nc",
+                "font": "system_sans_serif",
+                "dpi_bucket": classify_dpi_bucket(200),
+                "v64_style_tags": [],
+                "degradation_scheme": degradation_scheme if is_photo else "clean",
                 "provenance": {
-                    "source_dataset": f"northstar-v0.3-nc({'photo-degrade' if is_photo else 'clean'})",
+                    "source_dataset": f"northstar-v0.3-nc({'photo-degrade:' + (use_mix or prof or 'phone-photo') if is_photo else 'clean'})",
                     "gt_verification": "born_digital_canonical",
                     "source_type": "negative_control_photo" if is_photo else "negative_control_clean",
                 },
@@ -888,10 +1307,13 @@ def _render_verovio_single_page(
     font: str = "Leipzig",
     landscape: bool = False,
     scale: int = 38,
+    dpi: int = 200,
+    v64_preset: Optional[Mapping[str, Any]] = None,
+    seed: Optional[int] = None,
 ) -> bool:
     tk = verovio.toolkit()
     page_w, page_h = (2970, 2100) if landscape else (2100, 2970)
-    tk.setOptions({
+    opts: Dict[str, Any] = {
         "font": font,
         "pageWidth": page_w,
         "pageHeight": page_h,
@@ -900,7 +1322,12 @@ def _render_verovio_single_page(
         "breaks": "auto",
         "header": "auto",
         "footer": "none",
-    })
+    }
+    if v64_preset and isinstance(v64_preset.get("verovio_opts"), Mapping):
+        for k, v in v64_preset["verovio_opts"].items():
+            if k not in _FORBIDDEN_VEROVIO_OPTS:
+                opts[k] = v
+    tk.setOptions(opts)
     tk.loadFile(str(xml_path))
     # Auto-shrink scale slightly if >1 page so single-page GT matches 100%
     cur_scale = scale
@@ -911,7 +1338,28 @@ def _render_verovio_single_page(
     if tk.getPageCount() != 1:
         return False
     svg = tk.renderToSVG(1)
-    target_w = 2100 if landscape else 1650
+    if v64_preset:
+        try:
+            import jit_svg_perturb  # type: ignore
+
+            pt_mode = str(v64_preset.get("svg_print_tech") or "clean_vector")
+            svg_rng = _deterministic_rng(int(seed or 20261203), "svg_perturb", xml_path.stem)
+            svg_out = jit_svg_perturb.perturb_verovio_svg(
+                svg,
+                svg_rng,
+                mode=pt_mode,
+                allow_glyph_mix=True,
+                enable_tuplet_perturb=True,
+                enable_v64_perturb=True,
+            )
+            if isinstance(svg_out, tuple):
+                svg = svg_out[0]
+            elif isinstance(svg_out, str):
+                svg = svg_out
+        except Exception:
+            pass
+    base_w = 2100 if landscape else 1650
+    target_w = max(900, min(2480, int(round(base_w * (int(dpi) / 200.0)))))
     png_bytes = resvg_py.svg_to_bytes(svg_string=svg, width=target_w, background="#ffffff")
     with Image.open(io.BytesIO(png_bytes)) as im:
         im.load()
@@ -926,6 +1374,9 @@ def _render_musescore_single_page(
     dst_png: pathlib.Path,
     *,
     engraving_font: Optional[str] = None,
+    text_font: Optional[str] = None,
+    dpi: int = 200,
+    page_size: Optional[str] = None,
 ) -> bool:
     ms_tmp = pathlib.Path(tempfile.mkdtemp(prefix=f"ms4_{os.getpid()}_", dir=TEMP_ROOT))
     out_dir = ms_tmp / "out"
@@ -934,7 +1385,8 @@ def _render_musescore_single_page(
         env = _subproc_env({"TEMP": str(ms_tmp), "TMP": str(ms_tmp)})
         # NEVER set QT_QPA_PLATFORM=offscreen on Windows
         env.pop("QT_QPA_PLATFORM", None)
-        if engraving_font and SCORE_RENDER_EXE.is_file():
+        use_score_render = bool(engraving_font or text_font or page_size) and SCORE_RENDER_EXE.is_file()
+        if use_score_render:
             in_dir = ms_tmp / "in"
             in_dir.mkdir(parents=True, exist_ok=True)
             shutil.copy2(xml_path, in_dir / xml_path.name)
@@ -943,17 +1395,22 @@ def _render_musescore_single_page(
                 "--input", str(in_dir),
                 "--out", str(out_dir),
                 "--renderer", "musescore",
-                "--musescore-dpi", "200",
-                "--musescore-fonts", engraving_font,
+                "--musescore-dpi", str(int(dpi)),
                 "--require-backend",
             ]
+            if engraving_font:
+                cmd.extend(["--musescore-fonts", engraving_font])
+            if text_font:
+                cmd.extend(["--musescore-text-fonts", text_font])
+            if page_size:
+                cmd.extend(["--musescore-page-sizes", page_size])
             res = subprocess.run(cmd, env=env, capture_output=True, text=True, timeout=120)
             if res.returncode != 0:
                 return False
             pngs = sorted(out_dir.glob("*.png"))
         else:
             out_base = out_dir / "page.png"
-            cmd = [str(MUSESCORE_EXE), "-r", "200", "-o", str(out_base), str(xml_path)]
+            cmd = [str(MUSESCORE_EXE), "-r", str(int(dpi)), "-o", str(out_base), str(xml_path)]
             res = subprocess.run(cmd, env=env, capture_output=True, text=True, timeout=90)
             if res.returncode != 0:
                 return False
@@ -976,15 +1433,26 @@ def _render_musescore_single_page(
         shutil.rmtree(ms_tmp, ignore_errors=True)
 
 
-def _render_lilypond_single_page(xml_path: pathlib.Path, dst_png: pathlib.Path) -> bool:
+def _render_lilypond_single_page(
+    xml_path: pathlib.Path,
+    dst_png: pathlib.Path,
+    *,
+    dpi: int = 200,
+    v64_preset: Optional[Mapping[str, Any]] = None,
+    no_page_layout: bool = True,
+) -> bool:
     lp_tmp = pathlib.Path(tempfile.mkdtemp(prefix="lp_", dir=TEMP_ROOT))
     try:
         lp_py = LILYPOND_BIN_DIR / "python.exe"
         m2ly = LILYPOND_BIN_DIR / "musicxml2ly.py"
         lp_exe = LILYPOND_BIN_DIR / "lilypond.exe"
         ly_path = lp_tmp / "score.ly"
+        m2ly_cmd = [str(lp_py), str(m2ly), "--nd", "--nrp"]
+        if no_page_layout:
+            m2ly_cmd.append("--no-page-layout")
+        m2ly_cmd.extend(["-o", str(ly_path), str(xml_path)])
         res1 = subprocess.run(
-            [str(lp_py), str(m2ly), "--nd", "--nrp", "-o", str(ly_path), str(xml_path)],
+            m2ly_cmd,
             env=_subproc_env(),
             capture_output=True,
             text=True,
@@ -993,16 +1461,33 @@ def _render_lilypond_single_page(xml_path: pathlib.Path, dst_png: pathlib.Path) 
         if res1.returncode != 0 or not ly_path.is_file():
             return False
         ly_orig = ly_path.read_text(encoding="utf-8", errors="replace")
+        layout_block = ""
+        staff_sizes: Tuple[float, ...] = (17.0, 14.0)
+        if v64_preset:
+            pref_sz = float(v64_preset.get("lilypond_staff_size") or 17.0)
+            staff_sizes = (pref_sz, min(14.0, pref_sz - 2.5))
+            overrides = [
+                str(ov)
+                for ov in (v64_preset.get("lilypond_layout_overrides") or ())
+                if "RemoveEmptyStaves" not in str(ov)
+            ]
+            if overrides:
+                layout_block = "\\layout { \\context { \\Staff " + " ".join(overrides) + " } }\n"
         pngs: List[pathlib.Path] = []
-        for staff_sz in (17, 14):
+        for staff_sz in staff_sizes:
             for old_p in lp_tmp.glob("render*.png"):
                 old_p.unlink(missing_ok=True)
-            ly_txt = f"#(set-global-staff-size {staff_sz})\n\\paper {{ page-count = #1 tagline = ##f }}\n" + ly_orig
+            ly_txt = (
+                f"#(set-global-staff-size {staff_sz})\n"
+                "\\paper { page-count = #1 tagline = ##f }\n"
+                + layout_block
+                + ly_orig
+            )
             ly_path.write_text(ly_txt, encoding="utf-8")
 
             out_prefix = lp_tmp / "render"
             res2 = subprocess.run(
-                [str(lp_exe), "--png", "-dresolution=200", "-o", str(out_prefix), str(ly_path)],
+                [str(lp_exe), "--png", f"-dresolution={int(dpi)}", "-o", str(out_prefix), str(ly_path)],
                 env=_subproc_env(),
                 capture_output=True,
                 text=True,
@@ -1090,6 +1575,10 @@ def _make_cdr_record(
     image_license: str,
     dst_img: pathlib.Path,
     dst_gt: pathlib.Path,
+    engraver_backend: Optional[str] = None,
+    font: Optional[str] = None,
+    dpi_bucket: str = "dpi_190_240",
+    v64_style_tags: Optional[Sequence[str]] = None,
 ) -> Dict[str, Any]:
     with Image.open(dst_img) as im:
         im.load()
@@ -1099,6 +1588,25 @@ def _make_cdr_record(
         geom = {"rotation_deg": 0.0, "keystone_x_deg": 0.0, "keystone_y_deg": 0.0}
         opt = extract_optics_codec(im, dst_img, params=None)
         cap_tags = extract_capture_artifacts(im, None, geom, phot, opt)
+
+    eff_backend = engraver_backend
+    if not eff_backend:
+        el = engraver.lower()
+        if "verovio" in el:
+            eff_backend = "verovio"
+        elif "musescore" in el:
+            eff_backend = "musescore4"
+        elif "lilypond" in el:
+            eff_backend = "lilypond"
+        elif "osmd" in el:
+            eff_backend = "osmd"
+        else:
+            eff_backend = "external_engraver"
+
+    eff_font = font
+    if not eff_font:
+        m = re.search(r"\(([^)]+)\)", engraver)
+        eff_font = m.group(1) if m else ("Emmentaler" if eff_backend == "lilypond" else "default")
 
     return {
         "page_id": page_id,
@@ -1121,6 +1629,11 @@ def _make_cdr_record(
         "photometry": phot,
         "optics_codec": opt,
         "capture_artifacts": cap_tags,
+        "engraver_backend": eff_backend,
+        "font": eff_font,
+        "dpi_bucket": dpi_bucket,
+        "v64_style_tags": list(v64_style_tags or []),
+        "degradation_scheme": "clean",
         "provenance": {
             "source_dataset": source_dataset,
             "engraver_or_publisher": engraver,
@@ -1140,6 +1653,10 @@ def _make_cdr_record(
 def build_multi_engraver_cdr(
     v02_cdr_pages: List[Dict[str, Any]],
     out_dir: pathlib.Path,
+    *,
+    enable_v64_style: bool = False,
+    dpi_variance: bool = False,
+    seed: int = 20261203,
 ) -> List[Dict[str, Any]]:
     """Build 28 Multi-Engraver Protocol-B CDR pages across 7 live engraver-font engines (4 works x 7 = 28).
 
@@ -1167,7 +1684,7 @@ def build_multi_engraver_cdr(
         p for p in v02_cdr_pages if p["page_id"] not in preferred_slugs and p["page_id"] != "cdr-repeats-melody"
     ]
 
-    selected_live: List[Tuple[Dict[str, Any], pathlib.Path, Dict[str, pathlib.Path]]] = []
+    selected_live: List[Tuple[Dict[str, Any], pathlib.Path, Dict[str, pathlib.Path], Dict[str, Dict[str, Any]]]] = []
     for cand in candidates:
         if len(selected_live) >= 4:
             break
@@ -1189,35 +1706,84 @@ def build_multi_engraver_cdr(
             "lilypond": img_dir / f"cdr-lilypond-{stem}.png",
             "osmd-bravura": img_dir / f"cdr-osmd-bravura-{stem}.png",
         }
+        eng_meta: Dict[str, Dict[str, Any]] = {}
+        for eng_slug in paths:
+            dpi_val, dpi_bkt = select_dpi_for_work(seed, f"{stem}:{eng_slug}", n_staves=2) if dpi_variance else (200, "dpi_190_240")
+            preset = select_v64_style_preset(seed, f"{stem}:{eng_slug}") if enable_v64_style else None
+            tags = list(preset["v64_style_tags"]) if preset else []
+            eng_meta[eng_slug] = {"dpi": dpi_val, "dpi_bucket": dpi_bkt, "preset": preset, "tags": tags}
 
-        if not _render_lilypond_single_page(dst_gt, paths["lilypond"]):
+        if not _render_lilypond_single_page(
+            dst_gt,
+            paths["lilypond"],
+            dpi=eng_meta["lilypond"]["dpi"],
+            v64_preset=eng_meta["lilypond"]["preset"],
+        ):
             print(f"[INFO] Skipping {stem} for live 7-engraver set (LilyPond != 1 page)")
             continue
-        if not _render_musescore_single_page(dst_gt, paths["musescore4-leland"]):
+        if not _render_musescore_single_page(
+            dst_gt,
+            paths["musescore4-leland"],
+            dpi=eng_meta["musescore4-leland"]["dpi"],
+            text_font=(eng_meta["musescore4-leland"]["preset"] or {}).get("musescore_text_font") if enable_v64_style else None,
+        ):
             paths["lilypond"].unlink(missing_ok=True)
             print(f"[INFO] Skipping {stem} for live 7-engraver set (MuseScore4 Leland != 1 page)")
             continue
-        if not _render_musescore_single_page(dst_gt, paths["musescore4-bravura"], engraving_font="Bravura"):
+        if not _render_musescore_single_page(
+            dst_gt,
+            paths["musescore4-bravura"],
+            engraving_font="Bravura",
+            dpi=eng_meta["musescore4-bravura"]["dpi"],
+            text_font=(eng_meta["musescore4-bravura"]["preset"] or {}).get("musescore_text_font") if enable_v64_style else None,
+        ):
             paths["lilypond"].unlink(missing_ok=True)
             paths["musescore4-leland"].unlink(missing_ok=True)
             print(f"[INFO] Skipping {stem} for live 7-engraver set (MuseScore4 Bravura != 1 page)")
             continue
-        ok_v1 = _render_verovio_single_page(dst_gt, paths["verovio-leipzig"], font="Leipzig", landscape=(idx == 3), scale=38)
-        ok_v2 = _render_verovio_single_page(dst_gt, paths["verovio-bravura"], font="Bravura", landscape=(idx == 2), scale=36)
-        ok_v3 = _render_verovio_single_page(dst_gt, paths["verovio-petaluma"], font="Petaluma", landscape=False, scale=36)
+        ok_v1 = _render_verovio_single_page(
+            dst_gt,
+            paths["verovio-leipzig"],
+            font="Leipzig",
+            landscape=(idx == 3),
+            scale=38,
+            dpi=eng_meta["verovio-leipzig"]["dpi"],
+            v64_preset=eng_meta["verovio-leipzig"]["preset"],
+            seed=seed + idx * 11 + 1,
+        )
+        ok_v2 = _render_verovio_single_page(
+            dst_gt,
+            paths["verovio-bravura"],
+            font="Bravura",
+            landscape=(idx == 2),
+            scale=36,
+            dpi=eng_meta["verovio-bravura"]["dpi"],
+            v64_preset=eng_meta["verovio-bravura"]["preset"],
+            seed=seed + idx * 11 + 2,
+        )
+        ok_v3 = _render_verovio_single_page(
+            dst_gt,
+            paths["verovio-petaluma"],
+            font="Petaluma",
+            landscape=False,
+            scale=36,
+            dpi=eng_meta["verovio-petaluma"]["dpi"],
+            v64_preset=eng_meta["verovio-petaluma"]["preset"],
+            seed=seed + idx * 11 + 3,
+        )
         if not (ok_v1 and ok_v2 and ok_v3):
             for k, p in paths.items():
                 if k != "osmd-bravura":
                     p.unlink(missing_ok=True)
             continue
 
-        selected_live.append((cand, dst_gt, paths))
+        selected_live.append((cand, dst_gt, paths, eng_meta))
 
     if len(selected_live) < 4:
         raise RuntimeError(f"Could only render {len(selected_live)}/4 live 7-engraver works")
 
     osmd_jobs = []
-    for idx, (cand, dst_gt, paths) in enumerate(selected_live):
+    for idx, (cand, dst_gt, paths, _eng_meta) in enumerate(selected_live):
         stem = cand["page_id"].replace("cdr-", "")
         osmd_jobs.append({
             "score_id": stem,
@@ -1233,16 +1799,16 @@ def build_multi_engraver_cdr(
     osmd_ok = _render_osmd_batch(osmd_jobs)
 
     engraver_specs = (
-        ("verovio-leipzig", "Verovio (Leipzig)", "northstar-v0.3-live-verovio(font=Leipzig)"),
-        ("verovio-bravura", "Verovio (Bravura)", "northstar-v0.3-live-verovio(font=Bravura)"),
-        ("verovio-petaluma", "Verovio (Petaluma)", "northstar-v0.3-live-verovio(font=Petaluma)"),
-        ("musescore4-leland", "MuseScore 4 (Leland)", "northstar-v0.3-live-musescore4(font=Leland)"),
-        ("musescore4-bravura", "MuseScore 4 (Bravura)", "northstar-v0.3-live-musescore4(font=Bravura)"),
-        ("lilypond", "LilyPond 2.24", "northstar-v0.3-live-lilypond(2.24.4)"),
-        ("osmd-bravura", "OSMD (Bravura)", "northstar-v0.3-live-osmd(font=Bravura)"),
+        ("verovio-leipzig", "verovio", "Leipzig", "Verovio (Leipzig)", "northstar-v0.3-live-verovio(font=Leipzig)"),
+        ("verovio-bravura", "verovio", "Bravura", "Verovio (Bravura)", "northstar-v0.3-live-verovio(font=Bravura)"),
+        ("verovio-petaluma", "verovio", "Petaluma", "Verovio (Petaluma)", "northstar-v0.3-live-verovio(font=Petaluma)"),
+        ("musescore4-leland", "musescore4", "Leland", "MuseScore 4 (Leland)", "northstar-v0.3-live-musescore4(font=Leland)"),
+        ("musescore4-bravura", "musescore4", "Bravura", "MuseScore 4 (Bravura)", "northstar-v0.3-live-musescore4(font=Bravura)"),
+        ("lilypond", "lilypond", "Emmentaler", "LilyPond 2.24", "northstar-v0.3-live-lilypond(2.24.4)"),
+        ("osmd-bravura", "osmd", "Bravura", "OSMD (Bravura)", "northstar-v0.3-live-osmd(font=Bravura)"),
     )
 
-    for cand, dst_gt, paths in selected_live:
+    for cand, dst_gt, paths, eng_meta in selected_live:
         stem = cand["page_id"].replace("cdr-", "")
         if not osmd_ok.get(stem) or not paths["osmd-bravura"].is_file():
             raise RuntimeError(f"OSMD render failed for {stem}")
@@ -1254,7 +1820,8 @@ def build_multi_engraver_cdr(
         ml = cand["license"]["music_license"]
         era = cand.get("era") or _infer_era_for_work(work_id, cand["page_id"])
 
-        for eng_slug, eng_name, src_ds in engraver_specs:
+        for eng_slug, backend_id, font_name, eng_name, src_ds in engraver_specs:
+            em = eng_meta[eng_slug]
             records.append(
                 _make_cdr_record(
                     page_id=f"cdr-{eng_slug}-{stem}",
@@ -1270,6 +1837,10 @@ def build_multi_engraver_cdr(
                     image_license="CC0-1.0",
                     dst_img=paths[eng_slug],
                     dst_gt=dst_gt,
+                    engraver_backend=backend_id,
+                    font=font_name,
+                    dpi_bucket=em["dpi_bucket"],
+                    v64_style_tags=em["tags"],
                 )
             )
 
@@ -1285,11 +1856,22 @@ def build_varied_rwp_als(
     v02_cdr_pages: List[Dict[str, Any]],
     out_dir: pathlib.Path,
     seed: int = 20261209,
+    *,
+    degradation_scheme: str = "legacy",
+    clean_ratio: Optional[float] = None,
+    enable_v64_style: bool = False,
+    dpi_variance: bool = False,
+    variance_v3_artifacts: bool = False,
 ) -> List[Dict[str, Any]]:
     """Build 24 varied-severity RWP (12) + ALS (12) pages with real JPEG q in [40, 92] and >=33% landscape."""
+    if degradation_scheme not in VALID_DEGRADATION_SCHEMES:
+        raise ValueError(f"Unsupported degradation_scheme: {degradation_scheme!r}")
     img_dir = out_dir / "images"
     gt_dir = out_dir / "gt"
     prm_dir = out_dir / "params"
+    img_dir.mkdir(parents=True, exist_ok=True)
+    gt_dir.mkdir(parents=True, exist_ok=True)
+    prm_dir.mkdir(parents=True, exist_ok=True)
     tmp_dir = pathlib.Path(tempfile.mkdtemp(prefix="ns03_rwp_als_", dir=TEMP_ROOT))
 
     # Pick 12 diverse v0.2 works across tiers
@@ -1328,8 +1910,13 @@ def build_varied_rwp_als(
         ("book-gutter-bend", 0.72, 62, 0.66, "H", "V3"),
     ]
 
+    clean_flags: Optional[List[bool]] = None
+    if clean_ratio is not None:
+        clean_flags = plan_clean_degraded_split(len(selected) * 2, clean_ratio, seed=seed + 313)
+
     records: List[Dict[str, Any]] = []
     try:
+        slot_idx = 0
         for idx, cand in enumerate(selected):
             stem = cand["page_id"].replace("cdr-", "")
             src_xml = pathlib.Path(cand["gt_musicxml"])
@@ -1339,13 +1926,80 @@ def build_varied_rwp_als(
 
             # First 4 works rendered in landscape (Verovio single-page) -> 4 ALS + 4 RWP = 8/24 = 33.3% landscape!
             want_landscape = idx < 4
+            plan = select_multi_renderer_plan(
+                seed,
+                f"rwp_als:{stem}",
+                n_staves=2,
+                enable_v64_style=enable_v64_style,
+                dpi_variance=dpi_variance,
+            )
+            src_backend = "verovio" if want_landscape else str(cand.get("engraver_backend") or "v02_source")
+            src_font = "Leipzig" if want_landscape else str(cand.get("font") or "default")
+            src_dpi_bucket = plan["dpi_bucket"] if dpi_variance else "dpi_190_240"
+            src_v64_tags = list(plan["v64_style_tags"]) if enable_v64_style else []
+
             if want_landscape:
                 clean_src = tmp_dir / f"{stem}_land_clean.png"
-                ok = _render_verovio_single_page(dst_gt, clean_src, font="Leipzig", landscape=True, scale=36)
+                v_font = plan["font"] if (enable_v64_style and plan["engraver_backend"] == "verovio") else "Leipzig"
+                ok = _render_verovio_single_page(
+                    dst_gt,
+                    clean_src,
+                    font=v_font,
+                    landscape=True,
+                    scale=36,
+                    dpi=plan["dpi"],
+                    v64_preset=plan["v64_preset"],
+                    seed=seed + idx * 19,
+                )
                 if not ok:
-                    # Fallback: rotate/pad or use v0.2 clean image? Better: try smaller scale
-                    ok = _render_verovio_single_page(dst_gt, clean_src, font="Bravura", landscape=True, scale=28)
-                if not ok:
+                    ok = _render_verovio_single_page(
+                        dst_gt,
+                        clean_src,
+                        font="Bravura",
+                        landscape=True,
+                        scale=28,
+                        dpi=plan["dpi"],
+                    )
+                    if ok:
+                        v_font = "Bravura"
+                if ok:
+                    src_backend = "verovio"
+                    src_font = v_font
+                else:
+                    clean_src = pathlib.Path(cand["image_path"])
+            elif enable_v64_style or dpi_variance:
+                clean_src = tmp_dir / f"{stem}_v64_clean.png"
+                ok = False
+                if plan["engraver_backend"] == "verovio":
+                    ok = _render_verovio_single_page(
+                        dst_gt,
+                        clean_src,
+                        font=plan["font"],
+                        landscape=False,
+                        scale=36,
+                        dpi=plan["dpi"],
+                        v64_preset=plan["v64_preset"],
+                        seed=seed + idx * 23,
+                    )
+                elif plan["engraver_backend"] == "lilypond":
+                    ok = _render_lilypond_single_page(
+                        dst_gt,
+                        clean_src,
+                        dpi=plan["dpi"],
+                        v64_preset=plan["v64_preset"],
+                    )
+                elif plan["engraver_backend"] == "musescore4":
+                    ok = _render_musescore_single_page(
+                        dst_gt,
+                        clean_src,
+                        engraving_font=plan["font"],
+                        text_font=plan["text_font"] if enable_v64_style else None,
+                        dpi=plan["dpi"],
+                    )
+                if ok:
+                    src_backend = plan["engraver_backend"]
+                    src_font = plan["font"]
+                else:
                     clean_src = pathlib.Path(cand["image_path"])
             else:
                 clean_src = pathlib.Path(cand["image_path"])
@@ -1361,21 +2015,44 @@ def build_varied_rwp_als(
                 ("ALS", als_configs[idx], 2000, "D1", "archival_scan_v03"),
                 ("RWP", rwp_configs[idx], 4000, "B", "phone_photo_v03"),
             ):
+                is_clean_slot = bool(clean_flags[slot_idx]) if clean_flags is not None else False
+                slot_idx += 1
                 prof, strength, jq, smin, vtier, vsev = cfg
-                pid = f"{domain.lower()}03-{stem}"
-                dst_img = img_dir / f"{pid}.jpg"
-                dst_prm = prm_dir / f"{pid}_params.json"
-                params = run_photo_degrade(
-                    clean_src,
-                    dst_img,
-                    dst_prm,
-                    profile=prof,
-                    seed=seed + seed_off + idx * 97,
-                    strength=strength,
-                    jpeg_quality=jq,
-                    scale_min=smin,
-                    max_width=2200,
-                )
+                if is_clean_slot:
+                    pid = f"cdr03-clean-{domain.lower()}-{stem}"
+                    dst_img = img_dir / f"{pid}.png"
+                    dst_img.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.copy2(clean_src, dst_img)
+                    params = None
+                    eff_domain = "CDR"
+                    eff_vtier, eff_vsev = "E", "V1"
+                    eff_src_type = "born_digital_render"
+                    eff_deg_scheme = "clean"
+                    eff_prof_label = "clean"
+                else:
+                    pid = f"{domain.lower()}03-{stem}"
+                    dst_img = img_dir / f"{pid}.jpg"
+                    dst_prm = prm_dir / f"{pid}_params.json"
+                    use_mix = "variance_v5" if degradation_scheme == "variance_v5" else None
+                    params = run_photo_degrade(
+                        clean_src,
+                        dst_img,
+                        dst_prm,
+                        profile=None if use_mix else prof,
+                        profile_mix=use_mix,
+                        variance_v3_artifacts=variance_v3_artifacts,
+                        seed=seed + seed_off + idx * 97,
+                        strength=strength,
+                        jpeg_quality=jq,
+                        scale_min=smin,
+                        max_width=2200,
+                    )
+                    eff_domain = domain
+                    eff_vtier, eff_vsev = vtier, vsev
+                    eff_src_type = src_type
+                    eff_deg_scheme = degradation_scheme
+                    eff_prof_label = use_mix or prof
+
                 with Image.open(dst_img) as im:
                     im.load()
                     fw, fh = im.size
@@ -1383,18 +2060,29 @@ def build_varied_rwp_als(
                     phot = measure_photometry(im)
                     geom = extract_geometry_from_params(params)
                     opt = extract_optics_codec(im, dst_img, params=params)
-                    cap_tags = extract_capture_artifacts(im, params, geom, phot, opt, profile=prof)
+                    cap_tags = extract_capture_artifacts(im, params, geom, phot, opt, profile=None if is_clean_slot else prof)
+
+                prov_dict: Dict[str, Any] = {
+                    "source_dataset": f"northstar-v0.3+{eff_prof_label}(q={jq},s={strength:.2f})" if not is_clean_slot else "northstar-v0.3+clean",
+                    "gt_verification": "born_digital_canonical",
+                    "source_type": eff_src_type,
+                }
+                if isinstance(params, Mapping):
+                    if params.get("capture_profile"):
+                        prov_dict["capture_profile"] = str(params["capture_profile"])
+                    if params.get("binding_mode"):
+                        prov_dict["binding_mode"] = str(params["binding_mode"])
 
                 records.append({
                     "page_id": pid,
                     "work_id": work_id,
                     "split": "dev-v1",
-                    "domain": domain,
+                    "domain": eff_domain,
                     "complexity_tier": ct,
                     "tier": ct,
                     "era": era,
-                    "visual_tier": vtier,
-                    "visual_severity": vsev,
+                    "visual_tier": eff_vtier,
+                    "visual_severity": eff_vsev,
                     "repertoire_stratum": rs,
                     "paired_anchor_id": anchor_id,
                     "paired_protocol": protocol,
@@ -1406,11 +2094,12 @@ def build_varied_rwp_als(
                     "photometry": phot,
                     "optics_codec": opt,
                     "capture_artifacts": cap_tags,
-                    "provenance": {
-                        "source_dataset": f"northstar-v0.3+{prof}(q={jq},s={strength:.2f})",
-                        "gt_verification": "born_digital_canonical",
-                        "source_type": src_type,
-                    },
+                    "engraver_backend": src_backend,
+                    "font": src_font,
+                    "dpi_bucket": src_dpi_bucket,
+                    "v64_style_tags": list(src_v64_tags),
+                    "degradation_scheme": eff_deg_scheme,
+                    "provenance": prov_dict,
                     "license": {
                         "music_license": ml,
                         "image_license": "CC0-1.0",
@@ -1644,6 +2333,33 @@ def main() -> int:
     parser = argparse.ArgumentParser(description="Build OMR-NorthStar v0.3 Capture + Multi-Engraver CDR + NC-v0.3 staging pack.")
     parser.add_argument("--out-dir", type=pathlib.Path, default=OUT_ROOT)
     parser.add_argument("--seed", type=int, default=20261203)
+    parser.add_argument(
+        "--degradation-scheme",
+        choices=VALID_DEGRADATION_SCHEMES,
+        default="legacy",
+        help="Degradation scheme: 'legacy' (exact v0.3 profiles) or 'variance_v5' (doc-photo-degrade --profile-mix variance_v5).",
+    )
+    parser.add_argument(
+        "--v64-style",
+        action="store_true",
+        help="Enable VARIANCE.md v6.4 engraving-layer style & print-tech perturbations on multi-renderer CDR/RWP/ALS sources.",
+    )
+    parser.add_argument(
+        "--dpi-variance",
+        action="store_true",
+        help="Enable 4-bucket DPI variance (dpi_115_145..dpi_250_300) respecting <=4 staves floor.",
+    )
+    parser.add_argument(
+        "--clean-ratio",
+        type=float,
+        default=None,
+        help="Optional clean-vs-degraded split override in [0.0, 1.0] (default: None preserves exact v0.3 counts).",
+    )
+    parser.add_argument(
+        "--variance-v3-artifacts",
+        action="store_true",
+        help="Pass --variance-v3 to photo-degrade for real-world capture artifacts (keystone, mobile scanner, PWM, binding sliver).",
+    )
     args = parser.parse_args()
 
     t0 = time.time()
@@ -1666,17 +2382,39 @@ def main() -> int:
     ]
 
     print("[1/4] Generating NC-v0.3 (20 pages)...")
-    nc_records = build_nc_v03(out_dir, empty_gt, seed=args.seed)
+    nc_records = build_nc_v03(
+        out_dir,
+        empty_gt,
+        seed=args.seed,
+        degradation_scheme=args.degradation_scheme,
+        clean_ratio=args.clean_ratio,
+        variance_v3_artifacts=args.variance_v3_artifacts,
+    )
     print(f"      Built {len(nc_records)} NC-v0.3 pages in {time.time() - t0:.1f}s")
 
     t1 = time.time()
     print("[2/4] Building Multi-Engraver Protocol-B CDR (28 pages across 7 engravers)...")
-    cdr_records = build_multi_engraver_cdr(v02_cdr_pages, out_dir)
+    cdr_records = build_multi_engraver_cdr(
+        v02_cdr_pages,
+        out_dir,
+        enable_v64_style=args.v64_style,
+        dpi_variance=args.dpi_variance,
+        seed=args.seed,
+    )
     print(f"      Built {len(cdr_records)} CDR pages in {time.time() - t1:.1f}s")
 
     t2 = time.time()
     print("[3/4] Generating Varied-Severity RWP & ALS (24 pages)...")
-    rwp_als_records = build_varied_rwp_als(v02_cdr_pages, out_dir, seed=args.seed + 6)
+    rwp_als_records = build_varied_rwp_als(
+        v02_cdr_pages,
+        out_dir,
+        seed=args.seed + 6,
+        degradation_scheme=args.degradation_scheme,
+        clean_ratio=args.clean_ratio,
+        enable_v64_style=args.v64_style,
+        dpi_variance=args.dpi_variance,
+        variance_v3_artifacts=args.variance_v3_artifacts,
+    )
     print(f"      Built {len(rwp_als_records)} RWP+ALS pages in {time.time() - t2:.1f}s")
 
     all_pages = cdr_records + rwp_als_records + nc_records

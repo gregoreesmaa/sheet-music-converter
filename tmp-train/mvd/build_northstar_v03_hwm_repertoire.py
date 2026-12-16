@@ -43,13 +43,22 @@ if str(NORTHSTAR_REPO) not in sys.path:
     sys.path.insert(0, str(NORTHSTAR_REPO))
 
 from build_northstar_v03_capture_nc import (  # noqa: E402
+    MULTI_RENDERER_BACKENDS,
+    VALID_DEGRADATION_SCHEMES,
     _dhash64,
+    _render_lilypond_single_page,
+    _render_verovio_single_page,
+    build_photo_degrade_cmd,
+    classify_dpi_bucket,
     discover_active_train_manifests,
     extract_capture_artifacts,
     extract_geometry_from_params,
     extract_optics_codec,
     measure_photometry,
     measure_staff_space_px,
+    plan_clean_degraded_split,
+    select_dpi_for_work,
+    select_multi_renderer_plan,
 )
 from modelfree_slicer import index_musicxml_root, slice_musicxml_measures  # noqa: E402
 
@@ -403,9 +412,14 @@ def run_photo_degrade_cpu(
     params_dir: Path,
     seed: int,
     *,
-    profile: str = "phone-photo",
+    profile: Optional[str] = "phone-photo",
     jpeg_quality: int = 76,
     strength: float = 0.62,
+    profile_mix: Optional[str] = None,
+    variance_v3_artifacts: bool = False,
+    enforce_camera_only: bool = False,
+    scale_min: Optional[float] = None,
+    max_width: int = 2480,
 ) -> Tuple[Path, Dict[str, Any]]:
     """Run photo-degrade.exe --cpu on one image and return (output JPEG path, params dict)."""
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -413,19 +427,21 @@ def run_photo_degrade_cpu(
     env = os.environ.copy()
     env["TEMP"] = str(TMP_ROOT)
     env["TMP"] = str(TMP_ROOT)
-    cmd = [
-        str(PHOTO_DEGRADE_EXE),
-        "--input", str(clean_img),
-        "--out-dir", str(out_dir),
-        "--profile", profile,
-        "--format", "jpeg",
-        "--jpeg-quality", str(jpeg_quality),
-        "--strength", f"{strength:.3f}",
-        "--suffix", "_photo",
-        "--max-width", "2480",
-        "--seed", str(seed),
-        "--cpu",
-    ]
+    cmd = build_photo_degrade_cmd(
+        clean_img,
+        out_dir,
+        profile=profile,
+        seed=seed,
+        strength=strength,
+        jpeg_quality=jpeg_quality,
+        scale_min=scale_min,
+        max_width=max_width,
+        suffix="_photo",
+        profile_mix=profile_mix,
+        variance_v3_artifacts=variance_v3_artifacts,
+        enforce_camera_only=enforce_camera_only,
+        exe_path=PHOTO_DEGRADE_EXE,
+    )
     proc = subprocess.run(cmd, capture_output=True, text=True, env=env, timeout=120)
     if proc.returncode != 0:
         raise RuntimeError(f"photo-degrade failed ({proc.returncode}): {proc.stderr[:400]}")
@@ -438,6 +454,38 @@ def run_photo_degrade_cpu(
     shutil.copy2(params_json, dst_params)
     params_json.unlink(missing_ok=True)
     return out_jpg, params
+
+
+def degrade_hw_page_physical_only(
+    hw_img: Path,
+    out_dir: Path,
+    params_dir: Path,
+    seed: int,
+    *,
+    jpeg_quality: int = 76,
+    strength: float = 0.56,
+    variance_v3_artifacts: bool = False,
+    max_width: int = 2480,
+) -> Tuple[Path, Dict[str, Any]]:
+    """Apply physical-only doc-photo-degrade (--profile camera-only) on real-HW / hw-score-sim pages.
+
+    Strictly separates ink/paper aging (already present on real-HW manuscripts or baked by
+    hw-score-sim) from post-writing physical camera capture (skip_paper_aging=true,
+    skip_ink_degrade=true), preventing double-degradation of handwritten ink.
+    """
+    return run_photo_degrade_cpu(
+        hw_img,
+        out_dir,
+        params_dir,
+        seed=seed,
+        profile="camera-only",
+        profile_mix=None,
+        jpeg_quality=jpeg_quality,
+        strength=strength,
+        variance_v3_artifacts=variance_v3_artifacts,
+        enforce_camera_only=True,
+        max_width=max_width,
+    )
 
 
 def prepare_clean_image(src: Path, dst: Path, max_width: int = 2480) -> Tuple[int, int]:
@@ -479,6 +527,10 @@ def build_hwm_entries(
     gt_dir: Path,
     params_dir: Path,
     disjoint: Dict[str, Any],
+    *,
+    degradation_scheme: str = "legacy",
+    variance_v3_artifacts: bool = False,
+    hw_source_kind: str = "real_hw",
 ) -> List[Dict[str, Any]]:
     """Stage strictly verified 0-leak GOLD commercial-clean real-HW pages (clean + photo).
 
@@ -486,7 +538,11 @@ def build_hwm_entries(
       - 64-bit dHash Hamming distance > 4 against ALL iter16*, commercial_clean, pre_engraved, & v0.2 HW images
       - 0 filename/path/work overlap with training manifests or NorthStar v0.2
       - Permissive PDM-1.0 / CC0-1.0 license (0 Debussy/Gallica/NC)
+    Under degradation_scheme="variance_v5", photo capture uses physical-only camera-only
+    degradation (skip_paper_aging + skip_ink_degrade) to guarantee zero ink double-degradation.
     """
+    if degradation_scheme not in VALID_DEGRADATION_SCHEMES:
+        raise ValueError(f"Unsupported degradation_scheme: {degradation_scheme!r}")
     train_db: Set[str] = disjoint["train_db"]
     train_hw_dhashes: Set[int] = disjoint["train_hw_dhashes"]
     v02_works: Set[str] = disjoint["v02_works"]
@@ -581,18 +637,32 @@ def build_hwm_entries(
         clean_path = images_dir / f"hwm-clean-v03-{slug}.jpg"
         prepare_clean_image(img_src, clean_path, max_width=2480)
 
-        # Generate paired phone-photo HWM image (never archival-manuscript on real HW)
+        # Generate paired phone-photo HWM image (never archival-manuscript on real HW / hw-score-sim)
         photo_tmp_dir = TMP_ROOT / "photo_hwm"
         jq, p_strength = photo_cfgs[idx % len(photo_cfgs)]
-        degraded_tmp, photo_params = run_photo_degrade_cpu(
-            clean_path,
-            photo_tmp_dir,
-            params_dir,
-            seed=30001 + idx * 17,
-            profile="phone-photo",
-            jpeg_quality=jq,
-            strength=p_strength,
-        )
+        if degradation_scheme == "variance_v5":
+            degraded_tmp, photo_params = degrade_hw_page_physical_only(
+                clean_path,
+                photo_tmp_dir,
+                params_dir,
+                seed=30001 + idx * 17,
+                jpeg_quality=jq,
+                strength=p_strength,
+                variance_v3_artifacts=variance_v3_artifacts,
+            )
+            photo_profile_used = "camera-only"
+        else:
+            degraded_tmp, photo_params = run_photo_degrade_cpu(
+                clean_path,
+                photo_tmp_dir,
+                params_dir,
+                seed=30001 + idx * 17,
+                profile="phone-photo",
+                jpeg_quality=jq,
+                strength=p_strength,
+                variance_v3_artifacts=variance_v3_artifacts,
+            )
+            photo_profile_used = "phone-photo"
         photo_path = images_dir / f"hwm-photo-v03-{slug}.jpg"
         shutil.copy2(degraded_tmp, photo_path)
 
@@ -600,10 +670,11 @@ def build_hwm_entries(
         era = spec["era"]
         writer = spec["writer"]
         anchor_id = f"anchor-hw-v03-{slug}"
+        hw_backend = "hw_sim" if hw_source_kind == "hw_sim" else "hw_manuscript"
 
         for capture_kind, img_out, vis_tier, vis_sev, prm, prof in (
             ("clean", clean_path, "H", "V3", None, None),
-            ("photo", photo_path, "B", "V4", photo_params, "phone-photo"),
+            ("photo", photo_path, "B", "V4", photo_params, photo_profile_used),
         ):
             with Image.open(img_out) as im:
                 im.load()
@@ -639,6 +710,11 @@ def build_hwm_entries(
                     "photometry": phot,
                     "optics_codec": opt,
                     "capture_artifacts": cap_tags,
+                    "engraver_backend": hw_backend,
+                    "font": "handwritten",
+                    "dpi_bucket": classify_dpi_bucket(200),
+                    "v64_style_tags": [],
+                    "degradation_scheme": degradation_scheme if capture_kind == "photo" else "clean",
                     "provenance": {
                         "source_dataset": src_dataset,
                         "writer_id": writer,
@@ -648,6 +724,7 @@ def build_hwm_entries(
                         "measure_window_0based": [m_start_0, m_end_0],
                         "dhash_min_hamming_vs_train": ham,
                         "source_image_sha256": _sha256_file(img_src),
+                        "ink_physical_separated": bool(capture_kind == "photo" and degradation_scheme == "variance_v5"),
                     },
                     "license": {"music_license": "CC0-1.0", "image_license": lic},
                     "image_path": str(img_out),
@@ -713,6 +790,8 @@ def render_single_page_musescore(
     render_work_dir: Path,
     dpi: int = 200,
     engraving_font: Optional[str] = None,
+    text_font: Optional[str] = None,
+    page_size: Optional[str] = None,
 ) -> Optional[Path]:
     """Render xml_str via score-render.exe (MuseScore4). Return PNG path iff EXACTLY 1 page."""
     in_dir = render_work_dir / f"in_{stem}"
@@ -736,11 +815,15 @@ def render_single_page_musescore(
         "--input", str(in_dir),
         "--out", str(out_dir),
         "--renderer", "musescore",
-        "--musescore-dpi", str(dpi),
+        "--musescore-dpi", str(int(dpi)),
         "--require-backend",
     ]
     if engraving_font:
         cmd.extend(["--musescore-fonts", engraving_font])
+    if text_font:
+        cmd.extend(["--musescore-text-fonts", text_font])
+    if page_size:
+        cmd.extend(["--musescore-page-sizes", page_size])
     proc = subprocess.run(cmd, capture_output=True, text=True, env=env, timeout=180)
     if proc.returncode != 0:
         return None
@@ -748,6 +831,77 @@ def render_single_page_musescore(
     if len(pngs) != 1:
         return None
     return pngs[0]
+
+
+def render_single_page_multi_renderer(
+    xml_str: str,
+    stem: str,
+    render_work_dir: Path,
+    plan: Dict[str, Any],
+    *,
+    seed: int = 20261215,
+    fallback_font: str = "Leland",
+) -> Tuple[Optional[Path], str, str, int, str, List[str]]:
+    """Render xml_str using the planned multi-renderer backend (Verovio / LilyPond / MuseScore 4)
+    with graceful fallback to MuseScore 4 if the primary backend cannot fit onto 1 page.
+
+    Returns ``(png_path, actual_backend, actual_font, actual_dpi, actual_dpi_bucket, v64_style_tags)``.
+    """
+    backend = str(plan.get("engraver_backend") or "musescore4")
+    font = str(plan.get("font") or fallback_font)
+    text_font = plan.get("text_font")
+    dpi = int(plan.get("dpi") or 200)
+    dpi_bucket = str(plan.get("dpi_bucket") or classify_dpi_bucket(dpi))
+    v64_preset = plan.get("v64_preset")
+    v64_tags = list(plan.get("v64_style_tags") or [])
+
+    xml_dir = render_work_dir / f"xml_{stem}"
+    xml_dir.mkdir(parents=True, exist_ok=True)
+    xml_file = xml_dir / f"{stem}.musicxml"
+    xml_file.write_text(xml_str, encoding="utf-8")
+
+    if backend == "verovio":
+        dst_png = render_work_dir / f"vrv_{stem}.png"
+        ok = _render_verovio_single_page(
+            xml_file,
+            dst_png,
+            font=font,
+            landscape=False,
+            scale=36,
+            dpi=dpi,
+            v64_preset=v64_preset,
+            seed=seed,
+        )
+        if ok and dst_png.is_file():
+            return dst_png, "verovio", font, dpi, dpi_bucket, v64_tags
+    elif backend == "lilypond":
+        dst_png = render_work_dir / f"lp_{stem}.png"
+        ok = _render_lilypond_single_page(
+            xml_file,
+            dst_png,
+            dpi=dpi,
+            v64_preset=v64_preset,
+            no_page_layout=True,
+        )
+        if ok and dst_png.is_file():
+            return dst_png, "lilypond", font, dpi, dpi_bucket, v64_tags
+
+    # Primary MuseScore 4 path or fallback when Verovio/LilyPond cannot fit 1 page
+    ms_font = font if backend == "musescore4" else fallback_font
+    ms_text = text_font if (v64_preset is not None) else None
+    ms_page = (v64_preset or {}).get("musescore_page_size") if (v64_preset is not None) else None
+    png = render_single_page_musescore(
+        xml_str,
+        stem,
+        render_work_dir,
+        dpi=dpi,
+        engraving_font=ms_font,
+        text_font=ms_text,
+        page_size=ms_page,
+    )
+    if png is not None:
+        return png, "musescore4", ms_font, dpi, dpi_bucket, v64_tags
+    return None, backend, font, dpi, dpi_bucket, v64_tags
 
 
 def is_clean_permissive_score(r: Dict[str, Any], xml_text: str) -> bool:
@@ -1174,10 +1328,20 @@ def build_repertoire_entries(
     gt_dir: Path,
     params_dir: Path,
     disjoint: Dict[str, Any],
+    *,
+    multi_renderer: bool = False,
+    enable_v64_style: bool = False,
+    dpi_variance: bool = False,
+    degradation_scheme: str = "legacy",
+    clean_ratio: Optional[float] = None,
+    variance_v3_artifacts: bool = False,
+    seed: int = 20261215,
 ) -> List[Dict[str, Any]]:
     """Stage >=24 new permissive MusicXML works (clean CDR + photo RWP = >=48 pages)
     covering all 10 starved NorthStar v0.2 repertoire buckets with ZERO overlap with
     repertoire_tails/manifest.jsonl and <=15% max share per engraver_or_publisher."""
+    if degradation_scheme not in VALID_DEGRADATION_SCHEMES:
+        raise ValueError(f"Unsupported degradation_scheme: {degradation_scheme!r}")
     v02_works: Set[str] = disjoint["v02_works"]
     v02_stems: Set[str] = disjoint["v02_stems"]
     # Bucket definitions: (bucket_name, target_count, required_xml_substrings, max_window_measures)
@@ -1354,6 +1518,26 @@ def build_repertoire_entries(
                 work_slug = f"{work_slug}-{work_counter}"
 
             font_name = REPERTOIRE_MS4_FONTS[work_counter % len(REPERTOIRE_MS4_FONTS)]
+            est_staves = int(cand.get("n_staves") or indexed.total_staves or 2)
+            cand_feats_pre = set(cand.get("_feats") or [])
+            render_plan: Optional[Dict[str, Any]] = None
+            if multi_renderer or enable_v64_style or dpi_variance:
+                render_plan = select_multi_renderer_plan(
+                    seed,
+                    f"rep:{bucket_name}:{work_slug}",
+                    n_staves=est_staves,
+                    has_tab=("tab" in cand_feats_pre),
+                    has_perc=("percussion" in cand_feats_pre),
+                    enable_v64_style=enable_v64_style,
+                    dpi_variance=dpi_variance,
+                    allowed_backends=MULTI_RENDERER_BACKENDS if multi_renderer else ("musescore4",),
+                )
+            actual_backend = "musescore4"
+            actual_font = font_name
+            actual_dpi = 200
+            actual_dpi_bucket = "dpi_190_240"
+            actual_v64_tags: List[str] = []
+
             is_eval_only_proc = str(cand.get("_src", "")).startswith("eval_only_procedural_")
             win_sizes = [n_total_m] if is_eval_only_proc else ([max_win, max(4, max_win // 2), 4, 2] if max_win >= 6 else [max_win, 4, 2])
             seen_wins: Set[int] = set()
@@ -1390,13 +1574,29 @@ def build_repertoire_entries(
                     and ps_chk.q_score >= 99.9
                 ):
                     continue
-                png = render_single_page_musescore(
-                    sliced, work_slug, render_work_dir, dpi=200, engraving_font=font_name
-                )
+                if render_plan is not None:
+                    png, b_used, f_used, d_used, db_used, tags_used = render_single_page_multi_renderer(
+                        sliced,
+                        work_slug,
+                        render_work_dir,
+                        render_plan,
+                        seed=seed + work_counter * 19,
+                        fallback_font=font_name,
+                    )
+                else:
+                    png = render_single_page_musescore(
+                        sliced, work_slug, render_work_dir, dpi=200, engraving_font=font_name
+                    )
+                    b_used, f_used, d_used, db_used, tags_used = "musescore4", font_name, 200, "dpi_190_240", []
                 if png is not None:
                     rendered_png = png
                     chosen_xml = sliced
                     chosen_window = (m_lo, m_hi)
+                    actual_backend = b_used
+                    actual_font = f_used
+                    actual_dpi = d_used
+                    actual_dpi_bucket = db_used
+                    actual_v64_tags = list(tags_used)
                     break
 
             if rendered_png is None or chosen_xml is None:
@@ -1414,20 +1614,37 @@ def build_repertoire_entries(
             clean_path = images_dir / f"cdr-v03-{work_slug}.png"
             prepare_clean_image(rendered_png, clean_path, max_width=2480)
 
-            # Generate paired RWP phone-photo JPEG with varied severity & quality
-            jq = 52 + ((work_counter * 13) % 37)  # [52, 88]
-            p_strength = round(0.46 + ((work_counter * 7) % 35) * 0.01, 2)  # [0.46, 0.80]
-            degraded_tmp, photo_params = run_photo_degrade_cpu(
-                clean_path,
-                photo_work_dir,
-                params_dir,
-                seed=50001 + work_counter * 31,
-                profile="phone-photo",
-                jpeg_quality=jq,
-                strength=p_strength,
-            )
+            # Determine whether to emit clean, photo, or both (default None = paired clean + photo)
+            emit_clean = True
+            emit_photo = True
+            if clean_ratio is not None:
+                split_draw = plan_clean_degraded_split(100, clean_ratio, seed=seed + 911)[(work_counter - 1) % 100]
+                emit_clean = bool(split_draw)
+                emit_photo = not emit_clean
+
             photo_path = images_dir / f"rwp-v03-{work_slug}.jpg"
-            shutil.copy2(degraded_tmp, photo_path)
+            photo_params: Optional[Dict[str, Any]] = None
+            photo_prof_label = "phone-photo"
+            if emit_photo:
+                # Generate paired RWP phone-photo JPEG with varied severity & quality
+                jq = 52 + ((work_counter * 13) % 37)  # [52, 88]
+                p_strength = round(0.46 + ((work_counter * 7) % 35) * 0.01, 2)  # [0.46, 0.80]
+                use_mix = "variance_v5" if degradation_scheme == "variance_v5" else None
+                degraded_tmp, photo_params = run_photo_degrade_cpu(
+                    clean_path,
+                    photo_work_dir,
+                    params_dir,
+                    seed=50001 + work_counter * 31,
+                    profile=None if use_mix else "phone-photo",
+                    profile_mix=use_mix,
+                    jpeg_quality=jq,
+                    strength=p_strength,
+                    variance_v3_artifacts=variance_v3_artifacts,
+                )
+                shutil.copy2(degraded_tmp, photo_path)
+                photo_prof_label = str((photo_params or {}).get("capture_profile") or use_mix or "phone-photo")
+            if not emit_clean:
+                clean_path.unlink(missing_ok=True)
 
             feats_final = sorted(detect_xml_features(chosen_xml))
             n_staves = int(cand.get("n_staves") or indexed.total_staves)
@@ -1441,12 +1658,20 @@ def build_repertoire_entries(
             work_id = f"work-v03-{work_slug}"
             anchor_id = f"anchor-v03-{work_slug}"
             src_sha = _sha256_file(p)
-            engraver_label = f"MuseScore 4 ({font_name})"
+            if actual_backend == "verovio":
+                engraver_label = f"Verovio ({actual_font})"
+            elif actual_backend == "lilypond":
+                engraver_label = f"LilyPond 2.24 ({actual_font})"
+            else:
+                engraver_label = f"MuseScore 4 ({actual_font})"
 
-            for dom, img_out, vis_tier, vis_sev, prm, prof, src_type in (
-                ("CDR", clean_path, "E", "V1", None, None, "born_digital_render"),
-                ("RWP", photo_path, "H", "V3", photo_params, "phone-photo", "phone_photo_render"),
-            ):
+            emit_specs = []
+            if emit_clean:
+                emit_specs.append(("CDR", clean_path, "E", "V1", None, None, "born_digital_render"))
+            if emit_photo:
+                emit_specs.append(("RWP", photo_path, "H", "V3", photo_params, photo_prof_label, "phone_photo_render"))
+
+            for dom, img_out, vis_tier, vis_sev, prm, prof, src_type in emit_specs:
                 with Image.open(img_out) as im:
                     im.load()
                     fw, fh = im.size
@@ -1455,6 +1680,25 @@ def build_repertoire_entries(
                     geom = extract_geometry_from_params(prm)
                     opt = extract_optics_codec(im, img_out, params=prm)
                     cap_tags = extract_capture_artifacts(im, prm, geom, phot, opt, profile=prof)
+
+                prov_entry: Dict[str, Any] = {
+                    "source_dataset": f"digital_scores_v03({cand['_src']})",
+                    "engraver_or_publisher": engraver_label,
+                    "composer": str(cand.get("composer") or "Unknown"),
+                    "title": str(cand.get("title") or p.stem),
+                    "gt_verification": "born_digital_canonical",
+                    "source_type": src_type,
+                    "measure_window_0based": list(chosen_window),
+                    "n_staves": n_staves,
+                    "render_dpi": actual_dpi,
+                    "source_path": str(p),
+                    "source_sha256": src_sha,
+                }
+                if isinstance(prm, dict):
+                    if prm.get("capture_profile"):
+                        prov_entry["capture_profile"] = str(prm["capture_profile"])
+                    if prm.get("binding_mode"):
+                        prov_entry["binding_mode"] = str(prm["binding_mode"])
 
                 page_id = f"{dom.lower()}-v03-{work_slug}"
                 entries.append(
@@ -1481,18 +1725,12 @@ def build_repertoire_entries(
                         "photometry": phot,
                         "optics_codec": opt,
                         "capture_artifacts": cap_tags,
-                        "provenance": {
-                            "source_dataset": f"digital_scores_v03({cand['_src']})",
-                            "engraver_or_publisher": engraver_label,
-                            "composer": str(cand.get("composer") or "Unknown"),
-                            "title": str(cand.get("title") or p.stem),
-                            "gt_verification": "born_digital_canonical",
-                            "source_type": src_type,
-                            "measure_window_0based": list(chosen_window),
-                            "n_staves": n_staves,
-                            "source_path": str(p),
-                            "source_sha256": src_sha,
-                        },
+                        "engraver_backend": actual_backend,
+                        "font": actual_font,
+                        "dpi_bucket": actual_dpi_bucket,
+                        "v64_style_tags": list(actual_v64_tags),
+                        "degradation_scheme": degradation_scheme if dom == "RWP" else "clean",
+                        "provenance": prov_entry,
                         "license": {"music_license": lic, "image_license": "CC0-1.0"},
                         "image_path": str(img_out),
                         "gt_musicxml": str(gt_path),
@@ -1728,28 +1966,63 @@ def write_v03_eval_blocklist() -> Path:
 def main() -> int:
     parser = argparse.ArgumentParser(description="Build NorthStar v0.3 HWM + Starved Repertoire staging pack.")
     parser.add_argument("--validate-only", action="store_true", help="Only validate existing manifest_part.json")
+    parser.add_argument("--out-dir", type=Path, default=OUT_ROOT, help="Output directory for staging_hwm_rep")
+    parser.add_argument("--seed", type=int, default=20261215, help="Deterministic seed for multi-renderer / variance sampling")
+    parser.add_argument(
+        "--multi-renderer",
+        action="store_true",
+        help="Enable Verovio + LilyPond + MuseScore 4 multi-renderer repertoire generation.",
+    )
+    parser.add_argument(
+        "--v64-style",
+        action="store_true",
+        help="Enable VARIANCE.md v6.4 engraving-layer style & print-tech perturbations.",
+    )
+    parser.add_argument(
+        "--dpi-variance",
+        action="store_true",
+        help="Enable 4-bucket DPI variance (dpi_115_145..dpi_250_300) respecting <=4 staves floor.",
+    )
+    parser.add_argument(
+        "--degradation-scheme",
+        choices=VALID_DEGRADATION_SCHEMES,
+        default="legacy",
+        help="Degradation scheme: 'legacy' (v0.3 phone-photo) or 'variance_v5' (--profile-mix variance_v5 on clean, --profile camera-only on HWM/hw-sim).",
+    )
+    parser.add_argument(
+        "--clean-ratio",
+        type=float,
+        default=None,
+        help="Optional clean-vs-degraded split override in [0.0, 1.0] (default: None emits paired CDR + RWP).",
+    )
+    parser.add_argument(
+        "--variance-v3-artifacts",
+        action="store_true",
+        help="Pass --variance-v3 to photo-degrade for harsh-but-legible real-world capture artifacts.",
+    )
     args = parser.parse_args()
 
-    manifest_path = OUT_ROOT / "manifest_part.json"
+    out_root: Path = args.out_dir
+    manifest_path = out_root / "manifest_part.json"
     if args.validate_only:
         summary = validate_manifest_part(manifest_path)
-        (OUT_ROOT / "summary.json").write_text(json.dumps(summary, indent=2, ensure_ascii=False), encoding="utf-8")
+        (out_root / "summary.json").write_text(json.dumps(summary, indent=2, ensure_ascii=False), encoding="utf-8")
         bl_path = write_v03_eval_blocklist()
         print(f"Wrote eval blocklist: {bl_path}")
         print(json.dumps(summary, indent=2))
         return 0
 
     TMP_ROOT.mkdir(parents=True, exist_ok=True)
-    OUT_ROOT.mkdir(parents=True, exist_ok=True)
+    out_root.mkdir(parents=True, exist_ok=True)
     # Clean stale artifacts before regenerating so zero leaked/copyrighted files linger
     for sub in ("images", "gt", "params"):
-        sub_p = OUT_ROOT / sub
+        sub_p = out_root / sub
         if sub_p.exists():
             shutil.rmtree(sub_p)
         sub_p.mkdir(parents=True, exist_ok=True)
-    images_dir = OUT_ROOT / "images"
-    gt_dir = OUT_ROOT / "gt"
-    params_dir = OUT_ROOT / "params"
+    images_dir = out_root / "images"
+    gt_dir = out_root / "gt"
+    params_dir = out_root / "params"
 
     print("Loading disjointness sets (ALL iter16..iter19, commercial_clean, pre_engraved, GOLD, pseudolabels, repertoire_tails, v0.2)...")
     disjoint = load_disjoint_sets(need_hw_dhashes=False)
@@ -1760,12 +2033,31 @@ def main() -> int:
     )
 
     print("Staging Part A: Verified 0-Leak Permissive HWM (0 unseen GOLD on disk; v0.2 HWM retained in merged v0.3)...")
-    hwm_entries = build_hwm_entries(images_dir, gt_dir, params_dir, disjoint)
+    hwm_entries = build_hwm_entries(
+        images_dir,
+        gt_dir,
+        params_dir,
+        disjoint,
+        degradation_scheme=args.degradation_scheme,
+        variance_v3_artifacts=args.variance_v3_artifacts,
+    )
     print(f"  Staged {len(hwm_entries)} HWM pages ({len(hwm_entries)//2} clean+photo pairs).")
 
     print("Staging Part B: Starved Repertoire Expansion (CDR + RWP pairs, 0 repertoire_tails overlap)...")
-    rep_entries = build_repertoire_entries(images_dir, gt_dir, params_dir, disjoint)
-    print(f"  Staged {len(rep_entries)} repertoire pages ({len(rep_entries)//2} works x clean+photo).")
+    rep_entries = build_repertoire_entries(
+        images_dir,
+        gt_dir,
+        params_dir,
+        disjoint,
+        multi_renderer=args.multi_renderer,
+        enable_v64_style=args.v64_style,
+        dpi_variance=args.dpi_variance,
+        degradation_scheme=args.degradation_scheme,
+        clean_ratio=args.clean_ratio,
+        variance_v3_artifacts=args.variance_v3_artifacts,
+        seed=args.seed,
+    )
+    print(f"  Staged {len(rep_entries)} repertoire pages.")
 
     all_pages = hwm_entries + rep_entries
     manifest = {
@@ -1782,9 +2074,13 @@ def main() -> int:
             "description": (
                 f"OMR-NorthStar v0.3 staging part: Verified 0-Leak Permissive HWM ({len(hwm_entries)//2} GOLD real-HW "
                 f"manuscript pages x clean+photo = {len(hwm_entries)} pages, 0 dHash/work train leaks, 0 quarantined/NC) "
-                f"+ Starved Repertoire Expansion ({len(rep_entries)//2} works x clean CDR + photo RWP = {len(rep_entries)} pages, "
+                f"+ Starved Repertoire Expansion ({len(rep_entries)} pages, "
                 "0 repertoire_tails overlap, 0 copyrighted works, <=15% per engraver_or_publisher)."
             ),
+            "multi_renderer": bool(args.multi_renderer),
+            "v64_style": bool(args.v64_style),
+            "dpi_variance": bool(args.dpi_variance),
+            "degradation_scheme": str(args.degradation_scheme),
         },
         "pages": all_pages,
     }
@@ -1792,7 +2088,7 @@ def main() -> int:
 
     print("Validating staging_hwm_rep/manifest_part.json via omr_northstar.validate...")
     summary = validate_manifest_part(manifest_path, disjoint=disjoint)
-    (OUT_ROOT / "summary.json").write_text(json.dumps(summary, indent=2, ensure_ascii=False), encoding="utf-8")
+    (out_root / "summary.json").write_text(json.dumps(summary, indent=2, ensure_ascii=False), encoding="utf-8")
     bl_path = write_v03_eval_blocklist()
     print(f"Wrote eval blocklist: {bl_path}")
     print(json.dumps(summary, indent=2))
