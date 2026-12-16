@@ -1636,3 +1636,190 @@ def test_dir_bi_sided_corridor_matches_above_and_below_page_det():
     assert "dolce" in refined
     assert "cresc." in refined
 
+
+def test_rapidocr_rec_version_v5_and_v6_real_cpu_and_hybrid_wiring():
+    """rec_version='v5' and 'v6' wire RapidOCRBackend and HybridOCRBackend cleanly on CPU."""
+    r_v5 = ob.build_ocr_backend("rapidocr", rec_version="v5")
+    assert isinstance(r_v5, ob.RapidOCRBackend)
+    assert r_v5.rec_version == "v5"
+    assert r_v5.ocr_version == "PPOCRV5"
+    assert r_v5.lang == "LATIN"
+    assert r_v5.model_type == "MOBILE"
+
+    r_v6 = ob.build_ocr_backend("rapidocr", rec_version="v6")
+    assert isinstance(r_v6, ob.RapidOCRBackend)
+    assert r_v6.rec_version == "v6"
+    assert r_v6.ocr_version == "PPOCRV6"
+    assert r_v6.lang == "CH"
+    assert r_v6.model_type == "SMALL"
+
+    # Real CPU inference with cached PP-OCRv6_small (52-lang unified) on EU diacritics + chord
+    for expected in ("Blümlein", "Très expressif", "Cmaj7"):
+        txt, conf = r_v6.recognize_crop(_render_text_crop(expected, font_size=36, pad=16))
+        assert txt == expected, f"PP-OCRv6 expected {expected!r}, got {txt!r} (conf={conf:.3f})"
+        assert conf >= 0.85
+    assert r_v6.active_ocr_version == "PPOCRV6"
+
+    # HybridOCRBackend forwards rec_version='v6' to Tier-1 RapidOCRBackend and stays lazy on Tier-2
+    h_v6 = ob.build_ocr_backend(
+        "hybrid",
+        rec_version="v6",
+        enable_tier2=True,
+        tier2_backend="paddleocr_vl",
+    )
+    assert isinstance(h_v6, ob.HybridOCRBackend)
+    assert isinstance(h_v6.tier1, ob.RapidOCRBackend)
+    assert h_v6.tier1.rec_version == "v6"
+    assert h_v6.tier1.ocr_version == "PPOCRV6"
+    assert isinstance(h_v6.tier2, ob.PaddleOCRVLBackend)
+    assert len(ob._PADDLEOCR_VL_MODELS) == 0
+
+    with pytest.raises(ValueError, match="Unknown RapidOCR rec_version"):
+        ob.RapidOCRBackend(rec_version="v99")
+
+
+def test_paddleocr_vl_local_cache_check_and_graceful_fallback_on_cpu():
+    """PaddleOCRVLBackend checks local HF cache cleanly and HybridOCRBackend falls back to Tier-1."""
+    inked = _render_text_crop("Allegro", font_size=32, pad=12)
+    vl_uncached = ob.PaddleOCRVLBackend(
+        model_id="nonexistent-org/definitely-not-cached-paddleocr-vl",
+        device="cpu",
+        local_files_only=True,
+    )
+    assert vl_uncached.is_cached() is False
+    with pytest.raises(RuntimeError, match="local HuggingFace cache"):
+        vl_uncached.recognize_crop(inked)
+
+    # Inside HybridOCRBackend, missing local cache / unavailable transformers falls back cleanly to Tier-1
+    t1_low = MockOCRBackend([("Alegro", 0.52), ("Alegro", 0.88)], name="rapidocr_t1")
+    hybrid = ob.HybridOCRBackend(
+        tier1=t1_low,
+        tier2=vl_uncached,
+        enable_tier2=True,
+        escalate_thresh=0.70,
+    )
+    # 1. Low-conf (< 0.70) triggers escalation -> graceful fallback to Tier-1
+    txt1, conf1 = hybrid.recognize_crop(inked, is_handwritten=False)
+    assert txt1 == "Alegro" and conf1 == pytest.approx(0.52)
+    assert hybrid.tier2_escalations == 1
+    assert hybrid.tier2_fallbacks == 1
+
+    # 2. Handwritten flag triggers escalation even when Tier-1 conf >= 0.70 -> graceful fallback to Tier-1
+    txt2, conf2 = hybrid.recognize_crop(inked, is_handwritten=True)
+    assert txt2 == "Alegro" and conf2 == pytest.approx(0.88)
+    assert hybrid.tier2_escalations == 2
+    assert hybrid.tier2_fallbacks == 2
+
+
+def test_hybrid_paddleocr_vl_escalates_dir_tempo_harm_and_lyric_corridor():
+    """HybridOCRBackend with PaddleOCRVLBackend Tier-2 escalates on low-conf/empty Tier-1
+    crops across <tempo>, <dir>, <harm>, and <sys_lyr> lyric corridors, and on is_handwritten=True.
+    """
+    H, W = 500, 900
+    page = np.full((H, W, 3), 255, dtype=np.uint8)
+    pil_page = Image.fromarray(page)
+    draw = ImageDraw.Draw(pil_page)
+    font = _load_font(34)
+    # Paint dark ink in each region so _has_ink is True and lyric_ocr_stitch segments 3 islands
+    draw.text((110, 80), "Allegro", fill=(18, 18, 18), font=font)     # <tempo> y~0.16..0.24
+    draw.text((380, 80), "dolce", fill=(18, 18, 18), font=font)       # <dir>   y~0.16..0.24
+    draw.text((640, 80), "Cmaj7", fill=(18, 18, 18), font=font)       # <harm>  y~0.16..0.24
+    draw.text((90, 310), "Blüm", fill=(18, 18, 18), font=font)        # <sys_lyr> y~0.60..0.74
+    draw.text((260, 310), "-", fill=(18, 18, 18), font=font)
+    draw.text((380, 310), "lein", fill=(18, 18, 18), font=font)
+    draw.text((600, 310), "blüht", fill=(18, 18, 18), font=font)
+    page = np.asarray(pil_page, dtype=np.uint8)
+
+    class _WeakTier1:
+        name = "mock_weak_rapidocr"
+
+        def detect_and_recognize_page(self, _img):
+            # Only detects <tempo> with low conf (0.45 < 0.70); MISSES <dir> and <harm> completely!
+            return [
+                {"bbox": [0.10, 0.14, 0.30, 0.25], "text": "Al1egr0", "conf": 0.45},
+            ]
+
+        def recognize_crop(self, _crop):
+            return ("", 0.0)
+
+        def recognize_crop_with_char_x(self, _crop):
+            return ("B1um", 0.40, [("B", 5.0), ("1", 15.0), ("u", 25.0), ("m", 35.0)])
+
+        def recognize_batch(self, crops):
+            return [("", 0.0) for _ in crops]
+
+    class _SpyPaddleOCRVL(ob.PaddleOCRVLBackend):
+        def __init__(self, responses):
+            super().__init__(device="cpu")
+            self._responses = list(responses)
+            self.calls = 0
+
+        def recognize_crop(self, crop_rgb):
+            idx = min(self.calls, len(self._responses) - 1)
+            self.calls += 1
+            return self._responses[idx]
+
+    # Call order:
+    # 1. detect_and_recognize_page escalates low-conf <tempo> box -> ("Allegro", 0.94)
+    # 2. <dir> missed by Tier-1 page_det -> cropped & escalated -> ("dolce", 0.93)
+    # 3. <harm> missed by Tier-1 page_det -> cropped & escalated -> ("Cmaj7", 0.96)
+    # 4. <sys_lyr> lyric corridor Tier-1 low-conf -> escalated -> ("Blümlein blüht", 0.95)
+    vl_spy = _SpyPaddleOCRVL(
+        [
+            ("Allegro", 0.94),
+            ("dolce", 0.93),
+            ("Cmaj7", 0.96),
+            ("Blümlein blüht", 0.95),
+        ]
+    )
+    hybrid = ob.HybridOCRBackend(
+        tier1=_WeakTier1(),
+        tier2=vl_spy,
+        enable_tier2=True,
+        escalate_thresh=0.70,
+    )
+    assert hybrid.name == "hybrid:rapidocr+paddleocr_vl"
+
+    tokens = [
+        "<sys>", "clef-G2",
+        "<tempo>", "@0", "Alegro", "</text_span>",
+        "<dir>", "@1", "dolc", "</text_span>",
+        "<harm>", "@2", "Cmaj", "</text_span>",
+        "4c", "4d", "4e",
+        "<sys_lyr>", "v=1", "@0", "lyr-beg", "@1", "lyr-end", "@2", "</text_span>",
+        "bar",
+    ]
+    regions = [
+        {"span_idx": 0, "cls": "tempo_prose", "bbox": [0.10, 0.14, 0.30, 0.25], "musical_anchor": {"system_index": 0, "tag": "<tempo>"}},
+        {"span_idx": 1, "cls": "verbal_directive_comment", "bbox": [0.40, 0.14, 0.56, 0.25], "musical_anchor": {"system_index": 0, "tag": "<dir>"}},
+        {"span_idx": 2, "cls": "chord_symbol", "bbox": [0.68, 0.14, 0.85, 0.25], "musical_anchor": {"system_index": 0, "tag": "<harm>"}},
+        {"span_idx": 3, "cls": "lyric_block", "bbox": [0.05, 0.58, 0.90, 0.78], "musical_anchor": {"system_index": 0, "verse": 1}},
+    ]
+
+    refined, stats = ob.refine_bekern_with_ocr(
+        tokens, page, regions, hybrid, conf_thresh=0.65, is_handwritten=False
+    )
+    assert vl_spy.calls == 4
+    assert hybrid.tier2_escalations == 4
+    assert stats["ocr_spans_replaced"] == 4
+    assert stats["ocr_lyric_strips_stitched"] == 1
+    assert refined == [
+        "<sys>", "clef-G2",
+        "<tempo>", "@0", "Allegro", "</text_span>",
+        "<dir>", "@1", "dolce", "</text_span>",
+        "<harm>", "@2", "Cmaj7", "</text_span>",
+        "4c", "4d", "4e",
+        "<sys_lyr>", "v=1", "@0", "lyr-beg", "Blüm", "@1", "lyr-end", "lein", "@2", "blüht", "</text_span>",
+        "bar",
+    ]
+
+    # Also verify is_handwritten=True forces PaddleOCR-VL escalation even when Tier-1 conf is high (0.92)
+    vl_hw = _SpyPaddleOCRVL([("Andante", 0.96)])
+    t1_hi = MockOCRBackend([("Andnte", 0.92)], name="t1_hi")
+    hybrid_hw = ob.HybridOCRBackend(tier1=t1_hi, tier2=vl_hw, enable_tier2=True, escalate_thresh=0.70)
+    hw_txt, hw_conf = hybrid_hw.recognize_crop(_render_text_crop("Andante"), is_handwritten=True)
+    assert hw_txt == "Andante" and hw_conf == pytest.approx(0.96)
+    assert vl_hw.calls == 1
+    assert hybrid_hw.tier2_escalations == 1
+
+

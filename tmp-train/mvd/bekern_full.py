@@ -75,6 +75,14 @@ __all__ = [
     "PREV_STATE_OPEN_ID",
     "PREV_STATE_CLOSE_ID",
     "PARTIAL_BAR_ID",
+    "PEDAL_START_TOKEN",
+    "PEDAL_STOP_TOKEN",
+    "PEDAL_CHANGE_TOKEN",
+    "PHASE5_APPEND_TOKENS",
+    "PEDAL_START_ID",
+    "PEDAL_STOP_ID",
+    "PEDAL_CHANGE_ID",
+    "PHASE5_APPEND_IDS",
     # Token groups
     "SCHEMA_TOKENS",
     "SCHEMA_TOKEN_IDS",
@@ -306,6 +314,16 @@ PHASE4_APPEND_TOKENS: Tuple[str, ...] = (
     PARTIAL_BAR_TOKEN,
 )
 
+# Phase 5 strictly append-only damper pedal tokens (750..752, preserving 0..749 bit-for-bit):
+PEDAL_START_TOKEN: str = "pedal-start"
+PEDAL_STOP_TOKEN: str = "pedal-stop"
+PEDAL_CHANGE_TOKEN: str = "pedal-change"
+PHASE5_APPEND_TOKENS: Tuple[str, ...] = (
+    PEDAL_START_TOKEN,
+    PEDAL_STOP_TOKEN,
+    PEDAL_CHANGE_TOKEN,
+)
+
 
 def build_bekern_full_vocab() -> Tuple[List[str], Dict[str, int], Dict[int, str], int]:
     """Build the append-only ``bekern-full`` vocabulary preserving ``0..264``.
@@ -334,6 +352,7 @@ def build_bekern_full_vocab() -> Tuple[List[str], Dict[str, int], Dict[int, str]
     music_vocab_end = len(vocab)
     _append_unique(LAYER3_TOKENS)
     _append_unique(PHASE4_APPEND_TOKENS)
+    _append_unique(PHASE5_APPEND_TOKENS)
 
     token_to_id: Dict[str, int] = {tok: i for i, tok in enumerate(vocab)}
     id_to_token: Dict[int, str] = {i: tok for i, tok in enumerate(vocab)}
@@ -345,7 +364,7 @@ FULL_VOCAB, FULL_TOKEN_TO_ID, FULL_ID_TO_TOKEN, MUSIC_VOCAB_END = build_bekern_f
 FULL_VOCAB_SIZE: int = len(FULL_VOCAB)
 VOCAB_SIZE: int = FULL_VOCAB_SIZE
 LEGACY_FULL_VOCAB_SIZE: int = 746
-COMPAT_FULL_VOCAB_SIZES: FrozenSet[int] = frozenset((746, 747, FULL_VOCAB_SIZE))
+COMPAT_FULL_VOCAB_SIZES: FrozenSet[int] = frozenset((746, 747, 750, FULL_VOCAB_SIZE))
 
 PREV_STATE_OPEN_ID: int = FULL_TOKEN_TO_ID[PREV_STATE_OPEN_TOKEN]
 PREV_STATE_CLOSE_ID: int = FULL_TOKEN_TO_ID[PREV_STATE_CLOSE_TOKEN]
@@ -353,10 +372,17 @@ PARTIAL_BAR_ID: int = FULL_TOKEN_TO_ID[PARTIAL_BAR_TOKEN]
 assert PREV_STATE_OPEN_ID == 747 and PREV_STATE_CLOSE_ID == 748 and PARTIAL_BAR_ID == 749, (
     f"Unexpected Phase 4 append IDs: {PREV_STATE_OPEN_ID}, {PREV_STATE_CLOSE_ID}, {PARTIAL_BAR_ID}"
 )
+PEDAL_START_ID: int = FULL_TOKEN_TO_ID[PEDAL_START_TOKEN]
+PEDAL_STOP_ID: int = FULL_TOKEN_TO_ID[PEDAL_STOP_TOKEN]
+PEDAL_CHANGE_ID: int = FULL_TOKEN_TO_ID[PEDAL_CHANGE_TOKEN]
+PHASE5_APPEND_IDS: Tuple[int, ...] = (PEDAL_START_ID, PEDAL_STOP_ID, PEDAL_CHANGE_ID)
+assert PEDAL_START_ID == 750 and PEDAL_STOP_ID == 751 and PEDAL_CHANGE_ID == 752, (
+    f"Unexpected Phase 5 append IDs: {PEDAL_START_ID}, {PEDAL_STOP_ID}, {PEDAL_CHANGE_ID}"
+)
 
 
 def is_bekern_full_vocab_size(vocab_size: Optional[int]) -> bool:
-    """Return True for any append-only ``bekern-full`` vocab size (746 iter19, 747 iter20..29, 750 Phase 4)."""
+    """Return True for any append-only ``bekern-full`` vocab size (746 iter19, 747 iter20..29, 750 Phase 4, 753 Phase 5)."""
     return vocab_size is not None and int(vocab_size) in COMPAT_FULL_VOCAB_SIZES
 
 SCHEMA_TOKEN_IDS: FrozenSet[int] = frozenset(FULL_TOKEN_TO_ID[t] for t in SCHEMA_TOKENS)
@@ -415,7 +441,7 @@ _LAYER0_SET: FrozenSet[str] = frozenset(LAYER0_TOKENS) | frozenset((PARTIAL_BAR_
 _LAYER2_LEGACY_EXACT: FrozenSet[str] = frozenset(
     ("slur-start", "slur-stop", "stacc", "accent", "tenuto", "fermata")
 )
-_LAYER2_NEW_SET: FrozenSet[str] = frozenset(LAYER2_NEW_TOKENS)
+_LAYER2_NEW_SET: FrozenSet[str] = frozenset(LAYER2_NEW_TOKENS) | frozenset(PHASE5_APPEND_TOKENS)
 _LAYER3_SET: FrozenSet[str] = frozenset(LAYER3_TOKENS)
 
 
@@ -669,6 +695,8 @@ def _get_body_luts(device):
     body_lut = torch.zeros(FULL_VOCAB_SIZE, dtype=torch.bool, device=device)
     if VALID_MUSIC_BODY_TOKEN_IDS:
         body_lut[list(VALID_MUSIC_BODY_TOKEN_IDS)] = True
+    if PHASE5_APPEND_IDS:
+        body_lut[list(PHASE5_APPEND_IDS)] = True
     open_lut = torch.zeros(FULL_VOCAB_SIZE, dtype=torch.bool, device=device)
     if TEXT_SPAN_OPEN_TOKEN_IDS:
         open_lut[sorted(TEXT_SPAN_OPEN_TOKEN_IDS)] = True
@@ -1121,7 +1149,12 @@ _PERC_TAB_DELEGATE_SET: FrozenSet[str] = (
     | grammar.TAB_FRETS
 )
 _EXT_MUSIC_PASSTHROUGH_SET: FrozenSet[str] = (
-    (frozenset(LAYER0_TOKENS) | frozenset(LAYER1_NEW_TOKENS) | frozenset(LAYER2_NEW_TOKENS))
+    (
+        frozenset(LAYER0_TOKENS)
+        | frozenset(LAYER1_NEW_TOKENS)
+        | frozenset(LAYER2_NEW_TOKENS)
+        | frozenset(PHASE5_APPEND_TOKENS)
+    )
     - _LEGACY_MUSIC_SET
     - _NUMBERED_SPANNER_SET
     - frozenset(_DELEGATED_ALIAS_MAP.keys())

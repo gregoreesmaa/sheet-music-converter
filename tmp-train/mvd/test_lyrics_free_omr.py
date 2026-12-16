@@ -232,14 +232,22 @@ def test_strip_sys_lyr_text_tokens_handles_unclosed_eof_span() -> None:
 
 
 def test_bekern_full_encode_decode_unconditional_strip_sys_lyr_text() -> None:
-    # Zero vocab breakage check
-    assert bekern_full.FULL_VOCAB_SIZE == 750
+    # Zero vocab breakage check (Phase 5 appended pedal-start/stop/change at 750..752)
+    assert bekern_full.FULL_VOCAB_SIZE == 753
+    assert bekern_full.PARTIAL_BAR_ID == 749
+    assert bekern_full.PEDAL_START_ID == 750
+    assert bekern_full.PEDAL_STOP_ID == 751
+    assert bekern_full.PEDAL_CHANGE_ID == 752
+    assert 750 in bekern_full.COMPAT_FULL_VOCAB_SIZES
+    assert 753 in bekern_full.COMPAT_FULL_VOCAB_SIZES
+    for pid in bekern_full.PHASE5_APPEND_IDS:
+        assert bekern_full.token_layer_of(pid) == 2
 
     seq = (
         "<schema:full> <part> <part_name> Soprano </text_span> "
-        "clef-G-2 key+0 time-4-4 dyn-f hairpin-1-cresc "
-        "quarter C 4 stacc quarter D 4 quarter E 4 quarter F 4 "
-        "hairpin-1-close D.C. Fine bar "
+        "clef-G-2 key+0 time-4-4 dyn-f hairpin-1-cresc pedal-start "
+        "quarter C 4 stacc pedal-change quarter D 4 quarter E 4 quarter F 4 "
+        "pedal-stop hairpin-1-close D.C. Fine bar "
         "<sys_lyr v=1> @0 Come @1 be lyr-beg @2 lieve lyr-end </text_span> "
         "<harm> @0 Cmaj7 </text_span> "
         "<tempo> Andante </text_span> "

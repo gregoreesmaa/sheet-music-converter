@@ -1812,7 +1812,7 @@ class TestBekernFullAnisoExport(unittest.TestCase):
             # 1. Verify manifest.json & vocab.json metadata
             m_meta = manifest["model"]
             self.assertEqual(m_meta["vocab_size"], bekern_full.FULL_VOCAB_SIZE)
-            self.assertIn(m_meta["vocab_size"], (746, 747, 750))
+            self.assertIn(m_meta["vocab_size"], bekern_full.COMPAT_FULL_VOCAB_SIZES)
             self.assertTrue(m_meta["bekern_full"])
             self.assertTrue(m_meta["has_text_mode_gate"])
             self.assertTrue(m_meta["aniso_patch_merger"])

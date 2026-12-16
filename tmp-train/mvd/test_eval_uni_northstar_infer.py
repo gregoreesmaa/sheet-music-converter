@@ -2065,6 +2065,53 @@ def test_hybrid_paddleocr_vl_cli_and_decoupled_post_decode_pass(tmp_path, monkey
     assert flags["ocr_bridge_spans_replaced"] == 2
 
 
+def test_ocr_rec_version_cli_and_backend_forwarding():
+    """--ocr-rec-version {v5,v6} parses cleanly and forwards to RapidOCRBackend & HybridOCRBackend."""
+    import ocr_bridge
+
+    base = ["--ckpt", "m.pt", "--manifest", "man.json", "--pred-dir", "out"]
+
+    # Default is v5 (PP-OCRv5 Latin mobile)
+    args_def = nsi.build_args(base + ["--ocr-backend", "rapidocr"])
+    assert args_def.ocr_rec_version == "v5"
+    b_v5 = nsi._build_ocr_backend_from_args(args_def, device_str="cpu")
+    assert isinstance(b_v5, ocr_bridge.RapidOCRBackend)
+    assert b_v5.rec_version == "v5"
+    assert b_v5.ocr_version == "PPOCRV5"
+    assert b_v5.lang == "LATIN"
+    assert b_v5.model_type == "MOBILE"
+
+    # Explicit v6 (PP-OCRv6_small 52-lang unified) for rapidocr
+    args_r6 = nsi.build_args(base + ["--ocr-backend", "rapidocr", "--ocr-rec-version", "v6"])
+    assert args_r6.ocr_rec_version == "v6"
+    b_r6 = nsi._build_ocr_backend_from_args(args_r6, device_str="cpu")
+    assert isinstance(b_r6, ocr_bridge.RapidOCRBackend)
+    assert b_r6.rec_version == "v6"
+    assert b_r6.ocr_version == "PPOCRV6"
+    assert b_r6.lang == "CH"
+    assert b_r6.model_type == "SMALL"
+
+    # Explicit v6 forwarded to HybridOCRBackend with paddleocr_vl, trocr, and none Tier-2
+    for tier2_name, expected_t2_cls in (
+        ("paddleocr_vl", ocr_bridge.PaddleOCRVLBackend),
+        ("trocr", ocr_bridge.TrOCRHTRBackend),
+        ("none", type(None)),
+    ):
+        args_h6 = nsi.build_args(
+            base + ["--ocr-backend", "hybrid", "--ocr-tier2", tier2_name, "--ocr-rec-version", "v6"]
+        )
+        b_h6 = nsi._build_ocr_backend_from_args(args_h6, device_str="cpu")
+        assert isinstance(b_h6, ocr_bridge.HybridOCRBackend)
+        assert isinstance(b_h6.tier1, ocr_bridge.RapidOCRBackend)
+        assert b_h6.tier1.rec_version == "v6"
+        assert b_h6.tier1.ocr_version == "PPOCRV6"
+        assert b_h6.tier1.model_type == "SMALL"
+        assert isinstance(b_h6.tier2, expected_t2_cls)
+    assert len(ocr_bridge._PADDLEOCR_VL_MODELS) == 0
+    assert len(ocr_bridge._TROCR_MODELS) == 0
+
+
+
 
 
 

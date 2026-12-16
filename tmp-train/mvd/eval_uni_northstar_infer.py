@@ -1361,6 +1361,16 @@ def build_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
         ),
     )
     ap.add_argument(
+        "--ocr-rec-version",
+        choices=("v5", "v6"),
+        default="v5",
+        help=(
+            "RapidOCR recognition/detection model version for --ocr-backend rapidocr/hybrid: "
+            "'v5' (PP-OCRv5 Latin mobile 7.5 MB + PP-OCRv4 Det, default) or "
+            "'v6' (PP-OCRv6_small 21.2 MB 52-lang unified Rec + PP-OCRv6_small Det)."
+        ),
+    )
+    ap.add_argument(
         "--ocr-conf-thresh",
         type=float,
         default=0.65,
@@ -1652,28 +1662,40 @@ def _build_ocr_backend_from_args(
     *,
     device_str: Optional[str] = None,
 ) -> Optional[ocr_bridge.OCRBackend]:
-    """Build an ``ocr_bridge.OCRBackend`` from CLI args (forwarding ``--ocr-tier2`` & device)."""
+    """Build an ``ocr_bridge.OCRBackend`` from CLI args (forwarding ``--ocr-tier2``, ``--ocr-rec-version`` & device)."""
     ocr_backend_name = str(getattr(args, "ocr_backend", "none") or "none").strip().lower()
     if ocr_backend_name == "none":
         return None
     ocr_tier2_name = str(getattr(args, "ocr_tier2", "trocr") or "trocr").strip().lower()
+    ocr_rec_version = str(getattr(args, "ocr_rec_version", "v5") or "v5").strip().lower()
     ocr_dev = str(device_str if device_str is not None else getattr(args, "device", "cpu") or "cpu")
+    rapid_kw = {"rec_version": ocr_rec_version}
     if ocr_backend_name == "hybrid":
         if ocr_tier2_name == "none":
-            return ocr_bridge.build_ocr_backend("hybrid", enable_tier2=False)
+            return ocr_bridge.build_ocr_backend(
+                "hybrid",
+                enable_tier2=False,
+                rapidocr_kwargs=rapid_kw,
+            )
         if ocr_tier2_name == "paddleocr_vl":
             return ocr_bridge.build_ocr_backend(
                 "hybrid",
                 enable_tier2=True,
                 tier2_backend="paddleocr_vl",
+                rapidocr_kwargs=rapid_kw,
                 paddleocr_vl_kwargs={"device": ocr_dev},
             )
         return ocr_bridge.build_ocr_backend(
             "hybrid",
             enable_tier2=True,
             tier2_backend="trocr",
+            rapidocr_kwargs=rapid_kw,
             trocr_kwargs={"device": ocr_dev},
         )
+    if ocr_backend_name == "rapidocr":
+        if ocr_rec_version == "v5":
+            return ocr_bridge.build_ocr_backend("rapidocr")
+        return ocr_bridge.build_ocr_backend("rapidocr", rec_version=ocr_rec_version)
     if ocr_backend_name in ("paddleocr_vl", "trocr"):
         return ocr_bridge.build_ocr_backend(ocr_backend_name, device=ocr_dev)
     return ocr_bridge.build_ocr_backend(ocr_backend_name)
@@ -1723,6 +1745,7 @@ def _run_replay_ocr_from(
     page_ids = [rec["page_id"] for rec in pages]
 
     ocr_backend_name = str(getattr(args, "ocr_backend", "none") or "none").strip().lower()
+    ocr_rec_version = str(getattr(args, "ocr_rec_version", "v5") or "v5").strip().lower()
     ocr_conf_thresh = float(getattr(args, "ocr_conf_thresh", 0.65))
     ocr_backend = _build_ocr_backend_from_args(args)
 
@@ -1751,6 +1774,7 @@ def _run_replay_ocr_from(
     print(
         f"[ns-infer] REPLAY mode (CPU-only, zero GPU/model load): source={replay_path} "
         f"pages={len(pages)}/{len(bekern_rows)} ocr_backend={ocr_backend_name} "
+        f"ocr_rec_version={ocr_rec_version} "
         f"ocr_conf_thresh={ocr_conf_thresh} emit_ocr_regions={emit_ocr_active} "
         f"rust_bin={rust_bin if rust_avail else 'absent (python fallback)'} "
         f"shard={shard_idx}/{num_shards}",
@@ -2107,6 +2131,7 @@ def main() -> int:
     emit_ocr_active = bool(getattr(args, "emit_ocr_regions", True)) and has_prose_layout_head(model)
     ocr_backend_name = str(getattr(args, "ocr_backend", "none") or "none").strip().lower()
     ocr_tier2_name = str(getattr(args, "ocr_tier2", "trocr") or "trocr").strip().lower()
+    ocr_rec_version = str(getattr(args, "ocr_rec_version", "v5") or "v5").strip().lower()
     ocr_conf_thresh = float(getattr(args, "ocr_conf_thresh", 0.65))
     ocr_requested = ocr_backend_name != "none"
     decoupled_ocr_pass = _is_decoupled_ocr_backend(ocr_backend_name, ocr_tier2_name)
@@ -2125,6 +2150,7 @@ def main() -> int:
         f"router_eval_thr={_active_rthr} raw_decode={bool(getattr(args, 'raw_decode', False))} "
         f"prose_head={has_prose_layout_head(model)} emit_ocr_regions={emit_ocr_active} "
         f"ocr_backend={ocr_backend_name} ocr_tier2={ocr_tier2_name} "
+        f"ocr_rec_version={ocr_rec_version} "
         f"decoupled_ocr={decoupled_ocr_pass} ocr_conf_thresh={ocr_conf_thresh} "
         f"amp_dtype={amp_dtype} shard={shard_idx}/{num_shards}",
         flush=True,

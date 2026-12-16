@@ -33,6 +33,7 @@ import statistics
 import threading
 import time
 import unicodedata
+from pathlib import Path
 from typing import (
     Any,
     Callable,
@@ -270,6 +271,44 @@ def _resolve_rapidocr_enum(enum_cls: Any, name: str, default_name: str) -> Any:
     return getattr(enum_cls, default_name)
 
 
+def _normalize_rapidocr_rec_version(
+    rec_version: Optional[str],
+    *,
+    ocr_version: str = "PPOCRV5",
+    lang: str = "LATIN",
+    model_type: str = "MOBILE",
+) -> Tuple[str, str, str]:
+    """Normalize shorthand ``rec_version`` (``'v5'`` / ``'v6'`` / ``'v4'``) into
+    ``(ocr_version, lang, model_type)`` compatible with RapidOCR.
+
+    ``rec_version='v6'`` selects ``PP-OCRv6_small`` (``PPOCRV6``, 52-lang unified
+    ``CH``, ``SMALL``). ``rec_version='v5'`` preserves ``PP-OCRv5`` Latin ``MOBILE``.
+    """
+    eff_ver = str(ocr_version or "PPOCRV5").strip().upper()
+    eff_lang = str(lang or "LATIN").strip().upper()
+    eff_model = str(model_type or "MOBILE").strip().upper()
+
+    if rec_version is not None:
+        rv = str(rec_version).strip().lower()
+        if rv in ("v6", "ppocrv6", "pp-ocrv6"):
+            eff_ver = "PPOCRV6"
+        elif rv in ("v5", "ppocrv5", "pp-ocrv5"):
+            eff_ver = "PPOCRV5"
+        elif rv in ("v4", "ppocrv4", "pp-ocrv4"):
+            eff_ver = "PPOCRV4"
+        else:
+            raise ValueError(
+                f"Unknown RapidOCR rec_version {rec_version!r}; expected 'v5', 'v6', or 'v4'."
+            )
+
+    if eff_ver == "PPOCRV6":
+        if eff_lang == "LATIN":
+            eff_lang = "CH"
+        if eff_model not in ("TINY", "SMALL", "MEDIUM"):
+            eff_model = "SMALL"
+    return eff_ver, eff_lang, eff_model
+
+
 def _build_rapidocr_params(
     *,
     lang: str,
@@ -285,13 +324,17 @@ def _build_rapidocr_params(
     """Build RapidOCR init params for PP-OCRv4/v5/v6.
 
     When ``ver_name == "PPOCRV6"``, enables ``PPOCRV6`` for both Rec and Det
-    (using ``ModelType.SMALL`` if ``MOBILE``/``SERVER`` was passed). For
+    (using ``ModelType.SMALL`` if ``MOBILE``/``SERVER`` was passed, and mapping
+    ``LATIN`` -> ``CH`` for the unified 52-language PP-OCRv6_small model). For
     ``PPOCRV5``/``PPOCRV4``, pins Det to ``PPOCRV4`` + ``MOBILE`` and ensures
     Rec uses a v4/v5-compatible model type.
     """
     ver_key = str(ver_name).strip().upper()
     ver_enum = getattr(OCRVersion, ver_key)
-    lang_enum = _resolve_rapidocr_enum(LangRec, lang, "LATIN")
+    raw_lang_key = str(lang or "LATIN").strip().upper()
+    if ver_key == "PPOCRV6" and raw_lang_key == "LATIN":
+        raw_lang_key = "CH"
+    lang_enum = _resolve_rapidocr_enum(LangRec, raw_lang_key, "CH" if ver_key == "PPOCRV6" else "LATIN")
     raw_model_key = str(model_type or "MOBILE").strip().upper()
 
     if ver_key == "PPOCRV6":
@@ -441,20 +484,30 @@ def _parse_rapidocr_detections(
 
 
 class RapidOCRBackend:
-    """Apache-2.0 RapidOCR backend using PP-OCRv5 Latin ONNX on CPU."""
+    """Apache-2.0 RapidOCR backend using PP-OCRv5 Latin or PP-OCRv6_small ONNX on CPU."""
 
     def __init__(
         self,
         *,
         lang: str = "LATIN",
         ocr_version: str = "PPOCRV5",
+        rec_version: Optional[str] = None,
         model_type: str = "MOBILE",
         use_det: bool = False,
         use_cls: bool = False,
     ) -> None:
-        self.lang = str(lang).upper()
-        self.ocr_version = str(ocr_version).upper()
-        self.model_type = str(model_type).upper()
+        eff_ver, eff_lang, eff_model = _normalize_rapidocr_rec_version(
+            rec_version,
+            ocr_version=ocr_version,
+            lang=lang,
+            model_type=model_type,
+        )
+        self.lang = eff_lang
+        self.ocr_version = eff_ver
+        self.rec_version = (
+            "v6" if eff_ver == "PPOCRV6" else ("v4" if eff_ver == "PPOCRV4" else "v5")
+        )
+        self.model_type = eff_model
         self.use_det = bool(use_det)
         self.use_cls = bool(use_cls)
         self.active_ocr_version: str = self.ocr_version
@@ -768,10 +821,29 @@ def _resolve_vl_dtype(device: str, torch_dtype: Any) -> Any:
     return torch.float32
 
 
+def _has_local_hf_cache(model_id: str) -> bool:
+    """Return True if ``model_id`` is an existing local directory or cached in the local HF hub."""
+    if not model_id:
+        return False
+    try:
+        if Path(model_id).is_dir():
+            return True
+    except OSError:
+        pass
+    try:
+        from huggingface_hub import try_to_load_from_cache
+
+        cached = try_to_load_from_cache(repo_id=str(model_id), filename="config.json")
+        return isinstance(cached, str) and Path(cached).is_file()
+    except Exception:
+        return False
+
+
 def _get_or_create_paddleocr_vl(
     model_id: str,
     device: str,
     torch_dtype: Any = None,
+    local_files_only: bool = False,
 ) -> Tuple[Any, Any]:
     resolved_dtype = _resolve_vl_dtype(device, torch_dtype)
     key = (model_id, device, str(resolved_dtype))
@@ -780,20 +852,72 @@ def _get_or_create_paddleocr_vl(
         if cached is not None:
             return cached
 
-        import transformers
+        try:
+            import transformers
+        except ImportError as exc:
+            raise RuntimeError(
+                f"PaddleOCRVLBackend requires 'transformers' (unavailable): {exc}"
+            ) from exc
 
-        processor = transformers.AutoProcessor.from_pretrained(model_id, trust_remote_code=True)
+        is_local = _has_local_hf_cache(model_id)
+        if local_files_only and not is_local:
+            raise RuntimeError(
+                f"PaddleOCRVLBackend model {model_id!r} not found in local HuggingFace cache "
+                "(local_files_only=True)."
+            )
+
         model_cls = getattr(transformers, "AutoModelForImageTextToText", None) or getattr(
-            transformers, "AutoModelForCausalLM"
+            transformers, "AutoModelForCausalLM", None
         )
-        model = model_cls.from_pretrained(
-            model_id,
-            trust_remote_code=True,
-            torch_dtype=resolved_dtype,
-        )
-        model.eval()
-        if device and device != "cpu":
-            model.to(device)
+        if model_cls is None:
+            raise RuntimeError(
+                "PaddleOCRVLBackend requires transformers.AutoModelForImageTextToText or AutoModelForCausalLM."
+            )
+
+        load_local_only = bool(local_files_only or is_local)
+        try:
+            processor = transformers.AutoProcessor.from_pretrained(
+                model_id,
+                trust_remote_code=True,
+                local_files_only=load_local_only,
+            )
+            model = model_cls.from_pretrained(
+                model_id,
+                trust_remote_code=True,
+                torch_dtype=resolved_dtype,
+                local_files_only=load_local_only,
+            )
+        except Exception as exc:
+            if load_local_only and not local_files_only:
+                # Local cache incomplete (e.g. missing weights/processor files): retry online once.
+                try:
+                    processor = transformers.AutoProcessor.from_pretrained(
+                        model_id,
+                        trust_remote_code=True,
+                    )
+                    model = model_cls.from_pretrained(
+                        model_id,
+                        trust_remote_code=True,
+                        torch_dtype=resolved_dtype,
+                    )
+                except Exception as remote_exc:
+                    raise RuntimeError(
+                        f"Failed to load PaddleOCR-VL model {model_id!r}: {remote_exc}"
+                    ) from remote_exc
+            else:
+                raise RuntimeError(
+                    f"Failed to load PaddleOCR-VL model {model_id!r}: {exc}"
+                ) from exc
+
+        try:
+            model.eval()
+            if device and device != "cpu":
+                model.to(device)
+        except Exception as exc:
+            raise RuntimeError(
+                f"Failed to move PaddleOCR-VL model {model_id!r} to device={device!r}: {exc}"
+            ) from exc
+
         pair = (processor, model)
         _PADDLEOCR_VL_MODELS[key] = pair
         return pair
@@ -819,6 +943,7 @@ class PaddleOCRVLBackend:
         prompt: str = "OCR:",
         torch_dtype: Any = None,
         repetition_penalty: float = 1.15,
+        local_files_only: bool = False,
     ) -> None:
         self.model_id = str(model_id)
         self.device = str(device)
@@ -826,7 +951,12 @@ class PaddleOCRVLBackend:
         self.prompt = str(prompt)
         self.torch_dtype = torch_dtype
         self.repetition_penalty = float(repetition_penalty)
+        self.local_files_only = bool(local_files_only)
         self.name = f"paddleocr_vl:{self.model_id}"
+
+    def is_cached(self) -> bool:
+        """Return True if ``self.model_id`` is available locally (directory or HF cache)."""
+        return _has_local_hf_cache(self.model_id)
 
     def unload(self) -> None:
         """Unload cached VLM weights to free GPU VRAM between two-pass stages."""
@@ -858,6 +988,7 @@ class PaddleOCRVLBackend:
             self.model_id,
             self.device,
             torch_dtype=self.torch_dtype,
+            local_files_only=self.local_files_only,
         )
         pil_img = Image.fromarray(arr, mode="RGB")
         messages = [
@@ -925,11 +1056,15 @@ class HybridOCRBackend:
         tier2_backend: str = "trocr",
         escalate_thresh: float = 0.70,
         is_handwritten: bool = False,
+        rec_version: Optional[str] = None,
         rapidocr_kwargs: Optional[Dict[str, Any]] = None,
         trocr_kwargs: Optional[Dict[str, Any]] = None,
         paddleocr_vl_kwargs: Optional[Dict[str, Any]] = None,
     ) -> None:
-        self.tier1: OCRBackend = tier1 if tier1 is not None else RapidOCRBackend(**(rapidocr_kwargs or {}))
+        eff_rapid_kw = dict(rapidocr_kwargs or {})
+        if rec_version is not None and "rec_version" not in eff_rapid_kw:
+            eff_rapid_kw["rec_version"] = rec_version
+        self.tier1: OCRBackend = tier1 if tier1 is not None else RapidOCRBackend(**eff_rapid_kw)
         self.enable_tier2 = bool(enable_tier2)
         if tier2 is not None:
             self.tier2: Optional[OCRBackend] = tier2
@@ -2635,6 +2770,38 @@ def refine_bekern_with_ocr(
                             )
                             if det_match is not None:
                                 clean_text, ocr_conf, claimed_dets = det_match
+                            elif (
+                                isinstance(backend, HybridOCRBackend)
+                                and backend.enable_tier2
+                                and backend.tier2 is not None
+                                and not _is_in_page_top_header_zone(
+                                    reg["bbox"], open_tok, reg, sys_idx
+                                )
+                            ):
+                                # Empty Tier-1 page_det miss on a real non-dummy span ROI
+                                # (e.g. faint/handwritten <dir>, <tempo>, <harm>, or lyric):
+                                # crop and escalate via HybridOCRBackend.recognize_crop.
+                                raw_crop = cropper(image_rgb, reg)
+                                crop_arr = (
+                                    np.asarray(raw_crop.image)
+                                    if hasattr(raw_crop, "image")
+                                    else np.asarray(raw_crop)
+                                )
+                                if _has_ink(crop_arr):
+                                    try:
+                                        ocr_text, ocr_conf = backend.recognize_crop(
+                                            crop_arr,
+                                            is_handwritten=is_handwritten,
+                                        )
+                                        clean_text = _sanitize_ocr_text(ocr_text)
+                                    except Exception as exc:
+                                        logger.debug(
+                                            "Hybrid Tier-2 crop escalation error for %s: %s",
+                                            open_tok,
+                                            exc,
+                                        )
+                                        clean_text = ""
+                                        ocr_conf = 0.0
                         else:
                             raw_crop = cropper(image_rgb, reg)
                             crop_arr = (
