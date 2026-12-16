@@ -8,6 +8,9 @@ from token IDs (zero subprocesses, zero torch dependency):
                 + 0.15 * sys_completeness
                 - 0.10 * rbe_penalty
                 - 0.15 * staff_drop_penalty
+                - tail_bar_loop_penalty
+                - multirest_double_emit_penalty
+                - sys_count_alignment_penalty
 
 where:
   - ``tok_lcs``: exact bit-parallel F1-normalized Longest Common Subsequence
@@ -20,17 +23,31 @@ where:
     ``bar-rest`` / ``rest`` flood over GT).
   - ``staff_drop_penalty``: ``1.0`` if multi-staff GT (``max_voice_ref > 1``)
     suffers ``max_voice_hyp < max_voice_ref``, else ``0.0``.
+  - ``tail_bar_loop_penalty``: ``min(0.60, 0.15 * net_excess_looped_bars) + (0.0 if hit_eos else 0.20)``
+    detecting repeating bar-level cycles of period ``k in 1..6`` (exact or
+    fuzzy token-overlap >= 0.90, including unpitched percussion and rest bars)
+    beyond natural 2x musical repeats, plus truncation penalty when ``not hit_eos``.
+  - ``multirest_double_emit_penalty``: ``min(0.50, 0.25 * violations)`` for
+    inline ``bar-rest`` inside a ``<multirest> multirest-N`` bar, trailing
+    pure-rest bars immediately after ``multirest-N`` (up to ``N-1``), or
+    degenerate ``multirest-1``.
+  - ``sys_count_alignment_penalty``: when optional ``sys_count_pred >= 0.5`` is
+    provided, ``min(0.40, 0.16 * excess_sys)`` for phantom extra systems or
+    ``min(0.40, 0.12 * missing_sys)`` for dropped systems.
 """
 
 from __future__ import annotations
 
 from collections import Counter
 import math
-from typing import Any, Dict, List, Mapping, Sequence, Tuple, Union
+from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple, Union
 
 __all__ = [
     "score_bekern_rollout",
     "compute_grpo_advantages",
+    "compute_tail_bar_loop_penalty",
+    "compute_multirest_double_emit_penalty",
+    "compute_sys_count_alignment_penalty",
 ]
 
 Id2Tok = Union[Mapping[int, str], Sequence[str]]
@@ -49,7 +66,23 @@ _REST_TOKENS = frozenset(("bar-rest", "rest"))
 _CHORD_TOKENS = frozenset(("chord", "<chord>"))
 _STAFF_SEP = "<staff>"
 _DOT_TOKEN = "dot"
+_MULTIREST_TAG = "<multirest>"
+_HEADER_EXACT = frozenset(("<part>", "<staff-def>", "<transpose>"))
 _EMPTY_COUNTER: Counter = Counter()
+
+# Penalty constants
+_BAR_LOOP_MAX_PERIOD = 6
+_BAR_LOOP_SIM_THRESHOLD = 0.90
+_BAR_LOOP_PER_EXCESS_BAR = 0.15
+_BAR_LOOP_CAP = 0.60
+_NO_EOS_PENALTY = 0.20
+
+_MULTIREST_PER_VIOLATION = 0.25
+_MULTIREST_CAP = 0.50
+
+_SYS_COUNT_PHANTOM_WEIGHT = 0.16
+_SYS_COUNT_MISSING_WEIGHT = 0.12
+_SYS_COUNT_CAP = 0.40
 
 
 def _lookup_tok(tid: int, id2tok: Id2Tok) -> str:
@@ -66,20 +99,33 @@ def _to_int_list(seq: Any) -> List[int]:
     return [int(x) for x in seq]
 
 
-def _clean_sequence(
+def _clean_sequence_with_eos(
     token_ids: Sequence[int], id2tok: Id2Tok
-) -> Tuple[List[int], List[str]]:
-    """Strip ``<pad>``/``<bos>`` and truncate at first ``<eos>`` (exclusive)."""
+) -> Tuple[List[int], List[str], bool]:
+    """Strip ``<pad>``/``<bos>`` and truncate at first ``<eos>`` (exclusive).
+
+    Also returns ``hit_eos`` indicating whether an EOS token was encountered.
+    """
     clean_ids: List[int] = []
     clean_toks: List[str] = []
+    hit_eos = False
     for tid in _to_int_list(token_ids):
         tok = _lookup_tok(tid, id2tok)
         if tok in _SPECIAL_EOS:
+            hit_eos = True
             break
         if tok in _SPECIAL_SKIP or not tok:
             continue
         clean_ids.append(tid)
         clean_toks.append(tok)
+    return clean_ids, clean_toks, hit_eos
+
+
+def _clean_sequence(
+    token_ids: Sequence[int], id2tok: Id2Tok
+) -> Tuple[List[int], List[str]]:
+    """Strip ``<pad>``/``<bos>`` and truncate at first ``<eos>`` (exclusive)."""
+    clean_ids, clean_toks, _ = _clean_sequence_with_eos(token_ids, id2tok)
     return clean_ids, clean_toks
 
 
@@ -363,19 +409,324 @@ def _compute_bar_note_f1(
     return (2.0 * best_tp) / float(total_hyp + total_ref)
 
 
+def _is_header_token(tok: str) -> bool:
+    if tok in _HEADER_EXACT:
+        return True
+    return (
+        tok.startswith("<schema:")
+        or tok.startswith("clef-")
+        or tok.startswith("key+")
+        or tok.startswith("key-")
+        or tok.startswith("time-")
+    )
+
+
+def _parse_multirest_count(tok: str) -> Optional[int]:
+    if tok.startswith("multirest-"):
+        suffix = tok[10:]
+        if suffix.isdigit():
+            return int(suffix)
+    elif tok.isdigit():
+        return int(tok)
+    return None
+
+
+def _extract_system_bars(
+    toks: Sequence[str],
+) -> Tuple[List[List[Tuple[Tuple[str, ...], Counter, int]]], bool]:
+    """Split cleaned tokens into per-system lists of normalized non-empty bars.
+
+    Each bar is represented as ``(norm_toks_tuple, Counter(norm_toks), len(norm_toks))``
+    preserving pitched notes, unpitched percussion, rests, voices, staves, and
+    multirests while stripping page/system header metadata tokens.
+    Also returns ``last_bar_closed`` (True if the final bar ended on a barline).
+    """
+    systems: List[List[Tuple[Tuple[str, ...], Counter, int]]] = [[]]
+    cur_bar: List[str] = []
+    last_bar_closed = True
+
+    for tok in toks:
+        if tok in _SYS_TOKENS:
+            if cur_bar:
+                t_bar = tuple(cur_bar)
+                systems[-1].append((t_bar, Counter(t_bar), len(t_bar)))
+                cur_bar = []
+            systems.append([])
+            last_bar_closed = True
+            continue
+        if _is_barline(tok):
+            if cur_bar:
+                t_bar = tuple(cur_bar)
+                systems[-1].append((t_bar, Counter(t_bar), len(t_bar)))
+                cur_bar = []
+            last_bar_closed = True
+            continue
+        if _is_header_token(tok):
+            continue
+        cur_bar.append(tok)
+        last_bar_closed = False
+
+    if cur_bar:
+        t_bar = tuple(cur_bar)
+        systems[-1].append((t_bar, Counter(t_bar), len(t_bar)))
+
+    return systems, last_bar_closed
+
+
+def _bars_similar(
+    a: Tuple[Tuple[str, ...], Counter, int],
+    b: Tuple[Tuple[str, ...], Counter, int],
+    threshold: float = _BAR_LOOP_SIM_THRESHOLD,
+) -> bool:
+    if a[0] == b[0]:
+        return True
+    total = a[2] + b[2]
+    if total == 0:
+        return True
+    # Fast length-ratio lower bound before Counter intersection
+    min_len = a[2] if a[2] < b[2] else b[2]
+    if (2.0 * min_len) / float(total) < threshold:
+        return False
+    ca, cb = a[1], b[1]
+    if len(ca) > len(cb):
+        ca, cb = cb, ca
+    inter = 0
+    for k, v in ca.items():
+        bv = cb.get(k)
+        if bv:
+            inter += v if v < bv else bv
+    return (2.0 * inter) / float(total) >= threshold
+
+
+def _max_tail_excess_for_bars(
+    bars: Sequence[Tuple[Tuple[str, ...], Counter, int]],
+    max_period: int = _BAR_LOOP_MAX_PERIOD,
+    sim_threshold: float = _BAR_LOOP_SIM_THRESHOLD,
+) -> int:
+    """Return max excess repeated bars at the tail over periods ``k in 1..max_period``.
+
+    A natural 2x repeat (``2 * k`` bars) yields ``0`` excess bars.
+    """
+    n = len(bars)
+    if n < 3:
+        return 0
+    best_excess = 0
+    upper_k = min(max_period, (n - 1) // 2)
+    for k in range(1, upper_k + 1):
+        matched_pairs = 0
+        idx = n - 1
+        while idx - k >= 0 and _bars_similar(bars[idx], bars[idx - k], sim_threshold):
+            matched_pairs += 1
+            idx -= 1
+        excess = matched_pairs - k
+        if excess > best_excess:
+            best_excess = excess
+    return best_excess
+
+
+def _count_tail_loop_excess_bars(
+    toks: Sequence[str],
+    max_period: int = _BAR_LOOP_MAX_PERIOD,
+    sim_threshold: float = _BAR_LOOP_SIM_THRESHOLD,
+) -> int:
+    """Compute excess tail-looped bars across the page and per-system tails."""
+    systems, last_bar_closed = _extract_system_bars(toks)
+    page_bars = [b for sys_b in systems for b in sys_b]
+
+    page_excess = _max_tail_excess_for_bars(page_bars, max_period, sim_threshold)
+    if (not last_bar_closed) and len(page_bars) >= 4:
+        # Guard against mid-bar truncation at max_len masking an underlying loop
+        trimmed_excess = _max_tail_excess_for_bars(
+            page_bars[:-1], max_period, sim_threshold
+        )
+        if trimmed_excess > page_excess:
+            page_excess = trimmed_excess
+
+    sys_excess_sum = 0
+    last_nonempty_sys = -1
+    for s_idx, sys_b in enumerate(systems):
+        if sys_b:
+            last_nonempty_sys = s_idx
+    for s_idx, sys_b in enumerate(systems):
+        if not sys_b:
+            continue
+        se = _max_tail_excess_for_bars(sys_b, max_period, sim_threshold)
+        if s_idx == last_nonempty_sys and (not last_bar_closed) and len(sys_b) >= 4:
+            se_trim = _max_tail_excess_for_bars(sys_b[:-1], max_period, sim_threshold)
+            if se_trim > se:
+                se = se_trim
+        sys_excess_sum += se
+
+    return page_excess if page_excess >= sys_excess_sum else sys_excess_sum
+
+
+def compute_tail_bar_loop_penalty(
+    toks: Sequence[str],
+    *,
+    hit_eos: bool = True,
+    ref_toks: Optional[Sequence[str]] = None,
+) -> Tuple[float, Dict[str, float]]:
+    """Compute tail bar-loop + missing-EOS truncation penalty.
+
+    Detects repeating bar-level cycles of period ``k in 1..6`` at the tail of
+    each system and the full page (exact or multiset token-overlap >= 0.90,
+    including unpitched percussion and rest bars). Natural 2x musical repeats
+    incur zero penalty. Excess looped bars beyond ``ref_toks`` (if provided)
+    are penalized at ``0.15`` per bar (capped at ``0.60``), plus ``0.20`` when
+    ``not hit_eos``.
+    """
+    hyp_excess = _count_tail_loop_excess_bars(toks)
+    ref_excess = _count_tail_loop_excess_bars(ref_toks) if ref_toks is not None else 0
+    net_excess = max(0, hyp_excess - ref_excess)
+
+    bar_loop_penalty = min(_BAR_LOOP_CAP, _BAR_LOOP_PER_EXCESS_BAR * float(net_excess))
+    no_eos_penalty = 0.0 if hit_eos else _NO_EOS_PENALTY
+    total_penalty = bar_loop_penalty + no_eos_penalty
+
+    return float(total_penalty), {
+        "tail_bar_loop_penalty": float(total_penalty),
+        "bar_loop_penalty": float(bar_loop_penalty),
+        "bar_loop_excess_bars": float(net_excess),
+        "no_eos_penalty": float(no_eos_penalty),
+        "hit_eos": 1.0 if hit_eos else 0.0,
+    }
+
+
+def _bar_has_note_or_multirest(bar_toks: Sequence[str]) -> bool:
+    n = len(bar_toks)
+    for i, tok in enumerate(bar_toks):
+        if tok == _MULTIREST_TAG or tok.startswith("multirest-"):
+            return True
+        if tok == "unpitched":
+            return True
+        if tok in _STEPS and (i + 1) < n and bar_toks[i + 1] in _OCTAVES:
+            return True
+    return False
+
+
+def _is_pure_rest_bar(bar_toks: Sequence[str]) -> bool:
+    if not bar_toks:
+        return False
+    has_rest = any(tok in _REST_TOKENS for tok in bar_toks)
+    if not has_rest:
+        return False
+    return not _bar_has_note_or_multirest(bar_toks)
+
+
+def compute_multirest_double_emit_penalty(
+    toks: Sequence[str],
+) -> Tuple[float, int]:
+    """Detect ``<multirest> multirest-N`` double-emissions and degenerate ``multirest-1``.
+
+    Counts violations for:
+      1. Degenerate ``multirest-N`` with ``N <= 1``.
+      2. Inline ``bar-rest`` emitted inside the same bar as ``<multirest> multirest-N``.
+      3. Pure-rest bars immediately following a ``multirest-N`` bar (up to ``N - 1`` bars).
+
+    Returns ``(penalty, violation_count)`` with ``penalty = min(0.50, 0.25 * violations)``.
+    """
+    systems, _ = _extract_system_bars(toks)
+    bars = [b[0] for sys_b in systems for b in sys_b]
+    if not bars:
+        return 0.0, 0
+
+    violations = 0
+    n_bars = len(bars)
+    for b_idx, bar_toks in enumerate(bars):
+        mr_counts: List[int] = []
+        has_inline_bar_rest = False
+        i = 0
+        m = len(bar_toks)
+        while i < m:
+            tok = bar_toks[i]
+            if tok == _MULTIREST_TAG:
+                if i + 1 < m:
+                    cnt = _parse_multirest_count(bar_toks[i + 1])
+                    if cnt is not None:
+                        mr_counts.append(cnt)
+                        i += 2
+                        continue
+                i += 1
+                continue
+            if tok.startswith("multirest-"):
+                cnt = _parse_multirest_count(tok)
+                if cnt is not None:
+                    mr_counts.append(cnt)
+                i += 1
+                continue
+            if tok == "bar-rest":
+                has_inline_bar_rest = True
+            i += 1
+
+        if not mr_counts:
+            continue
+
+        # 1. Degenerate multirest-1 (or <= 0)
+        for cnt in mr_counts:
+            if cnt <= 1:
+                violations += 1
+
+        # 2. Inline bar-rest in the same bar as <multirest> multirest-N
+        if has_inline_bar_rest:
+            violations += 1
+
+        # 3. Immediately following pure-rest bars up to max(N) - 1
+        max_n = max(mr_counts)
+        if max_n >= 2:
+            limit = min(n_bars, b_idx + max_n)
+            for nxt in range(b_idx + 1, limit):
+                if _is_pure_rest_bar(bars[nxt]):
+                    violations += 1
+                else:
+                    break
+
+    penalty = min(_MULTIREST_CAP, _MULTIREST_PER_VIOLATION * float(violations))
+    return float(penalty), int(violations)
+
+
+def compute_sys_count_alignment_penalty(
+    n_sys_hyp: int,
+    sys_count_pred: Optional[float] = None,
+) -> float:
+    """Compute smooth system-count alignment penalty against encoder ``sys_count_pred``.
+
+    Returns ``0.0`` when ``sys_count_pred`` is ``None``, non-finite, or ``< 0.5``.
+    Phantom extra systems (``n_sys_hyp > round(sys_count_pred)``) carry extra
+    weight (``0.16``/sys) relative to dropped systems (``0.12``/sys), both
+    capped at ``0.40``.
+    """
+    if sys_count_pred is None:
+        return 0.0
+    pred_f = float(sys_count_pred)
+    if (not math.isfinite(pred_f)) or pred_f < 0.5:
+        return 0.0
+    target_sys = max(1, int(round(pred_f)))
+    diff = int(n_sys_hyp) - target_sys
+    if diff == 0:
+        return 0.0
+    if diff > 0:
+        return float(min(_SYS_COUNT_CAP, _SYS_COUNT_PHANTOM_WEIGHT * float(diff)))
+    return float(min(_SYS_COUNT_CAP, _SYS_COUNT_MISSING_WEIGHT * float(-diff)))
+
+
 def score_bekern_rollout(
     hyp_ids: Sequence[int],
     ref_ids: Sequence[int],
     id2tok: Id2Tok,
+    sys_count_pred: Optional[float] = None,
+    hit_eos: Optional[bool] = None,
 ) -> Tuple[float, Dict[str, float]]:
     """Score one autoregressive rollout ``hyp_ids`` against ground-truth ``ref_ids``.
 
     Returns ``(reward, metrics)`` where:
       ``reward = 0.45*tok_lcs + 0.30*bar_note_f1 + 0.15*sys_completeness
-                 - 0.10*rbe_penalty - 0.15*staff_drop_penalty``
+                 - 0.10*rbe_penalty - 0.15*staff_drop_penalty
+                 - tail_bar_loop_penalty - multirest_double_emit_penalty
+                 - sys_count_alignment_penalty``
     """
-    hyp_clean_ids, hyp_toks = _clean_sequence(hyp_ids, id2tok)
-    ref_clean_ids, ref_toks = _clean_sequence(ref_ids, id2tok)
+    hyp_clean_ids, hyp_toks, inferred_eos = _clean_sequence_with_eos(hyp_ids, id2tok)
+    ref_clean_ids, ref_toks, _ = _clean_sequence_with_eos(ref_ids, id2tok)
+    effective_hit_eos = inferred_eos if hit_eos is None else bool(hit_eos)
 
     # 1. Exact token LCS F1
     n_h = len(hyp_clean_ids)
@@ -413,12 +764,32 @@ def score_bekern_rollout(
         1.0 if (max_voice_ref > 1 and max_voice_hyp < max_voice_ref) else 0.0
     )
 
+    # 7. Tail bar-loop + missing-EOS truncation penalty
+    tail_bar_loop_penalty, loop_metrics = compute_tail_bar_loop_penalty(
+        hyp_toks,
+        hit_eos=effective_hit_eos,
+        ref_toks=ref_toks,
+    )
+
+    # 8. Multirest double-emission & degenerate multirest-1 penalty
+    multirest_double_emit_penalty, multirest_violations = (
+        compute_multirest_double_emit_penalty(hyp_toks)
+    )
+
+    # 9. Smooth encoder sys_count_pred alignment penalty
+    sys_count_alignment_penalty = compute_sys_count_alignment_penalty(
+        n_sys_hyp, sys_count_pred=sys_count_pred
+    )
+
     reward = (
         0.45 * tok_lcs
         + 0.30 * bar_note_f1
         + 0.15 * sys_completeness
         - 0.10 * rbe_penalty
         - 0.15 * staff_drop_penalty
+        - tail_bar_loop_penalty
+        - multirest_double_emit_penalty
+        - sys_count_alignment_penalty
     )
 
     metrics: Dict[str, float] = {
@@ -428,6 +799,14 @@ def score_bekern_rollout(
         "sys_completeness": float(sys_completeness),
         "rbe_penalty": float(rbe_penalty),
         "staff_drop_penalty": float(staff_drop_penalty),
+        "tail_bar_loop_penalty": float(tail_bar_loop_penalty),
+        "bar_loop_penalty": float(loop_metrics["bar_loop_penalty"]),
+        "bar_loop_excess_bars": float(loop_metrics["bar_loop_excess_bars"]),
+        "no_eos_penalty": float(loop_metrics["no_eos_penalty"]),
+        "hit_eos": float(loop_metrics["hit_eos"]),
+        "multirest_double_emit_penalty": float(multirest_double_emit_penalty),
+        "multirest_violations": float(multirest_violations),
+        "sys_count_alignment_penalty": float(sys_count_alignment_penalty),
         "n_sys_hyp": float(n_sys_hyp),
         "n_sys_ref": float(n_sys_ref),
         "m_hyp": float(m_hyp),

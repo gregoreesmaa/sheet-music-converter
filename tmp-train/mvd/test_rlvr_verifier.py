@@ -1,0 +1,411 @@
+#!/usr/bin/env python3
+"""Comprehensive pure-CPU unit tests for rlvr_verifier.py.
+
+Covers:
+  - Exact & fuzzy-jittered tail bar loops (k = 1, 2, 4, 5), unpitched percussion,
+    rest-bar loops, earlier-system tail loops, mid-bar max_len truncation, and
+    missing-EOS penalty.
+  - Zero false positives on legitimate 2x musical repeats (AABB / 4-bar 2x).
+  - Multirest double-emission (inline bar-rest, trailing pure-rest bars up to N-1,
+    degenerate multirest-1) vs clean collapsed multirests.
+  - Smooth encoder sys_count_pred alignment (exact match, phantom extra systems
+    weighted > dropped systems, caps, None/invalid backward-compatible no-op).
+  - Full score_bekern_rollout reward & telemetry breakdown integration.
+"""
+
+from __future__ import annotations
+
+import math
+from pathlib import Path
+import sys
+from typing import Dict, List, Sequence, Tuple
+
+import pytest
+
+_MVD_DIR = Path(__file__).resolve().parent
+if str(_MVD_DIR) not in sys.path:
+    sys.path.insert(0, str(_MVD_DIR))
+
+from rlvr_verifier import (  # noqa: E402
+    compute_multirest_double_emit_penalty,
+    compute_sys_count_alignment_penalty,
+    compute_tail_bar_loop_penalty,
+    score_bekern_rollout,
+)
+
+
+def _build_vocab_and_encode(
+    *seqs: Sequence[str],
+    wrap_bos_eos: Sequence[bool] | None = None,
+) -> Tuple[List[List[int]], Dict[int, str]]:
+    """Build a dynamic id2tok mapping covering extended tokens (<multirest>, unpitched, etc.)."""
+    tok2id: Dict[str, int] = {"<pad>": 0, "<bos>": 1, "<eos>": 2}
+    for s in seqs:
+        for t in s:
+            if t not in tok2id:
+                tok2id[t] = len(tok2id)
+    id2tok = {v: k for k, v in tok2id.items()}
+    flags = [True] * len(seqs) if wrap_bos_eos is None else list(wrap_bos_eos)
+    encoded: List[List[int]] = []
+    for s, wrap in zip(seqs, flags):
+        ids = [tok2id[t] for t in s]
+        if wrap:
+            ids = [tok2id["<bos>"]] + ids + [tok2id["<eos>"]]
+        encoded.append(ids)
+    return encoded, id2tok
+
+
+def _perc_bar(p1: str, p2: str, p3: str, p4: str) -> List[str]:
+    """17-token unpitched percussion bar (4 beats, cdr-percussion-01 style)."""
+    return [
+        "voice-1",
+        "quarter", "unpitched", p1, "4",
+        "quarter", "unpitched", p2, "4",
+        "quarter", "unpitched", p3, "4",
+        "quarter", "unpitched", p4, "4",
+        "bar",
+    ]
+
+
+def _pitched_bar(p1: str, p2: str, p3: str, p4: str, octv: str = "4") -> List[str]:
+    """13-token pitched bar (4 quarter notes)."""
+    return [
+        "voice-1",
+        "quarter", p1, octv,
+        "quarter", p2, octv,
+        "quarter", p3, octv,
+        "quarter", p4, octv,
+        "bar",
+    ]
+
+
+# ---------------------------------------------------------------------------
+# 1. Tail bar-loop penalty & missing-EOS tests
+# ---------------------------------------------------------------------------
+
+
+def test_tail_loop_k1_exact_and_cap() -> None:
+    b_a = _pitched_bar("C", "D", "E", "F")
+    b_b = _pitched_bar("G", "A", "B", "C")
+    hdr = ["clef-G-2", "key+0", "time-4-4"]
+
+    # 2x repeat -> 0 excess -> 0.0 penalty
+    p2, m2 = compute_tail_bar_loop_penalty(hdr + b_a + b_b * 2, hit_eos=True)
+    assert p2 == 0.0
+    assert m2["bar_loop_excess_bars"] == 0.0
+
+    # 3x repeat -> 1 excess bar -> 0.15
+    p3, m3 = compute_tail_bar_loop_penalty(hdr + b_a + b_b * 3, hit_eos=True)
+    assert math.isclose(p3, 0.15, abs_tol=1e-6)
+    assert m3["bar_loop_excess_bars"] == 1.0
+
+    # 8x repeat -> 6 excess bars -> capped at 0.60
+    p8, m8 = compute_tail_bar_loop_penalty(hdr + b_a + b_b * 8, hit_eos=True)
+    assert math.isclose(p8, 0.60, abs_tol=1e-6)
+    assert m8["bar_loop_excess_bars"] == 6.0
+
+
+def test_tail_loop_k2_and_k5_cycles() -> None:
+    m1 = _pitched_bar("C", "D", "E", "F")
+    m2 = _pitched_bar("G", "A", "B", "C")
+    m3 = _pitched_bar("D", "E", "F", "G")
+    m4 = _pitched_bar("A", "B", "C", "D")
+    m5 = _pitched_bar("E", "F", "G", "A")
+
+    # k=2 repeated 3 times -> 6 bars, excess = 6 - 4 = 2 -> 0.30
+    p_k2, m_k2 = compute_tail_bar_loop_penalty((m1 + m2) * 3, hit_eos=True)
+    assert math.isclose(p_k2, 0.30, abs_tol=1e-6)
+    assert m_k2["bar_loop_excess_bars"] == 2.0
+
+    # k=5 repeated 3 times -> 15 bars, excess = 15 - 10 = 5 -> capped at 0.60
+    p_k5, m_k5 = compute_tail_bar_loop_penalty((m1 + m2 + m3 + m4 + m5) * 3, hit_eos=True)
+    assert math.isclose(p_k5, 0.60, abs_tol=1e-6)
+    assert m_k5["bar_loop_excess_bars"] == 5.0
+
+
+def test_tail_loop_cdr_percussion_k4_unpitched() -> None:
+    """cdr-percussion-01 style unpitched 4-bar cycle repeated 4x."""
+    m1 = _perc_bar("C", "F", "C", "F")
+    m2 = _perc_bar("C", "E", "G", "E")
+    m3 = _perc_bar("D", "F", "A", "F")
+    m4 = _perc_bar("G", "B", "D", "B")
+    cycle = m1 + m2 + m3 + m4
+
+    # 2x is natural repeat -> 0.0
+    p_2x, _ = compute_tail_bar_loop_penalty(["clef-percussion", "time-4-4"] + cycle * 2, hit_eos=True)
+    assert p_2x == 0.0
+
+    # 4x -> 16 bars, excess = 8 -> capped at 0.60
+    p_4x, m_4x = compute_tail_bar_loop_penalty(["clef-percussion", "time-4-4"] + cycle * 4, hit_eos=True)
+    assert math.isclose(p_4x, 0.60, abs_tol=1e-6)
+    assert m_4x["bar_loop_excess_bars"] == 8.0
+
+
+def test_tail_loop_fuzzy_1token_jitter_detected() -> None:
+    """1-token jitter inside a repeated bar must not evade loop detection."""
+    m1 = _perc_bar("C", "F", "C", "F")
+    m2 = _perc_bar("C", "E", "G", "E")
+    m3 = _perc_bar("D", "F", "A", "F")
+    m4 = _perc_bar("G", "B", "D", "B")
+
+    # 1-token substitution jitter in m2 (E -> D) and 1-token insertion (dot) in m4
+    m2_jit = _perc_bar("C", "E", "G", "D")
+    m4_jit = m4[:-1] + ["dot", "bar"]
+
+    seq = (
+        m1 + m2 + m3 + m4
+        + m1 + m2_jit + m3 + m4
+        + m1 + m2 + m3 + m4_jit
+    )
+    pen, metrics = compute_tail_bar_loop_penalty(seq, hit_eos=True)
+    assert metrics["bar_loop_excess_bars"] == 4.0
+    assert math.isclose(pen, 0.60, abs_tol=1e-6)
+
+
+def test_tail_loop_rest_bars_and_earlier_system_loop() -> None:
+    rest_bar = ["voice-1", "bar-rest", "bar"]
+    m1 = _pitched_bar("C", "D", "E", "F")
+    m2 = _pitched_bar("G", "A", "B", "C")
+
+    # 5 consecutive rest bars -> k=1, excess=3 -> 0.45
+    pen_r, m_r = compute_tail_bar_loop_penalty(m1 + rest_bar * 5, hit_eos=True)
+    assert m_r["bar_loop_excess_bars"] == 3.0
+    assert math.isclose(pen_r, 0.45, abs_tol=1e-6)
+
+    # Loop at the tail of system 1 followed by clean system 2 is still caught
+    seq_sys = m1 * 4 + ["<sys>"] + m1 + m2
+    pen_s, m_s = compute_tail_bar_loop_penalty(seq_sys, hit_eos=True)
+    assert m_s["bar_loop_excess_bars"] == 2.0
+    assert math.isclose(pen_s, 0.30, abs_tol=1e-6)
+
+
+def test_tail_loop_mid_bar_truncation_and_no_eos() -> None:
+    m1 = _perc_bar("C", "F", "C", "F")
+    m2 = _perc_bar("G", "B", "D", "B")
+    # 3 full cycles of k=2 (= 2 excess bars -> 0.30) + partial truncated tail bar (no closing barline)
+    truncated = (m1 + m2) * 3 + ["voice-1", "quarter", "unpitched", "C"]
+    pen, metrics = compute_tail_bar_loop_penalty(truncated, hit_eos=False)
+    assert metrics["bar_loop_excess_bars"] == 2.0
+    assert math.isclose(metrics["bar_loop_penalty"], 0.30, abs_tol=1e-6)
+    assert math.isclose(metrics["no_eos_penalty"], 0.20, abs_tol=1e-6)
+    assert math.isclose(pen, 0.50, abs_tol=1e-6)
+    assert metrics["hit_eos"] == 0.0
+
+
+def test_legitimate_2x_repeats_airds_air_aabb_zero_penalty() -> None:
+    """Legitimate 2x repeats (AABB folk tunes, 2-bar & 4-bar phrases) get 0.0 penalty."""
+    a1 = _pitched_bar("C", "E", "G", "E")
+    a2 = _pitched_bar("F", "A", "C", "A")
+    a3 = _pitched_bar("G", "B", "D", "B")
+    a4 = _pitched_bar("C", "G", "E", "C")
+    b1 = _pitched_bar("D", "F", "A", "F")
+    b2 = _pitched_bar("E", "G", "B", "G")
+    b3 = _pitched_bar("A", "C", "E", "C")
+    b4 = _pitched_bar("G", "D", "B", "G")
+
+    # 1-bar AABB: [A, A, B, B]
+    assert compute_tail_bar_loop_penalty(a1 * 2 + b1 * 2, hit_eos=True)[0] == 0.0
+    # 2-bar AABB: [A1, A2, A1, A2, B1, B2, B1, B2]
+    assert compute_tail_bar_loop_penalty((a1 + a2) * 2 + (b1 + b2) * 2, hit_eos=True)[0] == 0.0
+    # 4-bar AABB across systems: A(4 bars) x 2, <sys>, B(4 bars) x 2
+    aabb_full = (a1 + a2 + a3 + a4) * 2 + ["<sys>"] + (b1 + b2 + b3 + b4) * 2
+    assert compute_tail_bar_loop_penalty(aabb_full, hit_eos=True)[0] == 0.0
+
+    # Short distinct bars differing by 1 pitch must NOT falsely match
+    scale = (
+        ["voice-1", "whole", "C", "4", "bar"]
+        + ["voice-1", "whole", "D", "4", "bar"]
+        + ["voice-1", "whole", "E", "4", "bar"]
+        + ["voice-1", "whole", "F", "4", "bar"]
+        + ["voice-1", "whole", "G", "4", "bar"]
+    )
+    assert compute_tail_bar_loop_penalty(scale, hit_eos=True)[0] == 0.0
+
+
+# ---------------------------------------------------------------------------
+# 2. Multirest double-emission penalty tests
+# ---------------------------------------------------------------------------
+
+
+def test_multirest_clean_collapsed_zero_penalty() -> None:
+    clean_single = (
+        ["clef-G-2", "key+0", "time-4-4", "<multirest>", "multirest-16", "bar"]
+        + _pitched_bar("C", "D", "E", "F")
+    )
+    pen, viol = compute_multirest_double_emit_penalty(clean_single)
+    assert pen == 0.0
+    assert viol == 0
+
+    # Multi-staff clean multirest + consecutive multirests (rehearsal split)
+    clean_multi = [
+        "clef-G-2", "key+0", "time-4-4",
+        "<multirest>", "multirest-8", "<staff>", "<multirest>", "multirest-8", "bar",
+        "<multirest>", "multirest-4", "<staff>", "<multirest>", "multirest-4", "bar",
+        "voice-1", "whole", "C", "4", "<staff>", "voice-1", "whole", "C", "3", "bar-light-heavy",
+    ]
+    pen_m, viol_m = compute_multirest_double_emit_penalty(clean_multi)
+    assert pen_m == 0.0
+    assert viol_m == 0
+
+
+def test_multirest_inline_bar_rest_and_trailing_pure_rest_bars() -> None:
+    # 1. Inline bar-rest in the same bar as <multirest> multirest-16 -> 1 violation (-0.25)
+    inline_bad = (
+        ["<multirest>", "multirest-16", "voice-1", "bar-rest", "bar"]
+        + _pitched_bar("C", "D", "E", "F")
+    )
+    pen_in, viol_in = compute_multirest_double_emit_penalty(inline_bad)
+    assert viol_in == 1
+    assert math.isclose(pen_in, 0.25, abs_tol=1e-6)
+
+    # 2. 1 trailing pure-rest bar (rest whole) -> 1 violation (-0.25)
+    trail_1 = (
+        ["<multirest>", "multirest-8", "bar"]
+        + ["voice-1", "rest", "whole", "bar"]
+        + _pitched_bar("C", "D", "E", "F")
+    )
+    pen_t1, viol_t1 = compute_multirest_double_emit_penalty(trail_1)
+    assert viol_t1 == 1
+    assert math.isclose(pen_t1, 0.25, abs_tol=1e-6)
+
+    # 3. 3 trailing pure-rest bars after multirest-8 -> 3 violations, capped at 0.50
+    trail_3 = (
+        ["<multirest>", "multirest-8", "bar"]
+        + ["voice-1", "bar-rest", "bar"]
+        + ["voice-1", "rest", "half", "rest", "half", "bar"]
+        + ["voice-1", "bar-rest", "bar"]
+        + _pitched_bar("C", "D", "E", "F")
+    )
+    pen_t3, viol_t3 = compute_multirest_double_emit_penalty(trail_3)
+    assert viol_t3 == 3
+    assert math.isclose(pen_t3, 0.50, abs_tol=1e-6)
+
+    # 4. Bounded to N-1 trailing bars: multirest-2 checks at most 1 following bar
+    trail_cap_n = (
+        ["<multirest>", "multirest-2", "bar"]
+        + ["voice-1", "bar-rest", "bar"]
+        + ["voice-1", "bar-rest", "bar"]
+        + _pitched_bar("C", "D", "E", "F")
+    )
+    pen_cn, viol_cn = compute_multirest_double_emit_penalty(trail_cap_n)
+    assert viol_cn == 1
+    assert math.isclose(pen_cn, 0.25, abs_tol=1e-6)
+
+
+def test_multirest_degenerate_multirest_1() -> None:
+    # Degenerate multirest-1 alone -> 1 violation (-0.25)
+    deg1 = ["<multirest>", "multirest-1", "bar"] + _pitched_bar("C", "D", "E", "F")
+    pen1, viol1 = compute_multirest_double_emit_penalty(deg1)
+    assert viol1 == 1
+    assert math.isclose(pen1, 0.25, abs_tol=1e-6)
+
+    # Degenerate multirest-1 + inline bar-rest -> 2 violations (-0.50)
+    deg2 = ["<multirest>", "multirest-1", "bar-rest", "bar"] + _pitched_bar("C", "D", "E", "F")
+    pen2, viol2 = compute_multirest_double_emit_penalty(deg2)
+    assert viol2 == 2
+    assert math.isclose(pen2, 0.50, abs_tol=1e-6)
+
+
+# ---------------------------------------------------------------------------
+# 3. sys_count_pred alignment penalty tests
+# ---------------------------------------------------------------------------
+
+
+def test_sys_count_alignment_penalty() -> None:
+    # Backward-compatible no-ops
+    assert compute_sys_count_alignment_penalty(4, None) == 0.0
+    assert compute_sys_count_alignment_penalty(4, 0.0) == 0.0
+    assert compute_sys_count_alignment_penalty(4, 0.49) == 0.0
+    assert compute_sys_count_alignment_penalty(4, float("nan")) == 0.0
+    assert compute_sys_count_alignment_penalty(4, float("inf")) == 0.0
+
+    # Exact match (with rounding) -> 0.0
+    assert compute_sys_count_alignment_penalty(4, 4.0) == 0.0
+    assert compute_sys_count_alignment_penalty(4, 4.3) == 0.0
+    assert compute_sys_count_alignment_penalty(4, 3.6) == 0.0
+
+    # Dropped systems: 0.12 per missing sys, capped at 0.40
+    assert math.isclose(compute_sys_count_alignment_penalty(3, 4.0), 0.12, abs_tol=1e-6)
+    assert math.isclose(compute_sys_count_alignment_penalty(2, 4.0), 0.24, abs_tol=1e-6)
+    assert math.isclose(compute_sys_count_alignment_penalty(1, 4.0), 0.36, abs_tol=1e-6)
+    assert math.isclose(compute_sys_count_alignment_penalty(0, 5.0), 0.40, abs_tol=1e-6)
+
+    # Phantom extra systems: 0.16 per excess sys (strictly > dropped), capped at 0.40
+    p_ph1 = compute_sys_count_alignment_penalty(5, 4.0)
+    p_dr1 = compute_sys_count_alignment_penalty(3, 4.0)
+    assert p_ph1 > p_dr1
+    assert math.isclose(p_ph1, 0.16, abs_tol=1e-6)
+    assert math.isclose(compute_sys_count_alignment_penalty(6, 4.0), 0.32, abs_tol=1e-6)
+    assert math.isclose(compute_sys_count_alignment_penalty(7, 4.0), 0.40, abs_tol=1e-6)
+    assert math.isclose(compute_sys_count_alignment_penalty(12, 4.0), 0.40, abs_tol=1e-6)
+
+
+# ---------------------------------------------------------------------------
+# 4. End-to-end score_bekern_rollout integration tests
+# ---------------------------------------------------------------------------
+
+
+def test_score_bekern_rollout_end_to_end_penalties_and_metrics() -> None:
+    m1 = _perc_bar("C", "F", "C", "F")
+    m2 = _perc_bar("C", "E", "G", "E")
+    m3 = _perc_bar("D", "F", "A", "F")
+    m4 = _perc_bar("G", "B", "D", "B")
+
+    ref_toks = (
+        ["clef-percussion", "time-4-4", "<multirest>", "multirest-8", "bar"]
+        + m1 + m2 + ["<sys>"] + m3 + m4
+    )
+    hyp_loop = ref_toks + (m1 + m2 + m3 + m4) * 3  # 4-bar unpitched loop
+    hyp_mr_bad = (
+        ["clef-percussion", "time-4-4", "<multirest>", "multirest-8", "bar-rest", "bar"]
+        + ["voice-1", "bar-rest", "bar"]
+        + m1 + m2 + ["<sys>"] + m3 + m4
+    )
+    hyp_phantom_sys = ref_toks + ["<sys>"] + m1 + ["<sys>"] + m2
+
+    encoded, id2tok = _build_vocab_and_encode(
+        ref_toks,
+        ref_toks,
+        hyp_loop,
+        hyp_loop,
+        hyp_mr_bad,
+        hyp_phantom_sys,
+        wrap_bos_eos=[True, True, True, False, True, True],
+    )
+    ref_ids, exact_ids, loop_eos_ids, loop_noeos_ids, mr_bad_ids, phantom_ids = encoded
+
+    # Exact match with matching sys_count_pred=2.0 -> 0 penalties, full 0.90 reward
+    r_exact, m_exact = score_bekern_rollout(exact_ids, ref_ids, id2tok, sys_count_pred=2.0)
+    assert math.isclose(r_exact, 0.90, abs_tol=1e-6)
+    assert m_exact["tail_bar_loop_penalty"] == 0.0
+    assert m_exact["bar_loop_penalty"] == 0.0
+    assert m_exact["bar_loop_excess_bars"] == 0.0
+    assert m_exact["no_eos_penalty"] == 0.0
+    assert m_exact["hit_eos"] == 1.0
+    assert m_exact["multirest_double_emit_penalty"] == 0.0
+    assert m_exact["multirest_violations"] == 0.0
+    assert m_exact["sys_count_alignment_penalty"] == 0.0
+
+    # Unpitched percussion loop with EOS vs without EOS (max_len truncation)
+    r_loop_eos, m_loop_eos = score_bekern_rollout(loop_eos_ids, ref_ids, id2tok, sys_count_pred=2.0)
+    r_loop_noeos, m_loop_noeos = score_bekern_rollout(loop_noeos_ids, ref_ids, id2tok, sys_count_pred=2.0)
+    assert math.isclose(m_loop_eos["bar_loop_penalty"], 0.60, abs_tol=1e-6)
+    assert m_loop_eos["no_eos_penalty"] == 0.0
+    assert math.isclose(m_loop_noeos["bar_loop_penalty"], 0.60, abs_tol=1e-6)
+    assert math.isclose(m_loop_noeos["no_eos_penalty"], 0.20, abs_tol=1e-6)
+    assert math.isclose(m_loop_noeos["tail_bar_loop_penalty"], 0.80, abs_tol=1e-6)
+    assert r_loop_noeos < r_loop_eos < r_exact
+
+    # Multirest double-emission (inline bar-rest + 1 trailing rest bar -> 0.50)
+    r_mr, m_mr = score_bekern_rollout(mr_bad_ids, ref_ids, id2tok, sys_count_pred=2.0)
+    assert m_mr["multirest_violations"] == 2.0
+    assert math.isclose(m_mr["multirest_double_emit_penalty"], 0.50, abs_tol=1e-6)
+    assert r_mr < r_exact - 0.50
+
+    # Phantom extra systems (4 emitted vs sys_count_pred=2.0 -> +2 phantom -> 0.32)
+    r_ph, m_ph = score_bekern_rollout(phantom_ids, ref_ids, id2tok, sys_count_pred=2.0)
+    assert math.isclose(m_ph["sys_count_alignment_penalty"], 0.32, abs_tol=1e-6)
+    # Without sys_count_pred (backward-compatible None) -> 0.0 alignment penalty
+    r_ph_none, m_ph_none = score_bekern_rollout(phantom_ids, ref_ids, id2tok)
+    assert m_ph_none["sys_count_alignment_penalty"] == 0.0
+    assert math.isclose(r_ph_none - r_ph, 0.32, abs_tol=1e-6)
