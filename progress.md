@@ -1,4 +1,4 @@
-# Progress — UniOMR Climb to NorthStar `>= 80` & `HWM Q >= 80` (updated 2026-12-15)
+# Progress — UniOMR Climb to NorthStar `>= 80` & `HWM Q >= 80` (updated 2026-12-16)
 
 Target: [goal.md](goal.md) | Plan: [todo.md](todo.md) | Design Spec: [2026-12-13-practical-edge-omr-library-design.md](docs/superpowers/specs/2026-12-13-practical-edge-omr-library-design.md) | Execution Plan: [2026-12-13-practical-edge-omr-library-plan.md](docs/superpowers/plans/2026-12-13-practical-edge-omr-library-plan.md).
 All numbers below are measured on disk, never projected.
@@ -16,6 +16,22 @@ All numbers below are measured on disk, never projected.
 >   - **Diagnosed Root Causes & Fix Commit (`sheet-music-converter@26e8ca1`):** HWM gap (`42.84` vs `51.60`) traced to `v13` HW clipping + dropped `SysYHead` (`sys_y_loss = 0.0`) & `struct = 3.0` + `ls = 0.05` floor + `91/9` photo starvation. **Commit `26e8ca1`** landed all 18-idea undertraining audit fixes (`Ideas 01–10`, `11A`, `13`, `17A`) and formalized `EXP-U01/U02/U04/U05/U06b` + `EXP-D31` for `iter31/32`.
 > - **Active Architecture & Plan (`Tasks 1–10`):** Converged in [`docs/superpowers/specs/2026-12-13-practical-edge-omr-library-design.md`](docs/superpowers/specs/2026-12-13-practical-edge-omr-library-design.md) (Final v14) and [`docs/superpowers/plans/2026-12-13-practical-edge-omr-library-plan.md`](docs/superpowers/plans/2026-12-13-practical-edge-omr-library-plan.md) — unifying browser/app inference around **Two-Gear `UniOMR-144M` (`v3_rebalanced_140m`, `~141M` deployed)**, `750+259=1009` fused `bekern-full`, detached 11-class + `orientation_deg` `ProseLayoutHead`, OCR-free `splitAndStitchPacketPages`, gutter-partitioned Mode-A/Mode-B stitching, and surgical `iter29_s2 -> 144M` warm-start + KD.
 > - **December 2026 Compute Rule:** **`0.00` Colab CU burn in Dec 2026** (preserve `301.79 CU` until Jan 2027); execute December GPU/CPU work on **Local RTX 4080 SUPER** (`--no-cudnn`, `7.36–8.65 GiB <= 13.5 GiB` WDDM) and **Kaggle `2×T4`/CPU**.
+
+## 2026-12-16 — Anti-Whack-a-Mole, Multirest/Loop Root-Cause Cure, JIT Timeout Upgrade & Band-Aid Pruning Sprint (`0.00` Dec Colab CU)
+
+- **JIT Renderer Timeout Upgrade (`09719ca`):** Raised `AsyncJitRenderPool` timeout `12s -> 40s`, LilyPond `8.4s -> 40s` (`musicxml2ly` `5.4s -> 20s`), MuseScore `30/36/90s -> 45/90/120s`, Verovio `12s -> 25s`, and `hw_sim` `12s -> 30s`; added `timeout_count_by_renderer` telemetry.
+- **10-Agent Historic Forensic Audit + Permanent Root-Cause Fixes:**
+  - **Skills Upgraded (`47ec2ab`):** Added Anti-Whack-a-Mole & Recurrence Escalation Protocol (`>=2`-run recurrence -> `[WHACK-A-MOLE ESCALATION]` + mandatory 4-layer upstream trace) and Band-Aid Sunset Discipline (`# TEMPORARY-BAND-AID(..., sunset: <iter>)`) to `learn-from-northstar`, `experiment-finished`, and `running-an-experiment`.
+  - **Multirest GT Cure (`cb94c6e`, `70/70` pytest PASS):** Upgraded `bekern_canon.py` to collapse inline `bar-rest`/pure-rest + `N-1` trailing pure-rest bars & `multirest-1 -> bar-rest`; added Axis-5 P0 hygiene gates to `audit_hw_variance.py`; generated clean `D:\tmp\uni_fullpage_v3_140m_v6_r2_jit.jsonl` (`68,608` rows, `143` rows / `254` unique sidecars cleaned into `D:\tmp\clean_multirest_sidecars_v6_r2\`, `0` remaining poisoned multirest rows).
+  - **RLVR Verifier Cure (`1705d2b`, `66/66` pytest PASS):** Added `tail_bar_loop_penalty` (`k=1..6`, unpitched percussion + Dice `>=0.90` + `!hit_eos`), `multirest_double_emit_penalty`, and `sys_count_alignment_penalty` to `rlvr_verifier.py`.
+  - **Training EOS, Truncation & RLVR Wiring (`c83704c`, `80/80` pytest PASS):** Added `--eos-token-loss-weight 5.0`, fixed `_cap_token_ids` off-by-one `EOS_ID` preservation + truncation telemetry, wired encoder `sys_count_pred` & `hit_eos` into `score_bekern_rollout`, disabled `--online-jit-render` (`--no-online-jit-render`) and floored `T=0.85` in post-SFT RLVR, and persisted `rlvr_*` stats to `train_log.jsonl`.
+- **Band-Aid Pruning & Sunset Ledger (`59b544f`, `b2b695f`, `63cc1ba`, `mscz-rs@dfbedb6`):**
+  - **Deleted (`UNDO-NOW`, `-1,160` net lines across Python + JS):** `suppress_post_multirest_bar_rest`, dead `should_suppress_consec_rest_bar`, `should_break_cross_sys_measure_loop`, `trim_trailing_bar_repetition_loop` (`b2b695f`, `84/84` pytest PASS); `shouldBreakInSysMeasureLoop` + `measuresNearEqual` + `maxInSysMeasureRepeat: 3` page-abort in `web/` (`63cc1ba`, `55/55` JS tests PASS).
+  - **Tagged `SUNSET-ON-ITER35` (delete once `iter35` `4k/8k` verifies clean multirest & loop cure on NorthStar):**
+    - Python (6): `should_break_consec_rest_bar_loop`, `truncate_duplicate_trailing_systems`, `filter_all_rest_systems`, `should_suppress_early_eos` (`decode_flags.py`), `eval_uni_northstar_infer.py` / `eval_uni_suite31.py` guard calls, `dual_verifier.py` bridge.
+    - Rust `mscz-rs@dfbedb6` (2): `single_staff_bar_rest_only` and single-staff post-multirest swallower (`src/decode.rs`; `273/273` cargo PASS).
+    - Web `63cc1ba` (4): `truncateDuplicateTrailingSystems`, `shouldSuppressEarlyEos`, `filterAllRestSystems` (`web/decode_guards.js`), `selectTokenAtWithEosGuard` (`web/v2_runtime.js`).
+- **Active Next Step:** `iter34` finishing toward `step 8,000` (`7,040/8,000` as of `08:31`), then `OMR-NorthStar v0.3` (`261p`) + 6-scout forensic loop + clean pivot to `iter35` (warm-started from `iter34_8k_ema` with all root-cause fixes active from step 0).
 
 ## 2026-12-14 — `iter31_6k_ema` (`step=6240`) `OMR-NorthStar v0.3` Milestone & `learn-from-northstar` Forensics (`0.00` Dec Colab CU)
 
