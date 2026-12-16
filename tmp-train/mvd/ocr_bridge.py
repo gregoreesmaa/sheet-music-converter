@@ -2,15 +2,18 @@
 
 Provides:
   - ``OCRBackend`` protocol (``recognize_crop``, ``recognize_batch``)
-  - ``RapidOCRBackend`` (Apache-2.0 ``rapidocr``, PP-OCRv5 Latin mobile ONNX by default,
-    with PP-OCRv4 fallback, direct rec-only mode ~7-15 ms/crop on CPU, plus optional
-    det+rec mode for multi-line lyric blocks)
+  - ``RapidOCRBackend`` (Apache-2.0 ``rapidocr``, PP-OCRv5 Latin mobile ONNX Rec +
+    explicit PP-OCRv4 Det, supporting full-page ``detect_and_recognize_page`` ONCE per
+    page plus direct rec-only crop fallback)
   - ``TrOCRHTRBackend`` (Apache-2.0/MIT HuggingFace ``transformers`` TrOCR HTR backend,
     strictly lazy-loaded on demand)
   - ``HybridOCRBackend`` (2-tier router: fast Tier-1 RapidOCR with confidence/handwritten
-    escalation to Tier-2 TrOCR and graceful fallback to Tier-1)
+    escalation to Tier-2 TrOCR and graceful fallback to Tier-1, supporting both
+    full-page ``detect_and_recognize_page`` and crop-level recognition)
+  - ``validate_ocr_text_for_tag`` strict tag-specific precision validators
   - ``build_ocr_backend`` factory
-  - ``refine_bekern_with_ocr`` upstream Layer-3 text-span refinement preserving every
+  - ``refine_bekern_with_ocr`` upstream Layer-3 text-span refinement using full-page
+    ``det+rec`` + tight spatial matching + per-staff subdivision, preserving every
     opening tag, ``@nidx`` anchor, ``v=N`` verse marker, ``lyr-beg``/``lyr-mid``/
     ``lyr-end``/``lyr-ext`` affix, and ``</text_span>`` delimiter verbatim.
 """
@@ -51,6 +54,85 @@ LYRIC_AFFIX_TOKENS = frozenset({"lyr-beg", "lyr-mid", "lyr-end", "lyr-ext"})
 _ANCHOR_RE = re.compile(r"^@\d+$")
 _VERSE_RE = re.compile(r"^(?:v=\d+|v\d+)$")
 _WS_RE = re.compile(r"\s+")
+
+# Strict chord-symbol validator for <harm> spans (rejects titles/prose/garbage)
+_HARM_CHORD_RE = re.compile(
+    r"^(?:"
+    r"[A-G][#b♯♭]?"
+    r"(?:maj|min|dim|aug|sus|add|dom|alt|m|M|Δ|°|ø|\+|-)?"
+    r"(?:[0-9]{1,2}(?:sus[24]?|add[0-9]{1,2}|[#b♯♭][0-9]{1,2}|/[0-9]{1,2})*)?"
+    r"(?:\([^)]{1,12}\))?"
+    r"(?:/[A-G][#b♯♭]?)?"
+    r"|N\.?C\.?"
+    r")$"
+)
+
+_METRONOME_RE = re.compile(r"=\s*\d{2,3}\b")
+_SINGLE_CHAR_DYNAMICS = frozenset({"p", "f"})
+_BOILERPLATE_RE = re.compile(
+    r"(?:©|\bcopyright\b|\ball\s+rights\s+reserved\b|\bpublished\s+by\b|"
+    r"\bprinted\s+in\b|\bcomposed\s+by\b|\barranged\s+by\b|\barr\.\s*by\b|"
+    r"\bwords\s+by\b|\bmusic\s+by\b|\blyrics\s+by\b|\bedited\s+by\b|"
+    r"\btranscribed\s+by\b|\bengraved\s+by\b|\bpublic\s+domain\b|"
+    r"\bimslp\b|\bmusescore\b|\bhttp[s]?://|\bwww\.|"
+    r"\bpage\s+\d+\b|\bp\.\s*\d+\b|\(\s*1[5-9]\d{2}\s*[-–—]\s*[12]\d{3}\s*\)|"
+    r"\b1[5-9]\d{2}\s*[-–—]\s*[12]\d{3}\b)",
+    re.IGNORECASE,
+)
+
+
+def validate_ocr_text_for_tag(tag: str, text: str) -> bool:
+    """Strict tag-specific precision validator for OCR text before replacing a Layer-3 span.
+
+    Rejects common OCR cross-talk (page titles/composers leaking into ``<harm>`` or
+    ``<tempo>``, 1-char punctuation/digits in ``<dir>``/``<tempo>``, overly long
+    rehearsal marks in ``<reh>``, and bare numbers/punctuation in ``<part_name>``).
+    """
+    clean = _sanitize_ocr_text(text)
+    if not clean:
+        return False
+
+    canon_tag = _canonical_open_tag(tag)
+
+    if canon_tag == "<harm>":
+        if len(clean) > 16 or " " in clean:
+            return False
+        return bool(_HARM_CHORD_RE.match(clean))
+
+    if canon_tag == "<reh>":
+        if len(clean) > 6:
+            return False
+        return any(ch.isalnum() for ch in clean)
+
+    if canon_tag == "<part_name>":
+        if len(clean) > 48:
+            return False
+        if _BOILERPLATE_RE.search(clean):
+            return False
+        alpha_count = sum(1 for ch in clean if ch.isalpha())
+        return alpha_count >= 2
+
+    if canon_tag in ("<dir>", "<tempo>"):
+        if len(clean) > 80:
+            return False
+        if _BOILERPLATE_RE.search(clean):
+            return False
+        if canon_tag == "<dir>" and clean in _SINGLE_CHAR_DYNAMICS:
+            return True
+        if canon_tag == "<tempo>" and _METRONOME_RE.search(clean):
+            return True
+        alnum_count = sum(1 for ch in clean if ch.isalnum())
+        alpha_count = sum(1 for ch in clean if ch.isalpha())
+        if alnum_count < 2 or alpha_count < 2:
+            return False
+        return True
+
+    if canon_tag == "<sys_lyr>":
+        if _BOILERPLATE_RE.search(clean):
+            return False
+        return any(ch.isalnum() for ch in clean)
+
+    return any(ch.isalnum() for ch in clean)
 
 _TAG_TO_COMPAT_CLASSES: Dict[str, frozenset] = {
     "<tempo>": frozenset({"tempo_prose", "verbal_directive_comment"}),
@@ -206,6 +288,8 @@ def _get_or_create_rapidocr_engine(
             if use_det:
                 params["Det.engine_type"] = EngineType.ONNXRUNTIME
                 params["Det.model_type"] = model_enum
+                # Always pin Det to PPOCRV4 (RapidOCR defaults Det to unsupported PP-OCRv6 otherwise)
+                params["Det.ocr_version"] = OCRVersion.PPOCRV4
             try:
                 engine = RapidOCR(params=params)
                 pair = (engine, ver_name)
@@ -244,6 +328,49 @@ def _parse_rapidocr_result(result: Any) -> Tuple[str, float]:
         return "", 0.0
     avg_conf = float(sum(confs) / len(confs)) if confs else 0.0
     return " ".join(lines), _clamp01(avg_conf)
+
+
+def _parse_rapidocr_detections(
+    result: Any,
+    img_w: int,
+    img_h: int,
+) -> List[Dict[str, Any]]:
+    """Convert a RapidOCR ``det+rec`` result into normalized ``[{bbox, text, conf}]`` dicts."""
+    if result is None or img_w <= 0 or img_h <= 0:
+        return []
+    boxes = getattr(result, "boxes", None)
+    txts = getattr(result, "txts", None)
+    scores = getattr(result, "scores", None)
+    if boxes is None or txts is None or len(boxes) == 0 or len(txts) == 0:
+        return []
+
+    score_seq = list(scores) if scores is not None else []
+    out: List[Dict[str, Any]] = []
+    n = min(len(boxes), len(txts))
+    for idx in range(n):
+        clean_t = _sanitize_ocr_text(str(txts[idx]))
+        if not clean_t:
+            continue
+        try:
+            pts = np.asarray(boxes[idx], dtype=np.float64)
+            if pts.ndim != 2 or pts.shape[0] < 2 or pts.shape[1] < 2:
+                continue
+            x0 = _clamp01(float(pts[:, 0].min()) / float(img_w))
+            y0 = _clamp01(float(pts[:, 1].min()) / float(img_h))
+            x1 = _clamp01(float(pts[:, 0].max()) / float(img_w))
+            y1 = _clamp01(float(pts[:, 1].max()) / float(img_h))
+        except (TypeError, ValueError):
+            continue
+        if (x1 - x0) <= 1e-5 or (y1 - y0) <= 1e-5:
+            continue
+        conf = 0.0
+        if idx < len(score_seq):
+            try:
+                conf = _clamp01(float(score_seq[idx]))
+            except (TypeError, ValueError):
+                conf = 0.0
+        out.append({"bbox": [x0, y0, x1, y1], "text": clean_t, "conf": conf})
+    return out
 
 
 class RapidOCRBackend:
@@ -298,6 +425,23 @@ class RapidOCRBackend:
         multiline: bool = False,
     ) -> List[Tuple[str, float]]:
         return [self.recognize_crop(crop, multiline=multiline) for crop in crops_rgb]
+
+    def detect_and_recognize_page(
+        self,
+        image_rgb: np.ndarray,
+    ) -> List[Dict[str, Any]]:
+        """Run full-page RapidOCR ``det+rec`` ONCE and return tight normalized text boxes.
+
+        Each returned dict has ``{"bbox": [x0, y0, x1, y1], "text": str, "conf": float}``
+        with coordinates normalized to ``[0.0, 1.0]`` relative to ``image_rgb``.
+        """
+        arr = _prepare_rgb_crop(image_rgb, min_side=1)
+        if arr is None:
+            return []
+        h_img, w_img = arr.shape[:2]
+        engine = self._get_engine(use_det=True)
+        res = engine(arr)
+        return _parse_rapidocr_detections(res, img_w=w_img, img_h=h_img)
 
 
 # ---------------------------------------------------------------------------
@@ -461,6 +605,58 @@ class HybridOCRBackend:
             self.recognize_crop(crop, is_handwritten=is_handwritten, multiline=multiline)
             for crop in crops_rgb
         ]
+
+    def detect_and_recognize_page(
+        self,
+        image_rgb: np.ndarray,
+        *,
+        is_handwritten: Optional[bool] = None,
+    ) -> List[Dict[str, Any]]:
+        """Run full-page ``det+rec`` via Tier-1, escalating low-conf/HW boxes to Tier-2."""
+        tier1_fn = getattr(self.tier1, "detect_and_recognize_page", None)
+        if not callable(tier1_fn):
+            raise NotImplementedError(
+                f"Tier-1 backend {getattr(self.tier1, 'name', type(self.tier1).__name__)} "
+                "does not support detect_and_recognize_page"
+            )
+        dets: List[Dict[str, Any]] = list(tier1_fn(image_rgb))
+        hw_flag = self.is_handwritten if is_handwritten is None else bool(is_handwritten)
+        if not (self.enable_tier2 and self.tier2 is not None) or not dets:
+            return dets
+
+        arr = _prepare_rgb_crop(image_rgb, min_side=1)
+        if arr is None:
+            return dets
+        h_img, w_img = arr.shape[:2]
+        out: List[Dict[str, Any]] = []
+        for det in dets:
+            t1_text = str(det.get("text", ""))
+            t1_conf = _clamp01(float(det.get("conf", 0.0)))
+            bbox = det.get("bbox", [0.0, 0.0, 0.0, 0.0])
+            need_tier2 = hw_flag or t1_conf < self.escalate_thresh or not t1_text.strip()
+            if not need_tier2:
+                out.append({"bbox": list(bbox), "text": t1_text, "conf": t1_conf})
+                continue
+
+            px0 = max(0, int(round(float(bbox[0]) * w_img)) - 2)
+            py0 = max(0, int(round(float(bbox[1]) * h_img)) - 2)
+            px1 = min(w_img, max(px0 + 1, int(round(float(bbox[2]) * w_img)) + 2))
+            py1 = min(h_img, max(py0 + 1, int(round(float(bbox[3]) * h_img)) + 2))
+            tight_crop = arr[py0:py1, px0:px1]
+
+            self.tier2_escalations += 1
+            try:
+                t2_text, t2_conf = self.tier2.recognize_crop(tight_crop)
+                t2_clean = _sanitize_ocr_text(t2_text)
+                if t2_clean and (t2_conf >= t1_conf or not t1_text.strip()):
+                    out.append({"bbox": list(bbox), "text": t2_clean, "conf": _clamp01(t2_conf)})
+                else:
+                    out.append({"bbox": list(bbox), "text": t1_text, "conf": t1_conf})
+            except Exception as exc:
+                self.tier2_fallbacks += 1
+                logger.debug("Tier-2 HTR unavailable on page detection, falling back to Tier-1: %s", exc)
+                out.append({"bbox": list(bbox), "text": t1_text, "conf": t1_conf})
+        return out
 
 
 # ---------------------------------------------------------------------------
@@ -814,6 +1010,320 @@ def _replace_lyric_body(body_tokens: Sequence[str], ocr_text: str) -> Optional[L
 
 
 # ---------------------------------------------------------------------------
+# Full-Page Detection Spatial Matching & Per-Staff Subdivision
+# ---------------------------------------------------------------------------
+
+
+def _backend_supports_page_det(backend: Any) -> bool:
+    """Return True if ``backend`` supports full-page ``detect_and_recognize_page``."""
+    if backend is None:
+        return False
+    if isinstance(backend, HybridOCRBackend):
+        return _backend_supports_page_det(getattr(backend, "tier1", None))
+    return callable(getattr(backend, "detect_and_recognize_page", None))
+
+
+def _box_area(box: Sequence[float]) -> float:
+    return max(0.0, float(box[2]) - float(box[0])) * max(0.0, float(box[3]) - float(box[1]))
+
+
+def _box_inter_area(a: Sequence[float], b: Sequence[float]) -> float:
+    ix0 = max(float(a[0]), float(b[0]))
+    iy0 = max(float(a[1]), float(b[1]))
+    ix1 = min(float(a[2]), float(b[2]))
+    iy1 = min(float(a[3]), float(b[3]))
+    return max(0.0, ix1 - ix0) * max(0.0, iy1 - iy0)
+
+
+def _vertical_iou(a: Sequence[float], b: Sequence[float]) -> float:
+    iy0 = max(float(a[1]), float(b[1]))
+    iy1 = min(float(a[3]), float(b[3]))
+    inter = max(0.0, iy1 - iy0)
+    uy0 = min(float(a[1]), float(b[1]))
+    uy1 = max(float(a[3]), float(b[3]))
+    union = max(1e-9, uy1 - uy0)
+    return inter / union
+
+
+def _analyze_token_systems(tokens: Sequence[str]) -> Tuple[Dict[int, int], Dict[int, int], bool]:
+    """Pre-scan bekern tokens for per-system staff counts and ``<part_name>`` counts."""
+    staves_per_sys: Dict[int, int] = {}
+    part_names_per_sys: Dict[int, int] = {}
+    has_refinable = False
+
+    sys_idx = 0
+    cur_measure_staves = 1
+    i = 0
+    n = len(tokens)
+    while i < n:
+        tok = tokens[i]
+        if tok == "<sys>":
+            staves_per_sys[sys_idx] = max(staves_per_sys.get(sys_idx, 1), cur_measure_staves)
+            sys_idx += 1
+            cur_measure_staves = 1
+            i += 1
+            continue
+        if tok == "<staff>" or (tok.startswith("<staff:") and tok.endswith(">")):
+            cur_measure_staves += 1
+            i += 1
+            continue
+        if tok.startswith("bar") and tok != "bar-rest":
+            staves_per_sys[sys_idx] = max(staves_per_sys.get(sys_idx, 1), cur_measure_staves)
+            cur_measure_staves = 1
+            i += 1
+            continue
+        if _is_refinable_open_tag(tok):
+            has_refinable = True
+            if tok == "<part_name>":
+                part_names_per_sys[sys_idx] = part_names_per_sys.get(sys_idx, 0) + 1
+            j = i + 1
+            while j < n and tokens[j] != TEXT_SPAN_CLOSE_TOKEN:
+                j += 1
+            i = j + 1 if j < n else n
+            continue
+        i += 1
+
+    staves_per_sys[sys_idx] = max(staves_per_sys.get(sys_idx, 1), cur_measure_staves)
+    return staves_per_sys, part_names_per_sys, has_refinable
+
+
+def _subdivide_part_name_roi(
+    bbox: Sequence[float],
+    *,
+    staff_idx: int,
+    n_staves: int,
+    sibling_part_bboxes: Sequence[Sequence[float]],
+) -> List[float]:
+    """Subdivide a system-height ``<part_name>`` band evenly by ``n_staves`` to avoid SATB collisions."""
+    rx0, ry0, rx1, ry1 = [float(v) for v in bbox]
+    if n_staves <= 1:
+        return [rx0, ry0, rx1, ry1]
+
+    h = max(1e-6, ry1 - ry0)
+    has_overlapping_sibling = any(
+        _vertical_iou(bbox, sb) >= 0.70 for sb in sibling_part_bboxes if sb is not bbox
+    )
+    is_tall_system_band = h >= max(0.10, 0.055 * float(n_staves))
+    if not (has_overlapping_sibling or is_tall_system_band):
+        return [rx0, ry0, rx1, ry1]
+
+    band_h = h / float(n_staves)
+    clamped_idx = max(0, min(n_staves - 1, int(staff_idx)))
+    sub_y0 = _clamp01(ry0 + clamped_idx * band_h)
+    sub_y1 = _clamp01(ry0 + (clamped_idx + 1) * band_h)
+    return [rx0, sub_y0, rx1, sub_y1]
+
+
+def _is_in_page_top_header_zone(
+    det_bbox: Sequence[float],
+    open_tok: str,
+    reg: Mapping[str, Any],
+    sys_idx: int,
+) -> bool:
+    """Return True if ``det_bbox`` lies in the page-top title/composer zone (``y < 0.10``)
+    and should be excluded for this span.
+    """
+    if sys_idx > 1:
+        return False
+    det_cy = 0.5 * (float(det_bbox[1]) + float(det_bbox[3]))
+    if det_cy >= 0.10:
+        return False
+
+    canon_tag = _canonical_open_tag(open_tok)
+    if canon_tag in ("<tempo>", "<reh>"):
+        reg_cls = str(reg.get("cls", ""))
+        if reg_cls in ("tempo_prose", "section_header"):
+            is_prose_head = (
+                bool(reg.get("from_prose_head"))
+                or str(reg.get("source", "")).lower() == "prose_layout_head"
+                or (
+                    reg.get("musical_anchor") is None
+                    and isinstance(reg.get("bbox"), (list, tuple))
+                    and len(reg["bbox"]) == 4
+                    and float(reg["bbox"][3]) <= 0.12
+                )
+            )
+            if is_prose_head:
+                return False
+    return True
+
+
+def _match_page_det_for_span(
+    open_tok: str,
+    reg: Mapping[str, Any],
+    page_dets: Sequence[Mapping[str, Any]],
+    *,
+    sys_idx: int,
+    conf_thresh: float,
+    used_det_indices: set,
+    part_staff_idx: int = 0,
+    part_n_staves: int = 1,
+    sibling_part_bboxes: Sequence[Sequence[float]] = (),
+) -> Optional[Tuple[str, float, List[int]]]:
+    """Match a Layer-3 span region against full-page RapidOCR detections.
+
+    Returns ``(matched_text, matched_conf, claimed_det_indices)`` or ``None`` if no
+    valid high-confidence detection matches the span's spatial ROI and tag validator.
+    """
+    if not page_dets:
+        return None
+    raw_bbox = reg.get("bbox")
+    if not isinstance(raw_bbox, (list, tuple, np.ndarray)) or len(raw_bbox) != 4:
+        return None
+
+    canon_tag = _canonical_open_tag(open_tok)
+    rx0, ry0, rx1, ry1 = [float(v) for v in raw_bbox]
+
+    # 1. <part_name>: per-staff vertical subdivision + closest left-margin box
+    if canon_tag == "<part_name>":
+        sx0, sy0, sx1, sy1 = _subdivide_part_name_roi(
+            [rx0, ry0, rx1, ry1],
+            staff_idx=part_staff_idx,
+            n_staves=part_n_staves,
+            sibling_part_bboxes=sibling_part_bboxes,
+        )
+        x_left = 0.5 * (sx0 + sx1)
+        y_staff = 0.5 * (sy0 + sy1)
+        search_box = [
+            _clamp01(sx0 - 0.02),
+            _clamp01(sy0 - 0.02),
+            _clamp01(sx1 + 0.05),
+            _clamp01(sy1 + 0.02),
+        ]
+        sub_box = [sx0, sy0, sx1, sy1]
+
+        best: Optional[Tuple[float, int, str, float]] = None
+        for d_idx, det in enumerate(page_dets):
+            if d_idx in used_det_indices:
+                continue
+            conf = float(det.get("conf", 0.0))
+            if conf < conf_thresh:
+                continue
+            txt = str(det.get("text", ""))
+            if not validate_ocr_text_for_tag(canon_tag, txt):
+                continue
+            db = det["bbox"]
+            dcx = 0.5 * (float(db[0]) + float(db[2]))
+            dcy = 0.5 * (float(db[1]) + float(db[3]))
+            if sy0 >= 0.08 and dcy < 0.08:
+                continue
+            d_area = max(1e-9, _box_area(db))
+            in_search = (
+                search_box[0] <= dcx <= search_box[2] and search_box[1] <= dcy <= search_box[3]
+            )
+            ov_search = _box_inter_area(db, search_box) / d_area
+            if not in_search and ov_search < 0.25:
+                continue
+            cont_sub = _box_inter_area(db, sub_box) / d_area
+            dist = math.hypot((dcx - x_left) * 0.5, (dcy - y_staff) * 3.0)
+            score = 1.5 * cont_sub - 2.5 * dist + 0.2 * conf
+            if best is None or score > best[0]:
+                best = (score, d_idx, txt, conf)
+
+        if best is None:
+            return None
+        return best[2], best[3], [best[1]]
+
+    # 2. <sys_lyr>: collect lyric-strip detections, isolate main lyric row, sort L->R
+    if canon_tag == "<sys_lyr>":
+        strip_cy = 0.5 * (ry0 + ry1)
+        strip_h = max(0.02, ry1 - ry0)
+        y_lo = _clamp01(ry0 - 0.015)
+        y_hi = _clamp01(ry1 + 0.015)
+        x_lo = _clamp01(rx0 - 0.02)
+        x_hi = _clamp01(rx1 + 0.02)
+
+        cands: List[Tuple[int, float, float, str, float]] = []  # (d_idx, dcx, dcy, txt, conf)
+        for d_idx, det in enumerate(page_dets):
+            conf = float(det.get("conf", 0.0))
+            if conf < conf_thresh:
+                continue
+            txt = str(det.get("text", ""))
+            if not validate_ocr_text_for_tag(canon_tag, txt):
+                continue
+            db = det["bbox"]
+            dcx = 0.5 * (float(db[0]) + float(db[2]))
+            dcy = 0.5 * (float(db[1]) + float(db[3]))
+            if not (y_lo <= dcy <= y_hi):
+                continue
+            if float(db[2]) < x_lo or float(db[0]) > x_hi:
+                continue
+            cands.append((d_idx, dcx, dcy, txt, conf))
+
+        if not cands:
+            return None
+
+        # Cluster by vertical y_center so chords from an adjacent system cannot cross-talk
+        row_tol = max(0.022, 0.35 * strip_h)
+        cands.sort(key=lambda item: item[2])
+        rows: List[List[Tuple[int, float, float, str, float]]] = []
+        for item in cands:
+            if not rows or abs(item[2] - rows[-1][-1][2]) > row_tol:
+                rows.append([item])
+            else:
+                rows[-1].append(item)
+
+        best_row = min(
+            rows,
+            key=lambda r: abs((sum(x[2] for x in r) / len(r)) - strip_cy),
+        )
+        best_row.sort(key=lambda item: item[1])  # left-to-right by x_center
+        joined_text = _sanitize_ocr_text(" ".join(item[3] for item in best_row))
+        avg_conf = float(sum(item[4] for item in best_row) / len(best_row))
+        claimed = [item[0] for item in best_row]
+        if not joined_text:
+            return None
+        return joined_text, _clamp01(avg_conf), claimed
+
+    # 3. <tempo>, <dir>, <reh>, <harm>: exclude page-top header + tightest overlapping box
+    pad_x = 0.025 if canon_tag == "<reh>" else (0.03 if canon_tag == "<harm>" else 0.04)
+    pad_y = 0.02
+    exp_box = [
+        _clamp01(rx0 - pad_x),
+        _clamp01(ry0 - pad_y),
+        _clamp01(rx1 + pad_x),
+        _clamp01(ry1 + pad_y),
+    ]
+    raw_box = [rx0, ry0, rx1, ry1]
+    anchor = reg.get("musical_anchor") or {}
+    ax = float(anchor["x_norm"]) if "x_norm" in anchor else 0.5 * (rx0 + rx1)
+    ay = 0.5 * (ry0 + ry1)
+
+    best_cand: Optional[Tuple[float, int, str, float]] = None
+    for d_idx, det in enumerate(page_dets):
+        conf = float(det.get("conf", 0.0))
+        if conf < conf_thresh:
+            continue
+        txt = str(det.get("text", ""))
+        if not validate_ocr_text_for_tag(canon_tag, txt):
+            continue
+        db = det["bbox"]
+        if _is_in_page_top_header_zone(db, open_tok, reg, sys_idx):
+            continue
+        dcx = 0.5 * (float(db[0]) + float(db[2]))
+        dcy = 0.5 * (float(db[1]) + float(db[3]))
+        d_area = max(1e-9, _box_area(db))
+        in_exp = exp_box[0] <= dcx <= exp_box[2] and exp_box[1] <= dcy <= exp_box[3]
+        ov_exp = _box_inter_area(db, exp_box) / d_area
+        if not in_exp and ov_exp < 0.25:
+            continue
+
+        inter_raw = _box_inter_area(db, raw_box)
+        cont_raw = inter_raw / d_area
+        union_raw = max(1e-9, d_area + _box_area(raw_box) - inter_raw)
+        iou_raw = inter_raw / union_raw
+        dist = math.hypot(dcx - ax, (dcy - ay) * 2.0)
+        reuse_penalty = 0.40 if d_idx in used_det_indices else 0.0
+        score = 2.0 * cont_raw + 1.0 * iou_raw - 2.5 * dist + 0.25 * conf - reuse_penalty
+        if best_cand is None or score > best_cand[0]:
+            best_cand = (score, d_idx, txt, conf)
+
+    if best_cand is None:
+        return None
+    return best_cand[2], best_cand[3], [best_cand[1]]
+
+
+# ---------------------------------------------------------------------------
 # Main Upstream Refinement Entrypoint
 # ---------------------------------------------------------------------------
 
@@ -827,24 +1337,30 @@ def refine_bekern_with_ocr(
     conf_thresh: float = 0.65,
     is_handwritten: bool = False,
     extract_crop_fn: Optional[Callable[..., np.ndarray]] = None,
+    use_page_det: bool = True,
 ) -> Tuple[List[str], Dict[str, Any]]:
     """Refine Layer-3 ``bekern`` text spans in-place using an ``OCRBackend``.
 
     Walks ``<dir>``, ``<tempo>``, ``<reh>``, ``<part_name>``, ``<harm>``, and
     ``<sys_lyr>`` / ``<sys_lyr:*>`` spans delimited by ``</text_span>``.
-    Skips dummy corner bounding boxes, crops upright staff-cleaned images, runs
-    ``backend.recognize_crop``, and replaces ONLY UTF-8 payload tokens when
-    ``conf >= conf_thresh`` (preserving all tags, ``@nidx`` anchors, ``v=N``
-    markers, ``lyr-*`` affixes, and ``</text_span>`` delimiters verbatim).
+    When ``use_page_det=True`` and ``backend`` supports ``detect_and_recognize_page``,
+    runs full-page ``det+rec`` ONCE per page and performs tight spatial matching,
+    per-staff ``<part_name>`` subdivision, page-top header exclusion, and strict
+    tag-specific validation. Falls back cleanly to direct ``recognize_crop`` for
+    custom/mock backends without ``detect_and_recognize_page``.
     """
     t0 = time.perf_counter()
     backend_name = str(getattr(backend, "name", type(backend).__name__))
+    page_det_active = bool(use_page_det) and _backend_supports_page_det(backend) and extract_crop_fn is None
     stats: Dict[str, Any] = {
         "ocr_regions_cropped": 0,
         "ocr_spans_replaced": 0,
         "ocr_spans_kept_omr": 0,
         "ocr_dummy_bbox_skipped": 0,
+        "ocr_spans_rejected_validator": 0,
         "ocr_spans_total": 0,
+        "ocr_page_det_boxes": 0,
+        "ocr_mode": "page_det" if page_det_active else "crop_rec",
         "ocr_ms": 0.0,
         "backend_name": backend_name,
     }
@@ -853,14 +1369,39 @@ def refine_bekern_with_ocr(
         stats["ocr_ms"] = round((time.perf_counter() - t0) * 1000.0, 3)
         return list(tokens), stats
 
+    staves_per_sys, part_names_per_sys, has_refinable = _analyze_token_systems(tokens)
+    if not has_refinable:
+        stats["ocr_ms"] = round((time.perf_counter() - t0) * 1000.0, 3)
+        return list(tokens), stats
+
+    page_dets: List[Dict[str, Any]] = []
+    if page_det_active:
+        if isinstance(backend, HybridOCRBackend):
+            page_dets = backend.detect_and_recognize_page(image_rgb, is_handwritten=is_handwritten)
+        else:
+            page_dets = backend.detect_and_recognize_page(image_rgb)
+        stats["ocr_page_det_boxes"] = len(page_dets)
+
     cropper = extract_crop_fn if extract_crop_fn is not None else _default_extract_crop
     regions_list = list(ocr_regions or ())
     used_region_indices: set = set()
+    used_det_indices: set = set()
+
+    # Collect per-system part_label bboxes for overlap detection during subdivision
+    part_bboxes_by_sys: Dict[int, List[Sequence[float]]] = {}
+    for reg in regions_list:
+        if str(reg.get("cls", "")) == "part_label" and not (
+            reg.get("is_dummy_bbox") or is_dummy_bbox(reg.get("bbox"))
+        ):
+            r_anchor = reg.get("musical_anchor") or {}
+            r_sys = int(r_anchor.get("system_index", 0))
+            part_bboxes_by_sys.setdefault(r_sys, []).append(reg["bbox"])
 
     out_tokens: List[str] = []
     sys_idx = 0
     measure = 1
     span_idx = 0
+    part_ordinal_by_sys: Dict[int, int] = {}
     i = 0
     n = len(tokens)
 
@@ -890,6 +1431,11 @@ def refine_bekern_with_ocr(
             stats["ocr_spans_total"] += 1
             i = j + 1 if has_close else n
 
+            part_ord = 0
+            if open_tok == "<part_name>":
+                part_ord = part_ordinal_by_sys.get(sys_idx, 0)
+                part_ordinal_by_sys[sys_idx] = part_ord + 1
+
             matched = _match_region_for_span(
                 cur_span_idx,
                 open_tok,
@@ -910,30 +1456,73 @@ def refine_bekern_with_ocr(
                     stats["ocr_dummy_bbox_skipped"] += 1
                     stats["ocr_spans_kept_omr"] += 1
                 else:
-                    raw_crop = cropper(image_rgb, reg)
-                    crop_arr = np.asarray(raw_crop.image) if hasattr(raw_crop, "image") else np.asarray(raw_crop)
                     stats["ocr_regions_cropped"] += 1
+                    clean_text = ""
+                    ocr_conf = 0.0
+                    claimed_dets: List[int] = []
 
-                    if isinstance(backend, HybridOCRBackend):
-                        ocr_text, ocr_conf = backend.recognize_crop(
-                            crop_arr,
-                            is_handwritten=is_handwritten,
+                    if page_det_active:
+                        r_anchor = reg.get("musical_anchor") or {}
+                        eff_sys = int(r_anchor.get("system_index", sys_idx))
+                        inferred_staves = staves_per_sys.get(
+                            sys_idx,
+                            staves_per_sys.get(1, 1) if sys_idx == 0 else 1,
                         )
-                    else:
-                        ocr_text, ocr_conf = backend.recognize_crop(crop_arr)
+                        if sys_idx == 0 and inferred_staves == 1 and 1 in staves_per_sys:
+                            inferred_staves = staves_per_sys[1]
+                        n_staves_raw = r_anchor.get("staff_count", r_anchor.get("n_staves"))
+                        part_n_staves = (
+                            max(1, int(n_staves_raw))
+                            if n_staves_raw is not None
+                            else max(1, inferred_staves, part_names_per_sys.get(sys_idx, 1))
+                        )
+                        staff_idx_raw = r_anchor.get("staff_index")
+                        part_staff_idx = int(staff_idx_raw) if staff_idx_raw is not None else part_ord
+                        sib_boxes = part_bboxes_by_sys.get(eff_sys) or part_bboxes_by_sys.get(0, ())
 
-                    clean_text = _sanitize_ocr_text(ocr_text)
+                        det_match = _match_page_det_for_span(
+                            open_tok,
+                            reg,
+                            page_dets,
+                            sys_idx=sys_idx,
+                            conf_thresh=float(conf_thresh),
+                            used_det_indices=used_det_indices,
+                            part_staff_idx=part_staff_idx,
+                            part_n_staves=part_n_staves,
+                            sibling_part_bboxes=sib_boxes,
+                        )
+                        if det_match is not None:
+                            clean_text, ocr_conf, claimed_dets = det_match
+                    else:
+                        raw_crop = cropper(image_rgb, reg)
+                        crop_arr = (
+                            np.asarray(raw_crop.image) if hasattr(raw_crop, "image") else np.asarray(raw_crop)
+                        )
+                        if isinstance(backend, HybridOCRBackend):
+                            ocr_text, ocr_conf = backend.recognize_crop(
+                                crop_arr,
+                                is_handwritten=is_handwritten,
+                            )
+                        else:
+                            ocr_text, ocr_conf = backend.recognize_crop(crop_arr)
+                        clean_text = _sanitize_ocr_text(ocr_text)
+
                     if clean_text and float(ocr_conf) >= float(conf_thresh):
-                        if _is_lyric_open_tag(open_tok):
+                        if not validate_ocr_text_for_tag(open_tok, clean_text):
+                            stats["ocr_spans_rejected_validator"] += 1
+                            stats["ocr_spans_kept_omr"] += 1
+                        elif _is_lyric_open_tag(open_tok):
                             cand_body = _replace_lyric_body(body, clean_text)
                             if cand_body is not None:
                                 refined_body = cand_body
                                 stats["ocr_spans_replaced"] += 1
+                                used_det_indices.update(claimed_dets)
                             else:
                                 stats["ocr_spans_kept_omr"] += 1
                         else:
                             refined_body = _replace_non_lyric_body(body, clean_text)
                             stats["ocr_spans_replaced"] += 1
+                            used_det_indices.update(claimed_dets)
                     else:
                         stats["ocr_spans_kept_omr"] += 1
 
@@ -957,5 +1546,6 @@ __all__ = [
     "HybridOCRBackend",
     "build_ocr_backend",
     "is_dummy_bbox",
+    "validate_ocr_text_for_tag",
     "refine_bekern_with_ocr",
 ]

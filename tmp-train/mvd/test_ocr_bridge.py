@@ -365,3 +365,290 @@ def test_end_to_end_refine_bekern_with_real_rapidocr():
     assert stats["ocr_regions_cropped"] == 1
     assert stats["ocr_spans_replaced"] == 1
     assert stats["ocr_dummy_bbox_skipped"] == 0
+    assert stats["ocr_mode"] == "page_det"
+    assert stats["ocr_page_det_boxes"] >= 1
+
+
+# ---------------------------------------------------------------------------
+# Tag-Specific Precision Validator Tests
+# ---------------------------------------------------------------------------
+
+
+def test_validate_ocr_text_for_tag_edge_cases():
+    # <harm>: valid chord symbols accepted
+    for valid_chord in (
+        "C",
+        "Am",
+        "Cmaj7",
+        "F#m7b5",
+        "Bb7",
+        "Bbmaj7/D",
+        "D/F#",
+        "Gsus4",
+        "G7sus4",
+        "Cadd9",
+        "A7(b9)",
+        "C°7",
+        "Dø7",
+        "E+",
+        "CΔ7",
+        "C6/9",
+        "N.C.",
+    ):
+        assert ob.validate_ocr_text_for_tag("<harm>", valid_chord) is True, valid_chord
+
+    # <harm>: page titles, prose, tempo terms, bare digits/punctuation rejected
+    for bad_chord in (
+        "",
+        ".",
+        "4",
+        "Jeannie with the light brown hair",
+        "Jeannie",
+        "Allegro",
+        "A tempo",
+        "Copyright 1920",
+        "B.",
+        "H7",
+        "C major",
+    ):
+        assert ob.validate_ocr_text_for_tag("<harm>", bad_chord) is False, bad_chord
+
+    # <dir> and <tempo>: valid markings accepted
+    for valid_dir in ("dolce", "Très expressif", "mf", "cresc.", "p", "f", "rit."):
+        assert ob.validate_ocr_text_for_tag("<dir>", valid_dir) is True, valid_dir
+    for valid_tempo in ("Allegro", "Allegro ma non troppo", "Andante", "♩ = 120", "q=96"):
+        assert ob.validate_ocr_text_for_tag("<tempo>", valid_tempo) is True, valid_tempo
+
+    # <dir> and <tempo>: 1-char punctuation/digits and composer/copyright boilerplate rejected
+    for bad_dt in (
+        "",
+        ".",
+        ",",
+        "4",
+        "12",
+        "-",
+        "© 1920 Publisher",
+        "Copyright 1954 All Rights Reserved",
+        "Words by Stephen Foster",
+        "Stephen Foster (1826-1864)",
+        "Page 3",
+    ):
+        assert ob.validate_ocr_text_for_tag("<dir>", bad_dt) is False, bad_dt
+        assert ob.validate_ocr_text_for_tag("<tempo>", bad_dt) is False, bad_dt
+
+    # <reh>: short rehearsal marks (<= 6 chars, >= 1 alnum) accepted; long/punct rejected
+    for valid_reh in ("A", "B", "12", "C1", "Intro", "Coda", "[A]"):
+        assert ob.validate_ocr_text_for_tag("<reh>", valid_reh) is True, valid_reh
+    for bad_reh in ("", ".", "-", "Allegro", "Section 1", "Jeannie"):
+        assert ob.validate_ocr_text_for_tag("<reh>", bad_reh) is False, bad_reh
+
+    # <part_name>: >= 2 alpha chars accepted; bare numbers, 1-char, punct, copyright rejected
+    for valid_pn in ("Soprano", "Alto", "Violin I", "Fl.", "Vc.", "B.C."):
+        assert ob.validate_ocr_text_for_tag("<part_name>", valid_pn) is True, valid_pn
+    for bad_pn in ("", "1", "12", ".", "-", "A", "S.", "Copyright 1900"):
+        assert ob.validate_ocr_text_for_tag("<part_name>", bad_pn) is False, bad_pn
+
+
+def test_crop_fallback_enforces_tag_validators():
+    """Even in crop-rec fallback mode (custom/mock backend), invalid OCR text is rejected."""
+    img = np.full((200, 400, 3), 255, dtype=np.uint8)
+    tokens = [
+        "<harm>", "@0", "G7", "</text_span>",
+        "<dir>", "@1", "dolce", "</text_span>",
+        "<reh>", "@2", "B", "</text_span>",
+        "<part_name>", "Tenor", "</text_span>",
+    ]
+    regions = [
+        {"span_idx": 0, "cls": "chord_symbol", "bbox": [0.10, 0.15, 0.30, 0.22]},
+        {"span_idx": 1, "cls": "verbal_directive_comment", "bbox": [0.10, 0.30, 0.30, 0.38]},
+        {"span_idx": 2, "cls": "section_header", "bbox": [0.10, 0.45, 0.20, 0.52]},
+        {"span_idx": 3, "cls": "part_label", "bbox": [0.02, 0.60, 0.18, 0.68]},
+    ]
+    backend = MockOCRBackend(
+        [
+            ("Jeannie with the light", 0.99),  # rejected for <harm>
+            ("4", 0.98),                       # rejected for <dir>
+            ("Allegro ma non troppo", 0.97),   # rejected for <reh> (> 6 chars)
+            ("12", 0.96),                      # rejected for <part_name> (< 2 alpha)
+        ]
+    )
+    refined, stats = ob.refine_bekern_with_ocr(tokens, img, regions, backend, conf_thresh=0.65)
+    assert refined == tokens
+    assert stats["ocr_mode"] == "crop_rec"
+    assert stats["ocr_spans_replaced"] == 0
+    assert stats["ocr_spans_rejected_validator"] == 4
+    assert stats["ocr_spans_kept_omr"] == 4
+
+
+# ---------------------------------------------------------------------------
+# Full-Page RapidOCR det+rec (PP-OCRv4 Det + PP-OCRv5 Latin Rec) Tests
+# ---------------------------------------------------------------------------
+
+
+def _paste_text(page: np.ndarray, text: str, x0: int, y0: int, font_size: int = 34) -> List[float]:
+    h_img, w_img = page.shape[:2]
+    crop = _render_text_crop(text, font_size=font_size, pad=10)
+    ch, cw = crop.shape[:2]
+    y1 = min(h_img, y0 + ch)
+    x1 = min(w_img, x0 + cw)
+    page[y0:y1, x0:x1] = crop[: y1 - y0, : x1 - x0]
+    return [x0 / float(w_img), y0 / float(h_img), x1 / float(w_img), y1 / float(h_img)]
+
+
+def test_real_rapidocr_full_page_det_rec_multistaff_and_header_filtering():
+    """Real RapidOCRBackend.detect_and_recognize_page (Det=PPOCRV4, Rec=PPOCRV5 Latin) on a
+    synthetic multi-line sheet page:
+      - Page title in y < 0.10 ('Jeannie with the light') -> excluded from <harm>/<tempo>
+      - 'Allegro' tempo above system 1 -> matched cleanly
+      - 'Cmaj7' harmony above staff -> matched cleanly (never overwritten by title)
+      - 'Soprano' and 'Alto' stacked in left margin sharing one giant system-height bbox
+        -> separated cleanly via per-staff subdivision with zero collision
+      - 'Blüm-lein blüht' lyric strip below vocal staff -> matched L->R and aligned
+    """
+    H, W = 1000, 1200
+    page = np.full((H, W, 3), 255, dtype=np.uint8)
+
+    # 1. Page-top title inside y < 0.10 header zone
+    _paste_text(page, "Jeannie with the light", x0=260, y0=18, font_size=36)
+    # 2. Tempo marking above system 1 (y ~= 0.14..0.19)
+    _paste_text(page, "Allegro", x0=200, y0=145, font_size=34)
+    # 3. Harmony symbol above system 1 (y ~= 0.14..0.19, right of Allegro)
+    _paste_text(page, "Cmaj7", x0=620, y0=145, font_size=34)
+    # 4. Stacked SATB-style part names in left margin (y ~= 0.25..0.55 system band)
+    _paste_text(page, "Soprano", x0=25, y0=280, font_size=32)
+    _paste_text(page, "Alto", x0=25, y0=450, font_size=32)
+    # 5. Lyric line in strip below vocal staff (y ~= 0.62..0.68)
+    _paste_text(page, "Blüm-lein", x0=220, y0=630, font_size=32)
+    _paste_text(page, "blüht", x0=520, y0=630, font_size=32)
+    # 6. Stray chord from next system below lyric strip (y ~= 0.78) - must NOT cross-talk
+    _paste_text(page, "G7", x0=260, y0=780, font_size=32)
+
+    backend = ob.RapidOCRBackend(lang="LATIN", ocr_version="PPOCRV5", use_det=False)
+    dets = backend.detect_and_recognize_page(page)
+    assert len(dets) >= 6
+    for d in dets:
+        assert len(d["bbox"]) == 4
+        assert 0.0 <= d["bbox"][0] < d["bbox"][2] <= 1.0
+        assert 0.0 <= d["bbox"][1] < d["bbox"][3] <= 1.0
+        assert 0.0 <= d["conf"] <= 1.0
+        assert isinstance(d["text"], str) and d["text"]
+
+    # Build bekern tokens with 2 staves (<staff> separator) + overlapping system-height part boxes
+    # + intentionally noisy/wide <harm> and <tempo> ROIs that reach up into the y < 0.10 title zone!
+    tokens = [
+        "<part_name>", "Soprno", "</text_span>",
+        "<part_name>", "Altu", "</text_span>",
+        "<sys>",
+        "<tempo>", "@0", "Alegro", "</text_span>",
+        "<harm>", "@1", "Cmaj", "</text_span>",
+        "clef-G2", "4c", "4d", "4e", "<staff>", "clef-G2", "4a", "4b", "4c", "bar",
+        "<sys_lyr>", "v=1", "@0", "Blum", "lyr-beg", "@1", "len", "lyr-end", "@2", "bluht", "</text_span>",
+        # Extra <harm> whose ROI sits directly on top of the page title -> MUST reject title & keep OMR!
+        "<harm>", "@2", "Dm7", "</text_span>",
+    ]
+    shared_part_bbox = [0.0, 0.22, 0.20, 0.56]
+    regions = [
+        {
+            "span_idx": 0,
+            "cls": "part_label",
+            "bbox": list(shared_part_bbox),
+            "musical_anchor": {"system_index": 0, "tag": "<part_name>"},
+        },
+        {
+            "span_idx": 1,
+            "cls": "part_label",
+            "bbox": list(shared_part_bbox),
+            "musical_anchor": {"system_index": 0, "tag": "<part_name>"},
+        },
+        {
+            "span_idx": 2,
+            "cls": "tempo_prose",
+            # Deliberately reaches into y < 0.10 where title lives
+            "bbox": [0.14, 0.01, 0.45, 0.22],
+            "musical_anchor": {"system_index": 1, "measure": 1, "tag": "<tempo>"},
+        },
+        {
+            "span_idx": 3,
+            "cls": "chord_symbol",
+            # Deliberately reaches into y < 0.10 where title lives
+            "bbox": [0.45, 0.01, 0.72, 0.22],
+            "musical_anchor": {"system_index": 1, "measure": 1, "tag": "<harm>"},
+        },
+        {
+            "span_idx": 4,
+            "cls": "lyric_block",
+            "bbox": [0.12, 0.60, 0.85, 0.72],
+            "musical_anchor": {"system_index": 1, "verse": 1},
+        },
+        {
+            "span_idx": 5,
+            "cls": "chord_symbol",
+            # Sits directly on top of the page title at y < 0.10 -> MUST NOT replace Dm7 with title!
+            "bbox": [0.20, 0.01, 0.60, 0.09],
+            "musical_anchor": {"system_index": 1, "measure": 1, "tag": "<harm>"},
+        },
+    ]
+
+    # Verify detect_and_recognize_page is invoked ONCE per page
+    call_count = 0
+    orig_det_fn = backend.detect_and_recognize_page
+
+    def _counting_det(img_rgb):
+        nonlocal call_count
+        call_count += 1
+        return orig_det_fn(img_rgb)
+
+    backend.detect_and_recognize_page = _counting_det  # type: ignore[method-assign]
+
+    refined, stats = ob.refine_bekern_with_ocr(tokens, page, regions, backend, conf_thresh=0.70)
+
+    assert call_count == 1
+    assert stats["ocr_mode"] == "page_det"
+    assert stats["ocr_spans_replaced"] == 5
+    assert stats["ocr_spans_kept_omr"] == 1
+    assert refined == [
+        "<part_name>", "Soprano", "</text_span>",
+        "<part_name>", "Alto", "</text_span>",
+        "<sys>",
+        "<tempo>", "@0", "Allegro", "</text_span>",
+        "<harm>", "@1", "Cmaj7", "</text_span>",
+        "clef-G2", "4c", "4d", "4e", "<staff>", "clef-G2", "4a", "4b", "4c", "bar",
+        "<sys_lyr>", "v=1", "@0", "Blüm", "lyr-beg", "@1", "lein", "lyr-end", "@2", "blüht", "</text_span>",
+        "<harm>", "@2", "Dm7", "</text_span>",
+    ]
+
+
+def test_hybrid_backend_page_det_escalation_and_fallback():
+    """HybridOCRBackend.detect_and_recognize_page delegates to Tier-1 and escalates low-conf boxes."""
+    page = np.full((200, 400, 3), 255, dtype=np.uint8)
+
+    class _MockPageDetTier1:
+        name = "mock_page_det_t1"
+
+        def recognize_crop(self, crop_rgb):
+            return ("", 0.0)
+
+        def recognize_batch(self, crops_rgb):
+            return [("", 0.0) for _ in crops_rgb]
+
+        def detect_and_recognize_page(self, image_rgb):
+            return [
+                {"bbox": [0.10, 0.20, 0.30, 0.30], "text": "Allegro", "conf": 0.95},
+                {"bbox": [0.50, 0.20, 0.70, 0.30], "text": "Cma7", "conf": 0.50},
+            ]
+
+    t2 = MockOCRBackend([("Cmaj7", 0.92)], name="mock_t2")
+    hybrid = ob.HybridOCRBackend(tier1=_MockPageDetTier1(), tier2=t2, escalate_thresh=0.70)
+    dets = hybrid.detect_and_recognize_page(page, is_handwritten=False)
+    assert len(dets) == 2
+    assert dets[0]["text"] == "Allegro" and dets[0]["conf"] == pytest.approx(0.95)
+    assert dets[1]["text"] == "Cmaj7" and dets[1]["conf"] == pytest.approx(0.92)
+    assert t2.calls == 1
+    assert hybrid.tier2_escalations == 1
+
+    # Graceful fallback when Tier-2 fails
+    t2_fail = FailingOCRBackend()
+    hybrid_fb = ob.HybridOCRBackend(tier1=_MockPageDetTier1(), tier2=t2_fail, escalate_thresh=0.70)
+    dets_fb = hybrid_fb.detect_and_recognize_page(page, is_handwritten=False)
+    assert dets_fb[1]["text"] == "Cma7"
+    assert hybrid_fb.tier2_fallbacks == 1
