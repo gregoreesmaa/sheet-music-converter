@@ -1428,6 +1428,106 @@ def test_v4_font_diversity_catches_monopoly_and_passes_10x_diverse():
     assert not any(w["code"].startswith("font_diversity_v4:") for w in rep_small["p1_warnings"])
 
 
+def test_audit_rare_tokens_floors_and_non_breaking_warnings():
+    # Verify documented VARIANCE.md §0.4 floors match exact constants
+    expected_floors = {
+        "pedal_damper": 0.020,
+        "multirest_ge2": 0.025,
+        "staff_hidden_cutaway": 0.010,
+        "clef_octave_ext": 0.003,
+        "slash_notation": 0.015,
+        "mrep": 0.015,
+        "cue": 0.010,
+        "tab": 0.015,
+        "drumkit_2voice": 0.015,
+        "orchestral_8plus": 0.050,
+    }
+    assert ahv.RARE_TOKEN_FLOORS == expected_floors
+
+    # 1. Empty / bare manifest -> emits deficit warnings for all 10 keys, yet stays non-breaking (p0_pass=True)
+    plain_rows = [
+        _make_v3_row(i, bekerns=["<schema:full> <staff-def> clef-G-2 key+0 time-4-4 quarter C 4 bar"])
+        for i in range(100)
+    ]
+    rt_def = ahv.audit_rare_tokens(plain_rows)
+    assert rt_def["p0_pass"] is True
+    assert rt_def["all_pass"] is False
+    assert rt_def["deficit_count"] == len(expected_floors)
+    assert len(rt_def["warnings"]) == len(expected_floors)
+    assert rt_def["per_token"]["pedal_damper"]["pages_needed"] == 2
+    assert rt_def["per_token"]["multirest_ge2"]["pages_needed"] == 3
+    assert rt_def["per_token"]["orchestral_8plus"]["pages_needed"] == 5
+
+    # 2. Manifest meeting every floor -> all_pass=True and zero deficit warnings
+    rich_rows = list(plain_rows)
+    for i in range(3):
+        rich_rows[i] = _make_v3_row(
+            i,
+            bekerns=["<schema:full> <staff-def> clef-G-2 key+0 time-4-4 pedal-start quarter C 4 pedal-stop bar"],
+        )
+    for i in range(3, 6):
+        rich_rows[i] = _make_v3_row(
+            i,
+            bekerns=["<schema:full> <staff-def> clef-G-2 key+0 time-4-4 <multirest> multirest-4 bar-rest bar"],
+        )
+    for i in range(6, 8):
+        rich_rows[i] = _make_v3_row(
+            i,
+            bekerns=["<schema:full> <staff-def> clef-G-2 key+0 time-4-4 <staff-hidden> bar-rest bar"],
+        )
+    rich_rows[8] = _make_v3_row(
+        8,
+        bekerns=["<schema:full> <staff-def> clef-G-2-15ma key+0 time-4-4 quarter C 6 bar"],
+    )
+    rich_rows[9] = _make_v3_row(
+        9,
+        bekerns=["<schema:full> <staff-def> clef-F-4-8va key+0 time-4-4 quarter C 4 bar"],
+    )
+    for i in range(10, 12):
+        rich_rows[i] = _make_v3_row(
+            i,
+            bekerns=["<schema:full> <staff-def> clef-G-2 key+0 time-4-4 <slash-start> unpitched quarter B 4 nh-slash <slash-stop> bar"],
+        )
+    for i in range(12, 14):
+        rich_rows[i] = _make_v3_row(
+            i,
+            bekerns=["<schema:full> <staff-def> clef-G-2 key+0 time-4-4 mrep-1 bar-rest bar"],
+        )
+    for i in range(14, 16):
+        rich_rows[i] = _make_v3_row(
+            i,
+            bekerns=["<schema:full> <staff-def> clef-G-2 key+0 time-4-4 cue quarter C 4 bar"],
+        )
+    for i in range(16, 18):
+        rich_rows[i] = _make_v3_row(
+            i,
+            bekerns=["<schema:full> <staff-def> lines-6 tuning-guitar-std clef-T-5 key+0 time-4-4 quarter E 4 str-1 fret-0 bar"],
+        )
+    for i in range(18, 20):
+        rich_rows[i] = _make_v3_row(
+            i,
+            bekerns=["<schema:full> <staff-def> clef-p-2 key+0 time-4-4 voice-1 unpitched quarter C 5 nh-x voice-2 unpitched quarter F 4 bar"],
+        )
+    for i in range(20, 26):
+        orch_hdr = " ".join("<staff-def> clef-G-2" for _ in range(8))
+        rich_rows[i] = _make_v3_row(
+            i,
+            bekerns=[f"<schema:full> {orch_hdr} key+0 time-4-4 quarter C 4 bar"],
+        )
+
+    rt_ok = ahv.audit_rare_tokens(rich_rows)
+    assert rt_ok["p0_pass"] is True
+    assert rt_ok["all_pass"] is True
+    assert rt_ok["deficit_count"] == 0
+    assert rt_ok["warnings"] == []
+
+    # 3. Wired into audit_rows(...) without breaking P0
+    rep = ahv.audit_rows(rich_rows[:20], joint_coverage_mode="off")
+    assert "rare_token_audit" in rep
+    assert rep["rare_token_audit"]["p0_pass"] is True
+
+
+
 
 
 

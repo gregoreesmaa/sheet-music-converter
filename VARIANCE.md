@@ -144,6 +144,23 @@ Every primitive below MUST have `>= 15` pages & `>= 5` unique works in any full 
 13. **`<reh>`** (rehearsal letters, boxed bar numbers, circled numerals)
 14. **`a2` / `div.` / `unis.` + pitched `<inst-change>` with `<transpose>`** (ensemble division & mid-piece instrument doubling)
 
+### 0.4 Rare-Token & Structural Primitive Minimum Training-Share Floors (`[P1]` Coverage Guarantee)
+
+To guarantee that every newly added or historically under-represented `bekern-full` primitive receives sufficient gradient signal during SFT/RLVR (preventing zero-recall collapse on rare tokens), full training manifests are audited via `audit_hw_variance.audit_rare_tokens(...)` (non-breaking `[P1]` deficit warnings; never fails `--strict` P0):
+
+| Rare Token / Primitive Key | Matched `bekern-full` Tokens / Structural Criterion | Minimum Training Share (`[P1]`) |
+|---|---|---:|
+| **`pedal_damper`** | `pedal-start`, `pedal-stop`, `pedal-change` | **`>= 2.0%`** |
+| **`multirest_ge2`** | `<multirest> >= 2` / `multirest-N` (`N >= 2`) | **`>= 2.5%`** |
+| **`staff_hidden_cutaway`** | `<staff-hidden>` cutaway (`<staff-details print-object="no"/>`) or `min_st < max_st` | **`>= 1.0%`** |
+| **`clef_octave_ext`** | `clef-G-2-15ma`, `clef-F-4-8va` | **`>= 0.3%`** |
+| **`slash_notation`** | `<slash-start>`, `<slash-stop>`, `nh-slash` | **`>= 1.5%`** |
+| **`mrep`** | `mrep-1`, `mrep-2`, `mrep-4` | **`>= 1.5%`** |
+| **`cue`** | `cue` | **`>= 1.0%`** |
+| **`tab`** | `clef-T-*`, `fret-*`, `tuning-guitar-std`, `tuning-lute-ren` | **`>= 1.5%`** |
+| **`drumkit_2voice`** | (`clef-p-2` / `lines-1..4`) + `voice-2` + (`nh-x` / `nh-circle-x`) | **`>= 1.5%`** |
+| **`orchestral_8plus`** | `>= 8` staves per system (`max_staves >= 8`) | **`>= 5.0%`** |
+
 ---
 
 ## Axis 1 — Musical Content, Polyphony, Instruments & Layer-3

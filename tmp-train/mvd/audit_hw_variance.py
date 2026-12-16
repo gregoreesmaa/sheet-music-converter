@@ -413,6 +413,27 @@ _V4_CAESURA_RE = re.compile(r"\bcaesura\b")
 _V4_ORCH_DIR_RE = re.compile(r"\b(?:a2|a\s*2|div\.?|unis\.?)\b", re.IGNORECASE)
 _V4_FRAME_RE = re.compile(r"<frame>")
 
+# VARIANCE.md §0.4 Rare-Token & Structural Primitive Minimum Training-Share Floors ([P1] non-breaking)
+RARE_TOKEN_FLOORS: Dict[str, float] = {
+    "pedal_damper": 0.020,
+    "multirest_ge2": 0.025,
+    "staff_hidden_cutaway": 0.010,
+    "clef_octave_ext": 0.003,
+    "slash_notation": 0.015,
+    "mrep": 0.015,
+    "cue": 0.010,
+    "tab": 0.015,
+    "drumkit_2voice": 0.015,
+    "orchestral_8plus": 0.050,
+}
+_RARE_PEDAL_DAMPER_RE = re.compile(r"\bpedal-(?:start|stop|change)\b")
+_RARE_STAFF_HIDDEN_RE = re.compile(r"<staff-hidden>")
+_RARE_CLEF_OCT_EXT_RE = re.compile(r"\b(?:clef-G-2-15ma|clef-F-4-8va)\b")
+_RARE_SLASH_TOK_RE = re.compile(r"(?:<slash-start>|<slash-stop>|\bnh-slash\b)")
+_RARE_TAB_TOK_RE = re.compile(r"\b(?:clef-T-\d+|fret-\d+|tuning-guitar-std|tuning-lute-ren)\b")
+_RARE_VOICE2_RE = re.compile(r"\bvoice-2\b")
+_RARE_DRUM_NH_RE = re.compile(r"\b(?:nh-x|nh-circle-x)\b")
+
 # G7 corpus-level [P0-Manifest CI] thresholds (VARIANCE.md v6.3)
 PHYS_V7_POLARITY_INV_MAX = 0.04
 PHYS_V7_CLEAN_ANCHOR_MIN = 0.35
@@ -5116,9 +5137,139 @@ def audit_rows(
         "variance_v5_10d": v5_report,
         "micro_v6_audit": micro_v6_audit,
         "anti_fingerprint_audit": anti_fingerprint_audit,
+        "rare_token_audit": audit_rare_tokens(rows),
     }
     summary["gap_report"] = build_gap_report(summary)
     return summary
+
+
+def audit_rare_tokens(
+    rows: Sequence[Dict[str, Any]],
+    floors: Optional[Dict[str, float]] = None,
+) -> Dict[str, Any]:
+    """Non-breaking [P1] rare-token & structural primitive training-share audit (VARIANCE.md §0.4).
+
+    Reports per-token coverage, share, floor, deficit, pages_needed, and deficit
+    warnings across all flagged rare tokens/primitives without ever failing P0.
+    """
+    active_floors = dict(RARE_TOKEN_FLOORS if floors is None else floors)
+    total = len(rows)
+    counts: Counter[str] = Counter()
+
+    for row in rows:
+        raw_bk = row.get("bekerns")
+        sys_texts: List[str] = []
+        if isinstance(raw_bk, str):
+            sys_texts = [raw_bk]
+        elif isinstance(raw_bk, (list, tuple)):
+            for entry in raw_bk:
+                if isinstance(entry, str) and entry:
+                    resolved = resolve_bekern_entry(entry)
+                    sys_texts.append(resolved if resolved else entry)
+        joined = "\n".join(sys_texts)
+
+        if _RARE_PEDAL_DAMPER_RE.search(joined):
+            counts["pedal_damper"] += 1
+
+        has_mr_ge2 = False
+        for m in _V4_MULTIREST_RE.finditer(joined):
+            g = m.group(1) or m.group(2)
+            if g and int(g) >= 2:
+                has_mr_ge2 = True
+                break
+        if has_mr_ge2:
+            counts["multirest_ge2"] += 1
+
+        # Cutaway: explicit <staff-hidden> token OR varying staff count across systems (min_st < max_st)
+        per_sys_staves: List[int] = []
+        for stxt in sys_texts:
+            if not stxt.strip():
+                continue
+            n_def = stxt.count("<staff-def>")
+            if n_def > 0:
+                per_sys_staves.append(n_def)
+            else:
+                # Count staves in first bar via <staff> separators (+1)
+                first_bar = stxt.split(" bar")[0]
+                per_sys_staves.append(first_bar.count("<staff>") + 1)
+        is_cutaway = bool(_RARE_STAFF_HIDDEN_RE.search(joined)) or (
+            len(per_sys_staves) >= 2 and min(per_sys_staves) < max(per_sys_staves)
+        )
+        if is_cutaway:
+            counts["staff_hidden_cutaway"] += 1
+
+        if _RARE_CLEF_OCT_EXT_RE.search(joined):
+            counts["clef_octave_ext"] += 1
+
+        if _RARE_SLASH_TOK_RE.search(joined):
+            counts["slash_notation"] += 1
+
+        if _V4_MREP_RE.search(joined):
+            counts["mrep"] += 1
+
+        if _V4_CUE_RE.search(joined):
+            counts["cue"] += 1
+
+        if _RARE_TAB_TOK_RE.search(joined):
+            counts["tab"] += 1
+
+        if (
+            _V4_PERC_RE.search(joined)
+            and _RARE_VOICE2_RE.search(joined)
+            and _RARE_DRUM_NH_RE.search(joined)
+        ):
+            counts["drumkit_2voice"] += 1
+
+        max_st = max(per_sys_staves) if per_sys_staves else 0
+        for mk in ("max_staves", "n_staves", "staves"):
+            mv = row.get(mk)
+            if isinstance(mv, (int, float)) and not isinstance(mv, bool):
+                max_st = max(max_st, int(mv))
+        if max_st >= 8 or str(row.get("tier") or "") == "T6_large_band_orch":
+            counts["orchestral_8plus"] += 1
+
+    per_token: Dict[str, Dict[str, Any]] = {}
+    warnings: List[Dict[str, Any]] = []
+    for key, floor in active_floors.items():
+        cnt = int(counts.get(key, 0))
+        share = (cnt / total) if total > 0 else 0.0
+        deficit = max(0.0, float(floor) - share) if total > 0 else float(floor)
+        pages_needed = max(0, int(math.ceil(float(floor) * total)) - cnt) if total > 0 else 0
+        ok = (share >= float(floor)) if total > 0 else True
+        per_token[key] = {
+            "count": cnt,
+            "share": round(share, 6),
+            "floor": float(floor),
+            "deficit": round(deficit, 6),
+            "pages_needed": pages_needed,
+            "pass": ok,
+        }
+        if total > 0 and not ok:
+            warnings.append(
+                {
+                    "code": f"rare_token_deficit:{key}",
+                    "token": key,
+                    "count": cnt,
+                    "share": round(share, 6),
+                    "floor": float(floor),
+                    "deficit": round(deficit, 6),
+                    "pages_needed": pages_needed,
+                    "message": (
+                        f"Rare token '{key}' share {share * 100:.2f}% ({cnt}/{total}) "
+                        f"below VARIANCE.md §0.4 floor {floor * 100:.2f}% "
+                        f"(need +{pages_needed} pages)"
+                    ),
+                }
+            )
+
+    return {
+        "row_count": total,
+        "p0_pass": True,  # Strictly non-breaking [P1] coverage guarantee
+        "all_pass": len(warnings) == 0,
+        "deficit_count": len(warnings),
+        "per_token": per_token,
+        "warnings": warnings,
+    }
 
 
 def load_jsonl(path: Path) -> List[Dict[str, Any]]:

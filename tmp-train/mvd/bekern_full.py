@@ -78,10 +78,24 @@ __all__ = [
     "PEDAL_START_TOKEN",
     "PEDAL_STOP_TOKEN",
     "PEDAL_CHANGE_TOKEN",
+    "STAFF_HIDDEN_TOKEN",
+    "CLEF_G2_15MA_TOKEN",
+    "CLEF_F4_8VA_TOKEN",
+    "SLASH_START_TOKEN",
+    "SLASH_STOP_TOKEN",
+    "TUNING_GUITAR_STD_TOKEN",
+    "TUNING_LUTE_REN_TOKEN",
     "PHASE5_APPEND_TOKENS",
     "PEDAL_START_ID",
     "PEDAL_STOP_ID",
     "PEDAL_CHANGE_ID",
+    "STAFF_HIDDEN_ID",
+    "CLEF_G2_15MA_ID",
+    "CLEF_F4_8VA_ID",
+    "SLASH_START_ID",
+    "SLASH_STOP_ID",
+    "TUNING_GUITAR_STD_ID",
+    "TUNING_LUTE_REN_ID",
     "PHASE5_APPEND_IDS",
     # Token groups
     "SCHEMA_TOKENS",
@@ -314,14 +328,38 @@ PHASE4_APPEND_TOKENS: Tuple[str, ...] = (
     PARTIAL_BAR_TOKEN,
 )
 
-# Phase 5 strictly append-only damper pedal tokens (750..752, preserving 0..749 bit-for-bit):
+# Phase 5 strictly append-only tokens (750..759, preserving 0..749 bit-for-bit):
+#   750..752: damper pedal (Layer 2)
+#   753:      cutaway <staff-details print-object="no"/> (Layer 0)
+#   754..755: extended octave clefs clef-G-2-15ma, clef-F-4-8va (Layer 1)
+#   756..757: <measure-style><slash type="start|stop"/></measure-style> (Layer 1)
+#   758..759: TAB tuning headers tuning-guitar-std, tuning-lute-ren (Layer 1)
 PEDAL_START_TOKEN: str = "pedal-start"
 PEDAL_STOP_TOKEN: str = "pedal-stop"
 PEDAL_CHANGE_TOKEN: str = "pedal-change"
+STAFF_HIDDEN_TOKEN: str = "<staff-hidden>"
+CLEF_G2_15MA_TOKEN: str = "clef-G-2-15ma"
+CLEF_F4_8VA_TOKEN: str = "clef-F-4-8va"
+SLASH_START_TOKEN: str = "<slash-start>"
+SLASH_STOP_TOKEN: str = "<slash-stop>"
+TUNING_GUITAR_STD_TOKEN: str = "tuning-guitar-std"
+TUNING_LUTE_REN_TOKEN: str = "tuning-lute-ren"
+PHASE5_PEDAL_TOKENS: Tuple[str, ...] = (
+    PEDAL_START_TOKEN,
+    PEDAL_STOP_TOKEN,
+    PEDAL_CHANGE_TOKEN,
+)
 PHASE5_APPEND_TOKENS: Tuple[str, ...] = (
     PEDAL_START_TOKEN,
     PEDAL_STOP_TOKEN,
     PEDAL_CHANGE_TOKEN,
+    STAFF_HIDDEN_TOKEN,
+    CLEF_G2_15MA_TOKEN,
+    CLEF_F4_8VA_TOKEN,
+    SLASH_START_TOKEN,
+    SLASH_STOP_TOKEN,
+    TUNING_GUITAR_STD_TOKEN,
+    TUNING_LUTE_REN_TOKEN,
 )
 
 
@@ -364,7 +402,7 @@ FULL_VOCAB, FULL_TOKEN_TO_ID, FULL_ID_TO_TOKEN, MUSIC_VOCAB_END = build_bekern_f
 FULL_VOCAB_SIZE: int = len(FULL_VOCAB)
 VOCAB_SIZE: int = FULL_VOCAB_SIZE
 LEGACY_FULL_VOCAB_SIZE: int = 746
-COMPAT_FULL_VOCAB_SIZES: FrozenSet[int] = frozenset((746, 747, 750, FULL_VOCAB_SIZE))
+COMPAT_FULL_VOCAB_SIZES: FrozenSet[int] = frozenset((746, 747, 750, 753, FULL_VOCAB_SIZE))
 
 PREV_STATE_OPEN_ID: int = FULL_TOKEN_TO_ID[PREV_STATE_OPEN_TOKEN]
 PREV_STATE_CLOSE_ID: int = FULL_TOKEN_TO_ID[PREV_STATE_CLOSE_TOKEN]
@@ -375,14 +413,30 @@ assert PREV_STATE_OPEN_ID == 747 and PREV_STATE_CLOSE_ID == 748 and PARTIAL_BAR_
 PEDAL_START_ID: int = FULL_TOKEN_TO_ID[PEDAL_START_TOKEN]
 PEDAL_STOP_ID: int = FULL_TOKEN_TO_ID[PEDAL_STOP_TOKEN]
 PEDAL_CHANGE_ID: int = FULL_TOKEN_TO_ID[PEDAL_CHANGE_TOKEN]
-PHASE5_APPEND_IDS: Tuple[int, ...] = (PEDAL_START_ID, PEDAL_STOP_ID, PEDAL_CHANGE_ID)
-assert PEDAL_START_ID == 750 and PEDAL_STOP_ID == 751 and PEDAL_CHANGE_ID == 752, (
-    f"Unexpected Phase 5 append IDs: {PEDAL_START_ID}, {PEDAL_STOP_ID}, {PEDAL_CHANGE_ID}"
-)
+STAFF_HIDDEN_ID: int = FULL_TOKEN_TO_ID[STAFF_HIDDEN_TOKEN]
+CLEF_G2_15MA_ID: int = FULL_TOKEN_TO_ID[CLEF_G2_15MA_TOKEN]
+CLEF_F4_8VA_ID: int = FULL_TOKEN_TO_ID[CLEF_F4_8VA_TOKEN]
+SLASH_START_ID: int = FULL_TOKEN_TO_ID[SLASH_START_TOKEN]
+SLASH_STOP_ID: int = FULL_TOKEN_TO_ID[SLASH_STOP_TOKEN]
+TUNING_GUITAR_STD_ID: int = FULL_TOKEN_TO_ID[TUNING_GUITAR_STD_TOKEN]
+TUNING_LUTE_REN_ID: int = FULL_TOKEN_TO_ID[TUNING_LUTE_REN_TOKEN]
+PHASE5_APPEND_IDS: Tuple[int, ...] = tuple(FULL_TOKEN_TO_ID[t] for t in PHASE5_APPEND_TOKENS)
+assert (
+    PEDAL_START_ID == 750
+    and PEDAL_STOP_ID == 751
+    and PEDAL_CHANGE_ID == 752
+    and STAFF_HIDDEN_ID == 753
+    and CLEF_G2_15MA_ID == 754
+    and CLEF_F4_8VA_ID == 755
+    and SLASH_START_ID == 756
+    and SLASH_STOP_ID == 757
+    and TUNING_GUITAR_STD_ID == 758
+    and TUNING_LUTE_REN_ID == 759
+), f"Unexpected Phase 5 append IDs: {PHASE5_APPEND_IDS}"
 
 
 def is_bekern_full_vocab_size(vocab_size: Optional[int]) -> bool:
-    """Return True for any append-only ``bekern-full`` vocab size (746 iter19, 747 iter20..29, 750 Phase 4, 753 Phase 5)."""
+    """Return True for any append-only ``bekern-full`` vocab size (746 iter19, 747 iter20..29, 750 Phase 4, 753/760 Phase 5)."""
     return vocab_size is not None and int(vocab_size) in COMPAT_FULL_VOCAB_SIZES
 
 SCHEMA_TOKEN_IDS: FrozenSet[int] = frozenset(FULL_TOKEN_TO_ID[t] for t in SCHEMA_TOKENS)
@@ -437,11 +491,11 @@ _UNIVERSAL_TOKENS: FrozenSet[str] = frozenset(
 _PROMPT_ONLY_TOKENS: FrozenSet[str] = frozenset(
     (PREV_STATE_OPEN_TOKEN, PREV_STATE_CLOSE_TOKEN)
 )
-_LAYER0_SET: FrozenSet[str] = frozenset(LAYER0_TOKENS) | frozenset((PARTIAL_BAR_TOKEN,))
+_LAYER0_SET: FrozenSet[str] = frozenset(LAYER0_TOKENS) | frozenset((PARTIAL_BAR_TOKEN, STAFF_HIDDEN_TOKEN))
 _LAYER2_LEGACY_EXACT: FrozenSet[str] = frozenset(
     ("slur-start", "slur-stop", "stacc", "accent", "tenuto", "fermata")
 )
-_LAYER2_NEW_SET: FrozenSet[str] = frozenset(LAYER2_NEW_TOKENS) | frozenset(PHASE5_APPEND_TOKENS)
+_LAYER2_NEW_SET: FrozenSet[str] = frozenset(LAYER2_NEW_TOKENS) | frozenset(PHASE5_PEDAL_TOKENS)
 _LAYER3_SET: FrozenSet[str] = frozenset(LAYER3_TOKENS)
 
 
