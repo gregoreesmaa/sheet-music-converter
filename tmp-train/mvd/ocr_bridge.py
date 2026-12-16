@@ -80,6 +80,148 @@ _BOILERPLATE_RE = re.compile(
     re.IGNORECASE,
 )
 
+# Canonical musical vocabulary for <tempo> and <dir> OMR preservation guard.
+# Core terms may stand alone or combine with modifiers; modifier words require
+# at least one core term (or a metronome marking) in the same span.
+_METRONOME_EXPR_RE = re.compile(
+    r"(?:\(\s*)?"
+    r"(?:M\.?\s*M\.?\s*)?"
+    r"(?:[whqesWHQES]|[\u2669-\u266c\U0001d15d-\U0001d164])\.?"
+    r"\s*=\s*"
+    r"(?:(?:c\.|ca\.|circa)\s*)?"
+    r"\d{2,3}(?:\s*[-–—]\s*\d{2,3})?"
+    r"(?:\s*\))?",
+)
+
+_CANONICAL_MUSIC_CORE_WORDS: frozenset = frozenset(
+    {
+        # Italian tempo & character terms
+        "adagietto", "adagio", "affettuoso", "agitato", "allegretto", "allegro",
+        "amabile", "amoroso", "andante", "andantino", "animato", "appassionato",
+        "arietta", "arioso", "brillante", "brio", "calando", "cantabile",
+        "cantando", "comodo", "commodo", "deciso", "delicato", "dolce",
+        "dolcissimo", "dolente", "doloroso", "energico", "eroico", "espressivo",
+        "espr.", "espress.", "feroce", "festoso", "flebile", "fuoco", "furioso",
+        "giocoso", "giusto", "grandioso", "grave", "grazioso", "imperioso",
+        "impetuoso", "inquieto", "lacrimoso", "lamentoso", "larghetto",
+        "larghissimo", "largo", "leggero", "leggiero", "lentamente", "lento",
+        "lugubre", "lusingando", "maestoso", "mancando", "marziale", "mesto",
+        "misterioso", "moderato", "morendo", "mosso", "moto", "nobile",
+        "parlando", "passionato", "pastorale", "patetico", "perdendosi",
+        "pesante", "piacevole", "piangevole", "placido", "pomposo", "precipitato",
+        "prestissimo", "presto", "religioso", "risoluto", "rubato", "scherzando",
+        "scherzoso", "sciolto", "semplice", "sentito", "serioso", "smorzando",
+        "smorz.", "soave", "solenne", "sonoro", "sospirando", "sostenuto",
+        "sost.", "spiritoso", "stentato", "strepitoso", "stringendo", "tempo",
+        "teneramente", "tenuto", "ten.", "tranquillo", "triste", "veloce",
+        "vigoroso", "vivace", "vivacissimo", "vivo",
+        # Tempo modification & navigation
+        "accel.", "accelerando", "attacca", "bis", "capo", "coda", "d.c.",
+        "d.s.", "fine", "rall.", "rallent.", "rallentando", "rit.", "ritard.",
+        "ritardando", "riten.", "ritenuto", "segno", "slentando", "subito",
+        "v.s.", "volti", "troppo", "molto", "poco", "sempre", "simile", "sim.",
+        # Articulation, technique, ensemble & octave
+        "arco", "col", "corde", "corda", "div.", "divisi", "gliss.", "glissando",
+        "leg.", "legato", "legatissimo", "loco", "marc.", "marcato", "m.d.",
+        "m.s.", "l.h.", "r.h.", "l.v.", "ossia", "ped.", "pizz.", "pizzicato",
+        "ponticello", "portamento", "portato", "solo", "soli", "sord.",
+        "sordino", "sordini", "sotto", "voce", "spiccato", "stacc.", "staccato",
+        "staccatissimo", "tacet", "tasto", "trem.", "tremolo", "tutti", "unis.",
+        "unisono", "vib.", "vibrato", "8va", "8vb", "15ma", "15mb",
+        # Dynamics
+        "cresc.", "crescendo", "decresc.", "decrescendo", "dim.", "diminuendo",
+        "f", "ff", "fff", "ffff", "ffz", "forte", "fortissimo", "forzando",
+        "fp", "fz", "mf", "mezzoforte", "mezzopiano", "mp", "p", "pf", "piano",
+        "pianissimo", "pp", "ppp", "pppp", "rf", "rfz", "rinforzando", "sf",
+        "sffz", "sfp", "sfpp", "sfz", "sforzando", "sforzato",
+        # Standard German musical terms
+        "ausdruck", "bewegt", "breit", "feierlich", "fließend", "fliessend",
+        "gemächlich", "gemaechlich", "geteilt", "get.", "immer", "kräftig",
+        "kraeftig", "langsam", "langsamer", "laut", "lebhaft", "leise", "mäßig",
+        "maessig", "munter", "rasch", "ruhig", "schnell", "schneller", "schwach",
+        "stark", "zart", "zeitmaß", "zeitmass", "zurückhaltend", "zurueckhaltend",
+        # Standard French musical terms
+        "animé", "anime", "cédez", "cedez", "chaleur", "chanté", "chante",
+        "divisé", "divise", "douce", "doux", "expressif", "expressive", "grâce",
+        "grace", "léger", "leger", "légèrement", "legerement", "lent", "lente",
+        "modéré", "modere", "mouv.", "mouvement", "mvt.", "presser", "pressez",
+        "ral.", "ralent.", "ralentir", "retenu", "serrant", "sourdine",
+        "toujours", "vif", "vive",
+        # Standard English musical markings
+        "ballad", "broadly", "freely", "groove", "lively", "march", "moderately",
+        "mute", "muted", "open", "shuffle", "straight", "swing", "waltz",
+    }
+)
+
+_CANONICAL_MUSIC_MODIFIER_WORDS: frozenset = frozenset(
+    {
+        # Italian / Latin connectors & qualifiers
+        "a", "ad", "al", "all'", "alla", "alle", "assai", "ben", "bene", "come",
+        "con", "da", "dal", "dall'", "dalla", "del", "dell'", "della", "di",
+        "e", "ed", "il", "in", "la", "le", "lib.", "libitum", "lo", "ma", "meno",
+        "non", "per", "piu", "più", "poi", "prima", "quasi", "senza", "sopra",
+        "sul", "sulla", "tra", "tre", "un", "una", "l'istesso", "istesso",
+        # German connectors & qualifiers
+        "etwas", "im", "mit", "nicht", "sehr", "und", "vorher", "wie", "wieder",
+        "zu",
+        # French connectors & qualifiers
+        "à", "au", "aux", "avec", "bien", "de", "des", "du", "en", "et", "les",
+        "moins", "par", "peu", "plus", "sans", "sur", "tres", "très",
+        # Metronome qualifiers
+        "approx.", "c.", "ca.", "circa", "m.m.", "mm",
+    }
+)
+
+_CANONICAL_MUSIC_ALL_WORDS: frozenset = _CANONICAL_MUSIC_CORE_WORDS | _CANONICAL_MUSIC_MODIFIER_WORDS
+_CANONICAL_STRIP_PUNCT = "()[]{}<>\"'`,;:!?"
+
+
+def is_canonical_musical_term(text: str) -> bool:
+    """Return True if ``text`` is a clean canonical musical marking (tempo, dynamic,
+    navigation, articulation, expression, or metronome mark) that should be
+    preserved from ``UniOMR`` ``bekern`` without OCR overwrite.
+
+    Multi-word phrases composed entirely of canonical musical vocabulary (with at
+    least one core musical term or metronome mark) return ``True`` (e.g.
+    ``"Allegro ma non troppo"``, ``"Da Capo al Fine"``, ``"D.C. al Fine"``,
+    ``"a tempo"``, ``"q=120"``). Garbled drafts (``"Al1egr0"``, ``"Alegro"``,
+    ``"Th3me Sw1ng"``) and open-vocabulary prose (``"Slowly, as if remembering"``,
+    ``"Slowly with feeling"``) return ``False`` so OCR can still refine them.
+    """
+    clean = _sanitize_ocr_text(text)
+    if not clean:
+        return False
+
+    has_metronome = bool(_METRONOME_EXPR_RE.search(clean))
+    remainder = _METRONOME_EXPR_RE.sub(" ", clean)
+    remainder = _WS_RE.sub(" ", remainder).strip()
+
+    if not remainder:
+        return has_metronome
+
+    raw_tokens = [t for t in re.split(r"[\s/–—-]+", remainder) if t]
+    if not raw_tokens:
+        return has_metronome
+
+    has_core = has_metronome
+    checked_any = False
+    for raw_tok in raw_tokens:
+        tok = raw_tok.strip(_CANONICAL_STRIP_PUNCT).lower()
+        if not tok:
+            continue
+        checked_any = True
+        tok_no_dot = tok.rstrip(".")
+        if tok in _CANONICAL_MUSIC_ALL_WORDS:
+            if tok in _CANONICAL_MUSIC_CORE_WORDS:
+                has_core = True
+        elif tok_no_dot and tok_no_dot in _CANONICAL_MUSIC_ALL_WORDS:
+            if tok_no_dot in _CANONICAL_MUSIC_CORE_WORDS:
+                has_core = True
+        else:
+            return False
+
+    return checked_any and has_core
+
 
 def validate_ocr_text_for_tag(tag: str, text: str) -> bool:
     """Strict tag-specific precision validator for OCR text before replacing a Layer-3 span.
@@ -1328,6 +1470,16 @@ def _match_page_det_for_span(
 # ---------------------------------------------------------------------------
 
 
+def _extract_span_draft_text(body_tokens: Sequence[str]) -> str:
+    """Extract the plain OMR draft text from a Layer-3 span body (stripping anchors/affixes)."""
+    draft_words = [
+        t[4:] if t.startswith("txt_") else t
+        for t in body_tokens
+        if not _ANCHOR_RE.match(t) and not _VERSE_RE.match(t) and t not in LYRIC_AFFIX_TOKENS
+    ]
+    return " ".join(draft_words).strip()
+
+
 def refine_bekern_with_ocr(
     tokens: Sequence[str],
     image_rgb: np.ndarray,
@@ -1338,6 +1490,7 @@ def refine_bekern_with_ocr(
     is_handwritten: bool = False,
     extract_crop_fn: Optional[Callable[..., np.ndarray]] = None,
     use_page_det: bool = True,
+    protect_canonical_music: bool = True,
 ) -> Tuple[List[str], Dict[str, Any]]:
     """Refine Layer-3 ``bekern`` text spans in-place using an ``OCRBackend``.
 
@@ -1348,6 +1501,9 @@ def refine_bekern_with_ocr(
     per-staff ``<part_name>`` subdivision, page-top header exclusion, and strict
     tag-specific validation. Falls back cleanly to direct ``recognize_crop`` for
     custom/mock backends without ``detect_and_recognize_page``.
+    When ``protect_canonical_music=True`` (default), ``<tempo>`` and ``<dir>``
+    spans whose existing ``bekern`` OMR draft is already a canonical musical term
+    (per ``is_canonical_musical_term``) are kept verbatim without OCR overwrite.
     """
     t0 = time.perf_counter()
     backend_name = str(getattr(backend, "name", type(backend).__name__))
@@ -1356,6 +1512,7 @@ def refine_bekern_with_ocr(
         "ocr_regions_cropped": 0,
         "ocr_spans_replaced": 0,
         "ocr_spans_kept_omr": 0,
+        "ocr_spans_kept_canonical_music": 0,
         "ocr_dummy_bbox_skipped": 0,
         "ocr_spans_rejected_validator": 0,
         "ocr_spans_total": 0,
@@ -1452,8 +1609,16 @@ def refine_bekern_with_ocr(
             else:
                 r_idx, reg = matched
                 used_region_indices.add(r_idx)
+                canon_tag = _canonical_open_tag(open_tok)
                 if reg.get("is_dummy_bbox") or is_dummy_bbox(reg.get("bbox")):
                     stats["ocr_dummy_bbox_skipped"] += 1
+                    stats["ocr_spans_kept_omr"] += 1
+                elif (
+                    protect_canonical_music
+                    and canon_tag in ("<tempo>", "<dir>")
+                    and is_canonical_musical_term(_extract_span_draft_text(body))
+                ):
+                    stats["ocr_spans_kept_canonical_music"] += 1
                     stats["ocr_spans_kept_omr"] += 1
                 else:
                     stats["ocr_regions_cropped"] += 1
@@ -1546,6 +1711,7 @@ __all__ = [
     "HybridOCRBackend",
     "build_ocr_backend",
     "is_dummy_bbox",
+    "is_canonical_musical_term",
     "validate_ocr_text_for_tag",
     "refine_bekern_with_ocr",
 ]
