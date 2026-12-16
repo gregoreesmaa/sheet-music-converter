@@ -471,3 +471,83 @@ def test_cpu_dry_run_with_iter34_flags(tmp_path: Path) -> None:
         f"CPU dry-run failed with code {proc.returncode}\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
     )
     assert "dry-run" in proc.stdout.lower() or "step" in proc.stdout.lower()
+
+
+EXPECTED_ITER35_FLAGS: Dict[str, Any] = {
+    **EXPECTED_ITER34_FLAGS,
+    "--eos-token-loss-weight": 5.0,
+    "--online-jit-render-timeout-sec": 40.0,
+    "--online-jit-deficit-json": r"D:\tmp\iter34_8k_northstar_deficits.json",
+}
+
+
+def test_iter35_recipe_resolves_and_all_flags_parse(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """iter35 s2_full resolves cleanly, carries over iter34 + 2026-12-16 fixes, and parses with zero unknown args."""
+    assert "iter35" in iter_recipe.RECIPES
+    rec = iter_recipe.get_recipe("iter35")
+    assert rec.tag == "iter35"
+    assert rec.preset == "v3_rebalanced_140m"
+
+    st = rec.stage("s2_full")
+    assert st.steps == 32000
+    assert "v6_r2" in st.notes
+    assert "--eos-token-loss-weight 5.0" in st.notes
+    assert "tail_bar_loop_penalty" in st.notes
+    assert "multirest_double_emit_penalty" in st.notes
+    assert "sys_count_alignment_penalty" in st.notes
+    assert "--no-online-jit-render" in st.notes
+
+    for k, expected in EXPECTED_ITER35_FLAGS.items():
+        assert k in st.flags, f"missing expected iter35 flag {k}"
+        if isinstance(expected, float):
+            assert float(st.flags[k]) == pytest.approx(expected), f"mismatch for {k}: {st.flags[k]} != {expected}"
+        else:
+            assert st.flags[k] == expected, f"mismatch for {k}: {st.flags[k]!r} != {expected!r}"
+
+    parser = train_uni_v2.build_arg_parser()
+
+    for plat in ("local", "colab_a100_80"):
+        cmd, _warns = iter_recipe.build_train_cmd(
+            recipe=rec,
+            stage="s2_full",
+            platform=plat,
+            python_exe=sys.executable,
+            train_script=str(MVD_DIR / "train_uni_v2.py"),
+            out_dir=str(tmp_path / f"out_iter35_{plat}"),
+        )
+        assert cmd[0] == sys.executable
+        assert cmd[1] == "-u"
+        assert cmd[2].endswith("train_uni_v2.py")
+        parsed = parser.parse_args(cmd[3:])
+
+        assert parsed.eos_token_loss_weight == pytest.approx(5.0)
+        assert parsed.online_jit_render_timeout_sec == pytest.approx(40.0)
+        assert parsed.online_jit_deficit_json == r"D:\tmp\iter34_8k_northstar_deficits.json"
+        assert parsed.steps == 32000
+        assert parsed.muon_lr == pytest.approx(2.0e-4)
+        assert parsed.lr == pytest.approx(1.0e-4)
+        assert parsed.warmup_steps == 1000
+        assert parsed.ema_milestone_steps == "4000,8000,12000,16000,20000,24000,28000,32000"
+        assert parsed.auto_post_sft_rlvr is True
+        assert parsed.post_sft_rlvr_steps == 400
+        assert parsed.post_sft_rlvr_lr == pytest.approx(1.0e-5)
+        assert parsed.online_rust_degrade is True
+        assert parsed.online_rust_degrade_profile_mix == "variance_v5"
+        assert parsed.online_jit_render is True
+        assert parsed.online_jit_render_workers == 4
+        assert parsed.online_jit_render_prob == pytest.approx(0.20)
+        assert parsed.online_jit_v64_perturb is True
+        assert parsed.online_jit_sym_perturb_prob == pytest.approx(0.18)
+        assert parsed.online_jit_cutmix_prob == pytest.approx(0.12)
+        assert parsed.enable_g6_visual_aug is True
+        assert parsed.enable_g9_loader_parity is True
+        assert parsed.online_hpo_every == 1000
+
+    rc = iter_recipe.main(["--recipe", "iter35", "--stage", "s2_full", "--print-cmd"])
+    assert rc == 0
+    out = capsys.readouterr().out
+    assert "--eos-token-loss-weight 5" in out
+    assert "--online-jit-render-timeout-sec 40" in out
+    assert r"--online-jit-deficit-json D:\tmp\iter34_8k_northstar_deficits.json" in out

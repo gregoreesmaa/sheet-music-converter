@@ -818,6 +818,45 @@ def recipe_iter34() -> Recipe:
     )
 
 
+def recipe_iter35() -> Recipe:
+    """Iter 35: Two-Gear UniOMR-144M (v3_rebalanced_140m) 32k WSD + 2026-12-16 root-cause fixes (EOS 5.0, 40s JIT timeout, v6_r2 clean multirest manifest, upgraded RLVR verifier)."""
+    base = recipe_iter34()
+    s2 = copy.deepcopy(base.stage("s2_full"))
+    s2.notes = (
+        "Iter 35 flagship 32k SFT (4k milestone checkpoints for per-checkpoint OMR-NorthStar v0.3 eval + 6-scout learning) "
+        "+ built-in automatic in-process post-SFT RLVR (400 steps @ 1e-5 with upgraded RLVR verifier: "
+        "tail_bar_loop_penalty, multirest_double_emit_penalty, sys_count_alignment_penalty, --no-online-jit-render, T=0.85) "
+        "+ full VARIANCE.md v6.4 stack + 2026-12-16 root-cause fixes: "
+        "v6_r2 clean multirest manifest (D:\\tmp\\uni_fullpage_v3_140m_v6_r2_jit.jsonl), "
+        "--eos-token-loss-weight 5.0 (eliminates tail-bar EOS suppression), "
+        "40s JIT render timeouts (--online-jit-render-timeout-sec 40.0 for full LilyPond budget), "
+        "closed-loop G10 DeficitJitController from D:\\tmp\\iter34_8k_northstar_deficits.json, "
+        "online Rust photo-degrade (variance_v5), G6/G9/G11 invariance, and online HPO (every=1000)."
+    )
+    s2.flags.update(
+        {
+            "--eos-token-loss-weight": 5.0,
+            "--online-jit-render-timeout-sec": 40.0,
+            "--online-jit-deficit-json": r"D:\tmp\iter34_8k_northstar_deficits.json",
+        }
+    )
+    return Recipe(
+        tag="iter35",
+        preset="v3_rebalanced_140m",
+        description=(
+            "Iter 35 Two-Gear UniOMR-144M (v3_rebalanced_140m): inherits iter34 32k WSD + VARIANCE.md v6.4 stack "
+            "and adds 2026-12-16 root-cause fixes (--eos-token-loss-weight 5.0, 40s JIT timeouts, "
+            "iter34_8k_northstar_deficits.json, v6_r2 clean multirest manifest, and upgraded post-SFT RLVR verifier)."
+        ),
+        stages=[
+            s2,
+            _make_rlvr_stage(preset="v3_rebalanced_140m", steps=400),
+            _make_prose_refresh_stage(preset="v3_rebalanced_140m", steps=2000),
+        ],
+        gates="iter16b",
+    )
+
+
 RECIPES = {
     "iter16a": recipe_iter16a,
     "iter16b": recipe_iter16b,
@@ -829,6 +868,7 @@ RECIPES = {
     "iter31_prose_refresh": recipe_iter31_prose_refresh,
     "iter33": recipe_iter33,
     "iter34": recipe_iter34,
+    "iter35": recipe_iter35,
 }
 
 
