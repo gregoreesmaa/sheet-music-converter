@@ -2,11 +2,9 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
   shouldSuppressEarlyEos,
-  shouldBreakInSysMeasureLoop,
   shouldEnterTextMode,
   verticalStaffDewarpGrayscale,
   isBarlineToken,
-  measuresNearEqual,
   filterAllRestSystems,
   truncateDuplicateTrailingSystems,
   morph1DHorizontal,
@@ -110,59 +108,7 @@ test('shouldSuppressEarlyEos: negative control (scp=0.1 or isNegativeControl=tru
 });
 
 // ---------------------------------------------------------------------------
-// 2. shouldBreakInSysMeasureLoop
-// ---------------------------------------------------------------------------
-
-test('shouldBreakInSysMeasureLoop: catches 3x 1-bar loop (exact & near-equal Dice>=0.85)', () => {
-  const mA = ['quarter', 'C', '4', 'quarter', 'D', '4', 'quarter', 'E', '4', 'quarter', 'F', '4'];
-  const mA_jitter = ['quarter', 'C', '4', 'quarter', 'D', '4', 'quarter', 'E', '4', 'quarter', 'G', '4']; // 11/12 = 0.917 Dice
-  const mDiff = ['half', 'A', '5', 'half', 'B', '5'];
-
-  // 2x repeat -> false
-  const rep2 = [...mA, 'bar', ...mA, 'bar'];
-  assert.equal(shouldBreakInSysMeasureLoop(rep2, 3), false);
-
-  // 3x exact repeat -> true
-  const rep3 = [...mA, 'bar', ...mA, 'bar', ...mA, 'bar'];
-  assert.equal(shouldBreakInSysMeasureLoop(rep3, 3), true);
-
-  // 3x near-equal repeat (1-token jitter, Dice >= 0.85) -> true
-  const rep3Jitter = [...mA, 'bar', ...mA_jitter, 'bar', ...mA, 'bar'];
-  assert.equal(shouldBreakInSysMeasureLoop(rep3Jitter, 3), true);
-
-  // Different measure breaks the loop -> false
-  const noLoop = [...mA, 'bar', ...mA, 'bar', ...mDiff, 'bar'];
-  assert.equal(shouldBreakInSysMeasureLoop(noLoop, 3), false);
-
-  // Mid-measure (not ending on barline) -> false
-  assert.equal(shouldBreakInSysMeasureLoop([...mA, 'bar', ...mA, 'bar', ...mA], 3), false);
-});
-
-test('shouldBreakInSysMeasureLoop: catches 2-bar and 4-bar cycles and resets across <sys>', () => {
-  const m1 = ['quarter', 'C', '4', 'quarter', 'E', '4'];
-  const m2 = ['quarter', 'D', '4', 'quarter', 'F', '4'];
-  const m3 = ['quarter', 'G', '4', 'quarter', 'B', '4'];
-  const m4 = ['quarter', 'A', '4', 'quarter', 'C', '5'];
-
-  // 2-bar cycle x 3
-  const cycle2 = [...m1, 'bar', ...m2, 'bar', ...m1, 'bar', ...m2, 'bar', ...m1, 'bar', ...m2, 'bar'];
-  assert.equal(shouldBreakInSysMeasureLoop(cycle2, 3), true);
-
-  // 4-bar cycle x 3
-  const block4 = [...m1, 'bar', ...m2, 'bar', ...m3, 'bar', ...m4, 'bar'];
-  assert.equal(shouldBreakInSysMeasureLoop([...block4, ...block4, ...block4], 3), true);
-
-  // Reset across <sys>
-  const afterSys = [...m1, 'bar', ...m1, 'bar', '<sys>', ...m1, 'bar'];
-  assert.equal(shouldBreakInSysMeasureLoop(afterSys, 3), false);
-
-  // Short measures (< 4 tokens) ignored
-  const shortRep = ['bar-rest', 'bar', 'bar-rest', 'bar', 'bar-rest', 'bar'];
-  assert.equal(shouldBreakInSysMeasureLoop(shortRep, 3), false);
-});
-
-// ---------------------------------------------------------------------------
-// 3. shouldEnterTextMode
+// 2. shouldEnterTextMode
 // ---------------------------------------------------------------------------
 
 test('shouldEnterTextMode: respects default 0.75 threshold and null/NaN safety', () => {
@@ -177,15 +123,14 @@ test('shouldEnterTextMode: respects default 0.75 threshold and null/NaN safety',
 });
 
 // ---------------------------------------------------------------------------
-// 4. Helpers (isBarlineToken, measuresNearEqual, filterAllRestSystems)
+// 3. Helpers (isBarlineToken, filterAllRestSystems)
 // ---------------------------------------------------------------------------
 
-test('helpers: isBarlineToken, measuresNearEqual, and filterAllRestSystems parity', () => {
+test('helpers: isBarlineToken and filterAllRestSystems parity', () => {
   assert.equal(isBarlineToken('bar'), true);
   assert.equal(isBarlineToken('='), true);
   assert.equal(isBarlineToken('bar-light-heavy'), true);
   assert.equal(isBarlineToken('bar-rest'), false);
-  assert.equal(measuresNearEqual(['C', '4', 'D', '4'], ['C', '4', 'D', '4']), true);
 
   const toks = ['quarter', 'C', '4', 'bar', '<sys>', 'bar-rest', 'bar', 'bar-rest', 'bar'];
   const filtered = filterAllRestSystems(toks);

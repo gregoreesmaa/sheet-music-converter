@@ -7,10 +7,9 @@
  * into pure ESM that works identically in Browser Web Workers and Node.js:
  *
  *  1. `shouldSuppressEarlyEos(emittedSystems, expectedSysCount, opts)`
- *  2. `shouldBreakInSysMeasureLoop(tokens, maxRepeats = 3, opts)`
- *  3. `shouldEnterTextMode(textGateProb, thresh = 0.75)`
- *  4. `verticalStaffDewarpGrayscale(grayUint8, width, height, opts)`
- *  5. Helpers: `isBarlineToken`, `measuresNearEqual`, `filterAllRestSystems`
+ *  2. `shouldEnterTextMode(textGateProb, thresh = 0.75)`
+ *  3. `verticalStaffDewarpGrayscale(grayUint8, width, height, opts)`
+ *  4. Helpers: `isBarlineToken`, `filterAllRestSystems`
  */
 
 const REST_BAR = 'bar-rest';
@@ -215,6 +214,7 @@ function prependScorePrefixIfMissing(targetChunk, prefix, targetEnts = null, pre
  * @param {{ simThreshold?: number, prefixSimThreshold?: number, entropies?: readonly number[]|null }} [opts]
  * @returns {{ tokens: string[], droppedSystems: number, entropies?: number[] }}
  */
+// TEMPORARY-BAND-AID(root-cause: pre-iter35 poisoned multirest GT + unweighted EOS CE, sunset: iter35)
 export function truncateDuplicateTrailingSystems(
   tokens,
   {
@@ -397,50 +397,6 @@ export function isBarlineToken(tokStr) {
 }
 
 /**
- * Fast O(|a| + |b|) near-duplicate measure check via multiset Dice coefficient.
- * Catches multi-staff measure loops even with 1-2 token jitter (`minDice = 0.85`).
- *
- * @param {readonly string[]} a
- * @param {readonly string[]} b
- * @param {number} [minDice=0.85]
- * @returns {boolean}
- */
-export function measuresNearEqual(a, b, minDice = 0.85) {
-  const la = a.length;
-  const lb = b.length;
-  if (la === 0 || lb === 0) return false;
-  if (la === lb) {
-    let exact = true;
-    for (let i = 0; i < la; i++) {
-      if (a[i] !== b[i]) {
-        exact = false;
-        break;
-      }
-    }
-    if (exact) return true;
-  }
-  const maxLen = la > lb ? la : lb;
-  const maxDiff = Math.max(2, Math.floor((1.0 - minDice) * maxLen + 1));
-  if (Math.abs(la - lb) > maxDiff) return false;
-
-  const ca = new Map();
-  for (let i = 0; i < la; i++) {
-    const t = a[i];
-    ca.set(t, (ca.get(t) || 0) + 1);
-  }
-  let overlap = 0;
-  for (let i = 0; i < lb; i++) {
-    const t = b[i];
-    const cnt = ca.get(t);
-    if (cnt && cnt > 0) {
-      overlap++;
-      ca.set(t, cnt - 1);
-    }
-  }
-  return (2.0 * overlap) / (la + lb) >= minDice;
-}
-
-/**
  * Decide whether to suppress `<eos>` to prevent premature multi-system truncation.
  *
  * Mirrors `DecodeGuardState.should_suppress_eos()` in `decode_flags.py`:
@@ -455,6 +411,7 @@ export function measuresNearEqual(a, b, minDice = 0.85) {
  * @param {{ isNegativeControl?: boolean, eosMinSysGap?: number, nTokens?: number|null, safetyMaxTokens?: number|null }} [opts]
  * @returns {boolean}
  */
+// TEMPORARY-BAND-AID(root-cause: pre-iter35 poisoned multirest GT + unweighted EOS CE, sunset: iter35)
 export function shouldSuppressEarlyEos(
   emittedSystems,
   expectedSysCount,
@@ -487,79 +444,6 @@ export function shouldSuppressEarlyEos(
     return false;
   }
   return true;
-}
-
-/**
- * Return true iff the current system (tokens after the last `<sys>`) ends on a barline
- * and its trailing 1-bar, 2-bar, or 4-bar cycle has repeated `>= maxRepeats` times
- * with pairwise measure Dice `>= minDice` (default `0.85`).
- *
- * Mirrors `DecodeGuardState.should_break_in_sys_measure_loop()` in `decode_flags.py`.
- *
- * @param {readonly string[]} tokens - Decoded token strings emitted so far.
- * @param {number} [maxRepeats=3]
- * @param {{ minMeasureTokens?: number, minDice?: number }} [opts]
- * @returns {boolean}
- */
-export function shouldBreakInSysMeasureLoop(
-  tokens,
-  maxRepeats = 3,
-  { minMeasureTokens = 4, minDice = 0.85 } = {},
-) {
-  const maxRep = Math.trunc(maxRepeats);
-  if (maxRep <= 0 || !tokens || tokens.length === 0) return false;
-  if (!isBarlineToken(tokens[tokens.length - 1])) return false;
-
-  // Locate start of current system (after the last `<sys>` separator).
-  let sysStart = 0;
-  for (let i = tokens.length - 1; i >= 0; i--) {
-    if (tokens[i] === '<sys>') {
-      sysStart = i + 1;
-      break;
-    }
-  }
-
-  // Split current system into measures delimited by barline tokens.
-  const sysMeasures = [];
-  let cur = [];
-  for (let i = sysStart; i < tokens.length; i++) {
-    const tok = tokens[i];
-    if (isBarlineToken(tok)) {
-      if (cur.length > 0) {
-        sysMeasures.push(cur);
-        cur = [];
-      }
-    } else if (tok) {
-      cur.push(tok);
-    }
-  }
-
-  const minToks = Math.max(1, Math.trunc(minMeasureTokens));
-  const n = sysMeasures.length;
-  for (const k of [1, 2, 4]) {
-    const need = k * maxRep;
-    if (n < need) continue;
-    let shortFound = false;
-    for (let off = 0; off < k; off++) {
-      if (sysMeasures[n - k + off].length < minToks) {
-        shortFound = true;
-        break;
-      }
-    }
-    if (shortFound) continue;
-
-    let allMatch = true;
-    for (let rep = 1; rep < maxRep && allMatch; rep++) {
-      for (let off = 0; off < k; off++) {
-        if (!measuresNearEqual(sysMeasures[n - (rep + 1) * k + off], sysMeasures[n - k + off], minDice)) {
-          allMatch = false;
-          break;
-        }
-      }
-    }
-    if (allMatch) return true;
-  }
-  return false;
 }
 
 /**
@@ -603,6 +487,7 @@ function isAllRestExemptToken(t) {
   );
 }
 
+// TEMPORARY-BAND-AID(root-cause: pre-iter35 poisoned multirest GT + unweighted EOS CE, sunset: iter35)
 export function filterAllRestSystems(tokens, { minRestBars = 2, entropies = null } = {}) {
   const trackEnts = Array.isArray(entropies);
   if (!tokens || tokens.length === 0) {
