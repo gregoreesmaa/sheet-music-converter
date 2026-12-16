@@ -478,6 +478,8 @@ EXPECTED_ITER35_FLAGS: Dict[str, Any] = {
     "--eos-token-loss-weight": 5.0,
     "--online-jit-render-timeout-sec": 40.0,
     "--online-jit-deficit-json": r"D:\tmp\iter34_8k_northstar_deficits.json",
+    "--online-rust-degrade-prob": 0.45,
+    "--online-rust-degrade-real-prob": 0.40,
 }
 
 
@@ -534,6 +536,8 @@ def test_iter35_recipe_resolves_and_all_flags_parse(
         assert parsed.post_sft_rlvr_steps == 400
         assert parsed.post_sft_rlvr_lr == pytest.approx(1.0e-5)
         assert parsed.online_rust_degrade is True
+        assert parsed.online_rust_degrade_prob == pytest.approx(0.45)
+        assert parsed.online_rust_degrade_real_prob == pytest.approx(0.40)
         assert parsed.online_rust_degrade_profile_mix == "variance_v5"
         assert parsed.online_jit_render is True
         assert parsed.online_jit_render_workers == 4
@@ -551,3 +555,98 @@ def test_iter35_recipe_resolves_and_all_flags_parse(
     assert "--eos-token-loss-weight 5" in out
     assert "--online-jit-render-timeout-sec 40" in out
     assert r"--online-jit-deficit-json D:\tmp\iter34_8k_northstar_deficits.json" in out
+    assert "--online-rust-degrade-prob 0.45" in out
+    assert "--online-rust-degrade-real-prob 0.4" in out
+
+
+def test_g10_stream_telemetry_sid_precedence_and_epoch_reset(tmp_path: Path) -> None:
+    """Collision-free sid takes precedence over generic work_id/source_stem, and reset_epoch preserves rolling stats."""
+    from stream_variance_telemetry import StreamVarianceTelemetry
+
+    out_jsonl = tmp_path / "g10_sid_epoch.jsonl"
+    with StreamVarianceTelemetry(
+        out_jsonl,
+        sample_rate=1.0,
+        min_samples=4,
+        repeat_cap=2,
+        window_size=20000,
+    ) as telem:
+        # Distinct archival manuscripts sharing generic work_id/source_stem ("p0011") must NOT collide when sid differs.
+        for i in range(6):
+            train_uni_v2.record_batch_stream_telemetry(
+                telem,
+                step=i + 1,
+                sample_ids=[f"archive_{i}::p0011"],
+                domains=["real_hw"],
+                batch_meta=[
+                    {
+                        "source": "rism_hw",
+                        "jit_engine": "disk",
+                        "jit_fallback": False,
+                        "work_id": "p0011",
+                        "source_stem": "p0011",
+                        "degrade_applied": (i % 2 == 0),
+                        "micro_v6": {
+                            "schema": "micro_v6",
+                            "m0_bracket": "bare" if i % 2 == 0 else "square",
+                            "m1_stuck": "only_val",
+                        },
+                    }
+                ],
+            )
+
+        snap_distinct = telem.summary()
+        assert snap_distinct["unique_sample_uids"] == 6
+        assert snap_distinct["max_repeat_count"] == 1
+        assert snap_distinct["repeat_cap_violations"] == 0
+        assert snap_distinct["window_samples"] == 6
+        assert snap_distinct["p_eff"] == pytest.approx(0.5)
+        assert "m1_stuck" in snap_distinct["dead_knobs"]
+
+        # Empty sid falls back to work_id -> source_stem.
+        for j in range(3):
+            train_uni_v2.record_batch_stream_telemetry(
+                telem,
+                step=10 + j,
+                sample_ids=[""],
+                domains=["printed"],
+                batch_meta=[
+                    {
+                        "source": "pdmx",
+                        "jit_engine": "verovio",
+                        "jit_fallback": False,
+                        "work_id": "fallback_work",
+                        "source_stem": "fallback_stem",
+                        "degrade_applied": True,
+                    }
+                ],
+            )
+        snap_before_reset = telem.summary()
+        assert snap_before_reset["max_repeat_count"] == 3
+        assert snap_before_reset["repeat_cap_violations"] == 1
+        assert snap_before_reset["window_samples"] == 9
+        p_eff_before = snap_before_reset["p_eff"]
+
+        # Micro-epoch reset clears per-epoch repeat counters while preserving the rolling window, p_eff, and dead_knobs.
+        telem.reset_epoch()
+        snap_after_reset = telem.summary()
+        assert snap_after_reset["unique_sample_uids"] == 0
+        assert snap_after_reset["max_repeat_count"] == 0
+        assert snap_after_reset["repeat_cap_violations"] == 0
+        assert snap_after_reset["total_samples"] == 9
+        assert snap_after_reset["window_samples"] == 9
+        assert snap_after_reset["p_eff"] == pytest.approx(p_eff_before)
+        assert "m1_stuck" in snap_after_reset["dead_knobs"]
+
+    # Verify micro-epoch size resolution helper across stratified/raw/unstratified cases.
+    class _StratEpoch:
+        epoch_size = 3800
+        raw_epoch_size = 4096
+
+    class _StratRawOnly:
+        raw_epoch_size = 4096
+
+    assert train_uni_v2.resolve_stream_telemetry_epoch_size(_StratEpoch(), [1, 2, 3]) == 3800
+    assert train_uni_v2.resolve_stream_telemetry_epoch_size(_StratRawOnly(), [1, 2, 3]) == 4096
+    assert train_uni_v2.resolve_stream_telemetry_epoch_size(None, [1, 2, 3, 4, 5]) == 5
+    assert train_uni_v2.resolve_stream_telemetry_epoch_size(None, None) == 0

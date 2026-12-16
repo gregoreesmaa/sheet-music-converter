@@ -8994,7 +8994,7 @@ def record_batch_stream_telemetry(
                 cap_prof = "degraded"
             elif cap_prof is None:
                 cap_prof = "degraded" if is_photo else "clean"
-            uid = str(meta.get("work_id") or meta.get("source_stem") or sid or "")
+            uid = str(sid or meta.get("work_id") or meta.get("source_stem") or "")
             renderer = str(meta.get("jit_engine") or meta.get("renderer") or "disk")
             source = str(meta.get("source") or dom or "")
             telemetry.record(
@@ -9021,6 +9021,29 @@ def record_batch_stream_telemetry(
                 is_photo=False,
             )
     return n
+
+
+def resolve_stream_telemetry_epoch_size(
+    fp_strat_sampler: Optional[Any],
+    fp_train_ds: Optional[Any] = None,
+) -> int:
+    """Return the full-page micro-epoch sample count at which G10 per-epoch repeat counters reset."""
+    if fp_strat_sampler is not None:
+        es = int(
+            getattr(fp_strat_sampler, "epoch_size", 0)
+            or getattr(fp_strat_sampler, "raw_epoch_size", 0)
+            or 0
+        )
+        if es > 0:
+            return es
+    if fp_train_ds is not None:
+        try:
+            n = int(len(fp_train_ds))
+            if n > 0:
+                return n
+        except Exception:
+            pass
+    return 0
 
 
 def format_stream_telemetry_summary(summary: Mapping[str, Any], *, step: int) -> str:
@@ -9637,6 +9660,7 @@ def run_train_v2(args: argparse.Namespace) -> Dict[str, Any]:
     stream_telemetry_final_summary: Optional[Dict[str, Any]] = None
     last_stream_telemetry_step = int(start_step)
     last_stream_telemetry_logged_step = -1
+    stream_telemetry_fp_epoch_samples = 0
     has_any_strip = (strip_train_iter is not None) or (hw_strip_train_iter is not None)
     mix_strip_domains = (
         strip_train_iter is not None
@@ -9687,6 +9711,7 @@ def run_train_v2(args: argparse.Namespace) -> Dict[str, Any]:
         Optional[torch.Tensor],
         Optional[Sequence[Optional[Mapping[str, Any]]]],
     ]:
+        nonlocal stream_telemetry_fp_epoch_samples
         if not use_real_data:
             bs_syn = args.batch_size if want_fp else strip_batch_size
             imgs, sq, _ = _make_synthetic_batch(
@@ -9803,13 +9828,18 @@ def run_train_v2(args: argparse.Namespace) -> Dict[str, Any]:
             fp_sids = list(b.get("sample_ids", []))
             fp_doms = list(b.get("domains", []))
             if stream_telemetry is not None:
-                record_batch_stream_telemetry(
+                fp_epoch_size = resolve_stream_telemetry_epoch_size(fp_strat_sampler, fp_train_ds)
+                if fp_epoch_size > 0 and stream_telemetry_fp_epoch_samples >= fp_epoch_size:
+                    stream_telemetry.reset_epoch()
+                    stream_telemetry_fp_epoch_samples %= fp_epoch_size
+                n_rec = record_batch_stream_telemetry(
                     stream_telemetry,
                     step=step_idx,
                     sample_ids=fp_sids,
                     domains=fp_doms,
                     batch_meta=b.get("stream_telemetry"),
                 )
+                stream_telemetry_fp_epoch_samples += n_rec
             return (
                 imgs,
                 b["seq"].to(device, non_blocking=(device.type == "cuda")),

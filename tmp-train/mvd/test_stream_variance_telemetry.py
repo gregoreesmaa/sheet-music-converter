@@ -436,7 +436,7 @@ def test_periodic_summary_emission_and_dead_knob_logging(
             tv2.record_batch_stream_telemetry(
                 telem,
                 step=i + 1,
-                sample_ids=[f"sid_{i}"],
+                sample_ids=["dup_sid" if i < 4 else f"sid_{i}"],
                 domains=["printed"],
                 batch_meta=[
                     {
