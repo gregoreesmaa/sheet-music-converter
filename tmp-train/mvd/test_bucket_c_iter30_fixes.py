@@ -47,15 +47,16 @@ def test_fix1_single_staff_post_multirest_suppresses_bar_rest():
         _feed(st, mr_seq)
         assert st.just_closed_multirest is True
         assert st.should_suppress_post_multirest_bar_rest() is True
-        # Only bar-rest (id=10) is penalized, NOT intra-bar rest (id=11).
+        # Both bar-rest (id=10) and explicit rest (id=11) are penalized so the model
+        # cannot substitute `rest` for `bar-rest` right after `<multirest>`.
         pens = st.logit_penalties(eos_id=2, rest_ids=(10, 11), bar_rest_id=10)
-        assert pens == {10: 50.0}
+        assert pens == {10: 50.0, 11: 50.0}
         assert st.post_multirest_bar_rest_suppressions == 1
 
         # voice-1 before bar-rest must NOT clear suppression.
         st.update("voice-1")
         assert st.should_suppress_post_multirest_bar_rest() is True
-        assert st.logit_penalties(eos_id=2, rest_ids=(10, 11), bar_rest_id=10) == {10: 50.0}
+        assert st.logit_penalties(eos_id=2, rest_ids=(10, 11), bar_rest_id=10) == {10: 50.0, 11: 50.0}
 
         # copy() preserves post-multirest state independently.
         cloned = st.copy()
@@ -77,19 +78,14 @@ def test_fix1_single_staff_post_multirest_suppresses_bar_rest():
         _feed(st_unp, ["quarter", "unpitched"])
         assert st_unp.should_suppress_post_multirest_bar_rest() is False
 
-        # Intra-bar rest clears suppression.
+        # Intra-bar rest must NOT clear suppression (prevents 1-bar rest bypass).
         st_rest = st.copy()
         _feed(st_rest, ["quarter", "rest"])
-        assert st_rest.should_suppress_post_multirest_bar_rest() is False
+        assert st_rest.should_suppress_post_multirest_bar_rest() is True
 
-        # <sys> (and its new-system header clef/key) must preserve suppression until real notes appear.
+        # <sys> disarms suppression cleanly.
         st_sys = st.copy()
         _feed(st_sys, ["<sys>", "<staff-def>", "clef-G-2", "key+0", "voice-1"])
-        assert st_sys.just_closed_multirest is True
-        assert st_sys.should_suppress_post_multirest_bar_rest() is True
-        assert st_sys.logit_penalties(eos_id=2, rest_ids=(10, 11), bar_rest_id=10) == {10: 50.0}
-        # Once genuine pitched notes appear on the new system, suppression clears cleanly.
-        _feed(st_sys, ["quarter", "G", "4", "bar"])
         assert st_sys.just_closed_multirest is False
         assert st_sys.should_suppress_post_multirest_bar_rest() is False
         assert st_sys.logit_penalties(eos_id=2, rest_ids=(10, 11), bar_rest_id=10) == {}

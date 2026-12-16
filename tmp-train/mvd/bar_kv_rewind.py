@@ -1124,6 +1124,9 @@ def generate_with_bar_kv_rewind(
         _tok_to_id[t] for t in ("bar-rest", "rest", "whole-rest", "half-rest", "quarter-rest") if t in _tok_to_id
     )
     _guard_bar_rest_id = _tok_to_id.get("bar-rest")
+    _guard_barline_ids = tuple(
+        int(tid) for tok, tid in _tok_to_id.items() if decode_flags.is_barline_token(tok)
+    )
     _guard_sys_id = _tok_to_id.get("<sys>")
     _guard_staff_id = _tok_to_id.get("<staff>")
 
@@ -1261,6 +1264,7 @@ def generate_with_bar_kv_rewind(
                         eos_id=eos_id,
                         rest_ids=_guard_rest_ids,
                         bar_rest_id=_guard_bar_rest_id,
+                        barline_ids=_guard_barline_ids,
                         sys_id=_guard_sys_id,
                         staff_id=_guard_staff_id,
                         allow_sys=_allow_sys,

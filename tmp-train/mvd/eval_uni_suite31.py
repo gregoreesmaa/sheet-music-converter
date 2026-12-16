@@ -916,6 +916,11 @@ def _rest_token_ids(tok_to_id: Dict[str, int]) -> Tuple[int, ...]:
     return tuple(ids)
 
 
+def _barline_token_ids(tok_to_id: Dict[str, int]) -> Tuple[int, ...]:
+    """Return vocabulary IDs for barline tokens (``bar``, ``=``, ``bar-*`` excluding ``bar-rest``)."""
+    return tuple(int(tid) for tok, tid in tok_to_id.items() if _dflags.is_barline_token(tok))
+
+
 def _estimate_visual_sys_count(images: torch.Tensor) -> List[float]:
     """Lightweight horizontal-ink-projection fallback for visual system count.
 
@@ -1037,6 +1042,7 @@ def _apply_decode_guard_logits(
     eos_id: int,
     rest_ids: Sequence[int],
     bar_rest_id: Optional[int] = None,
+    barline_ids: Sequence[int] = (),
     sys_id: Optional[int] = None,
     staff_id: Optional[int] = None,
     allow_sys: bool = True,
@@ -1050,6 +1056,7 @@ def _apply_decode_guard_logits(
         eos_id=eos_id,
         rest_ids=rest_ids,
         bar_rest_id=bar_rest_id,
+        barline_ids=barline_ids,
         sys_id=sys_id,
         staff_id=staff_id,
         allow_sys=allow_sys,
@@ -1329,6 +1336,7 @@ def generate_constrained(
 
     guards: Optional[List[_dflags.DecodeGuardState]] = None
     rest_ids: Tuple[int, ...] = ()
+    barline_ids: Tuple[int, ...] = ()
     bar_rest_id: Optional[int] = tok_to_id.get("bar-rest")
     staff_id: Optional[int] = tok_to_id.get("<staff>")
     lyric_open_ids: Tuple[int, ...] = tuple(
@@ -1352,6 +1360,7 @@ def generate_constrained(
             for b in range(B)
         ]
         rest_ids = _rest_token_ids(tok_to_id)
+        barline_ids = _barline_token_ids(tok_to_id)
 
     cur_ids = torch.full((B, 1), bos_id, dtype=torch.long, device=device)
     past_kvs: Optional[Any] = (
@@ -1434,6 +1443,7 @@ def generate_constrained(
                         eos_id=eos_id,
                         rest_ids=rest_ids,
                         bar_rest_id=bar_rest_id,
+                        barline_ids=barline_ids,
                         sys_id=sys_id,
                         staff_id=staff_id,
                         allow_sys=(states[b].can_emit_sys() if states[b] is not None else True),
@@ -1605,6 +1615,7 @@ def generate_conf_gated_ilms(
     )
     guard_state: Optional[_dflags.DecodeGuardState] = None
     rest_ids: Tuple[int, ...] = ()
+    barline_ids: Tuple[int, ...] = ()
     bar_rest_id: Optional[int] = tok_to_id.get("bar-rest")
     staff_id: Optional[int] = tok_to_id.get("<staff>")
     lyric_open_ids: Tuple[int, ...] = tuple(
@@ -1626,6 +1637,7 @@ def generate_conf_gated_ilms(
             max_len=max_len,
         )
         rest_ids = _rest_token_ids(tok_to_id)
+        barline_ids = _barline_token_ids(tok_to_id)
 
     out_ids: List[int] = [bos_id]
     past_orig: Optional[Any] = (
@@ -1694,6 +1706,7 @@ def generate_conf_gated_ilms(
                     eos_id=eos_id,
                     rest_ids=rest_ids,
                     bar_rest_id=bar_rest_id,
+                    barline_ids=barline_ids,
                     sys_id=sys_id,
                     staff_id=staff_id,
                     allow_sys=(state.can_emit_sys() if (use_grammar and state is not None) else True),
@@ -1951,6 +1964,7 @@ def generate_mtp_spec(
 
     guards: Optional[List[_dflags.DecodeGuardState]] = None
     rest_ids: Tuple[int, ...] = ()
+    barline_ids: Tuple[int, ...] = ()
     bar_rest_id: Optional[int] = tok_to_id.get("bar-rest")
     staff_id: Optional[int] = tok_to_id.get("<staff>")
     lyric_open_ids: Tuple[int, ...] = tuple(
@@ -1974,6 +1988,7 @@ def generate_mtp_spec(
             for b in range(B)
         ]
         rest_ids = _rest_token_ids(tok_to_id)
+        barline_ids = _barline_token_ids(tok_to_id)
 
     bos = torch.full((B, 1), bos_id, dtype=torch.long, device=device)
     if max_len <= 0:
@@ -2060,6 +2075,7 @@ def generate_mtp_spec(
                     eos_id=eos_id,
                     rest_ids=rest_ids,
                     bar_rest_id=bar_rest_id,
+                    barline_ids=barline_ids,
                     sys_id=sys_id,
                     staff_id=staff_id,
                     allow_sys=(
@@ -2599,6 +2615,11 @@ def generate_beam(
         if (decode_guard_cfg is not None and decode_guard_cfg.active)
         else ()
     )
+    barline_ids = (
+        _barline_token_ids(tok_to_id)
+        if (decode_guard_cfg is not None and decode_guard_cfg.active)
+        else ()
+    )
     bar_rest_id: Optional[int] = tok_to_id.get("bar-rest")
     staff_id: Optional[int] = tok_to_id.get("<staff>")
     lyric_open_ids: Tuple[int, ...] = tuple(
@@ -2754,6 +2775,7 @@ def generate_beam(
                             eos_id=eos_id,
                             rest_ids=rest_ids,
                             bar_rest_id=bar_rest_id,
+                            barline_ids=barline_ids,
                             sys_id=sys_id,
                             staff_id=staff_id,
                             allow_sys=(

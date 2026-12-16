@@ -107,6 +107,23 @@ def _measure_note_count(toks: Sequence[str]) -> int:
     return sum(1 for t in toks if t in NOTEHEAD_TOKENS)
 
 
+def _is_substantive_measure_token(tok: str) -> bool:
+    """Return True iff ``tok`` is a genuine non-rest musical/structural event inside a bar."""
+    if not tok:
+        return False
+    if tok in NOTEHEAD_TOKENS or tok in ("<chord>", "nh-slash"):
+        return True
+    if (
+        tok in ("<multirest>", "multi-rest")
+        or tok.startswith("multirest-")
+        or tok.startswith("mrep-")
+    ):
+        return True
+    if tok.startswith(("clef-", "key", "time-")):
+        return True
+    return False
+
+
 @dataclass(frozen=True)
 class DecodeGuardConfig:
     """Opt-in decode-time guard configuration (all defaults OFF for bit-identical parity).
@@ -496,9 +513,14 @@ class DecodeGuardState:
                 return True
         return False
 
+    def cur_measure_has_substantive_event(self) -> bool:
+        """Return True iff the current in-progress measure contains a non-rest musical/structural event."""
+        return any(_is_substantive_measure_token(t) for t in self.cur_measure_toks)
+
     def should_suppress_post_multirest_bar_rest(self) -> bool:
-        """Suppress immediately following ``bar-rest`` tokens after ``<multirest> ... <barline>``
-        on a single-staff part (prevents 6 + 8 = 14 rest-bar blowup on single-multirest pages)."""
+        """Suppress immediately following ``bar-rest``, explicit ``rest``, and empty ``bar``
+        tokens after ``<multirest> ... <barline>`` on a single-staff part (prevents
+        6 + 8 = 14 rest-bar blowup on single-multirest pages)."""
         if not self.cfg.suppress_post_multirest_bar_rest:
             return False
         if not self.just_closed_multirest or self.in_text_span:
@@ -582,6 +604,7 @@ class DecodeGuardState:
         eos_id: int,
         rest_ids: Sequence[int] = (),
         bar_rest_id: Optional[int] = None,
+        barline_ids: Sequence[int] = (),
         sys_id: Optional[int] = None,
         staff_id: Optional[int] = None,
         allow_sys: bool = True,
@@ -613,16 +636,22 @@ class DecodeGuardState:
             self.should_suppress_post_multirest_bar_rest()
             and float(self.cfg.post_multirest_bar_rest_penalty) > 0.0
         ):
-            target_id = (
-                int(bar_rest_id)
-                if bar_rest_id is not None
-                else (int(rest_ids[0]) if rest_ids else None)
-            )
-            if target_id is not None:
-                penalties[target_id] = max(
-                    penalties.get(target_id, 0.0),
-                    float(self.cfg.post_multirest_bar_rest_penalty),
+            pm_pen = float(self.cfg.post_multirest_bar_rest_penalty)
+            applied = False
+            for rid in rest_ids:
+                penalties[int(rid)] = max(penalties.get(int(rid), 0.0), pm_pen)
+                applied = True
+            if bar_rest_id is not None:
+                penalties[int(bar_rest_id)] = max(
+                    penalties.get(int(bar_rest_id), 0.0),
+                    pm_pen,
                 )
+                applied = True
+            if barline_ids and not self.cur_measure_has_substantive_event():
+                for bid in barline_ids:
+                    penalties[int(bid)] = max(penalties.get(int(bid), 0.0), pm_pen)
+                    applied = True
+            if applied:
                 self.post_multirest_bar_rest_suppressions += 1
         if self.should_suppress_single_sys_orchestral():
             if sys_id is not None and float(self.cfg.single_sys_orchestral_sys_penalty) > 0.0:
@@ -672,17 +701,62 @@ class DecodeGuardState:
             )
             if want_sys and sys_id is not None:
                 penalties[int(sys_id)] = penalties.get(int(sys_id), 0.0) - boost
+                if self.cfg.all_rest_penalty > 0.0:
+                    for rid in rest_ids:
+                        penalties[int(rid)] = max(penalties.get(int(rid), 0.0), float(self.cfg.all_rest_penalty))
+                    if bar_rest_id is not None:
+                        penalties[int(bar_rest_id)] = max(
+                            penalties.get(int(bar_rest_id), 0.0), float(self.cfg.all_rest_penalty)
+                        )
             else:
-                # Break out to <eos>; override any early-EOS suppression on this loop-break step
-                penalties[int(eos_id)] = -boost
-            if self.cfg.all_rest_penalty > 0.0:
+                # On the final system (or when <sys> is disallowed), do NOT hard-force <eos>
+                # (-30.0) over remaining pitched bars (e.g. m15..m16 after a multirest).
+                # Heavily suppress bar-rest, explicit rest, and empty bar so pitched notes
+                # can resume cleanly; only apply a mild secondary <eos> nudge if pure-rest
+                # bars exceed the cap by >= 2 bars.
+                heavy_pen = max(
+                    float(self.cfg.all_rest_penalty),
+                    float(self.cfg.post_multirest_bar_rest_penalty),
+                    boost,
+                )
                 for rid in rest_ids:
-                    penalties[int(rid)] = max(penalties.get(int(rid), 0.0), float(self.cfg.all_rest_penalty))
+                    penalties[int(rid)] = max(penalties.get(int(rid), 0.0), heavy_pen)
                 if bar_rest_id is not None:
                     penalties[int(bar_rest_id)] = max(
-                        penalties.get(int(bar_rest_id), 0.0), float(self.cfg.all_rest_penalty)
+                        penalties.get(int(bar_rest_id), 0.0), heavy_pen
                     )
+                if barline_ids and not self.cur_measure_has_substantive_event():
+                    for bid in barline_ids:
+                        penalties[int(bid)] = max(penalties.get(int(bid), 0.0), heavy_pen)
+                max_consec = int(self.cfg.max_consec_rest_bars)
+                if max_consec > 0 and self.consecutive_pure_rest_bars >= max_consec + 2:
+                    mild_eos_boost = min(6.0, 0.2 * boost)
+                    penalties[int(eos_id)] = -mild_eos_boost
             self.consec_rest_bar_loop_breaks += 1
+        elif (
+            not self.in_text_span
+            and int(self.cfg.max_consec_rest_bars) > 0
+            and self.consecutive_pure_rest_bars >= int(self.cfg.max_consec_rest_bars)
+            and not self.cur_measure_has_substantive_event()
+        ):
+            # Mid-bar continuation right after hitting max_consec_rest_bars (e.g. after
+            # `voice-1` or `quarter`): keep suppressing rest/bar-rest/empty-bar until a
+            # pitched note or substantive event is emitted.
+            heavy_pen = max(
+                float(self.cfg.all_rest_penalty),
+                float(self.cfg.post_multirest_bar_rest_penalty),
+                float(self.cfg.consec_rest_loop_break_boost),
+            )
+            if heavy_pen > 0.0:
+                for rid in rest_ids:
+                    penalties[int(rid)] = max(penalties.get(int(rid), 0.0), heavy_pen)
+                if bar_rest_id is not None:
+                    penalties[int(bar_rest_id)] = max(
+                        penalties.get(int(bar_rest_id), 0.0), heavy_pen
+                    )
+                if barline_ids:
+                    for bid in barline_ids:
+                        penalties[int(bid)] = max(penalties.get(int(bid), 0.0), heavy_pen)
         if self.should_break_in_sys_measure_loop() and self.cfg.in_sys_loop_break_boost > 0.0:
             boost = float(self.cfg.in_sys_loop_break_boost)
             want_sys = (
@@ -801,8 +875,7 @@ class DecodeGuardState:
             self.cur_sys_header_parts = 0
             self.sys_measures.clear()
             self.cur_measure_toks.clear()
-            # Preserve just_closed_multirest across <sys> so trailing bar-rest spam
-            # on the next system after <multirest> stays blocked until real content appears.
+            self.just_closed_multirest = False
             self.last_tok_is_barline = False
         elif tok_str == "<part>":
             if self.in_header:
@@ -874,12 +947,12 @@ class DecodeGuardState:
                 else:
                     has_pitch = any(t in NOTEHEAD_TOKENS for t in self.cur_measure_toks)
                     has_rest = any(t in REST_TOKENS for t in self.cur_measure_toks)
-                    has_bar_rest = any(t == REST_BAR for t in self.cur_measure_toks)
+                    has_substantive = any(_is_substantive_measure_token(t) for t in self.cur_measure_toks)
                     if has_rest and not has_pitch:
                         self.consecutive_pure_rest_bars += 1
                     else:
                         self.consecutive_pure_rest_bars = 0
-                    if self.just_closed_multirest and has_bar_rest and not has_pitch:
+                    if self.just_closed_multirest and not has_substantive:
                         self.just_closed_multirest = True
                     else:
                         self.just_closed_multirest = False
@@ -896,8 +969,8 @@ class DecodeGuardState:
                     self.doc_measure += 1
             elif was_multirest:
                 self.just_closed_multirest = True
-            else:
-                self.just_closed_multirest = False
+            # Note: an empty `bar` (cur_measure_toks == [] and not was_multirest)
+            # MUST NOT disarm `just_closed_multirest`.
             self.cur_measure_is_multirest = False
             self.cur_measure_multirest_count = 1
             self.cur_measure_is_pickup = False
@@ -925,7 +998,6 @@ class DecodeGuardState:
         elif tok_str in REST_TOKENS:
             self.in_header = False
             self.notehead_lyr_spans = 0
-            self.just_closed_multirest = False
             if not self.sys_has_note:
                 self.sys_rest_bars += 1
             self.cur_measure_toks.append(tok_str)
@@ -956,6 +1028,8 @@ class DecodeGuardState:
                 self.cur_measure_is_pickup = True
             elif tok_str == "<partial_bar>":
                 self.cur_measure_is_partial = True
+            elif tok_str in ("<chord>", "nh-slash"):
+                self.just_closed_multirest = False
             elif not self.in_header and tok_str.startswith(("clef-", "key", "time-")):
                 self.just_closed_multirest = False
             if tok_str.startswith("voice-"):
