@@ -48,6 +48,9 @@ from dual_verifier import (
 
 EMPTY_VALID_MUSICXML = ns_runner.EMPTY_VALID_MUSICXML
 DEFAULT_LANDSCAPE_MIN_SHORT_EDGE = 1152
+DEFAULT_LANDSCAPE_MAX_SCALE = 1.45
+DEFAULT_EOS_RETRY_SCALE_FACTOR = 1.06
+DEFAULT_EOS_RETRY_BEAM_SIZE = 2
 EOS_RETRY_HARD_PENALTY = 1e9
 
 _ABSTENTION_SPECIAL_TOKENS = frozenset(
@@ -270,13 +273,15 @@ def upscale_landscape_short_edge(
     *,
     min_short_edge: int = DEFAULT_LANDSCAPE_MIN_SHORT_EDGE,
     max_long_edge: int = 2048,
+    max_scale: float = DEFAULT_LANDSCAPE_MAX_SCALE,
 ) -> Tuple[Image.Image, bool]:
     """Proportionally upscale low-resolution landscape pages (``W > H`` and ``H < min_short_edge``).
 
     Portrait/square pages (``W <= H``), landscape pages already meeting ``min_short_edge``,
     and disabled calls (``min_short_edge <= 0``) are returned untouched with ``False``.
-    Dimensions are rounded to multiples of 16 and capped at ``max_long_edge`` so extreme
-    panoramic strips cannot blow up VRAM.
+    Scale ratio is capped at ``max_scale`` (default ``1.45x``) so tiny phone photos are not
+    over-blurred, and dimensions are rounded to multiples of 16 and capped at ``max_long_edge``
+    so extreme panoramic strips cannot blow up VRAM.
     """
     floor_h = int(min_short_edge or 0)
     if floor_h <= 0:
@@ -286,14 +291,24 @@ def upscale_landscape_short_edge(
         return img, False
     ceiling = max(floor_h, int(max_long_edge or 2048))
     scale = float(floor_h) / float(orig_h)
+    scale_cap = float(max_scale) if (max_scale is not None and float(max_scale) > 0.0) else None
+    if scale_cap is not None:
+        if scale_cap <= 1.0:
+            return img, False
+        scale = min(scale, scale_cap)
     raw_w = float(orig_w) * scale
-    raw_h = float(floor_h)
+    raw_h = float(orig_h) * scale
     if raw_w > float(ceiling):
         scale = float(ceiling) / float(orig_w)
         raw_w = float(ceiling)
         raw_h = float(orig_h) * scale
     target_w = uni_omr._round_mult16(raw_w, min_val=16, max_val=ceiling)
     target_h = uni_omr._round_mult16(raw_h, min_val=16, max_val=ceiling)
+    if scale_cap is not None:
+        max_w_cap = max(16, (int(math.floor(float(orig_w) * scale_cap)) // 16) * 16)
+        max_h_cap = max(16, (int(math.floor(float(orig_h) * scale_cap)) // 16) * 16)
+        target_w = min(target_w, max_w_cap)
+        target_h = min(target_h, max_h_cap)
     if target_h <= orig_h and target_w <= orig_w:
         return img, False
     rgb = img if img.mode == "RGB" else img.convert("RGB")
@@ -308,6 +323,7 @@ def prepare_eval_pil(
     area_budget: bool = False,
     max_edge: int = 2048,
     landscape_min_short_edge: int = DEFAULT_LANDSCAPE_MIN_SHORT_EDGE,
+    landscape_max_scale: float = DEFAULT_LANDSCAPE_MAX_SCALE,
     raw_decode: bool = False,
 ) -> Tuple[Image.Image, bool]:
     """Resize a page image for evaluation, applying landscape short-edge upscaling when active."""
@@ -316,6 +332,7 @@ def prepare_eval_pil(
             work_rgb,
             min_short_edge=int(landscape_min_short_edge),
             max_long_edge=max(int(max_dim), int(max_edge)),
+            max_scale=float(landscape_max_scale),
         )
         if did_up:
             return up_im, True
@@ -335,6 +352,10 @@ def trim_trailing_bar_repetition_loop(
     min_repeats: int = 3,
     max_period_bars: int = 6,
     min_replay_bars: int = 3,
+    emitted_sys: Optional[int] = None,
+    sys_count_pred: Optional[float] = None,
+    hit_eos: bool = True,
+    full_replay_min_bars: int = 5,
 ) -> Tuple[list[str], int]:
     """Trim verbatim trailing bar-loop or earlier-system replay tails inside the final ``<sys>``.
 
@@ -345,13 +366,16 @@ def trim_trailing_bar_repetition_loop(
          ``(reps - 1) * period`` trailing bars.
       2. **Earlier-system verbatim suffix replay:** an exact ``>= min_replay_bars`` (default 3)
          bar suffix of the final ``<sys>`` matches a contiguous slice of an earlier ``<sys>``
-         verbatim (e.g. 5-bar system replay after the visible score ends). Trims the replayed
-         suffix (and drops the preceding ``<sys>`` if the entire final system was a replay).
+         verbatim. To avoid trimming legitimate 3-bar musical recapitulations on clean-EOS
+         pages at expected system count (e.g. ``airds-air``), short replays (``< 5`` bars)
+         are strictly gated on ``emitted_sys > round(sys_count_pred)`` OR ``not hit_eos``;
+         full-system replays of ``>= full_replay_min_bars`` (default 5) bars remain eligible.
 
     Safety invariants:
       - NEVER touches empty/NC abstentions.
       - NEVER trims legitimate 2x musical repeats (requires ``>= 3`` consecutive repeats
-        within-system or ``>= 3`` bars matching an earlier system).
+        within-system) or legitimate 3..4-bar recapitulations on clean-EOS pages without
+        system overrun.
       - Requires musical notehead content so pure rest runs are untouched.
 
     Returns ``(trimmed_tokens, n_trimmed_bars)``.
@@ -452,13 +476,24 @@ def trim_trailing_bar_repetition_loop(
         cut_tok_idx = cut_meas[3] if cut_meas[3] is not None else cut_meas[1]
         return tok_list[:cut_tok_idx], best_trim_bars
 
-    # Pass 2: exact >= 3-bar suffix in final <sys> replaying a contiguous slice of an earlier <sys>.
-    if last_sys_idx > 0 and n_final >= min_rpl:
+    # Pass 2: earlier-system verbatim suffix replay in final <sys>.
+    # Gate short (<5 bar) replays strictly on system overrun (emitted_sys > round(sys_count_pred))
+    # OR truncated decode (not hit_eos) so legitimate 3-bar recapitulations on clean-EOS pages
+    # at expected system count are never trimmed.
+    eff_emitted_sys = int(emitted_sys) if emitted_sys is not None else (last_sys_idx + 1)
+    sys_overrun = False
+    if sys_count_pred is not None:
+        p_sys = float(sys_count_pred)
+        if math.isfinite(p_sys) and eff_emitted_sys > int(round(p_sys)):
+            sys_overrun = True
+    allow_short_replay = sys_overrun or (not bool(hit_eos))
+    eff_min_rpl = min_rpl if allow_short_replay else max(min_rpl, int(full_replay_min_bars))
+    if last_sys_idx > 0 and n_final >= eff_min_rpl:
         earlier_by_sys: Dict[int, list[Tuple[str, ...]]] = {}
         for m in measures:
             if m[0] < last_sys_idx:
                 earlier_by_sys.setdefault(m[0], []).append(m[4])
-        for k in range(n_final, min_rpl - 1, -1):
+        for k in range(n_final, eff_min_rpl - 1, -1):
             suffix_meas = final_sys_meas[n_final - k :]
             suffix_norms = [m[4] for m in suffix_meas]
             if any(not u for u in suffix_norms):
@@ -483,56 +518,43 @@ def trim_trailing_bar_repetition_loop(
     return tok_list, 0
 
 
-def should_suppress_eos_on_retry(
-    cur_sys: int,
-    sys_count_pred: Optional[float],
+def prepare_eos_retry_pil(
+    pil_im: Image.Image,
     *,
-    n_tokens: int = 0,
-    max_len: int = 4096,
-) -> bool:
-    """Return True when ``eos_retry`` should hard-suppress ``<eos>`` at the current decode step.
+    scale_factor: float = DEFAULT_EOS_RETRY_SCALE_FACTOR,
+    max_edge: int = 2048,
+) -> Image.Image:
+    """Produce a scale-jittered RGB view for ``eos_retry`` so it escapes greedy mode-collapse.
 
-    Suppresses ``<eos>`` until ``cur_sys >= round(sys_count_pred) - 1`` (or safe token cap
-    ``max_len - 128``), while strictly requiring ``sys_count_pred >= 2.0`` and ``cur_sys >= 1``
-    so 0/24 negative-control pages can ever suppress ``<eos>``.
+    Resizes ``pil_im`` by ``scale_factor`` (default ``1.06``; falls back to ``0.94`` if
+    upscaling would clamp to identical dimensions under ``max_edge``), rounded to
+    multiples of 16 while preserving aspect ratio.
     """
-    if sys_count_pred is None:
-        return False
-    p_sys = float(sys_count_pred)
-    if not math.isfinite(p_sys) or p_sys < 2.0:
-        return False
-    if int(cur_sys) < 1:
-        return False
-    cap = max(1, int(max_len) - 128)
-    if int(n_tokens) >= cap:
-        return False
-    min_target_sys = max(1, int(round(p_sys)) - 1)
-    return int(cur_sys) < min_target_sys
-
-
-def apply_eos_retry_suppression(
-    logits_1d: torch.Tensor,
-    *,
-    eos_id: int,
-    cur_sys: int,
-    sys_count_pred: Optional[float],
-    n_tokens: int = 0,
-    max_len: int = 4096,
-    penalty: float = EOS_RETRY_HARD_PENALTY,
-) -> torch.Tensor:
-    """Hard-suppress ``<eos>`` logit (default ``-1e9``) on ``eos_retry`` until target systems reached."""
-    if not should_suppress_eos_on_retry(
-        cur_sys,
-        sys_count_pred,
-        n_tokens=n_tokens,
-        max_len=max_len,
-    ):
-        return logits_1d
-    if 0 <= int(eos_id) < int(logits_1d.shape[-1]):
-        adj = logits_1d.clone()
-        adj[int(eos_id)] = adj[int(eos_id)] - float(penalty)
-        return adj
-    return logits_1d
+    orig_w, orig_h = pil_im.size
+    if orig_w <= 0 or orig_h <= 0:
+        return pil_im
+    ceiling = max(orig_w, orig_h, int(max_edge or 2048))
+    sf_primary = float(scale_factor)
+    sf_fallback = 0.94 if sf_primary >= 1.0 else 1.06
+    factors = [sf_primary]
+    if abs(sf_fallback - sf_primary) > 1e-6:
+        factors.append(sf_fallback)
+    rgb = pil_im if pil_im.mode == "RGB" else pil_im.convert("RGB")
+    for sf in factors:
+        if not math.isfinite(sf) or sf <= 0.0:
+            continue
+        raw_w = float(orig_w) * sf
+        raw_h = float(orig_h) * sf
+        long_raw = max(raw_w, raw_h)
+        if long_raw > float(ceiling):
+            shrink = float(ceiling) / long_raw
+            raw_w *= shrink
+            raw_h *= shrink
+        target_w = uni_omr._round_mult16(raw_w, min_val=16, max_val=ceiling)
+        target_h = uni_omr._round_mult16(raw_h, min_val=16, max_val=ceiling)
+        if (target_w, target_h) != (orig_w, orig_h):
+            return rgb.resize((target_w, target_h), Image.Resampling.LANCZOS)
+    return rgb
 
 
 def should_trigger_eos_retry(
@@ -589,12 +611,15 @@ def build_eos_retry_dec_args(
     *,
     retry_eos_penalty: float = 20.0,
     hard_suppress_eos: bool = False,
+    beam_size: int = DEFAULT_EOS_RETRY_BEAM_SIZE,
+    scale_factor: float = DEFAULT_EOS_RETRY_SCALE_FACTOR,
 ) -> SimpleNamespace:
-    """Clone ``dec_args`` with stronger early-EOS penalty for a single sys-recovery retry.
+    """Clone ``dec_args`` with stronger early-EOS penalty and trajectory diversity for sys-recovery retry.
 
-    When ``hard_suppress_eos=True``, applies hard ``<eos>`` suppression (``1e9`` penalty)
-    so greedy retry decodes past a premature ``<eos>`` instead of repeating the identical
-    truncated output.
+    Combines stronger ``<eos>`` penalty (``1e9`` when ``hard_suppress_eos=True``) with
+    ``beam_size`` (default 2) and ``eos_retry_scale_factor`` (default 1.06 resize jitter)
+    so the retry explores a genuinely distinct decode trajectory instead of repeating the
+    identical greedy mode-collapse.
     """
     cloned = SimpleNamespace(**vars(dec_args))
     cloned.suppress_early_eos = True
@@ -607,6 +632,8 @@ def build_eos_retry_dec_args(
     cloned.eos_penalty = eff_penalty
     cloned.eos_min_sys_gap = 1
     cloned.eos_min_tokens_per_sys = 0
+    cloned.beam_size = max(1, int(beam_size))
+    cloned.eos_retry_scale_factor = float(scale_factor)
     return cloned
 
 
@@ -1205,6 +1232,7 @@ def _decode_view_candidate(
     compute_logprob: bool,
     mem_blank: Optional[Any] = None,
     amp_dtype: Optional[torch.dtype] = None,
+    beam_size: int = 1,
 ) -> Dict[str, Any]:
     """Decode one prepared PIL view and return a structured candidate record."""
     img_t = uni_omr._pil_to_chw_tensor(pil_im).unsqueeze(0).to(device)
@@ -1228,7 +1256,7 @@ def _decode_view_candidate(
             args=dec_args,
             device=device,
             use_bf16=use_bf16,
-            beam_size=1,
+            beam_size=max(1, int(beam_size)),
             beam_length_penalty=0.6,
             measure_beam_size=1,
             measure_beam_cap=4,
@@ -1262,7 +1290,12 @@ def _decode_view_candidate(
         )
     tail_bar_loop_trimmed_bars = 0
     if not skip_dup_trunc:
-        toks_clean, tail_bar_loop_trimmed_bars = trim_trailing_bar_repetition_loop(toks_clean)
+        toks_clean, tail_bar_loop_trimmed_bars = trim_trailing_bar_repetition_loop(
+            toks_clean,
+            emitted_sys=struct_mbr.count_emitted_systems(toks_clean),
+            sys_count_pred=aux_out.get("sys_count_pred"),
+            hit_eos=hit_eos,
+        )
     hyp_toks, _ = E.stitch_uni_tokens(toks_clean, skip_dup_sys_trunc=skip_dup_trunc)
     # No reference bekern on NorthStar: only no_eos/rest-bar are measurable.
     pf = decode_flags.decode_flags(hit_eos=hit_eos, hyp_toks=hyp_toks)
@@ -1551,10 +1584,14 @@ def main() -> int:
                     tg_toks_clean, tg_tail_loop_trimmed_bars = decode_flags.trim_verbatim_tail_measure_loop(
                         tg_toks_clean, truncated=True
                     )
+                tg_aux = tg_res.get("aux_out") or {}
                 tg_tail_bar_loop_trimmed_bars = 0
                 if not skip_dup_trunc:
                     tg_toks_clean, tg_tail_bar_loop_trimmed_bars = trim_trailing_bar_repetition_loop(
-                        tg_toks_clean
+                        tg_toks_clean,
+                        emitted_sys=struct_mbr.count_emitted_systems(tg_toks_clean),
+                        sys_count_pred=tg_aux.get("sys_count_pred"),
+                        hit_eos=bool(tg_res["hit_eos"]),
                     )
                 tg_hyp_toks, _ = E.stitch_uni_tokens(tg_toks_clean, skip_dup_sys_trunc=skip_dup_trunc)
                 tg_pf = decode_flags.decode_flags(hit_eos=bool(tg_res["hit_eos"]), hyp_toks=tg_hyp_toks)
@@ -1565,7 +1602,6 @@ def main() -> int:
                 tg_pf["rest_bar_hyp_unreferenced"] = int(tg_pf.get("rest_bar_hyp", 0) or 0)
                 tg_pf["rest_bar_excess_unreferenced"] = True
                 tg_mtp = tg_res.get("mtp_stats")
-                tg_aux = tg_res.get("aux_out") or {}
                 pass1_cand = {
                     "view": "two_gear",
                     "toks": tg_toks_clean,
@@ -1655,7 +1691,7 @@ def main() -> int:
                     selected_cand,
                     min_frac=float(getattr(args, "eos_retry_min_frac", 0.15)),
                 ):
-                    _eos_retry_pil = (
+                    _eos_retry_base_pil = (
                         active_pil
                         if active_pil is not None
                         else uni_omr._resize_fullpage_pil(
@@ -1671,6 +1707,17 @@ def main() -> int:
                         retry_eos_penalty=float(getattr(args, "eos_retry_penalty", 20.0)),
                         hard_suppress_eos=True,
                     )
+                    _eos_retry_pil = prepare_eos_retry_pil(
+                        _eos_retry_base_pil,
+                        scale_factor=float(
+                            getattr(_eos_retry_args, "eos_retry_scale_factor", DEFAULT_EOS_RETRY_SCALE_FACTOR)
+                        ),
+                        max_edge=max(
+                            int(page_dec_args.max_dim),
+                            int(getattr(args, "area_budget_max_edge", 2048) or 2048),
+                        ),
+                    )
+                    _eos_retry_beam = int(getattr(_eos_retry_args, "beam_size", DEFAULT_EOS_RETRY_BEAM_SIZE))
                     _eos_retry_cand = _decode_view_candidate(
                         view_name="eos_retry",
                         pil_im=_eos_retry_pil,
@@ -1683,6 +1730,7 @@ def main() -> int:
                         compute_logprob=use_struct_mbr,
                         mem_blank=mem_blank_cached,
                         amp_dtype=amp_dtype,
+                        beam_size=_eos_retry_beam,
                     )
                     _eos_adopted = should_adopt_eos_retry(selected_cand, _eos_retry_cand)
                     pre_meta["eos_retry"] = {
@@ -1693,6 +1741,8 @@ def main() -> int:
                         "orig_notes": count_note_tokens(selected_cand.get("toks") or ()),
                         "retry_notes": count_note_tokens(_eos_retry_cand.get("toks") or ()),
                         "retry_hit_eos": bool(_eos_retry_cand.get("hit_eos", False)),
+                        "retry_wh": [_eos_retry_pil.width, _eos_retry_pil.height],
+                        "retry_beam_size": _eos_retry_beam,
                         "adopted": bool(_eos_adopted),
                     }
                     if _eos_adopted:
