@@ -57,6 +57,7 @@ DEFAULT_EOS_RETRY_SCALE_FACTOR = 1.06
 DEFAULT_EOS_RETRY_BEAM_SIZE = 2
 EOS_RETRY_HARD_PENALTY = 1e9
 DEFAULT_PROSE_SCORE_THRESH = 0.72
+AUTO_SAVE_BEKERN_SENTINEL = "__AUTO__"
 
 _ABSTENTION_SPECIAL_TOKENS = frozenset(
     {
@@ -119,6 +120,114 @@ def ocr_summary_json_path(pred_dir: Path, shard_idx: int = 0, num_shards: int = 
 def ocr_page_json_path(pred_dir: Path, page_id: str) -> Path:
     """Return the per-page OCR regions JSON sidecar path inside ``pred_dir/ocr_regions/``."""
     return pred_dir / "ocr_regions" / f"{page_id}.ocr.json"
+
+
+def resolve_save_bekern_path(
+    pred_dir: Path,
+    save_bekern_arg: Optional[str],
+    shard_idx: int = 0,
+    num_shards: int = 1,
+) -> Optional[Path]:
+    """Resolve ``--save-bekern`` to an output JSONL path (or ``None`` when disabled)."""
+    if save_bekern_arg is None:
+        return None
+    if str(save_bekern_arg) == AUTO_SAVE_BEKERN_SENTINEL:
+        if int(num_shards) <= 1:
+            return pred_dir / "decoded_bekern.jsonl"
+        return pred_dir / f"decoded_bekern.shard{int(shard_idx)}_of_{int(num_shards)}.jsonl"
+    return Path(save_bekern_arg)
+
+
+def load_bekern_jsonl(jsonl_path: Path) -> Dict[str, Dict[str, Any]]:
+    """Load pre-OCR ``decoded_bekern.jsonl`` rows keyed by ``page_id`` (last row wins)."""
+    rows: Dict[str, Dict[str, Any]] = {}
+    with jsonl_path.open("r", encoding="utf-8") as fh:
+        for line_no, raw_line in enumerate(fh, 1):
+            line = raw_line.strip()
+            if not line:
+                continue
+            obj = json.loads(line)
+            if not isinstance(obj, dict) or "page_id" not in obj:
+                raise ValueError(f"Invalid bekern JSONL row at {jsonl_path}:{line_no}: missing 'page_id'")
+            rows[str(obj["page_id"])] = obj
+    return rows
+
+
+def _build_preprocess_cfg_from_args(args: argparse.Namespace) -> Dict[str, Any]:
+    """Snapshot image-preprocessing parameters into a JSON-serializable dict for OCR replay."""
+    raw_decode_flag = bool(getattr(args, "raw_decode", False))
+    land_min_h_cfg = (
+        0
+        if raw_decode_flag
+        else int(getattr(args, "landscape_min_short_edge", DEFAULT_LANDSCAPE_MIN_SHORT_EDGE) or 0)
+    )
+    return {
+        "max_dim": int(getattr(args, "max_dim", 1536)),
+        "min_max_dim": int(getattr(args, "min_max_dim", 1280)),
+        "landscape_min_short_edge": int(land_min_h_cfg),
+        "area_budget": bool(getattr(args, "area_budget", False)),
+        "area_budget_max_edge": int(getattr(args, "area_budget_max_edge", 2048) or 2048),
+        "raw_decode": raw_decode_flag,
+        "dewarp": bool(not raw_decode_flag),
+        "use_dewarp_2d_3band": bool(getattr(args, "dewarp_2d_3band", False)),
+        "use_crop_dark_borders": bool(getattr(args, "crop_dark_borders", False)),
+        "use_router_pbt": bool(getattr(args, "router_percentile_border_thr", False)),
+        "use_auto_bg_flat": bool(getattr(args, "auto_bg_flat", False)),
+        "two_gear": bool(getattr(args, "two_gear", False)),
+    }
+
+
+def _pre_kwargs_from_preprocess_cfg(
+    pre_cfg: Mapping[str, Any],
+    args: argparse.Namespace,
+) -> Dict[str, Any]:
+    """Reconstruct ``_preprocess_page_image`` kwargs from a saved ``preprocess_cfg`` dict."""
+    raw_decode_val = (
+        bool(pre_cfg["raw_decode"])
+        if "raw_decode" in pre_cfg
+        else (not bool(pre_cfg.get("dewarp", True)))
+    )
+    max_dim_val = int(pre_cfg.get("max_dim", getattr(args, "max_dim", 1536)))
+    min_max_dim_val = int(pre_cfg.get("min_max_dim", getattr(args, "min_max_dim", 1280)))
+    area_budget_val = bool(pre_cfg.get("area_budget", getattr(args, "area_budget", False)))
+    area_budget_max_edge_val = int(
+        pre_cfg.get("area_budget_max_edge", getattr(args, "area_budget_max_edge", 2048)) or 2048
+    )
+    land_min_h_val = (
+        0
+        if raw_decode_val
+        else int(
+            pre_cfg.get(
+                "landscape_min_short_edge",
+                getattr(args, "landscape_min_short_edge", DEFAULT_LANDSCAPE_MIN_SHORT_EDGE),
+            )
+            or 0
+        )
+    )
+    two_gear_val = bool(pre_cfg.get("two_gear", getattr(args, "two_gear", False)))
+    replay_dec_args = SimpleNamespace(
+        max_dim=max_dim_val,
+        min_max_dim=min_max_dim_val,
+        area_budget=area_budget_val,
+        area_budget_max_edge=area_budget_max_edge_val,
+        raw_decode=raw_decode_val,
+    )
+    return {
+        "raw_decode": raw_decode_val,
+        "use_crop_dark_borders": bool(pre_cfg.get("use_crop_dark_borders", False)),
+        "use_router_pbt": bool(pre_cfg.get("use_router_pbt", False)),
+        "use_auto_bg_flat": bool(pre_cfg.get("use_auto_bg_flat", False)),
+        "use_gated_no_dewarp": False,
+        "use_dewarp_2d_3band": bool(pre_cfg.get("use_dewarp_2d_3band", False)),
+        "landscape_min_short_edge": land_min_h_val,
+        "max_dim": max_dim_val,
+        "min_max_dim": min_max_dim_val,
+        "area_budget": area_budget_val,
+        "area_budget_max_edge": area_budget_max_edge_val,
+        "two_gear": two_gear_val,
+        "dec_args": replay_dec_args,
+        "pre_tensor": False,
+    }
 
 
 def has_prose_layout_head(model: Any) -> bool:
@@ -820,6 +929,7 @@ def build_ns_flags_summary(
     ocr_regions_enabled: bool = False,
     ocr_regions_telemetry: Optional[Mapping[str, Any]] = None,
     ocr_bridge_backend: str = "none",
+    replay_source: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Build ``ns_infer_flags.json`` payload with explicit unreferenced rest-bar note."""
     summ = decode_flags.summarize_flags(
@@ -893,6 +1003,11 @@ def build_ns_flags_summary(
             "ocr_bridge_spans_kept_omr": int(ocr_bridge_spans_kept_omr),
             "ocr_bridge_dummy_bbox_skipped": int(ocr_bridge_dummy_bbox_skipped),
             "ocr_bridge_total_ms": round(float(ocr_bridge_total_ms), 3),
+            **(
+                {"replay_source": str(replay_source)}
+                if replay_source is not None
+                else {}
+            ),
             # NorthStar has no beKern GT reference; rest_bar_excess == raw rest_bar_hyp.
             "rest_bar_hyp_unreferenced": rest_bar_hyp_total,
             "rest_bar_hyp_total": rest_bar_hyp_total,
@@ -905,9 +1020,33 @@ def build_ns_flags_summary(
 
 def build_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
     ap = argparse.ArgumentParser(description="UniOMR NorthStar inference to MusicXML")
-    ap.add_argument("--ckpt", required=True)
+    ap.add_argument(
+        "--ckpt",
+        required=False,
+        default=None,
+        help="UniOMR checkpoint path (required unless --replay-ocr-from is supplied).",
+    )
     ap.add_argument("--manifest", required=True)
     ap.add_argument("--pred-dir", required=True)
+    ap.add_argument(
+        "--save-bekern",
+        nargs="?",
+        const=AUTO_SAVE_BEKERN_SENTINEL,
+        default=None,
+        help=(
+            "Save 1 pre-OCR JSONL row per decoded page (default: <pred_dir>/decoded_bekern.jsonl "
+            "when passed with no argument) for fast CPU OCR replay via --replay-ocr-from."
+        ),
+    )
+    ap.add_argument(
+        "--replay-ocr-from",
+        type=str,
+        default=None,
+        help=(
+            "Path to a pre-OCR JSONL created by --save-bekern. Skips model loading and GPU decode, "
+            "replays OCR refinement on CPU with --ocr-backend/--ocr-conf-thresh, and exports MusicXML + OCR sidecars."
+        ),
+    )
     ap.add_argument("--max-dim", type=int, default=1536)
     ap.add_argument(
         "--min-max-dim",
@@ -1491,6 +1630,329 @@ def _decode_view_candidate(
     }
 
 
+def _run_replay_ocr_from(
+    args: argparse.Namespace,
+    *,
+    rust_avail: bool,
+    rust_bin: Optional[Path],
+    allow_py_fallback: bool,
+    shard_idx: int,
+    num_shards: int,
+) -> int:
+    """Replay saved pre-OCR ``decoded_bekern.jsonl`` on CPU with any ``--ocr-backend``."""
+    replay_path = Path(str(args.replay_ocr_from))
+    if not replay_path.is_file():
+        print(
+            f"[ns-infer] ERROR: --replay-ocr-from file not found: {replay_path}",
+            flush=True,
+        )
+        return 1
+    bekern_rows = load_bekern_jsonl(replay_path)
+    manifest = json.loads(Path(args.manifest).read_text(encoding="utf-8"))
+    manifest_pages = list(manifest["pages"])
+    pages = [rec for rec in manifest_pages if rec["page_id"] in bekern_rows]
+    if int(args.limit_pages) > 0:
+        pages = pages[: int(args.limit_pages)]
+    pages = shard_pages(pages, shard_idx, num_shards)
+
+    pred_dir = Path(args.pred_dir)
+    pred_dir.mkdir(parents=True, exist_ok=True)
+    page_ids = [rec["page_id"] for rec in pages]
+
+    ocr_backend_name = str(getattr(args, "ocr_backend", "none") or "none").strip().lower()
+    ocr_conf_thresh = float(getattr(args, "ocr_conf_thresh", 0.65))
+    ocr_backend = ocr_bridge.build_ocr_backend(ocr_backend_name) if ocr_backend_name != "none" else None
+
+    has_any_ocr_regions = any(
+        bekern_rows[pid].get("ocr_regions") is not None for pid in page_ids
+    )
+    emit_ocr_active = bool(getattr(args, "emit_ocr_regions", True)) and has_any_ocr_regions
+
+    page_flags: dict = {}
+    _flags_path = flags_json_path(pred_dir, shard_idx, num_shards)
+    if _flags_path.is_file():
+        page_flags.update(json.loads(_flags_path.read_text(encoding="utf-8")).get("pages", {}))
+    page_ocr_regions: Dict[str, list[Dict[str, Any]]] = {}
+    _ocr_summary_path = ocr_summary_json_path(pred_dir, shard_idx, num_shards)
+    if emit_ocr_active:
+        for pid in page_ids:
+            p_ocr = ocr_page_json_path(pred_dir, pid)
+            if p_ocr.is_file():
+                try:
+                    page_ocr_regions[pid] = list(
+                        json.loads(p_ocr.read_text(encoding="utf-8")).get("ocr_regions", [])
+                    )
+                except Exception:
+                    pass
+
+    print(
+        f"[ns-infer] REPLAY mode (CPU-only, zero GPU/model load): source={replay_path} "
+        f"pages={len(pages)}/{len(bekern_rows)} ocr_backend={ocr_backend_name} "
+        f"ocr_conf_thresh={ocr_conf_thresh} emit_ocr_regions={emit_ocr_active} "
+        f"rust_bin={rust_bin if rust_avail else 'absent (python fallback)'} "
+        f"shard={shard_idx}/{num_shards}",
+        flush=True,
+    )
+
+    _valid_tags = {"ok-rust", "ok-empty-abstain"} | ({"ok-py-fallback"} if allow_py_fallback else set())
+    prefetch_workers = max(0, int(getattr(args, "prefetch_workers", 2) or 0))
+    export_workers = max(0, int(getattr(args, "export_workers", 4) or 0))
+    flags_flush_interval = max(1, int(getattr(args, "flags_flush_interval", 10) or 10))
+
+    pending_pages: list[Tuple[int, Mapping[str, Any]]] = []
+    for i, rec in enumerate(pages, 1):
+        pid = rec["page_id"]
+        out_xml = pred_dir / f"{pid}.musicxml"
+        _existing_pf = page_flags.get(pid)
+        if (
+            out_xml.is_file()
+            and _existing_pf is not None
+            and _existing_pf.get("export_tag") in _valid_tags
+        ):
+            continue
+        pending_pages.append((i, rec))
+
+    def _flush_progress_files() -> None:
+        _ocr_telem: Optional[Dict[str, Any]] = None
+        if emit_ocr_active:
+            _scoped_ocr = {k: page_ocr_regions[k] for k in page_ids if k in page_ocr_regions}
+            _ocr_telem = summarize_ocr_regions(_scoped_ocr)
+            _atomic_write_text(_ocr_summary_path, json.dumps(_ocr_telem, indent=2))
+        _n_rust, _n_empty, _n_py, _n_fail = _count_export_tags(page_flags, page_ids)
+        _scoped_flags = {k: page_flags[k] for k in page_ids if k in page_flags}
+        _flush_summ = build_ns_flags_summary(
+            _scoped_flags,
+            n_pages=len(pages),
+            n_ok_rust=_n_rust,
+            n_ok_empty=_n_empty,
+            n_ok_py=_n_py,
+            n_fail=_n_fail,
+            max_len=int(args.max_len),
+            ocr_regions_enabled=emit_ocr_active,
+            ocr_regions_telemetry=_ocr_telem,
+            ocr_bridge_backend=ocr_backend_name,
+            replay_source=str(replay_path),
+        )
+        _atomic_write_text(_flags_path, json.dumps(_flush_summ, indent=2))
+
+    completed_since_flush = 0
+    export_futures: collections.deque[concurrent.futures.Future[Any]] = collections.deque()
+
+    def _consume_export_result(
+        res: Tuple[str, str, Dict[str, Any], Optional[list[Dict[str, Any]]]]
+    ) -> str:
+        nonlocal completed_since_flush
+        done_pid, done_tag, done_pf, done_regions = res
+        page_flags[done_pid] = done_pf
+        if emit_ocr_active and done_regions is not None:
+            page_ocr_regions[done_pid] = done_regions
+        completed_since_flush += 1
+        if completed_since_flush >= flags_flush_interval:
+            _flush_progress_files()
+            completed_since_flush = 0
+        return done_tag
+
+    def _drain_completed_exports(block: bool = False) -> None:
+        if block:
+            while export_futures:
+                _consume_export_result(export_futures.popleft().result())
+            return
+        remaining: collections.deque[concurrent.futures.Future[Any]] = collections.deque()
+        while export_futures:
+            fut = export_futures.popleft()
+            if fut.done():
+                _consume_export_result(fut.result())
+            else:
+                remaining.append(fut)
+        export_futures.extend(remaining)
+
+    t0 = time.perf_counter()
+    need_image_preprocess = ocr_backend is not None
+    _prefetch_pool_ctx = (
+        concurrent.futures.ThreadPoolExecutor(max_workers=prefetch_workers)
+        if need_image_preprocess and prefetch_workers > 0 and len(pending_pages) > 1
+        else contextlib.nullcontext(None)
+    )
+    _export_pool_ctx = (
+        concurrent.futures.ThreadPoolExecutor(max_workers=export_workers)
+        if export_workers > 0 and len(pending_pages) > 1
+        else contextlib.nullcontext(None)
+    )
+
+    with _prefetch_pool_ctx as prefetch_pool, _export_pool_ctx as export_pool:
+        prefetch_window = max(2, prefetch_workers * 2) if prefetch_pool is not None else 0
+        prefetch_queue: collections.deque[
+            Tuple[int, Mapping[str, Any], Optional[concurrent.futures.Future[Dict[str, Any]]]]
+        ] = collections.deque()
+        next_submit_idx = 0
+
+        def _refill_prefetch() -> None:
+            nonlocal next_submit_idx
+            if prefetch_pool is None:
+                return
+            while len(prefetch_queue) < prefetch_window and next_submit_idx < len(pending_pages):
+                p_i, p_rec = pending_pages[next_submit_idx]
+                next_submit_idx += 1
+                p_row = bekern_rows[p_rec["page_id"]]
+                p_toks = p_row.get("toks_clean") or []
+                if is_empty_abstention(p_toks):
+                    prefetch_queue.append((p_i, p_rec, None))
+                else:
+                    p_pre_kwargs = _pre_kwargs_from_preprocess_cfg(
+                        p_row.get("preprocess_cfg") or {}, args
+                    )
+                    fut = prefetch_pool.submit(
+                        _preprocess_page_image, p_rec["image_path"], **p_pre_kwargs
+                    )
+                    prefetch_queue.append((p_i, p_rec, fut))
+
+        _refill_prefetch()
+        try:
+            for idx_pos in range(len(pending_pages)):
+                pre_bundle: Optional[Dict[str, Any]] = None
+                if prefetch_pool is not None:
+                    i, rec, pre_fut = prefetch_queue.popleft()
+                    _refill_prefetch()
+                    if pre_fut is not None:
+                        pre_bundle = pre_fut.result()
+                else:
+                    i, rec = pending_pages[idx_pos]
+
+                pid = rec["page_id"]
+                row = bekern_rows[pid]
+                out_xml = pred_dir / f"{pid}.musicxml"
+                toks_clean = list(row.get("toks_clean") or [])
+                pf = dict(row.get("pf") or {})
+                row_regions = row.get("ocr_regions")
+                _page_regions: Optional[list[Dict[str, Any]]] = (
+                    list(row_regions) if (emit_ocr_active and row_regions is not None) else None
+                )
+
+                if ocr_backend is not None and not is_empty_abstention(toks_clean):
+                    if pre_bundle is None:
+                        p_pre_kwargs = _pre_kwargs_from_preprocess_cfg(
+                            row.get("preprocess_cfg") or {}, args
+                        )
+                        pre_bundle = _preprocess_page_image(rec["image_path"], **p_pre_kwargs)
+                    page_work_rgb = pre_bundle["page_work_rgb"]
+                    if row_regions is not None:
+                        _bridge_regions = list(row_regions)
+                    else:
+                        _row_sys_y = _coerce_sys_y_norms(row.get("sys_y_norms"))
+                        if _row_sys_y is None:
+                            _n_sys_hint = int(struct_mbr.count_emitted_systems(toks_clean) or 0)
+                            _row_sys_y = _estimate_sys_y_norms_from_image(
+                                page_work_rgb, n_systems=_n_sys_hint
+                            )
+                        _bridge_regions = extract_page_ocr_regions(
+                            {},
+                            tokens=toks_clean,
+                            score_thresh=float(
+                                getattr(args, "prose_score_thresh", DEFAULT_PROSE_SCORE_THRESH)
+                            ),
+                            topk=int(getattr(args, "prose_topk", 64)),
+                            sys_y_norms=_row_sys_y,
+                        )
+                    _domain = str(row.get("domain") or rec.get("domain") or "").upper()
+                    _is_hw = _domain == "HWM"
+                    toks_clean, _ocr_bridge_stats = ocr_bridge.refine_bekern_with_ocr(
+                        toks_clean,
+                        np.asarray(page_work_rgb.convert("RGB")),
+                        _bridge_regions or [],
+                        ocr_backend,
+                        conf_thresh=ocr_conf_thresh,
+                        is_handwritten=_is_hw,
+                    )
+                    pf["ocr_bridge"] = _ocr_bridge_stats
+                elif ocr_backend is None:
+                    pf.pop("ocr_bridge", None)
+
+                if export_pool is not None:
+                    export_futures.append(
+                        export_pool.submit(
+                            _export_page_artifacts,
+                            pid=pid,
+                            toks_clean=toks_clean,
+                            out_xml=out_xml,
+                            pred_dir=pred_dir,
+                            rust_avail=rust_avail,
+                            allow_py_fallback=allow_py_fallback,
+                            pf=pf,
+                            emit_ocr_active=emit_ocr_active,
+                            page_regions=_page_regions,
+                        )
+                    )
+                    _drain_completed_exports(block=False)
+                    tag_disp = "queued-export"
+                else:
+                    tag_disp = _consume_export_result(
+                        _export_page_artifacts(
+                            pid=pid,
+                            toks_clean=toks_clean,
+                            out_xml=out_xml,
+                            pred_dir=pred_dir,
+                            rust_avail=rust_avail,
+                            allow_py_fallback=allow_py_fallback,
+                            pf=pf,
+                            emit_ocr_active=emit_ocr_active,
+                            page_regions=_page_regions,
+                        )
+                    )
+                if i % 20 == 0 or i == len(pages):
+                    print(f"[ns-infer] replay {i}/{len(pages)} pages ({pid}, {tag_disp})", flush=True)
+        finally:
+            _drain_completed_exports(block=True)
+            if completed_since_flush > 0:
+                _flush_progress_files()
+                completed_since_flush = 0
+
+    dt = time.perf_counter() - t0
+    n_ok_rust, n_ok_empty, n_ok_py, n_fail = _count_export_tags(page_flags, page_ids)
+    _scoped_flags = {k: page_flags[k] for k in page_ids if k in page_flags}
+    _final_ocr_telem: Optional[Dict[str, Any]] = None
+    if emit_ocr_active:
+        _scoped_ocr = {k: page_ocr_regions[k] for k in page_ids if k in page_ocr_regions}
+        _final_ocr_telem = summarize_ocr_regions(_scoped_ocr)
+        _atomic_write_text(_ocr_summary_path, json.dumps(_final_ocr_telem, indent=2))
+    summ = build_ns_flags_summary(
+        _scoped_flags,
+        n_pages=len(pages),
+        n_ok_rust=n_ok_rust,
+        n_ok_empty=n_ok_empty,
+        n_ok_py=n_ok_py,
+        n_fail=n_fail,
+        max_len=int(args.max_len),
+        ocr_regions_enabled=emit_ocr_active,
+        ocr_regions_telemetry=_final_ocr_telem,
+        ocr_bridge_backend=ocr_backend_name,
+        replay_source=str(replay_path),
+    )
+    _atomic_write_text(_flags_path, json.dumps(summ, indent=2))
+    ocr_bridge_msg = (
+        f" ocr_bridge[{ocr_backend_name}]: replaced={summ['ocr_bridge_spans_replaced']} "
+        f"kept_omr={summ['ocr_bridge_spans_kept_omr']} "
+        f"dummy_skip={summ['ocr_bridge_dummy_bbox_skipped']} "
+        f"ms={summ['ocr_bridge_total_ms']}"
+        if ocr_backend_name != "none"
+        else ""
+    )
+    print(
+        f"[ns-infer] REPLAY DONE {len(pages)} pages in {dt:.1f}s "
+        f"(rust={n_ok_rust}, empty-abstain={n_ok_empty}, py-fallback={n_ok_py}, fail={n_fail})"
+        f"{ocr_bridge_msg} -> {pred_dir}",
+        flush=True,
+    )
+    if n_fail > 0:
+        return 2
+    if n_ok_py > 0 and not allow_py_fallback:
+        print(
+            f"[ns-infer] ERROR: {n_ok_py} page(s) fell back to Python exporter with --allow-py-fallback=False.",
+            flush=True,
+        )
+        return 3
+    return 0
+
+
 def main() -> int:
     _tmp_base = os.environ.get("UNIOMR_TMPDIR") or (
         r"D:\tmp" if Path(r"D:\tmp").is_dir() else None
@@ -1501,13 +1963,15 @@ def main() -> int:
         os.environ["TEMP"] = _tmp_base
         tempfile.tempdir = _tmp_base
     args = build_args()
+    if not getattr(args, "ckpt", None) and not getattr(args, "replay_ocr_from", None):
+        print(
+            "[ns-infer] ERROR: Either --ckpt or --replay-ocr-from must be supplied.",
+            flush=True,
+        )
+        return 1
     E.apply_raw_decode_overrides(args)
     if bool(getattr(args, "raw_decode", False)):
         args.landscape_min_short_edge = 0
-    if bool(getattr(args, "no_cudnn", sys.platform == "win32")) and not bool(getattr(args, "use_cudnn", False)):
-        torch.backends.cudnn.enabled = False
-    device = torch.device(args.device)
-    amp_dtype = amp_utils.resolve_cuda_amp_dtype(device)
     shard_idx = int(getattr(args, "shard_idx", 0))
     num_shards = int(getattr(args, "num_shards", 1))
     # Fail fast on invalid shard arguments before loading model weights.
@@ -1521,6 +1985,19 @@ def main() -> int:
             flush=True,
         )
         return 3
+    if getattr(args, "replay_ocr_from", None):
+        return _run_replay_ocr_from(
+            args,
+            rust_avail=rust_avail,
+            rust_bin=rust_bin,
+            allow_py_fallback=allow_py_fallback,
+            shard_idx=shard_idx,
+            num_shards=num_shards,
+        )
+    if bool(getattr(args, "no_cudnn", sys.platform == "win32")) and not bool(getattr(args, "use_cudnn", False)):
+        torch.backends.cudnn.enabled = False
+    device = torch.device(args.device)
+    amp_dtype = amp_utils.resolve_cuda_amp_dtype(device)
     model, cfg, meta = E.load_uni_checkpoint(args.ckpt, device)
     E.apply_raw_decode_overrides(args, model=model)
     is_bekern_full = bool(getattr(cfg, "bekern_full", False)) or bekern_full.is_bekern_full_vocab_size(int(cfg.vocab_size))
@@ -1773,8 +2250,21 @@ def main() -> int:
             if export_workers > 0 and len(pending_pages) > 1
             else contextlib.nullcontext(None)
         )
+        save_bekern_path = resolve_save_bekern_path(
+            pred_dir, getattr(args, "save_bekern", None), shard_idx, num_shards
+        )
+        _preprocess_cfg_snapshot = _build_preprocess_cfg_from_args(args)
+        _save_bekern_ctx: Any = contextlib.nullcontext(None)
+        if save_bekern_path is not None:
+            save_bekern_path.parent.mkdir(parents=True, exist_ok=True)
+            _bekern_mode = (
+                "a"
+                if (save_bekern_path.is_file() and len(pending_pages) < len(pages))
+                else "w"
+            )
+            _save_bekern_ctx = save_bekern_path.open(_bekern_mode, encoding="utf-8")
 
-        with _prefetch_pool_ctx as prefetch_pool, _export_pool_ctx as export_pool:
+        with _prefetch_pool_ctx as prefetch_pool, _export_pool_ctx as export_pool, _save_bekern_ctx as save_bekern_fh:
             prefetch_window = max(2, prefetch_workers * 2) if prefetch_pool is not None else 0
             prefetch_queue: collections.deque[
                 Tuple[int, Mapping[str, Any], concurrent.futures.Future[Dict[str, Any]]]
@@ -2059,7 +2549,9 @@ def main() -> int:
 
                     _page_regions: Optional[list[Dict[str, Any]]] = None
                     _bridge_regions: Optional[list[Dict[str, Any]]] = None
-                    if emit_ocr_active or ocr_backend is not None:
+                    _page_sys_y: Optional[list[Any]] = None
+                    _extracted_regions: Optional[list[Dict[str, Any]]] = None
+                    if emit_ocr_active or ocr_backend is not None or save_bekern_fh is not None:
                         _page_sys_y = _coerce_sys_y_norms(
                             selected_cand.get("sys_y_norms")
                         ) or _coerce_sys_y_norms(selected_cand.get("sys_y"))
@@ -2084,6 +2576,19 @@ def main() -> int:
                         if emit_ocr_active:
                             _page_regions = _extracted_regions
                         _bridge_regions = _extracted_regions
+
+                    if save_bekern_fh is not None:
+                        _bekern_row = {
+                            "page_id": str(pid),
+                            "domain": str(rec.get("domain", "")),
+                            "toks_clean": list(toks_clean),
+                            "ocr_regions": list(_extracted_regions or []),
+                            "sys_y_norms": _page_sys_y,
+                            "preprocess_cfg": dict(_preprocess_cfg_snapshot),
+                            "pf": dict(pf),
+                        }
+                        save_bekern_fh.write(json.dumps(_bekern_row, ensure_ascii=False) + "\n")
+                        save_bekern_fh.flush()
 
                     if ocr_backend is not None and not is_empty_abstention(toks_clean):
                         _is_hw = str(rec.get("domain", "")).upper() == "HWM"

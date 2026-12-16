@@ -1258,4 +1258,456 @@ def test_eval_uni_northstar_infer_real_rapidocr_on_synthetic_score(tmp_path, mon
     assert flags["ocr_bridge_dummy_bbox_skipped"] == 0
 
 
+def test_build_args_save_bekern_and_replay_ocr_from_cli_and_validation(tmp_path, monkeypatch):
+    base = ["--manifest", "man.json", "--pred-dir", "out"]
+
+    # Default: --save-bekern is None, --replay-ocr-from is None, --ckpt is optional in parser
+    a_def = nsi.build_args(base + ["--ckpt", "m.pt"])
+    assert a_def.ckpt == "m.pt"
+    assert a_def.save_bekern is None
+    assert a_def.replay_ocr_from is None
+    assert nsi.resolve_save_bekern_path(Path("out"), a_def.save_bekern) is None
+
+    # --save-bekern with no argument resolves to <pred_dir>/decoded_bekern.jsonl (and sharded variant)
+    a_auto = nsi.build_args(base + ["--ckpt", "m.pt", "--save-bekern", "--ocr-backend", "none"])
+    assert a_auto.save_bekern == nsi.AUTO_SAVE_BEKERN_SENTINEL
+    assert nsi.resolve_save_bekern_path(Path("out"), a_auto.save_bekern) == Path("out") / "decoded_bekern.jsonl"
+    assert (
+        nsi.resolve_save_bekern_path(Path("out"), a_auto.save_bekern, shard_idx=1, num_shards=2)
+        == Path("out") / "decoded_bekern.shard1_of_2.jsonl"
+    )
+
+    # --save-bekern with explicit path
+    explicit_p = str(tmp_path / "custom_bekern.jsonl")
+    a_exp = nsi.build_args(base + ["--ckpt", "m.pt", "--save-bekern", explicit_p])
+    assert a_exp.save_bekern == explicit_p
+    assert nsi.resolve_save_bekern_path(Path("out"), a_exp.save_bekern) == Path(explicit_p)
+
+    # --replay-ocr-from works without --ckpt
+    a_rep = nsi.build_args(base + ["--replay-ocr-from", explicit_p, "--ocr-backend", "rapidocr"])
+    assert a_rep.ckpt is None
+    assert a_rep.replay_ocr_from == explicit_p
+    assert a_rep.ocr_backend == "rapidocr"
+
+    # Runtime validation: neither --ckpt nor --replay-ocr-from -> returns 1 cleanly
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        ["eval_uni_northstar_infer.py", "--manifest", "man.json", "--pred-dir", str(tmp_path / "p")],
+    )
+    assert nsi.main() == 1
+
+    # Missing --replay-ocr-from file -> returns 1 cleanly without touching checkpoint loader
+    fake_rust = tmp_path / "fake_rust.exe"
+    fake_rust.write_text("", encoding="utf-8")
+    monkeypatch.setattr(nsi, "find_assembly_serialize_bin", lambda: fake_rust)
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "eval_uni_northstar_infer.py",
+            "--manifest",
+            "man.json",
+            "--pred-dir",
+            str(tmp_path / "p2"),
+            "--replay-ocr-from",
+            str(tmp_path / "does_not_exist.jsonl"),
+        ],
+    )
+    assert nsi.main() == 1
+
+
+def test_save_bekern_and_replay_ocr_from_bit_exact_and_rapidocr_cpu(tmp_path, monkeypatch):
+    """End-to-end CPU test: --save-bekern writes pre-OCR JSONL; --replay-ocr-from runs
+    without --ckpt, reproduces bit-identical .musicxml under --ocr-backend none, and
+    cleanly applies both mock and real RapidOCR under --ocr-backend rapidocr."""
+    from types import SimpleNamespace
+    from PIL import Image, ImageDraw, ImageFont
+    import eval_uni_suite31 as E
+
+    # 1. Build a crisp synthetic score page with "Allegro" above the first staff + a blank NC page
+    w, h = 600, 600
+    im_score = Image.new("RGB", (w, h), (255, 255, 255))
+    draw = ImageDraw.Draw(im_score)
+    font = None
+    for fpath in (
+        r"C:\Windows\Fonts\arial.ttf",
+        r"C:\Windows\Fonts\calibri.ttf",
+        "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+    ):
+        if Path(fpath).exists():
+            try:
+                font = ImageFont.truetype(fpath, 34)
+                break
+            except Exception:
+                continue
+    if font is None:
+        font = ImageFont.load_default()
+    draw.text((48, 208), "Allegro", fill=(10, 10, 10), font=font)
+    for k in range(5):
+        y_line = int(round(h * 0.44)) + k * 14
+        draw.line([(40, y_line), (560, y_line)], fill=(15, 15, 15), width=2)
+    score_img_path = tmp_path / "p_allegro.png"
+    im_score.save(score_img_path)
+
+    nc_img_path = tmp_path / "neg_blank.png"
+    Image.new("RGB", (200, 200), (255, 255, 255)).save(nc_img_path)
+
+    manifest_path = tmp_path / "manifest.json"
+    manifest_path.write_text(
+        json.dumps(
+            {
+                "pages": [
+                    {"page_id": "p_allegro", "domain": "CDR", "image_path": str(score_img_path)},
+                    {"page_id": "neg_blank", "domain": "NC", "image_path": str(nc_img_path)},
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    fake_model = SimpleNamespace(
+        encoder=SimpleNamespace(prose_layout_head=None),
+        cfg=SimpleNamespace(vocab_size=265, max_mem_tokens=4096, mode_gate_conf_thresh=0.5),
+    )
+    fake_rust = tmp_path / "fake_rust.exe"
+    fake_rust.write_text("", encoding="utf-8")
+
+    monkeypatch.setattr(nsi, "find_assembly_serialize_bin", lambda: fake_rust)
+    monkeypatch.setattr(
+        E,
+        "load_uni_checkpoint",
+        lambda ckpt, dev: (fake_model, fake_model.cfg, {"arch": "uni_omr_v2", "step": 1, "missing_keys": []}),
+    )
+    monkeypatch.setattr(E, "apply_raw_decode_overrides", lambda args, model=None: None)
+    monkeypatch.setattr(E, "_get_model_router", lambda model: None)
+    monkeypatch.setattr(E, "override_router_eval_thr", lambda m, t: nsi.contextlib.nullcontext())
+    monkeypatch.setattr(E, "override_router_percentile_border_thr", lambda m, b: nsi.contextlib.nullcontext())
+    monkeypatch.setattr(nsi.preprocess_dewarp, "oemer_staffline_vertical_dewarp", lambda img, **kw: (img, {}))
+
+    init_toks = ["<sys>", "clef-G-2", "<tempo>", "@0", "Al1egr0", "</text_span>", "4c", "bar"]
+    decode_calls = {"n": 0}
+
+    def _fake_decode(**_kw):
+        idx = decode_calls["n"]
+        decode_calls["n"] += 1
+        if idx == 0:
+            return {
+                "view": "orig",
+                "toks": list(init_toks),
+                "hyp_toks": list(init_toks),
+                "hit_eos": True,
+                "mean_logprob": -0.1,
+                "mtp_acc": None,
+                "sys_count_pred": 1.0,
+                "sys_y_norms": [(0.42, 0.56)],
+                "rewind_telemetry": None,
+                "prose_layout_out": None,
+                "emitted_sys": 1,
+                "rest_bar_excess": 0,
+                "rest_bar_excess_unreferenced": True,
+                "pf": {"truncated": False, "no_eos": False, "rest_bar_hyp": 0, "rest_bar_excess": 0},
+            }
+        return {
+            "view": "orig",
+            "toks": [],
+            "hyp_toks": [],
+            "hit_eos": True,
+            "mean_logprob": -0.01,
+            "mtp_acc": None,
+            "sys_count_pred": 0.0,
+            "sys_y_norms": None,
+            "rewind_telemetry": None,
+            "prose_layout_out": None,
+            "emitted_sys": 0,
+            "rest_bar_excess": 0,
+            "rest_bar_excess_unreferenced": True,
+            "pf": {"truncated": False, "no_eos": False, "rest_bar_hyp": 0, "rest_bar_excess": 0},
+        }
+
+    def _deterministic_exporter(toks, **_kw):
+        payload = " ".join(toks)
+        return f'<score-partwise version="3.1"><work><work-title>{payload}</work-title></work></score-partwise>'
+
+    monkeypatch.setattr(nsi, "_decode_view_candidate", _fake_decode)
+    monkeypatch.setattr(nsi, "bekern_to_musicxml", _deterministic_exporter)
+
+    # 2. Initial inference run with --save-bekern (default auto path) and --ocr-backend none
+    orig_dir = tmp_path / "orig_none"
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "eval_uni_northstar_infer.py",
+            "--ckpt",
+            "dummy.pt",
+            "--manifest",
+            str(manifest_path),
+            "--pred-dir",
+            str(orig_dir),
+            "--device",
+            "cpu",
+            "--no-eos-retry",
+            "--prefetch-workers",
+            "0",
+            "--export-workers",
+            "0",
+            "--ocr-backend",
+            "none",
+            "--save-bekern",
+        ],
+    )
+    assert nsi.main() == 0
+
+    bekern_jsonl = orig_dir / "decoded_bekern.jsonl"
+    assert bekern_jsonl.is_file()
+    rows = nsi.load_bekern_jsonl(bekern_jsonl)
+    assert set(rows.keys()) == {"p_allegro", "neg_blank"}
+    r_score = rows["p_allegro"]
+    assert r_score["domain"] == "CDR"
+    assert r_score["toks_clean"] == init_toks
+    assert r_score["sys_y_norms"] == [[0.42, 0.56]]
+    assert isinstance(r_score["ocr_regions"], list) and len(r_score["ocr_regions"]) >= 1
+    assert r_score["preprocess_cfg"]["max_dim"] == 1536
+    assert r_score["preprocess_cfg"]["dewarp"] is True
+    assert "ocr_bridge" not in r_score["pf"]
+
+    r_nc = rows["neg_blank"]
+    assert r_nc["domain"] == "NC"
+    assert r_nc["toks_clean"] == []
+    assert r_nc["ocr_regions"] == []
+
+    # 3. Forbid any checkpoint/model loading during replay!
+    def _boom_load(*_a, **_kw):
+        raise AssertionError("load_uni_checkpoint must NOT be called during --replay-ocr-from")
+
+    monkeypatch.setattr(E, "load_uni_checkpoint", _boom_load)
+
+    # 4. Replay with --ocr-backend none (no --ckpt, parallel export_workers=2) -> 100% bit-identical .musicxml
+    replay_none_dir = tmp_path / "replay_none"
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "eval_uni_northstar_infer.py",
+            "--manifest",
+            str(manifest_path),
+            "--pred-dir",
+            str(replay_none_dir),
+            "--replay-ocr-from",
+            str(bekern_jsonl),
+            "--ocr-backend",
+            "none",
+            "--prefetch-workers",
+            "0",
+            "--export-workers",
+            "2",
+        ],
+    )
+    assert nsi.main() == 0
+    for pid in ("p_allegro", "neg_blank"):
+        assert (replay_none_dir / f"{pid}.musicxml").read_bytes() == (
+            orig_dir / f"{pid}.musicxml"
+        ).read_bytes()
+    assert (replay_none_dir / "ocr_regions" / "p_allegro.ocr.json").is_file()
+    assert (replay_none_dir / "ocr_regions" / "neg_blank.ocr.json").is_file()
+    flags_none = json.loads((replay_none_dir / "ns_infer_flags.json").read_text(encoding="utf-8"))
+    assert flags_none["replay_source"] == str(bekern_jsonl)
+    assert flags_none["ocr_bridge_backend"] == "none"
+    assert flags_none["rust"] == 1
+    assert flags_none["empty_abstain"] == 1
+
+    # 5. Replay with mock OCR backend -> cleanly replaces text span while leaving NC empty abstention untouched
+    class _MockOcrBackend:
+        name = "mock_rapid"
+
+        def recognize_crop(self, crop, **_kw):
+            return ("Presto", 0.99)
+
+    monkeypatch.setattr(nsi.ocr_bridge, "build_ocr_backend", lambda name: _MockOcrBackend())
+    replay_mock_dir = tmp_path / "replay_mock"
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "eval_uni_northstar_infer.py",
+            "--manifest",
+            str(manifest_path),
+            "--pred-dir",
+            str(replay_mock_dir),
+            "--replay-ocr-from",
+            str(bekern_jsonl),
+            "--ocr-backend",
+            "rapidocr",
+            "--ocr-conf-thresh",
+            "0.55",
+            "--prefetch-workers",
+            "2",
+            "--export-workers",
+            "2",
+        ],
+    )
+    assert nsi.main() == 0
+    mock_xml = (replay_mock_dir / "p_allegro.musicxml").read_text(encoding="utf-8")
+    assert "Presto" in mock_xml and "Al1egr0" not in mock_xml
+    assert (replay_mock_dir / "neg_blank.musicxml").read_bytes() == (
+        orig_dir / "neg_blank.musicxml"
+    ).read_bytes()
+    flags_mock = json.loads((replay_mock_dir / "ns_infer_flags.json").read_text(encoding="utf-8"))
+    assert flags_mock["replay_source"] == str(bekern_jsonl)
+    assert flags_mock["ocr_bridge_backend"] == "rapidocr"
+    assert flags_mock["ocr_bridge_spans_replaced"] == 1
+
+    # 6. Replay with REAL RapidOCR (when installed) -> recognizes "Allegro" from synthetic score on CPU
+    monkeypatch.undo()
+    try:
+        import rapidocr  # noqa: F401
+    except Exception:
+        return
+
+    monkeypatch.setattr(nsi, "find_assembly_serialize_bin", lambda: fake_rust)
+    monkeypatch.setattr(E, "load_uni_checkpoint", _boom_load)
+    monkeypatch.setattr(nsi.preprocess_dewarp, "oemer_staffline_vertical_dewarp", lambda img, **kw: (img, {}))
+    monkeypatch.setattr(nsi, "bekern_to_musicxml", _deterministic_exporter)
+
+    replay_rapid_dir = tmp_path / "replay_rapid"
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "eval_uni_northstar_infer.py",
+            "--manifest",
+            str(manifest_path),
+            "--pred-dir",
+            str(replay_rapid_dir),
+            "--replay-ocr-from",
+            str(bekern_jsonl),
+            "--ocr-backend",
+            "rapidocr",
+            "--ocr-conf-thresh",
+            "0.55",
+            "--prefetch-workers",
+            "0",
+            "--export-workers",
+            "2",
+        ],
+    )
+    assert nsi.main() == 0
+    rapid_xml = (replay_rapid_dir / "p_allegro.musicxml").read_text(encoding="utf-8")
+    assert "Allegro" in rapid_xml
+    assert (replay_rapid_dir / "neg_blank.musicxml").read_bytes() == (
+        orig_dir / "neg_blank.musicxml"
+    ).read_bytes()
+    flags_rapid = json.loads((replay_rapid_dir / "ns_infer_flags.json").read_text(encoding="utf-8"))
+    assert flags_rapid["replay_source"] == str(bekern_jsonl)
+    assert flags_rapid["ocr_bridge_backend"] == "rapidocr"
+    assert flags_rapid["ocr_bridge_spans_replaced"] == 1
+    assert flags_rapid["ocr_bridge_dummy_bbox_skipped"] == 0
+
+
+def test_save_bekern_captures_strictly_pre_ocr_tokens_even_when_ocr_active(tmp_path, monkeypatch):
+    """When --save-bekern is combined with an active --ocr-backend, saved JSONL rows
+    MUST contain raw pre-OCR toks_clean and pf (without ocr_bridge mutations)."""
+    from types import SimpleNamespace
+    from PIL import Image
+    import eval_uni_suite31 as E
+
+    img_path = tmp_path / "p1.png"
+    Image.new("RGB", (400, 400), (255, 255, 255)).save(img_path)
+    manifest_path = tmp_path / "manifest.json"
+    manifest_path.write_text(
+        json.dumps({"pages": [{"page_id": "p1", "domain": "CDR", "image_path": str(img_path)}]}),
+        encoding="utf-8",
+    )
+
+    fake_model = SimpleNamespace(
+        encoder=SimpleNamespace(prose_layout_head=None),
+        cfg=SimpleNamespace(vocab_size=265, max_mem_tokens=4096, mode_gate_conf_thresh=0.5),
+    )
+    fake_rust = tmp_path / "fake_rust.exe"
+    fake_rust.write_text("", encoding="utf-8")
+
+    class _MockOcr:
+        name = "mock"
+
+        def recognize_crop(self, crop, **_kw):
+            return ("Vivace", 0.98)
+
+    monkeypatch.setattr(nsi, "find_assembly_serialize_bin", lambda: fake_rust)
+    monkeypatch.setattr(
+        E,
+        "load_uni_checkpoint",
+        lambda ckpt, dev: (fake_model, fake_model.cfg, {"arch": "uni_omr_v2", "step": 1, "missing_keys": []}),
+    )
+    monkeypatch.setattr(E, "apply_raw_decode_overrides", lambda args, model=None: None)
+    monkeypatch.setattr(E, "_get_model_router", lambda model: None)
+    monkeypatch.setattr(E, "override_router_eval_thr", lambda m, t: nsi.contextlib.nullcontext())
+    monkeypatch.setattr(E, "override_router_percentile_border_thr", lambda m, b: nsi.contextlib.nullcontext())
+    monkeypatch.setattr(nsi.preprocess_dewarp, "oemer_staffline_vertical_dewarp", lambda img, **kw: (img, {}))
+    monkeypatch.setattr(nsi.ocr_bridge, "build_ocr_backend", lambda name: _MockOcr())
+
+    raw_toks = ["<sys>", "clef-G-2", "<tempo>", "@0", "V1vace", "</text_span>", "4c", "bar"]
+    monkeypatch.setattr(
+        nsi,
+        "_decode_view_candidate",
+        lambda **_kw: {
+            "view": "orig",
+            "toks": list(raw_toks),
+            "hyp_toks": list(raw_toks),
+            "hit_eos": True,
+            "mean_logprob": -0.1,
+            "mtp_acc": None,
+            "sys_count_pred": 1.0,
+            "sys_y_norms": [(0.40, 0.55)],
+            "rewind_telemetry": None,
+            "prose_layout_out": None,
+            "emitted_sys": 1,
+            "rest_bar_excess": 0,
+            "rest_bar_excess_unreferenced": True,
+            "pf": {"truncated": False, "no_eos": False, "rest_bar_hyp": 0, "rest_bar_excess": 0},
+        },
+    )
+    monkeypatch.setattr(
+        nsi,
+        "bekern_to_musicxml",
+        lambda toks, **_kw: f'<score-partwise version="3.1"><work><work-title>{" ".join(toks)}</work-title></work></score-partwise>',
+    )
+
+    pred_dir = tmp_path / "pred_active"
+    explicit_jsonl = tmp_path / "saved" / "pre_ocr.jsonl"
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "eval_uni_northstar_infer.py",
+            "--ckpt",
+            "dummy.pt",
+            "--manifest",
+            str(manifest_path),
+            "--pred-dir",
+            str(pred_dir),
+            "--device",
+            "cpu",
+            "--no-eos-retry",
+            "--prefetch-workers",
+            "0",
+            "--export-workers",
+            "0",
+            "--ocr-backend",
+            "rapidocr",
+            "--save-bekern",
+            str(explicit_jsonl),
+        ],
+    )
+    assert nsi.main() == 0
+    # Exported MusicXML has post-OCR "Vivace"
+    assert "Vivace" in (pred_dir / "p1.musicxml").read_text(encoding="utf-8")
+    # Saved JSONL has strictly pre-OCR "V1vace" and no ocr_bridge in pf
+    saved_rows = nsi.load_bekern_jsonl(explicit_jsonl)
+    assert saved_rows["p1"]["toks_clean"] == raw_toks
+    assert "ocr_bridge" not in saved_rows["p1"]["pf"]
+
+
+
+
 
