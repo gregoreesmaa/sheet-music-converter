@@ -76,6 +76,7 @@ _HARM_CHORD_RE = re.compile(
 
 _METRONOME_RE = re.compile(r"=\s*\d{2,3}\b")
 _SINGLE_CHAR_DYNAMICS = frozenset({"p", "f"})
+_LYRIC_SHORTHAND_RE = re.compile(r"^(?://\.?|bis\.?|etc\.?)$", re.IGNORECASE)
 _BOILERPLATE_RE = re.compile(
     r"(?:©|\bcopyright\b|\ball\s+rights\s+reserved\b|\bpublished\s+by\b|"
     r"\bprinted\s+in\b|\bcomposed\s+by\b|\barranged\s+by\b|\barr\.\s*by\b|"
@@ -137,6 +138,8 @@ def validate_ocr_text_for_tag(tag: str, text: str) -> bool:
     if canon_tag == "<sys_lyr>":
         if _BOILERPLATE_RE.search(clean):
             return False
+        if _LYRIC_SHORTHAND_RE.match(clean):
+            return True
         return any(ch.isalnum() for ch in clean)
 
     return any(ch.isalnum() for ch in clean)
@@ -254,6 +257,57 @@ def _resolve_rapidocr_enum(enum_cls: Any, name: str, default_name: str) -> Any:
     return getattr(enum_cls, default_name)
 
 
+def _build_rapidocr_params(
+    *,
+    lang: str,
+    ver_name: str,
+    model_type: str,
+    use_det: bool,
+    use_cls: bool,
+    EngineType: Any,
+    LangRec: Any,
+    ModelType: Any,
+    OCRVersion: Any,
+) -> Dict[str, Any]:
+    """Build RapidOCR init params for PP-OCRv4/v5/v6.
+
+    When ``ver_name == "PPOCRV6"``, enables ``PPOCRV6`` for both Rec and Det
+    (using ``ModelType.SMALL`` if ``MOBILE``/``SERVER`` was passed). For
+    ``PPOCRV5``/``PPOCRV4``, pins Det to ``PPOCRV4`` + ``MOBILE`` and ensures
+    Rec uses a v4/v5-compatible model type.
+    """
+    ver_key = str(ver_name).strip().upper()
+    ver_enum = getattr(OCRVersion, ver_key)
+    lang_enum = _resolve_rapidocr_enum(LangRec, lang, "LATIN")
+    raw_model_key = str(model_type or "MOBILE").strip().upper()
+
+    if ver_key == "PPOCRV6":
+        v6_model_key = raw_model_key if raw_model_key in ("TINY", "SMALL", "MEDIUM") else "SMALL"
+        rec_model_enum = _resolve_rapidocr_enum(ModelType, v6_model_key, "SMALL")
+    else:
+        v45_model_key = raw_model_key if raw_model_key in ("MOBILE", "SERVER") else "MOBILE"
+        rec_model_enum = _resolve_rapidocr_enum(ModelType, v45_model_key, "MOBILE")
+
+    params: Dict[str, Any] = {
+        "Global.use_det": bool(use_det),
+        "Global.use_cls": bool(use_cls),
+        "Global.use_rec": True,
+        "Rec.lang_type": lang_enum,
+        "Rec.ocr_version": ver_enum,
+        "Rec.model_type": rec_model_enum,
+        "Rec.engine_type": EngineType.ONNXRUNTIME,
+    }
+    if use_det:
+        params["Det.engine_type"] = EngineType.ONNXRUNTIME
+        if ver_key == "PPOCRV6":
+            params["Det.ocr_version"] = OCRVersion.PPOCRV6
+            params["Det.model_type"] = rec_model_enum
+        else:
+            params["Det.ocr_version"] = OCRVersion.PPOCRV4
+            params["Det.model_type"] = ModelType.MOBILE
+    return params
+
+
 def _get_or_create_rapidocr_engine(
     *,
     lang: str,
@@ -271,9 +325,6 @@ def _get_or_create_rapidocr_engine(
 
         from rapidocr import EngineType, LangRec, ModelType, OCRVersion, RapidOCR
 
-        lang_enum = _resolve_rapidocr_enum(LangRec, lang, "LATIN")
-        model_enum = _resolve_rapidocr_enum(ModelType, model_type, "MOBILE")
-
         versions_to_try = [ocr_version.upper()]
         if "PPOCRV4" not in versions_to_try:
             versions_to_try.append("PPOCRV4")
@@ -282,21 +333,17 @@ def _get_or_create_rapidocr_engine(
         for ver_name in versions_to_try:
             if not hasattr(OCRVersion, ver_name):
                 continue
-            ver_enum = getattr(OCRVersion, ver_name)
-            params: Dict[str, Any] = {
-                "Global.use_det": bool(use_det),
-                "Global.use_cls": bool(use_cls),
-                "Global.use_rec": True,
-                "Rec.lang_type": lang_enum,
-                "Rec.ocr_version": ver_enum,
-                "Rec.model_type": model_enum,
-                "Rec.engine_type": EngineType.ONNXRUNTIME,
-            }
-            if use_det:
-                params["Det.engine_type"] = EngineType.ONNXRUNTIME
-                params["Det.model_type"] = model_enum
-                # Always pin Det to PPOCRV4 (RapidOCR defaults Det to unsupported PP-OCRv6 otherwise)
-                params["Det.ocr_version"] = OCRVersion.PPOCRV4
+            params = _build_rapidocr_params(
+                lang=lang,
+                ver_name=ver_name,
+                model_type=model_type,
+                use_det=use_det,
+                use_cls=use_cls,
+                EngineType=EngineType,
+                LangRec=LangRec,
+                ModelType=ModelType,
+                OCRVersion=OCRVersion,
+            )
             try:
                 engine = RapidOCR(params=params)
                 pair = (engine, ver_name)
@@ -652,11 +699,69 @@ class TrOCRHTRBackend:
 # ---------------------------------------------------------------------------
 
 _PADDLEOCR_VL_SINGLETON_LOCK = threading.Lock()
-_PADDLEOCR_VL_MODELS: Dict[Tuple[str, str], Tuple[Any, Any]] = {}
+_PADDLEOCR_VL_MODELS: Dict[Tuple[str, str, str], Tuple[Any, Any]] = {}
+
+_VLM_LOOP_CHAR_RE = re.compile(r"(.)\1{9,}")
+_VLM_LOOP_SHORT_RE = re.compile(r"(.{2,3}?)\1{5,}", re.IGNORECASE)
+_VLM_LOOP_LONG_RE = re.compile(r"(.{4,32}?)\1{3,}", re.IGNORECASE)
 
 
-def _get_or_create_paddleocr_vl(model_id: str, device: str) -> Tuple[Any, Any]:
-    key = (model_id, device)
+def _is_vlm_loop(text: str) -> bool:
+    """Detect degenerate VLM repetition loops while allowing short musical refrains (e.g. 'la la la la')."""
+    s = _sanitize_ocr_text(text)
+    if not s:
+        return False
+    if _VLM_LOOP_CHAR_RE.search(s) or _VLM_LOOP_SHORT_RE.search(s) or _VLM_LOOP_LONG_RE.search(s):
+        return True
+    words = s.split()
+    if len(words) >= 12:
+        uniq_ratio = len({w.lower() for w in words}) / float(len(words))
+        if uniq_ratio < 0.25:
+            return True
+    return False
+
+
+def _has_ink(
+    crop_rgb: np.ndarray,
+    *,
+    min_contrast: float = 20.0,
+    min_ink_pixels: int = 8,
+) -> bool:
+    """Return True if ``crop_rgb`` contains actual dark ink pixels (not empty whitespace)."""
+    arr = _prepare_rgb_crop(crop_rgb, min_side=1)
+    if arr is None:
+        return False
+    luma = (
+        0.299 * arr[:, :, 0].astype(np.float32)
+        + 0.587 * arr[:, :, 1].astype(np.float32)
+        + 0.114 * arr[:, :, 2].astype(np.float32)
+    )
+    bg = float(np.percentile(luma, 90))
+    fg = float(np.percentile(luma, 2))
+    if (bg - fg) < min_contrast:
+        return False
+    ink_px = int(np.count_nonzero((bg - luma) >= min_contrast))
+    req_px = min(int(min_ink_pixels), max(1, luma.size // 40))
+    return ink_px >= req_px
+
+
+def _resolve_vl_dtype(device: str, torch_dtype: Any) -> Any:
+    import torch
+
+    if torch_dtype is not None:
+        return torch_dtype
+    if str(device or "").strip().lower().startswith("cuda"):
+        return torch.bfloat16
+    return torch.float32
+
+
+def _get_or_create_paddleocr_vl(
+    model_id: str,
+    device: str,
+    torch_dtype: Any = None,
+) -> Tuple[Any, Any]:
+    resolved_dtype = _resolve_vl_dtype(device, torch_dtype)
+    key = (model_id, device, str(resolved_dtype))
     with _PADDLEOCR_VL_SINGLETON_LOCK:
         cached = _PADDLEOCR_VL_MODELS.get(key)
         if cached is not None:
@@ -668,7 +773,11 @@ def _get_or_create_paddleocr_vl(model_id: str, device: str) -> Tuple[Any, Any]:
         model_cls = getattr(transformers, "AutoModelForImageTextToText", None) or getattr(
             transformers, "AutoModelForCausalLM"
         )
-        model = model_cls.from_pretrained(model_id, trust_remote_code=True)
+        model = model_cls.from_pretrained(
+            model_id,
+            trust_remote_code=True,
+            torch_dtype=resolved_dtype,
+        )
         model.eval()
         if device and device != "cpu":
             model.to(device)
@@ -682,6 +791,8 @@ class PaddleOCRVLBackend:
 
     Recommended Tier-2 GPU backend for 18c–21c multilingual European cursive/handwritten
     text (for CPU-only multilingual historical HTR, consider ``Kraken Party``, Apache-2.0).
+    Defaults to ``torch.bfloat16`` on CUDA (~1.8 GB vs ~6 GB FP32) and guards against
+    autoregressive repetition loops via ``repetition_penalty=1.15`` + ``_is_vlm_loop``.
     Strictly lazy-loaded via ``transformers`` on first recognition call when explicitly
     requested so unused Tier-2 backends incur zero download/RAM cost.
     """
@@ -693,22 +804,48 @@ class PaddleOCRVLBackend:
         device: str = "cpu",
         max_new_tokens: int = 64,
         prompt: str = "OCR:",
+        torch_dtype: Any = None,
+        repetition_penalty: float = 1.15,
     ) -> None:
         self.model_id = str(model_id)
         self.device = str(device)
         self.max_new_tokens = int(max_new_tokens)
         self.prompt = str(prompt)
+        self.torch_dtype = torch_dtype
+        self.repetition_penalty = float(repetition_penalty)
         self.name = f"paddleocr_vl:{self.model_id}"
+
+    def unload(self) -> None:
+        """Unload cached VLM weights to free GPU VRAM between two-pass stages."""
+        import gc
+
+        with _PADDLEOCR_VL_SINGLETON_LOCK:
+            keys = [k for k in _PADDLEOCR_VL_MODELS if k[0] == self.model_id and k[1] == self.device]
+            for k in keys:
+                _PADDLEOCR_VL_MODELS.pop(k, None)
+        gc.collect()
+        if str(self.device).strip().lower().startswith("cuda"):
+            try:
+                import torch
+
+                if torch.cuda.is_available():
+                    torch.cuda.empty_cache()
+            except Exception:
+                pass
 
     def recognize_crop(self, crop_rgb: np.ndarray) -> Tuple[str, float]:
         arr = _prepare_rgb_crop(crop_rgb)
-        if arr is None:
+        if arr is None or not _has_ink(arr):
             return "", 0.0
 
         import torch
         from PIL import Image
 
-        processor, model = _get_or_create_paddleocr_vl(self.model_id, self.device)
+        processor, model = _get_or_create_paddleocr_vl(
+            self.model_id,
+            self.device,
+            torch_dtype=self.torch_dtype,
+        )
         pil_img = Image.fromarray(arr, mode="RGB")
         messages = [
             {
@@ -734,6 +871,7 @@ class PaddleOCRVLBackend:
             outputs = model.generate(
                 **inputs,
                 max_new_tokens=self.max_new_tokens,
+                repetition_penalty=self.repetition_penalty,
                 return_dict_in_generate=True,
                 output_scores=True,
             )
@@ -742,7 +880,7 @@ class PaddleOCRVLBackend:
         gen_ids = outputs.sequences[:, in_len:] if in_len > 0 else outputs.sequences
         text = processor.batch_decode(gen_ids, skip_special_tokens=True)[0]
         clean_text = _sanitize_ocr_text(text)
-        if not clean_text:
+        if not clean_text or _is_vlm_loop(clean_text):
             return "", 0.0
 
         step_probs: List[float] = []
@@ -822,6 +960,7 @@ class HybridOCRBackend:
             self.enable_tier2
             and self.tier2 is not None
             and (hw_flag or t1_conf < self.escalate_thresh or not t1_text.strip())
+            and _has_ink(crop_rgb)
         )
         if not need_tier2:
             return t1_text, t1_conf
@@ -897,6 +1036,9 @@ class HybridOCRBackend:
             px1 = min(w_img, max(px0 + 1, int(round(float(bbox[2]) * w_img)) + 2))
             py1 = min(h_img, max(py0 + 1, int(round(float(bbox[3]) * h_img)) + 2))
             tight_crop = arr[py0:py1, px0:px1]
+            if not _has_ink(tight_crop):
+                out.append({"bbox": list(bbox), "text": t1_text, "conf": t1_conf})
+                continue
 
             self.tier2_escalations += 1
             try:
@@ -1653,20 +1795,11 @@ def _replace_lyric_body(
                     s_idx: syl for s_idx, syl in zip(text_slot_indices, candidate)
                 }
 
-        # Monotonic NW DP fallback when M != N (requires either real ocr_x_norms,
-        # leading verse number, or min(M, N) >= 3 so tiny flat strings never shift)
+        # Monotonic NW DP fallback when M != N: REQUIRE real per-token ocr_x_norms
+        # so melismatic bars never misalign on synthetic uniform x-coordinates.
         if slot_replacements is None and ocr_syls:
-            has_leading_vnum = bool(_LEADING_VERSE_NUM_RE.match(ocr_syls[0]))
-            can_run_dp = (
-                (ocr_x_norms is not None and len(ocr_x_norms) == len(ocr_syls))
-                or has_leading_vnum
-                or min(len(ocr_syls), len(text_slot_indices)) >= 3
-            )
-            if can_run_dp:
-                if ocr_x_norms is not None and len(ocr_x_norms) == len(ocr_syls):
-                    ocr_xs = [float(x) for x in ocr_x_norms]
-                else:
-                    ocr_xs = [(float(i) + 0.5) / float(len(ocr_syls)) for i in range(len(ocr_syls))]
+            if ocr_x_norms is not None and len(ocr_x_norms) == len(ocr_syls):
+                ocr_xs = [float(x) for x in ocr_x_norms]
                 slot_xs = _extract_slot_x_norms(text_slot_indices, slots, musical_anchor)
                 omr_pairs = [
                     (
@@ -2021,6 +2154,44 @@ def _match_page_det_for_span(
     return best_cand[2], best_cand[3], [best_cand[1]]
 
 
+def _extract_page_det_lyric_x_norms(
+    page_dets: Sequence[Mapping[str, Any]],
+    claimed_dets: Sequence[int],
+) -> Optional[List[float]]:
+    """Compute per-syllable normalized x-centers from L->R ``page_det`` lyric boxes.
+
+    For single-syllable boxes, returns the exact box ``x_center``; for multi-syllable
+    boxes (e.g. ``"Blüm-lein"`` or ``"foo bar"``), interpolates linearly across
+    ``[x0, x1]`` proportional to syllable character length.
+    """
+    if not claimed_dets:
+        return None
+    xs: List[float] = []
+    for d_idx in claimed_dets:
+        if d_idx < 0 or d_idx >= len(page_dets):
+            return None
+        det = page_dets[d_idx]
+        db = det.get("bbox")
+        if not isinstance(db, (list, tuple, np.ndarray)) or len(db) != 4:
+            return None
+        bx0, bx1 = float(db[0]), float(db[2])
+        box_txt = _sanitize_ocr_text(str(det.get("text", "")))
+        box_syls = _split_ocr_syllables(box_txt)
+        if not box_syls:
+            continue
+        if len(box_syls) == 1:
+            xs.append(0.5 * (bx0 + bx1))
+        else:
+            lens = [max(1, len(s)) for s in box_syls]
+            tot = float(sum(lens))
+            acc = 0.0
+            for ln in lens:
+                center_frac = (acc + 0.5 * float(ln)) / tot
+                xs.append(bx0 + center_frac * (bx1 - bx0))
+                acc += float(ln)
+    return xs if xs else None
+
+
 # ---------------------------------------------------------------------------
 # Main Upstream Refinement Entrypoint
 # ---------------------------------------------------------------------------
@@ -2203,12 +2374,14 @@ def refine_bekern_with_ocr(
                             )
                             if per_verse_syls:
                                 verse_1idx = _resolve_lyric_verse_number(open_tok, body, reg)
-                                if len(per_verse_syls) == 1:
-                                    chosen_syls = per_verse_syls[0]
-                                elif 1 <= verse_1idx <= len(per_verse_syls):
+                                if 1 <= verse_1idx <= len(per_verse_syls):
                                     chosen_syls = per_verse_syls[verse_1idx - 1]
                                 else:
+                                    # Never assign verse 1 (per_verse_syls[0]) to verse 2+ when
+                                    # the corridor yielded fewer verse strips than verse_1idx.
                                     chosen_syls = []
+                                    stats["ocr_spans_kept_omr"] += 1
+                                    handled_by_lyric_stitch = True
                                 if chosen_syls:
                                     cand_body = _replace_lyric_body_from_recovered(
                                         body,
@@ -2280,10 +2453,16 @@ def refine_bekern_with_ocr(
                                 stats["ocr_spans_rejected_validator"] += 1
                                 stats["ocr_spans_kept_omr"] += 1
                             elif _is_lyric_open_tag(open_tok):
+                                lyric_ocr_x_norms = (
+                                    _extract_page_det_lyric_x_norms(page_dets, claimed_dets)
+                                    if page_det_active and claimed_dets
+                                    else None
+                                )
                                 cand_body = _replace_lyric_body(
                                     body,
                                     clean_text,
                                     musical_anchor=reg.get("musical_anchor"),
+                                    ocr_x_norms=lyric_ocr_x_norms,
                                 )
                                 if cand_body is not None:
                                     refined_body = cand_body

@@ -23,6 +23,7 @@ Pipeline for optimal sheet-music lyric OCR without corrupting note alignment:
 
 from __future__ import annotations
 
+import math
 import re
 import unicodedata
 from dataclasses import dataclass
@@ -426,6 +427,73 @@ def _find_tile_valleys(
     return spaced
 
 
+def _estimate_corridor_tilt_deg(
+    stats: np.ndarray,
+    num_labels: int,
+    h: int,
+    w: int,
+    est_line_h: float,
+) -> float:
+    """Fast (< 1 ms) robust CC-centroid slope estimator returning local tilt in degrees.
+
+    Pairs each letter-like CC with its nearest right-hand neighbor minimizing
+    ``|dy| + 0.15 * dx`` within ``|dy/dx| <= tan(20 deg)`` so stacked multi-verse
+    corridors do not cross-pair across verses. Positive angle means text slopes
+    downward left-to-right (matching ``cv2.getRotationMatrix2D`` CCW deskew sign).
+    """
+    pts: List[Tuple[float, float]] = []
+    for lbl in range(1, num_labels):
+        cw = int(stats[lbl, cv2.CC_STAT_WIDTH])
+        ch = int(stats[lbl, cv2.CC_STAT_HEIGHT])
+        area = int(stats[lbl, cv2.CC_STAT_AREA])
+        if area < 4 or ch < 4:
+            continue
+        if ch > 0.75 * h and cw <= max(10, int(0.20 * ch)):
+            continue
+        if cw >= 2.2 * ch and ch <= 6:
+            continue
+        if ch < 0.35 * est_line_h or ch > 2.2 * est_line_h:
+            continue
+        x0 = float(stats[lbl, cv2.CC_STAT_LEFT])
+        y0 = float(stats[lbl, cv2.CC_STAT_TOP])
+        pts.append((x0 + 0.5 * float(cw), y0 + 0.5 * float(ch)))
+
+    if len(pts) < 4:
+        return 0.0
+
+    pts.sort(key=lambda p: p[0])
+    dx_min = max(16.0, 0.8 * est_line_h)
+    dx_max = max(160.0, 6.5 * est_line_h, min(260.0, 0.30 * float(w)))
+    max_slope = math.tan(math.radians(20.0))
+
+    slopes: List[float] = []
+    n_pts = len(pts)
+    for i in range(n_pts - 1):
+        xi, yi = pts[i]
+        best_cost = float("inf")
+        best_slope: Optional[float] = None
+        for j in range(i + 1, n_pts):
+            xj, yj = pts[j]
+            dx = xj - xi
+            if dx < dx_min:
+                continue
+            if dx > dx_max:
+                break
+            dy = yj - yi
+            abs_dy = abs(dy)
+            if abs_dy <= max_slope * dx:
+                cost = abs_dy + 0.15 * dx
+                if cost < best_cost:
+                    best_cost = cost
+                    best_slope = dy / dx
+        if best_slope is not None:
+            slopes.append(best_slope)
+
+    if len(slopes) < 3:
+        return 0.0
+    return float(math.degrees(math.atan(float(np.median(slopes)))))
+
+
 def slice_verse_strips(
     corridor_rgb: np.ndarray,
     *,
@@ -493,9 +561,57 @@ def slice_verse_strips(
         else max(8.0, float(active_rows[-1] - active_rows[0] + 1))
     )
 
+    # 2b) Steep local tilt deskew (> 4 deg, clamped +-18 deg) before valley slicing
+    bg_rgb = _estimate_border_rgb(rgb)
+    tilt_deg = _estimate_corridor_tilt_deg(stats, num_labels, h, w, est_line_h)
+    if abs(tilt_deg) > 4.0:
+        deskew_deg = float(np.clip(tilt_deg, -18.0, 18.0))
+        rot_mat = cv2.getRotationMatrix2D((0.5 * float(w), 0.5 * float(h)), deskew_deg, 1.0)
+        rgb = cv2.warpAffine(
+            rgb,
+            rot_mat,
+            (w, h),
+            flags=cv2.INTER_CUBIC,
+            borderMode=cv2.BORDER_CONSTANT,
+            borderValue=tuple(int(c) for c in bg_rgb),
+        )
+        ink = _compute_ink_mask(rgb)
+        if not np.any(ink):
+            return []
+        ink_u8 = ink.astype(np.uint8)
+        stem_mask = np.zeros((h, w), dtype=bool)
+        if stem_h <= h:
+            v_kernel = np.ones((stem_h, 1), dtype=np.uint8)
+            tall_stems = cv2.morphologyEx(ink_u8, cv2.MORPH_OPEN, v_kernel)
+            stem_mask |= tall_stems > 0
+            clean_u8 = np.where(tall_stems > 0, 0, ink_u8).astype(np.uint8)
+        else:
+            clean_u8 = ink_u8.copy()
+        num_labels, labels, stats, _ = cv2.connectedComponentsWithStats(clean_u8, connectivity=8)
+        comp_hs = []
+        for lbl in range(1, num_labels):
+            comp_w = int(stats[lbl, cv2.CC_STAT_WIDTH])
+            comp_h = int(stats[lbl, cv2.CC_STAT_HEIGHT])
+            area = int(stats[lbl, cv2.CC_STAT_AREA])
+            if comp_h > 0.75 * h and comp_w <= max(10, int(0.20 * comp_h)):
+                clean_u8[labels == lbl] = 0
+                stem_mask |= labels == lbl
+            elif area <= 1 and h >= 16:
+                clean_u8[labels == lbl] = 0
+            elif area >= 4 and comp_h >= 4 and not (comp_w >= 2.2 * comp_h and comp_h <= 6):
+                comp_hs.append(comp_h)
+        row_proj = clean_u8.sum(axis=1)
+        active_rows = np.flatnonzero(row_proj > 0)
+        if active_rows.size == 0:
+            return []
+        est_line_h = (
+            max(8.0, float(np.percentile(comp_hs, 75)))
+            if comp_hs
+            else max(8.0, float(active_rows[-1] - active_rows[0] + 1))
+        )
+
     # Erase detected corridor-spanning vertical stems/barlines from output strips
     # so they are not segmented as spurious lyric islands downstream.
-    bg_rgb = _estimate_border_rgb(rgb)
     rgb_clean = rgb
     if np.any(stem_mask):
         rgb_clean = rgb.copy()
@@ -1050,12 +1166,27 @@ def stitch_compacted_lyric_strip(
     if cur_group:
         raw_groups.append(cur_group)
 
-    med_h = max(8.0, float(np.median([max(1, s.y1 - s.y0) for s in syllables])))
+    syl_hs = [max(1, s.y1 - s.y0) for s in syllables]
+    med_h = max(8.0, float(np.median(syl_hs)))
     intra_gap = max(1, int(0.06 * med_h))
     word_gap = max(8, int(0.55 * med_h))
     hyphen_w = max(5, int(0.32 * med_h))
     hyphen_h = max(2, int(0.10 * med_h))
     hyphen_pad = max(2, int(0.12 * med_h))
+
+    # Perspective scale gradient normalization: when p90_h / p10_h > 1.35,
+    # resize syllables deviating > 15% from med_h (clamped [0.65x, 1.8x]) to med_h.
+    syl_scales: List[float] = [1.0] * len(syllables)
+    if len(syllables) >= 3:
+        p10_h = max(1.0, float(np.percentile(syl_hs, 10)))
+        p90_h = float(np.percentile(syl_hs, 90))
+        if (p90_h / p10_h) > 1.35:
+            for idx, sh in enumerate(syl_hs):
+                if abs(float(sh) - med_h) / med_h > 0.15:
+                    syl_scales[idx] = float(np.clip(med_h / float(sh), 0.65, 1.80))
+
+    eff_chs = [max(1, int(round(max(1, s.y1 - s.y0) * sc))) for s, sc in zip(syllables, syl_scales)]
+    eff_cws = [max(1, int(round(max(1, s.x1 - s.x0) * sc))) for s, sc in zip(syllables, syl_scales)]
 
     # Baseline alignment: preserve exact strip y-coordinates on level strips
     # (so ascenders/diacritics and descenders stay aligned), and de-tilt via
@@ -1069,8 +1200,8 @@ def stitch_compacted_lyric_strip(
     else:
         y_shifts = [0] * len(syllables)
 
-    shifted_y0 = [s.y0 + sh for s, sh in zip(syllables, y_shifts)]
     shifted_y1 = [s.y1 + sh for s, sh in zip(syllables, y_shifts)]
+    shifted_y0 = [sy1 - ech for sy1, ech in zip(shifted_y1, eff_chs)]
     min_sy0 = min(shifted_y0)
     max_sy1 = max(shifted_y1)
     content_h = max(1, max_sy1 - min_sy0)
@@ -1079,16 +1210,18 @@ def stitch_compacted_lyric_strip(
 
     # Pre-compute total canvas width
     cur_x = pad_px
+    flat_w_idx = 0
     for g_idx, grp in enumerate(raw_groups):
         if g_idx > 0:
             cur_x += word_gap
-        for s_idx, syl in enumerate(grp):
+        for s_idx, _syl in enumerate(grp):
             if s_idx > 0:
                 if strip_hyphens:
                     cur_x += intra_gap
                 else:
                     cur_x += hyphen_pad + hyphen_w + hyphen_pad
-            cur_x += max(1, syl.x1 - syl.x0)
+            cur_x += eff_cws[flat_w_idx]
+            flat_w_idx += 1
     canvas_w = cur_x + pad_px
 
     canvas = np.empty((canvas_h, canvas_w, 3), dtype=np.uint8)
@@ -1120,6 +1253,12 @@ def stitch_compacted_lyric_strip(
                     cur_x += hyphen_w + hyphen_pad
 
             crop = rgb[syl.y0 : syl.y1, syl.x0 : syl.x1, :]
+            sc = syl_scales[syl_flat_idx]
+            if sc != 1.0:
+                target_w = eff_cws[syl_flat_idx]
+                target_h = eff_chs[syl_flat_idx]
+                interp = cv2.INTER_CUBIC if sc > 1.0 else cv2.INTER_AREA
+                crop = cv2.resize(crop, (target_w, target_h), interpolation=interp)
             ch, cw = crop.shape[:2]
             dst_y0 = pad_y + (shifted_y0[syl_flat_idx] - min_sy0)
             dst_y1 = dst_y0 + ch

@@ -887,3 +887,120 @@ def test_recognize_lyric_corridor_char_x_hook_and_fallback() -> None:
     assert [r.text for r in verses_fb[0]] == ["Blüm", "lein", "blüht"]
 
 
+# ---------------------------------------------------------------------------
+# Test 13: Steep Local Tilt (> 6 deg) Deskew in slice_verse_strips (Scout 6)
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("tilt_deg", [8.0, -8.0])
+def test_slice_verse_strips_steep_8deg_tilted_two_verses(tilt_deg: float) -> None:
+    """CC-centroid slope regression + cv2.warpAffine deskew splits +-8 deg tilted 2-verse corridors."""
+    v1_rgb, _ = _render_lyric_line(
+        [("syl", "Hal"), ("hyphen", "-"), ("syl", "le"), ("space", ""), ("syl", "praise")],
+        width=900,
+        height=56,
+        font_size=28,
+    )
+    v2_rgb, _ = _render_lyric_line(
+        [("syl", "Blüm"), ("hyphen", "-"), ("syl", "lein"), ("space", ""), ("syl", "blüht")],
+        width=900,
+        height=56,
+        font_size=28,
+    )
+    bg = (248, 245, 238)
+    spacer = np.full((22, 900, 3), bg, dtype=np.uint8)
+    flat_2v = np.concatenate([v1_rgb, spacer, v2_rgb], axis=0)
+    # Pad vertically so an 8-deg rotation over 900px width keeps all ink inside the frame
+    pad_tb = np.full((90, 900, 3), bg, dtype=np.uint8)
+    padded = np.concatenate([pad_tb, flat_2v, pad_tb], axis=0)
+
+    tilted_rgb = np.asarray(
+        Image.fromarray(padded).rotate(
+            tilt_deg, resample=Image.Resampling.BICUBIC, expand=False, fillcolor=bg
+        ),
+        dtype=np.uint8,
+    )
+
+    verses = slice_verse_strips(tilted_rgb, max_verses=4)
+    assert len(verses) == 2, f"Expected 2 verses on {tilt_deg:+.1f} deg tilted corridor, got {len(verses)}"
+    (s1, (y0_1, y1_1)), (s2, (y0_2, y1_2)) = verses
+    assert 0.0 <= y0_1 < y1_1 <= y0_2 + 0.05 < y1_2 <= 1.0
+    assert len(segment_lyric_strip(s1)) == 3
+    assert len(segment_lyric_strip(s2)) == 3
+
+
+# ---------------------------------------------------------------------------
+# Test 14: Perspective Scale Gradient Normalization (1.5x) in stitch_compacted_lyric_strip
+# ---------------------------------------------------------------------------
+
+
+def test_stitch_compacted_lyric_strip_perspective_scale_normalization() -> None:
+    """When p90_h / p10_h > 1.35, syllables deviating > 15% from med_h are resized to med_h
+    while preserving baseline alignment and updating slot.pixel_width.
+    """
+    bg = (248, 245, 238)
+    fg = (20, 20, 22)
+    h, w = 110, 820
+    strip = np.full((h, w, 3), bg, dtype=np.uint8)
+    baseline_y = 92
+
+    # 4 syllables on a shared baseline with a 1.5x+ perspective height gradient:
+    # heights = [20, 30, 30, 48] -> med_h = 30.0, p10_h ~ 23.0, p90_h ~ 42.6 -> ratio ~ 1.85 > 1.35
+    specs = [
+        (40, 24, 20, True),    # small (20px -> scales up ~1.5x to 30px, width 24 -> ~36)
+        (200, 36, 30, False),  # median (30px -> stays 1.0x, width 36)
+        (400, 36, 30, True),   # median (30px -> stays 1.0x, width 36)
+        (600, 56, 48, False),  # large (48px -> scales down ~0.65x clamped to ~31px, width 56 -> ~36)
+    ]
+    islands: List[LyricIsland] = []
+    for x0, cw, ch, is_hy in specs:
+        y0 = baseline_y - ch
+        y1 = baseline_y
+        # Draw a hollow glyph frame ('O') so the crop contains both dark ink and paper background
+        t = max(2, ch // 8)
+        strip[y0 : y0 + t, x0 : x0 + cw, :] = fg
+        strip[y1 - t : y1, x0 : x0 + cw, :] = fg
+        strip[y0:y1, x0 : x0 + t, :] = fg
+        strip[y0:y1, x0 + cw - t : x0 + cw, :] = fg
+        islands.append(
+            LyricIsland(
+                x0=x0,
+                x1=x0 + cw,
+                y0=y0,
+                y1=y1,
+                x_center_norm=float((x0 + 0.5 * cw) / float(w)),
+                kind="syllable",
+                is_hyphen_after=is_hy,
+            )
+        )
+
+    comp = stitch_compacted_lyric_strip(strip, islands, strip_hyphens=True)
+    flat_slots = [s for g in comp.word_groups for s in g.slots]
+    assert len(flat_slots) == 4
+
+    # 1. Small syllable (20px) was scaled up -> pixel_width increased from 24 to ~36
+    assert flat_slots[0].pixel_width == int(round(24 * (30.0 / 20.0)))
+    assert flat_slots[0].dst_x1 - flat_slots[0].dst_x0 == flat_slots[0].pixel_width
+    # 2. Median syllables stayed unchanged (width 36)
+    assert flat_slots[1].pixel_width == 36
+    assert flat_slots[2].pixel_width == 36
+    # 3. Large syllable (48px) was scaled down (clamped at 0.65x) -> pixel_width shrunk from 56 to 36
+    assert flat_slots[3].pixel_width == int(round(56 * 0.65))
+    assert flat_slots[3].dst_x1 - flat_slots[3].dst_x0 == flat_slots[3].pixel_width
+
+    # 4. Baseline alignment preserved: bottom ink row of all 4 pasted syllables matches within 1 px
+    canvas = comp.image_rgb
+    bottoms: List[int] = []
+    heights: List[int] = []
+    for slot in flat_slots:
+        sub = canvas[:, slot.dst_x0 : slot.dst_x1, :]
+        ink_rows = np.flatnonzero(sub.mean(axis=(1, 2)) < 150.0)
+        assert ink_rows.size > 0
+        bottoms.append(int(ink_rows[-1]))
+        heights.append(int(ink_rows[-1] - ink_rows[0] + 1))
+
+    assert max(bottoms) - min(bottoms) <= 1, f"Baseline misaligned after scale norm: bottoms={bottoms}"
+    assert max(heights) / max(1, min(heights)) <= 1.15, f"Heights not normalized: heights={heights}"
+
+
+

@@ -285,6 +285,8 @@ def test_dummy_bbox_skip_and_low_conf_fallback():
 
 def test_hybrid_router_tier1_only_escalation_and_graceful_fallback():
     crop = np.full((48, 120, 3), 255, dtype=np.uint8)
+    # Paint dark ink strokes so _has_ink(crop) is True for real-crop escalation tests
+    crop[14:34, 20:95, :] = 20
 
     # 1. High-conf Tier-1 on printed page -> Tier-2 never called
     t1 = MockOCRBackend([("Allegro", 0.95)], name="t1")
@@ -635,6 +637,8 @@ def test_real_rapidocr_full_page_det_rec_multistaff_and_header_filtering():
 def test_hybrid_backend_page_det_escalation_and_fallback():
     """HybridOCRBackend.detect_and_recognize_page delegates to Tier-1 and escalates low-conf boxes."""
     page = np.full((200, 400, 3), 255, dtype=np.uint8)
+    # Paint ink inside the low-conf box [0.50, 0.20, 0.70, 0.30] -> x=200..280, y=40..60
+    page[44:56, 210:270, :] = 20
 
     class _MockPageDetTier1:
         name = "mock_page_det_t1"
@@ -960,3 +964,220 @@ def test_replace_lyric_body_from_recovered_m_neq_n_preserves_unmatched_and_affix
         "@4", "Mai", "lyr-beg",
         "@5", "en", "lyr-end",
     ]
+
+
+# ---------------------------------------------------------------------------
+# Phase P0-2: Red-Team Fixes (Scout 9) & PP-OCRv6 Config Wiring (Scout 4)
+# ---------------------------------------------------------------------------
+
+
+def test_replace_lyric_body_aborts_dp_without_ocr_x_norms_and_page_det_passes_real_xs():
+    """Bug 1: _replace_lyric_body MUST abort DP when ocr_x_norms is None and M != N,
+    and page_det fallback MUST pass real per-token ocr_x_norms from box x_centers.
+    """
+    body = [
+        "v=1",
+        "@0", "Blum", "lyr-beg",
+        "@1", "len", "lyr-end",
+        "@2", "bluht",
+        "@3", "im",
+        "@4", "Mai", "lyr-beg",
+        "@5", "en", "lyr-end",
+    ]
+    anchor = {
+        "system_index": 1,
+        "verse": 1,
+        "syllables": [
+            {"note_index": 0, "x_norm": 0.10},
+            {"note_index": 1, "x_norm": 0.26},
+            {"note_index": 2, "x_norm": 0.42},
+            {"note_index": 3, "x_norm": 0.58},
+            {"note_index": 4, "x_norm": 0.74},
+            {"note_index": 5, "x_norm": 0.90},
+        ],
+    }
+
+    # 1. Without ocr_x_norms, M=5 != N=6 MUST abort DP and return None (never fabricate uniform xs)
+    res_none = ob._replace_lyric_body(body, "Blüm-lein blüht Mai-en", musical_anchor=anchor, ocr_x_norms=None)
+    assert res_none is None
+
+    # 2. With real ocr_x_norms (e.g. from page_det boxes), DP aligns cleanly and preserves dropped '@3 im'
+    real_xs = [0.10, 0.26, 0.42, 0.74, 0.90]
+    res_ok = ob._replace_lyric_body(body, "Blüm-lein blüht Mai-en", musical_anchor=anchor, ocr_x_norms=real_xs)
+    assert res_ok == [
+        "v=1",
+        "@0", "Blüm", "lyr-beg",
+        "@1", "lein", "lyr-end",
+        "@2", "blüht",
+        "@3", "im",
+        "@4", "Mai", "lyr-beg",
+        "@5", "en", "lyr-end",
+    ]
+
+    # 3. End-to-end page_det fallback passes real per-token ocr_x_norms from box x_centers
+    class _MockPageDetLyric:
+        name = "mock_page_det_lyr"
+
+        def recognize_crop(self, crop_rgb):
+            return ("", 0.0)
+
+        def recognize_batch(self, crops_rgb):
+            return [("", 0.0) for _ in crops_rgb]
+
+        def detect_and_recognize_page(self, image_rgb):
+            # 5 syllables (omitting '@3 im' at x=0.58) with real bounding boxes
+            return [
+                {"bbox": [0.06, 0.42, 0.30, 0.48], "text": "Blüm-lein", "conf": 0.96},
+                {"bbox": [0.38, 0.42, 0.46, 0.48], "text": "blüht", "conf": 0.95},
+                {"bbox": [0.70, 0.42, 0.94, 0.48], "text": "Mai-en", "conf": 0.94},
+            ]
+
+    blank_page = np.full((200, 400, 3), 255, dtype=np.uint8)
+    tokens = ["<sys>", "clef-G2", "<sys_lyr>"] + body + ["</text_span>"]
+    regions = [{"span_idx": 0, "cls": "lyric_block", "bbox": [0.05, 0.40, 0.95, 0.50], "musical_anchor": anchor}]
+    refined, stats = ob.refine_bekern_with_ocr(tokens, blank_page, regions, _MockPageDetLyric(), conf_thresh=0.70)
+    assert stats["ocr_mode"] == "page_det"
+    assert stats["ocr_spans_replaced"] == 1
+    assert refined == ["<sys>", "clef-G2", "<sys_lyr>"] + res_ok + ["</text_span>"]
+
+
+def test_verse_gt_1_never_overwritten_when_corridor_has_single_verse():
+    """Bug 2: When len(per_verse_syls) == 1 and musical_anchor.verse > 1, NEVER assign
+    per_verse_syls[0] (verse 1) to verse 2+ — skip replacement safely and keep OMR draft.
+    """
+    H, W = 320, 900
+    page = np.full((H, W, 3), 255, dtype=np.uint8)
+    pil_page = Image.fromarray(page)
+    draw = ImageDraw.Draw(pil_page)
+    font = _load_font(34)
+
+    # Render ONLY ONE verse ("Blüm - lein blüht") inside the corridor
+    draw.text((80, 140), "Blüm", fill=(18, 18, 18), font=font)
+    draw.text((255, 140), "-", fill=(18, 18, 18), font=font)
+    draw.text((370, 140), "lein", fill=(18, 18, 18), font=font)
+    draw.text((610, 140), "blüht", fill=(18, 18, 18), font=font)
+    page = np.asarray(pil_page, dtype=np.uint8)
+
+    tokens = [
+        "<sys>", "clef-G2", "4c", "4d", "4e",
+        "<sys_lyr>", "v=2", "@0", "Zwei", "lyr-beg", "@1", "te", "lyr-end", "@2", "Strophe", "</text_span>",
+        "bar",
+    ]
+    regions = [
+        {
+            "span_idx": 0,
+            "cls": "lyric_block",
+            "bbox": [0.05, 0.35, 0.90, 0.65],
+            "musical_anchor": {"system_index": 1, "verse": 2},
+        }
+    ]
+    backend = ob.RapidOCRBackend(lang="LATIN", ocr_version="PPOCRV5", use_det=False)
+    refined, stats = ob.refine_bekern_with_ocr(tokens, page, regions, backend, conf_thresh=0.70)
+
+    # Verse 2 OMR draft MUST remain untouched (never overwritten with verse 1 "Blüm"/"lein"/"blüht"!)
+    assert refined == tokens
+    assert stats["ocr_spans_replaced"] == 0
+    assert stats["ocr_spans_kept_omr"] == 1
+
+
+def test_has_ink_guard_vlm_loop_guard_and_paddleocr_vl_bf16_defaults():
+    """Bug 3: _has_ink blocks empty whitespace from escalating to Tier-2; _is_vlm_loop
+    catches repetition loops without false-positiving on musical refrains; PaddleOCRVLBackend
+    defaults to BF16 on CUDA and repetition_penalty=1.15.
+    """
+    import torch
+
+    # 1. _has_ink guard
+    blank = np.full((48, 120, 3), 255, dtype=np.uint8)
+    assert ob._has_ink(blank) is False
+    inked = _render_text_crop("Allegro", font_size=28, pad=10)
+    assert ob._has_ink(inked) is True
+
+    # Blank crop MUST NOT escalate to Tier-2 even when t1_conf == 0.0 and is_handwritten=True
+    t1_empty = MockOCRBackend([("", 0.0)], name="t1")
+    t2_spy = MockOCRBackend([("Hallucinated", 0.99)], name="t2")
+    hybrid = ob.HybridOCRBackend(tier1=t1_empty, tier2=t2_spy, escalate_thresh=0.70)
+    txt, conf = hybrid.recognize_crop(blank, is_handwritten=True)
+    assert txt == "" and conf == 0.0
+    assert t2_spy.calls == 0
+    assert hybrid.tier2_escalations == 0
+
+    # 2. _is_vlm_loop guard
+    assert ob._is_vlm_loop("aaaaaaaaaaaa") is True
+    assert ob._is_vlm_loop("Allegro Allegro Allegro Allegro Allegro") is True
+    assert ob._is_vlm_loop("OCR: OCR: OCR: OCR: OCR:") is True
+    assert ob._is_vlm_loop("la la la la la la la la la la la la") is True
+    # Valid musical text & short refrains must NOT be flagged
+    assert ob._is_vlm_loop("Allegro ma non troppo") is False
+    assert ob._is_vlm_loop("Blümlein blüht") is False
+    assert ob._is_vlm_loop("la la la la") is False
+
+    # 3. PaddleOCRVLBackend defaults: BF16 on CUDA, FP32 on CPU, repetition_penalty=1.15
+    assert ob._resolve_vl_dtype("cuda", None) == torch.bfloat16
+    assert ob._resolve_vl_dtype("cuda:0", None) == torch.bfloat16
+    assert ob._resolve_vl_dtype("cpu", None) == torch.float32
+    vl_gpu = ob.PaddleOCRVLBackend(device="cuda")
+    assert vl_gpu.repetition_penalty == pytest.approx(1.15)
+    assert vl_gpu.torch_dtype is None
+    # Blank crop short-circuits without loading weights
+    assert vl_gpu.recognize_crop(blank) == ("", 0.0)
+    assert len(ob._PADDLEOCR_VL_MODELS) == 0
+
+
+def test_rapidocr_ppocrv6_config_wiring_and_v5_default():
+    """Scout 4: PPOCRV6+CH+SMALL sets Det.ocr_version=PPOCRV6 & SMALL while PPOCRV5 Latin MOBILE remains default."""
+    from rapidocr import EngineType, LangRec, ModelType, OCRVersion
+
+    # Default RapidOCRBackend remains PPOCRV5 Latin MOBILE
+    default_backend = ob.RapidOCRBackend()
+    assert default_backend.ocr_version == "PPOCRV5"
+    assert default_backend.lang == "LATIN"
+    assert default_backend.model_type == "MOBILE"
+
+    # PPOCRV5 params pin Det to PPOCRV4 + MOBILE
+    p_v5 = ob._build_rapidocr_params(
+        lang="LATIN",
+        ver_name="PPOCRV5",
+        model_type="MOBILE",
+        use_det=True,
+        use_cls=False,
+        EngineType=EngineType,
+        LangRec=LangRec,
+        ModelType=ModelType,
+        OCRVersion=OCRVersion,
+    )
+    assert p_v5["Rec.ocr_version"] == OCRVersion.PPOCRV5
+    assert p_v5["Rec.lang_type"] == LangRec.LATIN
+    assert p_v5["Rec.model_type"] == ModelType.MOBILE
+    assert p_v5["Det.ocr_version"] == OCRVersion.PPOCRV4
+    assert p_v5["Det.model_type"] == ModelType.MOBILE
+
+    # PPOCRV6 opt-in wires Rec + Det to PPOCRV6 + SMALL
+    v6_backend = ob.RapidOCRBackend(ocr_version="PPOCRV6", lang="CH", model_type="SMALL")
+    assert v6_backend.ocr_version == "PPOCRV6"
+    assert v6_backend.lang == "CH"
+    assert v6_backend.model_type == "SMALL"
+    p_v6 = ob._build_rapidocr_params(
+        lang="CH",
+        ver_name="PPOCRV6",
+        model_type="SMALL",
+        use_det=True,
+        use_cls=False,
+        EngineType=EngineType,
+        LangRec=LangRec,
+        ModelType=ModelType,
+        OCRVersion=OCRVersion,
+    )
+    assert p_v6["Rec.ocr_version"] == OCRVersion.PPOCRV6
+    assert p_v6["Rec.lang_type"] == LangRec.CH
+    assert p_v6["Rec.model_type"] == ModelType.SMALL
+    assert p_v6["Det.ocr_version"] == OCRVersion.PPOCRV6
+    assert p_v6["Det.model_type"] == ModelType.SMALL
+
+
+def test_validate_ocr_text_for_sys_lyr_archival_shorthand():
+    """Archival lyric shorthand ('//', '//.', 'bis', 'bis.', 'etc.') is accepted for <sys_lyr>."""
+    for valid_sh in ("//", "//.", "bis", "bis.", "BIS", "etc", "etc.", "ETC."):
+        assert ob.validate_ocr_text_for_tag("<sys_lyr>", valid_sh) is True, valid_sh
+    for invalid_lyr in ("", ".", "---", "///", "© 1920 Publisher"):
+        assert ob.validate_ocr_text_for_tag("<sys_lyr>", invalid_lyr) is False, invalid_lyr
