@@ -2081,6 +2081,7 @@ def _match_page_det_for_span(
     part_staff_idx: int = 0,
     part_n_staves: int = 1,
     sibling_part_bboxes: Sequence[Sequence[float]] = (),
+    lyric_corridor_bboxes: Sequence[Sequence[float]] = (),
 ) -> Optional[Tuple[str, float, List[int]]]:
     """Match a Layer-3 span region against full-page RapidOCR detections.
 
@@ -2198,8 +2199,9 @@ def _match_page_det_for_span(
         return joined_text, _clamp01(avg_conf), claimed
 
     # 3. <tempo>, <dir>, <reh>, <harm>: exclude page-top header + tightest overlapping box
-    pad_x = 0.025 if canon_tag == "<reh>" else (0.03 if canon_tag == "<harm>" else 0.04)
-    pad_y = 0.02
+    is_dir_or_tempo = canon_tag in ("<dir>", "<tempo>")
+    pad_x = 0.025 if (canon_tag == "<reh>" or is_dir_or_tempo) else 0.03
+    pad_y = 0.015 if is_dir_or_tempo else 0.02
     exp_box = [
         _clamp01(rx0 - pad_x),
         _clamp01(ry0 - pad_y),
@@ -2213,6 +2215,8 @@ def _match_page_det_for_span(
 
     best_cand: Optional[Tuple[float, int, str, float]] = None
     for d_idx, det in enumerate(page_dets):
+        if is_dir_or_tempo and d_idx in used_det_indices:
+            continue
         conf = float(det.get("conf", 0.0))
         if conf < conf_thresh:
             continue
@@ -2222,8 +2226,21 @@ def _match_page_det_for_span(
         db = det["bbox"]
         if _is_in_page_top_header_zone(db, open_tok, reg, sys_idx):
             continue
+        # Strictly geometric guard: exclude left part-name margin boxes from <dir>/<tempo>
+        if is_dir_or_tempo and float(db[0]) < 0.08 and float(db[2]) < 0.16:
+            continue
         dcx = 0.5 * (float(db[0]) + float(db[2]))
         dcy = 0.5 * (float(db[1]) + float(db[3]))
+        # Strictly geometric guard: exclude boxes inside known lyric corridors from <dir>/<tempo>
+        if is_dir_or_tempo and lyric_corridor_bboxes:
+            in_lyric_corr = any(
+                float(lb[1]) <= dcy <= float(lb[3])
+                and float(db[2]) > float(lb[0])
+                and float(db[0]) < float(lb[2])
+                for lb in lyric_corridor_bboxes
+            )
+            if in_lyric_corr:
+                continue
         d_area = max(1e-9, _box_area(db))
         in_exp = exp_box[0] <= dcx <= exp_box[2] and exp_box[1] <= dcy <= exp_box[3]
         ov_exp = _box_inter_area(db, exp_box) / d_area
@@ -2235,6 +2252,8 @@ def _match_page_det_for_span(
         union_raw = max(1e-9, d_area + _box_area(raw_box) - inter_raw)
         iou_raw = inter_raw / union_raw
         dist = math.hypot(dcx - ax, (dcy - ay) * 2.0)
+        if is_dir_or_tempo and dist > 0.18 and cont_raw < 0.50:
+            continue
         reuse_penalty = 0.40 if d_idx in used_det_indices else 0.0
         score = 2.0 * cont_raw + 1.0 * iou_raw - 2.5 * dist + 0.25 * conf - reuse_penalty
         if best_cand is None or score > best_cand[0]:
@@ -2354,15 +2373,19 @@ def refine_bekern_with_ocr(
     used_region_indices: set = set()
     used_det_indices: set = set()
 
-    # Collect per-system part_label bboxes for overlap detection during subdivision
+    # Collect per-system part_label bboxes and lyric_block corridors for geometric isolation
     part_bboxes_by_sys: Dict[int, List[Sequence[float]]] = {}
+    lyric_corridor_bboxes: List[Sequence[float]] = []
     for reg in regions_list:
-        if str(reg.get("cls", "")) == "part_label" and not (
-            reg.get("is_dummy_bbox") or is_dummy_bbox(reg.get("bbox"))
-        ):
+        if reg.get("is_dummy_bbox") or is_dummy_bbox(reg.get("bbox")):
+            continue
+        r_cls = str(reg.get("cls", ""))
+        if r_cls == "part_label":
             r_anchor = reg.get("musical_anchor") or {}
             r_sys = int(r_anchor.get("system_index", 0))
             part_bboxes_by_sys.setdefault(r_sys, []).append(reg["bbox"])
+        elif r_cls == "lyric_block":
+            lyric_corridor_bboxes.append(reg["bbox"])
 
     out_tokens: List[str] = []
     sys_idx = 0
@@ -2475,9 +2498,13 @@ def refine_bekern_with_ocr(
                             )
                             if per_verse_syls:
                                 verse_1idx = _resolve_lyric_verse_number(open_tok, body, reg)
-                                if 1 <= verse_1idx <= len(per_verse_syls):
+                                non_empty_verses = [v for v in per_verse_syls if v]
+                                chosen_syls: List[Any] = []
+                                if 1 <= verse_1idx <= len(per_verse_syls) and per_verse_syls[verse_1idx - 1]:
                                     chosen_syls = per_verse_syls[verse_1idx - 1]
-                                else:
+                                elif 1 <= verse_1idx <= len(non_empty_verses):
+                                    chosen_syls = non_empty_verses[verse_1idx - 1]
+                                elif non_empty_verses and verse_1idx > len(non_empty_verses):
                                     # Never assign verse 1 (per_verse_syls[0]) to verse 2+ when
                                     # the corridor yielded fewer verse strips than verse_1idx.
                                     chosen_syls = []
@@ -2533,6 +2560,7 @@ def refine_bekern_with_ocr(
                                 part_staff_idx=part_staff_idx,
                                 part_n_staves=part_n_staves,
                                 sibling_part_bboxes=sib_boxes,
+                                lyric_corridor_bboxes=lyric_corridor_bboxes,
                             )
                             if det_match is not None:
                                 clean_text, ocr_conf, claimed_dets = det_match

@@ -1615,16 +1615,151 @@ def split_ocr_text_to_syllables(
     return None
 
 
+def _map_dst_x_to_orig_norm(
+    mean_dst_x: float,
+    slot: StitchedSyllableSlot,
+    orig_strip_w: Optional[float],
+) -> float:
+    """Map a character x-coordinate inside ``[slot.dst_x0, slot.dst_x1]`` back to normalized original strip x."""
+    dst_w = max(1.0, float(slot.dst_x1 - slot.dst_x0))
+    frac = max(0.0, min(1.0, (float(mean_dst_x) - float(slot.dst_x0)) / dst_w))
+    orig_x = float(slot.orig_x0) + frac * float(max(1, slot.orig_x1 - slot.orig_x0))
+    if orig_strip_w is not None and orig_strip_w > 1.0:
+        return max(0.0, min(1.0, orig_x / float(orig_strip_w)))
+    # Infer strip width from slot.orig_x_center_norm when available
+    orig_mid = 0.5 * float(slot.orig_x0 + slot.orig_x1)
+    if slot.orig_x_center_norm > 1e-4 and orig_mid > 1.0:
+        inferred_w = orig_mid / float(slot.orig_x_center_norm)
+        if inferred_w > 1.0:
+            return max(0.0, min(1.0, orig_x / inferred_w))
+    return float(slot.orig_x_center_norm)
+
+
+def _split_slot_chars_into_syllables(
+    slot_chars: Sequence[Tuple[str, float]],
+    slot: StitchedSyllableSlot,
+    *,
+    is_cjk: bool,
+    orig_strip_w: Optional[float],
+) -> List[RecoveredSyllable]:
+    """Split a slot's ``(char, x_px)`` pairs into 1+ ``RecoveredSyllable`` items.
+
+    When a single island holds one syllable (normal case), returns a single
+    ``RecoveredSyllable`` with ``slot.affix`` and ``slot.orig_x_center_norm``.
+    When tight engraving merged multiple space- or hyphen-separated syllables
+    into one wide island, splits them cleanly and interpolates each sub-syllable's
+    normalized x-center back into the original strip.
+    """
+    # Trim leading/trailing whitespace
+    lo = 0
+    hi = len(slot_chars)
+    while lo < hi and slot_chars[lo][0].isspace():
+        lo += 1
+    while hi > lo and slot_chars[hi - 1][0].isspace():
+        hi -= 1
+    trimmed = slot_chars[lo:hi]
+    if not trimmed:
+        return [
+            RecoveredSyllable(
+                text="",
+                affix="single" if is_cjk else slot.affix,
+                x_center_norm=slot.orig_x_center_norm,
+                has_melisma=slot.has_melisma,
+            )
+        ]
+
+    # Split into word runs on whitespace, then hyphen-separated syllable runs inside each word
+    word_runs: List[List[Tuple[str, float]]] = []
+    cur_word: List[Tuple[str, float]] = []
+    for ch, x_px in trimmed:
+        if ch.isspace():
+            if cur_word:
+                word_runs.append(cur_word)
+                cur_word = []
+        else:
+            cur_word.append((ch, x_px))
+    if cur_word:
+        word_runs.append(cur_word)
+
+    # Split each word run on internal hyphens (- / – / —)
+    sub_items: List[Tuple[str, str, float]] = []  # (text, affix_hint, mean_x)
+    for w_run in word_runs:
+        syl_runs: List[List[Tuple[str, float]]] = []
+        cur_syl: List[Tuple[str, float]] = []
+        for ch, x_px in w_run:
+            if _DASH_ONLY_RE.match(ch):
+                if cur_syl:
+                    syl_runs.append(cur_syl)
+                    cur_syl = []
+            else:
+                cur_syl.append((ch, x_px))
+        if cur_syl:
+            syl_runs.append(cur_syl)
+        if not syl_runs:
+            continue
+        k = len(syl_runs)
+        for s_i, s_run in enumerate(syl_runs):
+            txt = unicodedata.normalize("NFC", "".join(c for c, _ in s_run))
+            if not txt:
+                continue
+            mx = float(sum(x for _, x in s_run)) / float(len(s_run))
+            if k == 1:
+                afx = "single"
+            elif s_i == 0:
+                afx = "begin"
+            elif s_i == k - 1:
+                afx = "end"
+            else:
+                afx = "middle"
+            sub_items.append((txt, afx, mx))
+
+    if not sub_items:
+        return [
+            RecoveredSyllable(
+                text="",
+                affix="single" if is_cjk else slot.affix,
+                x_center_norm=slot.orig_x_center_norm,
+                has_melisma=slot.has_melisma,
+            )
+        ]
+
+    if len(sub_items) == 1:
+        return [
+            RecoveredSyllable(
+                text=sub_items[0][0],
+                affix="single" if is_cjk else slot.affix,
+                x_center_norm=slot.orig_x_center_norm,
+                has_melisma=slot.has_melisma,
+            )
+        ]
+
+    out: List[RecoveredSyllable] = []
+    for idx_sub, (txt, afx, mx) in enumerate(sub_items):
+        out.append(
+            RecoveredSyllable(
+                text=txt,
+                affix="single" if is_cjk else afx,
+                x_center_norm=_map_dst_x_to_orig_norm(mx, slot, orig_strip_w),
+                has_melisma=slot.has_melisma if idx_sub == len(sub_items) - 1 else False,
+            )
+        )
+    return out
+
+
 def split_ocr_chars_by_x(
     chars_with_x: Sequence[Tuple[str, float]],
     word_groups: Sequence[StitchedWordGroup],
+    *,
+    orig_strip_w: Optional[int] = None,
 ) -> List[RecoveredSyllable]:
     """Assign exact ``(char, x_px)`` pairs (e.g. CTC frame peaks or char boxes)
     directly to the stitched syllable slot ``[dst_x0, dst_x1]`` containing ``x_px``.
 
     100% font- and width-independent when character x-coordinates are available.
     Characters whose ``x_px`` falls slightly in a kerning gap are snapped to the
-    nearest slot; whitespace and out-of-slot hyphens/underscores are ignored.
+    nearest slot; internal spaces/hyphens inside a merged multi-word island split
+    cleanly with interpolated ``x_center_norm``; out-of-slot hyphens/underscores
+    are ignored.
     """
     flat_slots: List[StitchedSyllableSlot] = [
         slot for grp in word_groups for slot in grp.slots
@@ -1632,10 +1767,10 @@ def split_ocr_chars_by_x(
     if not flat_slots:
         return []
 
-    buckets: List[List[str]] = [[] for _ in flat_slots]
+    buckets: List[List[Tuple[str, float]]] = [[] for _ in flat_slots]
     for raw_ch, raw_x in chars_with_x:
         ch = str(raw_ch)
-        if not ch or ch.isspace():
+        if not ch:
             continue
         x = float(raw_x)
 
@@ -1647,8 +1782,8 @@ def split_ocr_chars_by_x(
                 break
 
         if matched_idx < 0:
-            # Ignore stray hyphens/underscores sitting in inter-slot gaps
-            if _DASH_ONLY_RE.match(ch):
+            # Ignore inter-slot whitespace or stray hyphens/underscores in gaps
+            if ch.isspace() or _DASH_ONLY_RE.match(ch):
                 continue
             # Snap to nearest slot interval
             best_idx = 0
@@ -1665,19 +1800,22 @@ def split_ocr_chars_by_x(
                     best_idx = idx
             matched_idx = best_idx
 
-        buckets[matched_idx].append(ch)
+        buckets[matched_idx].append((ch, x))
 
-    raw_texts = [unicodedata.normalize("NFC", "".join(chars)) for chars in buckets]
-    is_cjk = _is_cjk_text(" ".join(raw_texts))
-    recovered = [
-        RecoveredSyllable(
-            text=txt,
-            affix="single" if is_cjk else slot.affix,
-            x_center_norm=slot.orig_x_center_norm,
-            has_melisma=slot.has_melisma,
+    all_text_sample = " ".join("".join(c for c, _ in b) for b in buckets)
+    is_cjk = _is_cjk_text(all_text_sample)
+    orig_w_f = float(orig_strip_w) if orig_strip_w is not None and orig_strip_w > 0 else None
+
+    recovered: List[RecoveredSyllable] = []
+    for slot_chars, slot in zip(buckets, flat_slots):
+        recovered.extend(
+            _split_slot_chars_into_syllables(
+                slot_chars,
+                slot,
+                is_cjk=is_cjk,
+                orig_strip_w=orig_w_f,
+            )
         )
-        for txt, slot in zip(raw_texts, flat_slots)
-    ]
     return _strip_leading_verse_number_syllables(recovered)
 
 
@@ -1765,9 +1903,14 @@ def recognize_lyric_corridor(
         align_method = "text"
         if chars_with_x:
             try:
-                cand_syls = split_ocr_chars_by_x(chars_with_x, compacted.word_groups)
-                if cand_syls and all(s.text for s in cand_syls):
-                    syllables = cand_syls
+                cand_syls = split_ocr_chars_by_x(
+                    chars_with_x,
+                    compacted.word_groups,
+                    orig_strip_w=int(strip_rgb.shape[1]),
+                )
+                non_empty_syls = [s for s in cand_syls if s.text]
+                if non_empty_syls:
+                    syllables = non_empty_syls
                     align_method = "ctc_x"
             except Exception:
                 syllables = None

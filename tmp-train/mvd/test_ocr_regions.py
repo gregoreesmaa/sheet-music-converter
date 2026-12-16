@@ -339,3 +339,62 @@ def test_a2_sys_lyr_v_tag_and_lyr_ext_affix():
     assert syls[0]["syllable_affix"] == "end"
     assert syls[1]["omr_draft"] == "ah"
     assert syls[1]["syllable_affix"] == "single"
+
+
+def test_multistaff_voice_piano_lyric_corridor_and_tempo_anchor():
+    """Voice+Piano 3-staff system places staff_index=0 lyric_block inside [sys_y0, sys_y1] below staff 0,
+    single-staff places generous >=0.045 strip below sys_y1, and <tempo> @0 anchors on the left.
+    """
+    from ocr_regions import refresh_synthetic_l3_regions
+
+    # 3-staff Voice + Piano RH + Piano LH system (modeled after Lindenbaum sys 2: [0.464, 0.619])
+    tokens_3staff = [
+        "<schema:full>",
+        "<sys>",
+        "clef-G-2", "quarter", "C", "4",
+        "<staff>", "clef-G-2", "quarter", "E", "4",
+        "<staff>", "clef-F-4", "quarter", "C", "3",
+        "bar",
+        "quarter", "D", "4",
+        "<staff>", "quarter", "F", "4",
+        "<staff>", "quarter", "D", "3",
+        "bar",
+        "<tempo>", "@0", "Moderato", "</text_span>",
+        "<sys_lyr>", "v=1", "@0", "Am", "@3", "Brun", "lyr-beg", "</text_span>",
+    ]
+    sys_bands = [(0.464, 0.619)]
+    regs = emit_ocr_regions([], tokens=tokens_3staff, ca_xy_stats=None, sys_y_norms=sys_bands)
+
+    lyr = next(r for r in regs if r["cls"] == "lyric_block")
+    # Must sit INSIDE [0.464, 0.619] directly below Voice (staff 0), covering real lyrics at [0.498, 0.512]
+    assert lyr["bbox"][1] >= 0.464
+    assert lyr["bbox"][3] <= 0.619
+    assert lyr["bbox"][1] <= 0.498 and lyr["bbox"][3] >= 0.512
+
+    # <tempo> @0 emitted after barlines must anchor on the LEFT (not far right x > 0.70!)
+    tempo = next(r for r in regs if r["cls"] == "tempo_prose")
+    assert tempo["bbox"][0] <= 0.12
+    assert tempo["bbox"][2] <= 0.45
+
+    # Single-staff system places lyric_block below sys_y1 with generous height >= 0.045
+    tokens_1staff = [
+        "<schema:full>",
+        "<sys>",
+        "clef-G-2", "quarter", "C", "4", "quarter", "D", "4", "bar",
+        "<sys_lyr>", "v=1", "@0", "Sing", "@1", "now", "</text_span>",
+    ]
+    regs_1 = emit_ocr_regions([], tokens=tokens_1staff, ca_xy_stats=None, sys_y_norms=[(0.20, 0.30)])
+    lyr_1 = next(r for r in regs_1 if r["cls"] == "lyric_block")
+    assert lyr_1["bbox"][1] >= 0.30
+    assert (lyr_1["bbox"][3] - lyr_1["bbox"][1]) >= 0.044
+
+    # refresh_synthetic_l3_regions updates old cached synthetic lyric_block & tempo boxes while keeping learned title
+    stale = [
+        {"cls": "title", "bbox": [0.35, 0.02, 0.65, 0.05], "conf": 0.98, "is_boilerplate": False, "is_dummy_bbox": False},
+        dict(tempo, bbox=[0.75, 0.41, 0.98, 0.48]),
+        dict(lyr, bbox=[0.05, 0.619, 0.96, 0.657]),
+    ]
+    refreshed = refresh_synthetic_l3_regions(stale, tokens_3staff, sys_bands)
+    assert refreshed[0]["bbox"] == pytest.approx([0.35, 0.02, 0.65, 0.05])
+    assert refreshed[1]["bbox"][0] <= 0.12
+    assert refreshed[2]["bbox"][1] <= 0.498 and refreshed[2]["bbox"][3] >= 0.512

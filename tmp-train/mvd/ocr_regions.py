@@ -307,6 +307,59 @@ def _normalize_sys_y_bands(sys_y_norms: Optional[Sequence[Any]]) -> List[Tuple[f
     return bands
 
 
+def _estimate_lyric_corridor_y(
+    y_top: float,
+    y_bot: float,
+    below_limit: float,
+    *,
+    staff_index: int = 0,
+    n_staves: int = 1,
+    verse: int = 1,
+) -> Tuple[float, float]:
+    """Compute normalized ``(y0, y1)`` lyric corridor for ``staff_index`` in an ``n_staves`` system.
+
+    For non-bottom staves (``staff_index < n_staves - 1``, e.g. Voice in a 3-staff
+    Voice+Piano system), places the corridor directly below staff ``staff_index``
+    inside ``[y_top, y_bot]`` instead of below the Piano bass staff.
+    For the bottom staff (``staff_index == n_staves - 1`` or single-staff systems),
+    places the corridor directly below ``y_bot`` with generous ``0.045–0.060`` page height.
+    """
+    h_sys = max(0.025, float(y_bot) - float(y_top))
+    ns = max(1, int(n_staves))
+    s_idx = max(0, min(ns - 1, int(staff_index)))
+    v = max(1, int(verse))
+
+    if s_idx < ns - 1:
+        staff_h = h_sys / float(ns)
+        base_y0 = float(y_top) + (float(s_idx) + 0.58) * staff_h
+        base_y1 = float(y_top) + (float(s_idx) + 1.28) * staff_h
+        max_y = _clamp01(float(y_bot) + 0.05)
+        if v > 1:
+            v_step = min(0.022, max(0.010, 0.30 * staff_h))
+            y0 = base_y0 + float(v - 1) * v_step
+            y1 = max(base_y1, y0 + max(0.025, 0.55 * staff_h))
+        else:
+            y0 = base_y0
+            y1 = base_y1
+        y0 = _clamp01(max(float(y_top), min(max_y, y0)))
+        y1 = _clamp01(max(y0, min(max_y, y1)))
+        if y1 - y0 < 0.020:
+            y1 = _clamp01(min(max_y, y0 + 0.025))
+            if y1 - y0 < 0.020:
+                y0 = _clamp01(max(float(y_top), y1 - 0.025))
+        return y0, y1
+
+    # Bottom staff (or single-staff system): generous 0.045-0.060 corridor below y_bot
+    verse_h = min(0.060, max(0.045, 0.45 * h_sys))
+    v_step = min(verse_h, 0.035)
+    y0 = _clamp01(float(y_bot) + float(v - 1) * v_step)
+    y1 = _clamp01(min(float(below_limit), y0 + verse_h))
+    if y1 - y0 < 0.020:
+        y0 = _clamp01(min(float(y_bot), 0.96))
+        y1 = _clamp01(min(1.0, y0 + 0.040))
+    return y0, y1
+
+
 def estimate_span_bboxes_from_sys_y(
     tokens: Sequence[str],
     sys_y_norms: Optional[Sequence[Any]],
@@ -319,19 +372,21 @@ def estimate_span_bboxes_from_sys_y(
 
     Spatial rules per Layer-3 tag on system `s` with vertical band `(y_top, y_bot)`:
       - `<part_name>`: left margin of system `s` (`x in [0.0, 0.20]`, `y` band of system `s`)
-      - `<tempo>` / `<reh>`: top band above system `s` at measure `x` fraction (`m_idx / n_measures_in_sys`)
+      - `<tempo>` / `<reh>`: top band above system `s` at note/measure `x` fraction
       - `<harm>`: top band above system `s` at note/measure `x` fraction
       - `<dir>`: band below system `s` (or above if near bottom edge) at note/measure `x` fraction
-      - `<sys_lyr>`: lyric strip directly below system `s` (`x in [0.05, 0.96]`), with per-syllable
-        `x_norm` estimated from note-index fraction in the system.
+      - `<sys_lyr>`: lyric strip below `staff_index` inside system `s` (for non-bottom staves
+        of multi-staff systems) or below `y_bot` (for bottom/single-staff systems), with
+        per-syllable `x_norm` estimated from note-index fraction in the system.
     """
     sys_bands = _normalize_sys_y_bands(sys_y_norms)
     if not tokens or not sys_bands:
         return {"spans": {}, "syllable_x_norms": {}}
 
-    # Pass 1: count measures & notes per system, and record each Layer-3 span's musical coordinates.
+    # Pass 1: count measures, staves, & notes per system, and record each Layer-3 span's musical coordinates.
     n_measures_in_sys: Dict[int, int] = {}
     n_notes_in_sys: Dict[int, int] = {}
+    n_staves_in_sys: Dict[int, int] = {}
     max_nidx_in_sys: Dict[int, int] = {}
     span_records: List[Dict[str, Any]] = []
 
@@ -339,6 +394,7 @@ def estimate_span_bboxes_from_sys_y(
     seen_non_header = False
     m_in_sys = 0
     note_in_sys = 0
+    cur_measure_staves = 1
     span_idx = 0
     i = 0
     n = len(tokens)
@@ -352,13 +408,21 @@ def estimate_span_bboxes_from_sys_y(
             if seen_non_header:
                 n_measures_in_sys[sys_idx] = max(1, m_in_sys + 1)
                 n_notes_in_sys[sys_idx] = max(n_notes_in_sys.get(sys_idx, 0), note_in_sys)
+                n_staves_in_sys[sys_idx] = max(n_staves_in_sys.get(sys_idx, 1), cur_measure_staves)
                 sys_idx += 1
                 m_in_sys = 0
                 note_in_sys = 0
+                cur_measure_staves = 1
             i += 1
             continue
         seen_non_header = True
+        if tok == "<staff>" or (tok.startswith("<staff:") and tok.endswith(">")):
+            cur_measure_staves += 1
+            i += 1
+            continue
         if tok.startswith("bar") and tok != "bar-rest":
+            n_staves_in_sys[sys_idx] = max(n_staves_in_sys.get(sys_idx, 1), cur_measure_staves)
+            cur_measure_staves = 1
             m_in_sys += 1
             i += 1
             continue
@@ -420,6 +484,7 @@ def estimate_span_bboxes_from_sys_y(
     # Finalize counts for the last system
     n_measures_in_sys[sys_idx] = max(1, m_in_sys + 1)
     n_notes_in_sys[sys_idx] = max(n_notes_in_sys.get(sys_idx, 0), note_in_sys)
+    n_staves_in_sys[sys_idx] = max(n_staves_in_sys.get(sys_idx, 1), cur_measure_staves)
 
     # Pass 2: compute normalized [x0, y0, x1, y1] bboxes for each span and syllable x_norm.
     spans_out: Dict[int, Dict[str, Any]] = {}
@@ -441,6 +506,7 @@ def estimate_span_bboxes_from_sys_y(
 
         n_meas = max(1, n_measures_in_sys.get(raw_s, 1))
         n_notes = max(1, n_notes_in_sys.get(raw_s, 0), max_nidx_in_sys.get(raw_s, -1) + 1)
+        n_staves = max(1, n_staves_in_sys.get(raw_s, 1))
         m_frac = min(0.95, float(rec["m_in_sys"]) / float(n_meas))
 
         if open_tok == "<part_name>":
@@ -453,15 +519,19 @@ def estimate_span_bboxes_from_sys_y(
             bbox = [x0, y0, x1, y1]
 
         elif open_tok in ("<tempo>", "<reh>"):
-            x_anchor = 0.06 + m_frac * 0.88
-            if open_tok == "<tempo>":
-                x0 = _clamp01(max(0.02, x_anchor - 0.02))
-                x1 = _clamp01(min(0.98, x_anchor + 0.26))
+            if rec["anchor_nidx"] is not None:
+                x_frac = min(0.98, float(rec["anchor_nidx"]) / float(n_notes))
             else:
-                x0 = _clamp01(max(0.02, x_anchor - 0.03))
+                x_frac = m_frac
+            x_anchor = 0.08 + x_frac * 0.86
+            if open_tok == "<tempo>":
+                x0 = _clamp01(max(0.06, x_anchor - 0.02))
+                x1 = _clamp01(min(0.98, x_anchor + 0.32))
+            else:
+                x0 = _clamp01(max(0.04, x_anchor - 0.03))
                 x1 = _clamp01(min(0.98, x_anchor + 0.09))
             y0 = _clamp01(max(above_limit, y_top - margin_above))
-            y1 = _clamp01(min(y_bot, y_top + 0.10 * h_sys))
+            y1 = _clamp01(min(y_bot, y_top + min(0.015, 0.10 * h_sys)))
             if y1 - y0 < 0.015:
                 y0 = _clamp01(max(0.0, y1 - 0.025))
             bbox = [x0, y0, x1, y1]
@@ -475,7 +545,7 @@ def estimate_span_bboxes_from_sys_y(
             x0 = _clamp01(max(0.02, x_anchor - 0.03))
             x1 = _clamp01(min(0.98, x_anchor + 0.15))
             y0 = _clamp01(max(above_limit, y_top - margin_above))
-            y1 = _clamp01(min(y_bot, y_top + 0.10 * h_sys))
+            y1 = _clamp01(min(y_bot, y_top + min(0.015, 0.10 * h_sys)))
             if y1 - y0 < 0.015:
                 y0 = _clamp01(max(0.0, y1 - 0.025))
             bbox = [x0, y0, x1, y1]
@@ -501,12 +571,14 @@ def estimate_span_bboxes_from_sys_y(
 
         else:  # "<sys_lyr>"
             verse = max(1, int(rec["verse"]))
-            verse_h = min(0.038, max(0.020, 0.35 * h_sys))
-            y0 = _clamp01(y_bot + (verse - 1) * verse_h)
-            y1 = _clamp01(min(below_limit, y0 + verse_h))
-            if y1 - y0 < 0.015:
-                y0 = _clamp01(min(y_bot, 0.98))
-                y1 = _clamp01(min(1.0, y0 + 0.02))
+            y0, y1 = _estimate_lyric_corridor_y(
+                y_top,
+                y_bot,
+                below_limit,
+                staff_index=0,
+                n_staves=n_staves,
+                verse=verse,
+            )
             bbox = [0.05, y0, 0.96, y1]
             for ni in rec["lyr_nidxs"]:
                 x_frac = min(0.98, float(ni) / float(n_notes))
@@ -515,6 +587,9 @@ def estimate_span_bboxes_from_sys_y(
         spans_out[cur_span] = {
             "norm_bbox": bbox,
             "system_index": s,
+            "n_staves": n_staves,
+            "sys_band": (y_top, y_bot),
+            "below_limit": below_limit,
         }
 
     return {"spans": spans_out, "syllable_x_norms": syllable_x_norms}
@@ -658,7 +733,19 @@ def _extract_layer3_regions(
                         bbox = [_clamp01(float(v)) for v in span_stat["norm_bbox"]]
                         is_dummy = False
                     elif sys_y_span and "norm_bbox" in sys_y_span:
-                        bbox = [_clamp01(float(v)) for v in sys_y_span["norm_bbox"]]
+                        if s_staff != 0 and "sys_band" in sys_y_span:
+                            sb_top, sb_bot = sys_y_span["sys_band"]
+                            ly0, ly1 = _estimate_lyric_corridor_y(
+                                sb_top,
+                                sb_bot,
+                                float(sys_y_span.get("below_limit", 1.0)),
+                                staff_index=s_staff,
+                                n_staves=int(sys_y_span.get("n_staves", 1)),
+                                verse=s_verse,
+                            )
+                            bbox = [0.05, ly0, 0.96, ly1]
+                        else:
+                            bbox = [_clamp01(float(v)) for v in sys_y_span["norm_bbox"]]
                         is_dummy = False
                     else:
                         xs = [s["x_norm"] for s in syls]
@@ -960,3 +1047,64 @@ def extract_clean_ocr_crop(
         crossbar_pixels_preserved=preserved_count,
         expected_crossbar_pixels=expected_count,
     )
+
+
+def refresh_synthetic_l3_regions(
+    regions: Sequence[Dict[str, Any]],
+    tokens: Sequence[str],
+    sys_y_norms: Optional[Sequence[Any]],
+) -> List[Dict[str, Any]]:
+    """Re-estimate synthetic ``sys_y_norms``-derived Layer-3 bboxes while preserving learned boxes.
+
+    Used during ``--replay-ocr-from`` so cached ``decoded_bekern.jsonl`` rows benefit
+    from updated multi-staff ``lyric_block`` and ``<tempo>``/``<reh>`` spatial geometry
+    without discarding ``ProseLayoutHead`` detections.
+    """
+    if not regions or not tokens or not sys_y_norms:
+        return [dict(r) for r in (regions or ())]
+    est = estimate_span_bboxes_from_sys_y(tokens, sys_y_norms)
+    est_spans = est.get("spans") or {}
+    if not est_spans:
+        return [dict(r) for r in regions]
+
+    refreshed: List[Dict[str, Any]] = []
+    for reg in regions:
+        out_reg = dict(reg)
+        anchor = out_reg.get("musical_anchor")
+        if isinstance(anchor, dict) and "span_index" in anchor:
+            sidx = int(anchor["span_index"])
+            sp = est_spans.get(sidx)
+            if sp and "norm_bbox" in sp:
+                cls_name = str(out_reg.get("cls", ""))
+                raw_bb = out_reg.get("bbox")
+                is_synth_lyric = (
+                    cls_name == "lyric_block"
+                    and isinstance(raw_bb, (list, tuple))
+                    and len(raw_bb) == 4
+                    and abs(float(raw_bb[0]) - 0.05) <= 1e-3
+                    and abs(float(raw_bb[2]) - 0.96) <= 1e-3
+                )
+                is_synth_l3 = (
+                    cls_name in ("tempo_prose", "section_header", "verbal_directive_comment")
+                    and abs(float(out_reg.get("conf", 0.0)) - 0.90) <= 1e-6
+                )
+                if is_synth_lyric:
+                    s_staff = int(anchor.get("staff_index", 0))
+                    s_verse = int(anchor.get("verse", 1))
+                    if s_staff != 0 and "sys_band" in sp:
+                        sb_top, sb_bot = sp["sys_band"]
+                        ly0, ly1 = _estimate_lyric_corridor_y(
+                            sb_top,
+                            sb_bot,
+                            float(sp.get("below_limit", 1.0)),
+                            staff_index=s_staff,
+                            n_staves=int(sp.get("n_staves", 1)),
+                            verse=s_verse,
+                        )
+                        out_reg["bbox"] = [0.05, ly0, 0.96, ly1]
+                    else:
+                        out_reg["bbox"] = list(sp["norm_bbox"])
+                elif is_synth_l3:
+                    out_reg["bbox"] = list(sp["norm_bbox"])
+        refreshed.append(out_reg)
+    return refreshed

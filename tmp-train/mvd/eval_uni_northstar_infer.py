@@ -1835,7 +1835,14 @@ def _run_replay_ocr_from(
                         pre_bundle = _preprocess_page_image(rec["image_path"], **p_pre_kwargs)
                     page_work_rgb = pre_bundle["page_work_rgb"]
                     if row_regions is not None:
-                        _bridge_regions = list(row_regions)
+                        _row_sys_y = _coerce_sys_y_norms(row.get("sys_y_norms"))
+                        _bridge_regions = (
+                            ocr_regions.refresh_synthetic_l3_regions(
+                                row_regions, toks_clean, _row_sys_y
+                            )
+                            if _row_sys_y is not None
+                            else list(row_regions)
+                        )
                     else:
                         _row_sys_y = _coerce_sys_y_norms(row.get("sys_y_norms"))
                         if _row_sys_y is None:

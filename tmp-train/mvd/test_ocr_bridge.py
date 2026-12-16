@@ -1285,3 +1285,86 @@ def test_a2_resolve_verse_number_and_sanitize_and_tier2_char_x():
     assert conf == pytest.approx(0.95)
     assert chars == []
     assert hybrid.tier2_escalations == 1
+
+
+def test_dir_tempo_margin_and_lyric_corridor_isolation():
+    """<dir>/<tempo> page_det matching excludes left part-name margin boxes, lyric-corridor
+    boxes, and already-claimed detections purely via spatial geometry (zero wordlists).
+    """
+    page_dets = [
+        # Left part-name margin box ("Piano" at x0=0.04, x1=0.11) -> MUST NOT match <dir>/<tempo>
+        {"bbox": [0.04, 0.22, 0.11, 0.24], "text": "Piano", "conf": 0.99},
+        # Lyric corridor box ("cen - to" at y=0.30..0.32) -> MUST NOT match <dir>/<tempo>
+        {"bbox": [0.22, 0.30, 0.34, 0.32], "text": "cen - to", "conf": 0.99},
+        # Valid directive box inside staff/above-staff area
+        {"bbox": [0.22, 0.22, 0.38, 0.24], "text": "Adagio ma non troppo", "conf": 0.97},
+    ]
+    lyric_corridors = [[0.05, 0.29, 0.96, 0.33]]
+
+    # 1. <dir> box overlapping only the left margin "Piano" -> returns None (no cross-talk!)
+    dir_near_margin = {
+        "cls": "verbal_directive_comment",
+        "bbox": [0.02, 0.21, 0.14, 0.25],
+        "musical_anchor": {"tag": "<dir>", "system_index": 0},
+    }
+    assert (
+        ob._match_page_det_for_span(
+            "<dir>",
+            dir_near_margin,
+            page_dets,
+            sys_idx=0,
+            conf_thresh=0.65,
+            used_det_indices=set(),
+            lyric_corridor_bboxes=lyric_corridors,
+        )
+        is None
+    )
+
+    # 2. <tempo> box overlapping only the lyric-corridor "cen - to" -> returns None!
+    tempo_near_lyric = {
+        "cls": "tempo_prose",
+        "bbox": [0.18, 0.29, 0.38, 0.33],
+        "musical_anchor": {"tag": "<tempo>", "system_index": 1},
+    }
+    assert (
+        ob._match_page_det_for_span(
+            "<tempo>",
+            tempo_near_lyric,
+            page_dets,
+            sys_idx=1,
+            conf_thresh=0.65,
+            used_det_indices=set(),
+            lyric_corridor_bboxes=lyric_corridors,
+        )
+        is None
+    )
+
+    # 3. <dir> box overlapping valid "Adagio ma non troppo" -> matches cleanly ONCE, then not reused
+    dir_valid = {
+        "cls": "verbal_directive_comment",
+        "bbox": [0.18, 0.21, 0.40, 0.25],
+        "musical_anchor": {"tag": "<dir>", "system_index": 1},
+    }
+    used: set = set()
+    m1 = ob._match_page_det_for_span(
+        "<dir>",
+        dir_valid,
+        page_dets,
+        sys_idx=1,
+        conf_thresh=0.65,
+        used_det_indices=used,
+        lyric_corridor_bboxes=lyric_corridors,
+    )
+    assert m1 is not None and m1[0] == "Adagio ma non troppo"
+    used.update(m1[2])
+    # Second <dir> span must not clone the already-claimed detection
+    m2 = ob._match_page_det_for_span(
+        "<dir>",
+        dir_valid,
+        page_dets,
+        sys_idx=1,
+        conf_thresh=0.65,
+        used_det_indices=used,
+        lyric_corridor_bboxes=lyric_corridors,
+    )
+    assert m2 is None

@@ -1028,5 +1028,32 @@ def test_a2_cjk_verse_number_slot_drop_guarded() -> None:
     assert [r.x_center_norm for r in rec_4] == [0.20, 0.50, 0.80]
 
 
+def test_split_ocr_chars_by_x_splits_merged_multiword_island() -> None:
+    """When tight engraving merges multiple space/hyphen-separated syllables into one wide
+    island, split_ocr_chars_by_x splits them into individual RecoveredSyllable items with
+    interpolated monotonic x_center_norm and proper affixes.
+    """
+    merged_slot = StitchedSyllableSlot(
+        orig_x_center_norm=0.50,
+        orig_x0=200,
+        orig_x1=800,
+        dst_x0=10,
+        dst_x1=210,
+        pixel_width=200,
+        affix="single",
+        has_melisma=False,
+    )
+    wg = [StitchedWordGroup(word_index=0, slots=[merged_slot], dst_x0=10, dst_x1=210)]
+    text = "Am Bru-nnen"
+    xs = np.linspace(15.0, 205.0, len(text))
+    chars_x = [(ch, float(x)) for ch, x in zip(text, xs)]
+
+    rec = split_ocr_chars_by_x(chars_x, wg, orig_strip_w=1000)
+    assert [r.text for r in rec] == ["Am", "Bru", "nnen"]
+    assert [r.affix for r in rec] == ["single", "begin", "end"]
+    assert rec[0].x_center_norm < rec[1].x_center_norm < rec[2].x_center_norm
+    assert 0.20 <= rec[0].x_center_norm and rec[2].x_center_norm <= 0.80
+
+
 
 
