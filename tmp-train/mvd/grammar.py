@@ -94,6 +94,7 @@ TUP_CLOSE = 'tup-close'
 TUP_OPEN_DIGITS = frozenset(str(d) for d in range(1, 9))
 BAR_RIGHT = frozenset(['bar-light-heavy', 'bar-repeat-right', 'bar-double'])
 BAR_LIKES = frozenset([BAR]) | BAR_RIGHT
+_GROUP_SYMBOLS = frozenset(['brace', 'bracket', 'barline', 'square', 'line', 'none'])
 
 # bekern v2 optional hybrid compositional grammar tokens (present in v2 vocabs;
 # absent from legacy v1 vocabs, where vocab_map checks keep 100% compatibility).

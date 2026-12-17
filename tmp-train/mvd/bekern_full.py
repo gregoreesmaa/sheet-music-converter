@@ -1283,6 +1283,8 @@ class BekernFullGrammarState:
         self.tup_second_tok: str = ""
         self.tup_n_str: str = ""
         self.last_was_partial_bar: bool = False
+        self.expect_group_symbol: bool = False
+        self.in_staff_def: bool = False
 
     @property
     def open_slurs(self) -> Set[int]:
@@ -1343,6 +1345,7 @@ class BekernFullGrammarState:
             or self.transpose_args_left > 0
             or self.multirest_state == 1
             or self.tup_mode is not None
+            or self.expect_group_symbol
         ):
             return None
         return self.music_state.cycle_forbidden(**kwargs)
@@ -1364,6 +1367,8 @@ class BekernFullGrammarState:
         self.tup_second_tok = ""
         self.tup_n_str = ""
         self.last_was_partial_bar = False
+        self.expect_group_symbol = False
+        self.in_staff_def = False
 
     def copy(self) -> "BekernFullGrammarState":
         c = BekernFullGrammarState.__new__(BekernFullGrammarState)
@@ -1387,6 +1392,8 @@ class BekernFullGrammarState:
         c.tup_second_tok = self.tup_second_tok
         c.tup_n_str = self.tup_n_str
         c.last_was_partial_bar = self.last_was_partial_bar
+        c.expect_group_symbol = self.expect_group_symbol
+        c.in_staff_def = self.in_staff_def
         return c
 
     def _resolve_tok(self, tok_or_id: Union[int, str]) -> str:
@@ -1424,16 +1431,18 @@ class BekernFullGrammarState:
         self.tup_second_tok = ""
         self.tup_n_str = ""
         self.last_was_partial_bar = False
+        self.expect_group_symbol = False
+        self.in_staff_def = False
 
     def can_emit_sys(self) -> bool:
-        if self.in_text_span or self.transpose_args_left > 0 or self.multirest_state == 1 or self.tup_mode is not None:
+        if self.in_text_span or self.transpose_args_left > 0 or self.multirest_state == 1 or self.tup_mode is not None or self.expect_group_symbol:
             return False
         if self.music_state.mode not in _SAFE_SPAN_MODES:
             return False
         return self.music_state.can_emit_sys()
 
     def can_emit_eos(self, cur_len: Optional[int] = None, max_len: Optional[int] = None) -> bool:
-        if self.in_text_span or self.transpose_args_left > 0 or self.multirest_state == 1 or self.tup_mode is not None:
+        if self.in_text_span or self.transpose_args_left > 0 or self.multirest_state == 1 or self.tup_mode is not None or self.expect_group_symbol:
             return False
         if self.last_was_partial_bar and not self.music_state.has_open_tuplet():
             return True
@@ -1487,15 +1496,23 @@ class BekernFullGrammarState:
             if not self.music_state.has_open_tuplet():
                 allow.update(tid for tid in TEXT_SPAN_OPEN_TOKEN_IDS if tid < self.vocab_size)
 
+        in_full_header = bool(self.in_staff_def or (self.schema == "<schema:full>" and self.music_state.header_open))
         if (
             PARTIAL_BAR_ID < self.vocab_size
             and not self.music_state.has_open_tuplet()
+            and not in_full_header
             and (
                 FULL_TOKEN_TO_ID[grammar.BAR] in allow
                 or (not_capped and self.music_state.mode in _SAFE_SPAN_MODES)
             )
         ):
             allow.add(PARTIAL_BAR_ID)
+
+        if in_full_header:
+            for _bt in grammar.BAR_LIKES:
+                _bid = FULL_TOKEN_TO_ID.get(_bt)
+                if _bid is not None:
+                    allow.discard(_bid)
 
         allow = {
             tid
@@ -1529,6 +1546,13 @@ class BekernFullGrammarState:
             allow: Set[int] = set(_LAYER3_BODY_IDS)
             allow.add(TEXT_SPAN_CLOSE_TOKEN_ID)
             return allow, False
+
+        if self.expect_group_symbol:
+            return {
+                FULL_TOKEN_TO_ID[t]
+                for t in grammar._GROUP_SYMBOLS
+                if t in FULL_TOKEN_TO_ID and FULL_TOKEN_TO_ID[t] < self.vocab_size
+            }, False
 
         if self.transpose_args_left > 0:
             return set(_TRANSPOSE_ARG_IDS), False
@@ -1618,7 +1642,28 @@ class BekernFullGrammarState:
         if tok != PARTIAL_BAR_TOKEN:
             self.last_was_partial_bar = False
 
-        # 0. Active argument mini-states (<transpose>, <multirest>, tup-open).
+        # 0. Active argument mini-states (<group>, <transpose>, <multirest>, tup-open).
+        if self.expect_group_symbol:
+            if tok not in grammar._GROUP_SYMBOLS:
+                raise ValueError(
+                    f"expected group symbol after <group>, got {tok!r}"
+                )
+            self.expect_group_symbol = False
+            self._record_ext_step(tok)
+            self.pos += 1
+            return
+
+        if self.in_staff_def:
+            if tok in grammar.BAR_LIKES or tok == PARTIAL_BAR_TOKEN:
+                raise ValueError(f"bar token {tok!r} forbidden inside <staff-def>")
+            if not (tok.startswith("lines-") or tok in ("tuning-guitar-std", "tuning-lute-ren")):
+                self.in_staff_def = False
+
+        if self.schema == "<schema:full>" and self.music_state.header_open and (
+            tok in grammar.BAR_LIKES or tok == PARTIAL_BAR_TOKEN
+        ):
+            raise ValueError(f"bar token {tok!r} forbidden inside <schema:full> system header")
+
         if self.transpose_args_left > 0:
             if tok not in _TRANSPOSE_ARG_SET:
                 raise ValueError(
@@ -1801,7 +1846,24 @@ class BekernFullGrammarState:
         if tok in grammar.STEPS:
             self.sys_note_count += 1
 
-        # 4b. Mini-state openers (<transpose>, <multirest>, tup-open).
+        # 4b. Mini-state openers (<group>, <staff-def>, <transpose>, <multirest>, tup-open).
+        if tok == "<group>":
+            if self.music_state.mode not in _SAFE_SPAN_MODES:
+                raise ValueError(f"<group> not allowed in mode {self.music_state.mode!r}")
+            self.expect_group_symbol = True
+            self.in_staff_def = False
+            self._record_ext_step(tok)
+            self.pos += 1
+            return
+
+        if tok == "<staff-def>":
+            if self.music_state.mode not in _SAFE_SPAN_MODES:
+                raise ValueError(f"<staff-def> not allowed in mode {self.music_state.mode!r}")
+            self.in_staff_def = True
+            self._record_ext_step(tok)
+            self.pos += 1
+            return
+
         if tok == "<transpose>":
             if self.music_state.mode not in _SAFE_SPAN_MODES:
                 raise ValueError(f"<transpose> not allowed in mode {self.music_state.mode!r}")
@@ -1813,6 +1875,8 @@ class BekernFullGrammarState:
         if tok == "<multirest>":
             if self.music_state.mode not in _SAFE_SPAN_MODES:
                 raise ValueError(f"<multirest> not allowed in mode {self.music_state.mode!r}")
+            self.music_state.header_open = False
+            self.in_staff_def = False
             self.multirest_state = 1
             self._record_ext_step(tok)
             self.pos += 1
@@ -1928,6 +1992,8 @@ class BekernFullGrammarState:
                 raise ValueError(
                     f"extended music token {tok!r} not allowed in mode {self.music_state.mode!r}"
                 )
+            if tok in ("mrep-1", "mrep-2", "mrep-4", "<pickup>"):
+                self.music_state.header_open = False
             self._record_ext_step(tok)
             self.pos += 1
             return

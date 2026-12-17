@@ -251,3 +251,47 @@ def test_round3_remaining_beat_forbidden_chord_grace_and_active_tsig() -> None:
     forb_poly = bar_kv_rewind._remaining_beat_forbidden_ids(st_poly, vm)
     assert vm["whole"] in forb_poly
     assert vm["quarter"] not in forb_poly
+
+
+def test_group_and_staff_def_forbid_bar_likes_and_restrict_group_symbols() -> None:
+    """Scout 2/6: <group> restricts successors to _GROUP_SYMBOLS; <staff-def> & <schema:full> header forbid BAR_LIKES."""
+    t2i = bekern_full.FULL_TOKEN_TO_ID
+    st = bekern_full.BekernFullGrammarState(strict=False, allow_percussion_tab=True)
+    st.step("<schema:full>")
+    st.step("<group>")
+    allow_grp, eos_grp = st.allowed()
+    assert eos_grp is False
+    expected_grp_ids = {t2i[s] for s in grammar._GROUP_SYMBOLS if s in t2i}
+    assert allow_grp == expected_grp_ids
+    for bt in grammar.BAR_LIKES:
+        assert t2i[bt] not in allow_grp
+    with pytest.raises(ValueError):
+        st.step("bar")
+    st.step("brace")
+
+    st.step("<part>")
+    st.step("<staff-def>")
+    allow_sd, _ = st.allowed()
+    for bt in grammar.BAR_LIKES:
+        assert t2i[bt] not in allow_sd
+    with pytest.raises(ValueError):
+        st.step("bar")
+    with pytest.raises(ValueError):
+        st.step("bar-double")
+
+    # Still in <schema:full> system header after clef/key/time: BAR_LIKES remain forbidden until a musical event
+    for tok in ("clef-G-2", "key+0", "time-4-4"):
+        st.step(tok)
+    allow_hdr, _ = st.allowed()
+    for bt in grammar.BAR_LIKES:
+        assert t2i[bt] not in allow_hdr
+    with pytest.raises(ValueError):
+        st.step("bar")
+
+    # Once a musical event is emitted, barline becomes legal again
+    for tok in ("whole", "C", "4"):
+        st.step(tok)
+    allow_body, _ = st.allowed()
+    assert t2i["bar"] in allow_body
+    st.step("bar")
+

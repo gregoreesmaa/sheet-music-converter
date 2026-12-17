@@ -253,6 +253,19 @@ def _has_note_content(toks: Sequence[str]) -> bool:
     return False
 
 
+def _has_unpitched_content(toks: Sequence[str]) -> bool:
+    """Return True iff sequence contains unpitched/percussion note content."""
+    for tok in toks:
+        if tok == "unpitched" or tok.startswith("nh-"):
+            return True
+    return False
+
+
+def _is_tab_clef_tok(tok: str) -> bool:
+    """Return True iff ``tok`` declares a TAB staff clef."""
+    return tok in grammar.TAB_CLEFS or tok.startswith("clef-TAB") or tok.startswith("clef-T-")
+
+
 _MUSICAL_HEADER_EXACT: Set[str] = {"<part>", "<staff-def>", "<group>", "<part_name>", "<transpose>"}
 
 
@@ -286,6 +299,8 @@ class BarAnchor:
     cur_sys_toks: List[str] = field(default_factory=list)
     prev_sys_toks: Optional[List[str]] = None
     header_tok_count: int = 0
+    tab_staves: Set[int] = field(default_factory=set)
+    in_leading_bar_header: bool = False
 
 
 def _extract_staff_vcurs_tsig(gs: Any) -> Tuple[List[float], Optional[float]]:
@@ -313,7 +328,7 @@ def _extract_staff_vcurs_tsig(gs: Any) -> Tuple[List[float], Optional[float]]:
     return active_vcurs, (None if tsig is None else float(tsig))
 
 
-_GROUP_SYMBOLS: Set[str] = {"brace", "bracket", "square", "line", "none"}
+_GROUP_SYMBOLS: Set[str] = {"brace", "bracket", "barline", "square", "line", "none"}
 
 
 class BarAnchorMonitor:
@@ -373,6 +388,7 @@ class BarAnchorMonitor:
         self.header_tok_count: int = 0
         self.last_sys_loop_flagged: bool = False
         self.last_sys_loop_dice: float = 0.0
+        self.tab_staves: Set[int] = set()
 
         # Leading Layer-0 bar header tracking (set True at <bos>/<sys>, cleared permanently on any non-header token)
         self.in_leading_bar_header: bool = True
@@ -459,6 +475,8 @@ class BarAnchorMonitor:
             cur_sys_toks=list(self.cur_sys_toks),
             prev_sys_toks=list(self.prev_sys_toks) if self.prev_sys_toks is not None else None,
             header_tok_count=int(self.header_tok_count),
+            tab_staves=set(self.tab_staves),
+            in_leading_bar_header=bool(self.in_leading_bar_header),
         )
 
     def restore_anchor(self, anchor: BarAnchor) -> Optional[Any]:
@@ -473,6 +491,8 @@ class BarAnchorMonitor:
         self.cur_sys_toks = list(anchor.cur_sys_toks)
         self.prev_sys_toks = list(anchor.prev_sys_toks) if anchor.prev_sys_toks is not None else None
         self.header_tok_count = int(anchor.header_tok_count)
+        self.tab_staves = set(anchor.tab_staves)
+        self.in_leading_bar_header = bool(anchor.in_leading_bar_header)
         self.reset_bar_buffers()
         return copy.deepcopy(anchor.guard_state) if anchor.guard_state is not None else None
 
@@ -507,6 +527,8 @@ class BarAnchorMonitor:
         voice_err = 0.0
         conflicting_staves: Set[int] = set()
         for st_idx, (active_vcurs, tsig) in enumerate(all_staves):
+            if st_idx in self.tab_staves:
+                continue
             if active_vcurs and tsig is not None and float(tsig) > 0.0:
                 ts = float(tsig)
                 # Exempt legitimate underfilled pickup / opening anacrusis / partial final bar
@@ -600,11 +622,8 @@ class BarAnchorMonitor:
                 return False, float(dice)
         return True, float(dice)
 
-    def evaluate_loop_trigger(
-        self,
-        sys_visual_cos: Optional[float] = None,
-    ) -> Tuple[Optional[str], float]:
-        """Check 2-bar verbatim loop or cross-system verbatim loop (token-sequence Dice >= ``loop_dice_thr``)."""
+    def evaluate_bar_loop(self) -> Tuple[Optional[str], float]:
+        """Check 2-bar verbatim loop or 4-bar unpitched percussion cycle (period=4 repeated >=3x)."""
         if not self.cfg.cross_sys_loop_enabled:
             return None, 0.0
         thr = float(self.cfg.loop_dice_thr)
@@ -621,6 +640,34 @@ class BarAnchorMonitor:
                 dice_2bar = _token_sequence_dice(cur_2bar, prev_2bar)
                 if dice_2bar >= thr:
                     return "loop_2bar", float(dice_2bar)
+        # (a1b) 4-bar unpitched percussion cycle repeated >= 3 times (12 consecutive bars)
+        all_bars = list(self.recent_bars_toks) + ([list(self.cur_bar_toks)] if self.cur_bar_toks else [])
+        if len(all_bars) >= 12:
+            blk0 = [t for b in all_bars[-12:-8] for t in b]
+            blk1 = [t for b in all_bars[-8:-4] for t in b]
+            blk2 = [t for b in all_bars[-4:] for t in b]
+            if (
+                len(blk0) >= min_toks
+                and len(blk1) >= min_toks
+                and len(blk2) >= min_toks
+                and _has_unpitched_content(blk2)
+            ):
+                d01 = _token_sequence_dice(blk0, blk1)
+                d12 = _token_sequence_dice(blk1, blk2)
+                if d01 >= thr and d12 >= thr:
+                    return "loop_4bar", float(min(d01, d12))
+        return None, 0.0
+
+    def evaluate_loop_trigger(
+        self,
+        sys_visual_cos: Optional[float] = None,
+    ) -> Tuple[Optional[str], float]:
+        """Check 2-bar/4-bar verbatim loop or cross-system verbatim loop (Dice >= ``loop_dice_thr``)."""
+        if not self.cfg.cross_sys_loop_enabled:
+            return None, 0.0
+        bar_reason, bar_dice = self.evaluate_bar_loop()
+        if bar_reason is not None:
+            return bar_reason, bar_dice
         # (a2) Current <sys> block vs immediately preceding <sys> block
         sys_flagged, dice_sys = self.evaluate_sys_loop(sys_visual_cos=sys_visual_cos)
         if sys_flagged:
@@ -654,6 +701,8 @@ class BarAnchorMonitor:
     def should_check_visual_kl(self) -> bool:
         if not self.cfg.visual_kl_enabled or float(self.cfg.visual_kl_thr) <= 0.0:
             return False
+        if self.tab_staves:
+            return False
         if len(self.cur_bar_all_pitches) < 4 or not self.cur_bar_probs:
             return False
         mean_prob = sum(self.cur_bar_probs) / max(1, len(self.cur_bar_probs))
@@ -667,6 +716,57 @@ class BarAnchorMonitor:
             return True
         return False
 
+    def _advance_leading_header_state(self, tok: str) -> bool:
+        """Advance leading Layer-0 header tracking on ``tok``; return True if a header unit completed."""
+        should_snapshot_hdr = False
+        if not self.in_leading_bar_header:
+            return False
+        if tok in ("<bos>", "<pad>", "<eos>"):
+            return False
+        if tok in _BAR_CLOSE_TOKENS:
+            return False
+        if self._in_part_name_span:
+            if tok == "</text_span>":
+                self._in_part_name_span = False
+                should_snapshot_hdr = True
+        elif self._pending_transpose_args > 0:
+            self._pending_transpose_args -= 1
+            if self._pending_transpose_args == 0:
+                should_snapshot_hdr = True
+        elif tok == "<part_name>":
+            self._in_part_name_span = True
+            self._after_staff_def = False
+            self._after_group = False
+        elif tok == "<transpose>":
+            self._pending_transpose_args = 2
+            self._after_staff_def = False
+            self._after_group = False
+        elif tok.startswith("<schema:") or tok.startswith("clef-") or tok.startswith("key") or tok.startswith("time-") or tok == "<part>":
+            self._after_staff_def = False
+            self._after_group = False
+            should_snapshot_hdr = True
+        elif tok == "<staff-def>":
+            self._after_staff_def = True
+            self._after_group = False
+            should_snapshot_hdr = True
+        elif self._after_staff_def and (tok.startswith("lines-") or tok in ("tuning-guitar-std", "tuning-lute-ren")):
+            self._after_staff_def = False
+            should_snapshot_hdr = True
+        elif tok == "<group>":
+            self._after_group = True
+            self._after_staff_def = False
+            should_snapshot_hdr = True
+        elif self._after_group and tok in _GROUP_SYMBOLS:
+            self._after_group = False
+            should_snapshot_hdr = True
+        elif tok == "<sys>":
+            should_snapshot_hdr = True
+        else:
+            self.in_leading_bar_header = False
+            self._after_staff_def = False
+            self._after_group = False
+        return should_snapshot_hdr
+
     def observe_token(
         self,
         tok_id: int,
@@ -675,6 +775,7 @@ class BarAnchorMonitor:
         logprob: float = 0.0,
         step_logits: Optional[torch.Tensor] = None,
         sys_visual_cos: Optional[float] = None,
+        _header_already_advanced: bool = False,
     ) -> str:
         """Advance monitor & grammar state on one emitted token.
 
@@ -682,6 +783,18 @@ class BarAnchorMonitor:
         """
         tok = self.tok_str(tok_id)
         in_txt = self.in_text_span()
+
+        # Ignore BAR_LIKES emitted while still inside the leading system/bar header
+        if not in_txt and tok in _BAR_CLOSE_TOKENS and self.in_leading_bar_header:
+            if tok:
+                try:
+                    self.grammar_state.step(tok)
+                except ValueError:
+                    pass
+            return "normal"
+
+        if not _header_already_advanced and not in_txt and tok != "<sys>":
+            self._advance_leading_header_state(tok)
 
         # Track bar-level metadata before stepping
         if not in_txt:
@@ -694,6 +807,16 @@ class BarAnchorMonitor:
                 self.cur_bar_is_multirest = True
                 self._last_pitch_staff = None
             elif tok.startswith("clef-"):
+                ms = getattr(self.grammar_state, "music_state", self.grammar_state)
+                st_idx = (
+                    int(getattr(ms, "header_clefs", 0))
+                    if (self.in_leading_bar_header or bool(getattr(ms, "header_open", False)))
+                    else self.current_staff_idx()
+                )
+                if _is_tab_clef_tok(tok):
+                    self.tab_staves.add(st_idx)
+                else:
+                    self.tab_staves.discard(st_idx)
                 self.cur_bar_clef_changed.add(self.current_staff_idx())
                 self._last_pitch_staff = None
             elif tok in _STEP_TO_SEMITONE:
@@ -807,54 +930,14 @@ class BarAnchorMonitor:
                 )
             return "normal"
 
-        should_snapshot_hdr = False
-        if self.in_leading_bar_header:
-            if self._in_part_name_span:
-                if tok == "</text_span>":
-                    self._in_part_name_span = False
-                    should_snapshot_hdr = True
-            elif self._pending_transpose_args > 0:
-                self._pending_transpose_args -= 1
-                if self._pending_transpose_args == 0:
-                    should_snapshot_hdr = True
-            elif tok == "<part_name>":
-                self._in_part_name_span = True
-                self._after_staff_def = False
-                self._after_group = False
-            elif tok == "<transpose>":
-                self._pending_transpose_args = 2
-                self._after_staff_def = False
-                self._after_group = False
-            elif tok.startswith("<schema:") or tok.startswith("clef-") or tok.startswith("key") or tok.startswith("time-") or tok == "<part>":
-                self._after_staff_def = False
-                self._after_group = False
-                should_snapshot_hdr = True
-            elif tok == "<staff-def>":
-                self._after_staff_def = True
-                self._after_group = False
-                should_snapshot_hdr = True
-            elif self._after_staff_def and tok.startswith("lines-"):
-                self._after_staff_def = False
-                should_snapshot_hdr = True
-            elif tok == "<group>":
-                self._after_group = True
-                self._after_staff_def = False
-                should_snapshot_hdr = True
-            elif self._after_group and tok in _GROUP_SYMBOLS:
-                self._after_group = False
-                should_snapshot_hdr = True
-            elif tok == "<sys>":
-                should_snapshot_hdr = True
-            else:
-                self.in_leading_bar_header = False
-                self._after_staff_def = False
-                self._after_group = False
+        should_snapshot_hdr = self._advance_leading_header_state(tok)
 
         ev = self.observe_token(
             int(tok_id),
             prob=prob,
             logprob=logprob,
             step_logits=step_logits,
+            _header_already_advanced=True,
         )
         if ev == "sys" or should_snapshot_hdr:
             if kv_len is not None:
@@ -885,8 +968,8 @@ class BarAnchorMonitor:
             self.prev_bar_pitch_contour = tuple(self.cur_bar_all_pitches)
         if self.cur_bar_toks:
             self.recent_bars_toks.append(list(self.cur_bar_toks))
-            if len(self.recent_bars_toks) > 6:
-                self.recent_bars_toks = self.recent_bars_toks[-6:]
+            if len(self.recent_bars_toks) > 16:
+                self.recent_bars_toks = self.recent_bars_toks[-16:]
         try:
             self.grammar_state.step(bar_tok)
         except ValueError:
@@ -1084,6 +1167,8 @@ def _beam_redecode_bar(
     ignore_lp_drop: bool = False,
     past_ref_anchor: Any = None,
     vcd_alpha: float = 0.0,
+    trig_reason: Optional[str] = None,
+    failed_errs: Optional[Dict[str, float]] = None,
 ) -> Optional[Tuple[List[int], float, Dict[str, float]]]:
     """Run a ``k <= beam_k`` remaining-beat-constrained beam from ``anchor`` for a single bar.
 
@@ -1097,6 +1182,26 @@ def _beam_redecode_bar(
         sum(1 for tid in failed_bar_ids if tid == staff_tid) + 1
         if staff_tid is not None
         else 1
+    )
+    ms_anchor = getattr(anchor.grammar_state, "music_state", anchor.grammar_state)
+    declared_staves = (
+        int(ms_anchor._declared_staff_count())
+        if hasattr(ms_anchor, "_declared_staff_count")
+        else int(getattr(ms_anchor, "header_clefs", 0) or 0)
+    )
+    header_staves = max(
+        declared_staves,
+        int(monitor.expected_sys_staves or 0),
+        int(anchor.expected_sys_staves or 0),
+    )
+    failed_is_zero_err = (
+        trig_reason == "visual_kl"
+        or (
+            failed_errs is not None
+            and float(failed_errs.get("meter_err", 0.0)) <= 1e-3
+            and float(failed_errs.get("staff_err", 0.0)) <= 0.0
+            and float(failed_errs.get("max_reg_jump", 0.0)) < float(cfg.register_jump_semitones)
+        )
     )
     n_staves = max(
         1,
@@ -1304,13 +1409,17 @@ def _beam_redecode_bar(
             allowed = _allowed_id_set(gs_cur, eos_id=eos_id)
             forb = _remaining_beat_forbidden_ids(gs_cur, monitor.tok_to_id) | beam_forb_ids
             mask = _build_allowed_mask(allowed, vocab_size, device, forb_ids=forb)
-            # Ban completing the exact failed greedy bar sequence
+            # Ban completing the exact failed greedy bar sequence (and any barline-only swap on 0-err bars)
             if (
                 len(b["ids"]) + 1 == len(failed_bar_ids)
                 and b["ids"] == failed_bar_ids[:-1]
                 and failed_bar_ids[-1] < vocab_size
             ):
                 mask[failed_bar_ids[-1]] = float("-inf")
+                if failed_is_zero_err:
+                    for _bc_id in bar_close_ids:
+                        if 0 <= _bc_id < vocab_size:
+                            mask[_bc_id] = float("-inf")
             masked = step_lg + mask
             if not torch.isfinite(masked).any():
                 continue
@@ -1327,6 +1436,13 @@ def _beam_redecode_bar(
                 in_txt = bool(getattr(gs_cur, "in_text_span", False))
                 if not in_txt and tok in _BAR_CLOSE_TOKENS:
                     if new_ids == failed_bar_ids:
+                        continue
+                    if (
+                        failed_is_zero_err
+                        and len(failed_bar_ids) >= 2
+                        and len(new_ids) >= 2
+                        and new_ids[:-1] == failed_bar_ids[:-1]
+                    ):
                         continue
                     errs = monitor.compute_bar_errors(
                         bar_tok=tok,
@@ -1384,6 +1500,23 @@ def _beam_redecode_bar(
     conflicting_staves = set(getattr(monitor, "conflicting_staves", set()))
     bar_rest_tid = monitor.tok_to_id.get("bar-rest")
     for _score, win_lp, win_ids, win_errs in finished:
+        # Fix A: on 0-error bars (e.g. pure visual_kl trigger), never accept a barline-only swap
+        # and require 0 errors + non-degrading logprob without barline-only swap.
+        if failed_is_zero_err:
+            if len(failed_bar_ids) >= 2 and len(win_ids) >= 2 and win_ids[:-1] == failed_bar_ids[:-1]:
+                continue
+            if float(win_errs.get("voice_err", 0.0)) > 1e-3:
+                continue
+            if not ignore_lp_drop and win_lp < failed_raw_lp:
+                continue
+        # Fix B: reject candidates whose |staves_in_bar - header_staves| worsens or
+        # creates a partial-staff fragment bar on 8+st conductor scores.
+        win_staves = int(round(win_errs.get("n_staves", 1.0)))
+        if header_staves >= 2 and failed_bar_ids != [int(eos_id)]:
+            if abs(win_staves - header_staves) > abs(failed_staves - header_staves):
+                continue
+            if header_staves >= 8 and failed_staves == header_staves and 0 < win_staves < header_staves:
+                continue
         win_has_pitched = any(monitor.tok_str(t) in _STEP_TO_SEMITONE for t in win_ids)
         eff_max_drop = (
             float(cfg.bar_rest_to_pitched_max_lp_drop)
@@ -1558,6 +1691,7 @@ def generate_with_bar_kv_rewind(
         "register": 0,
         "visual_kl": 0,
         "loop_2bar": 0,
+        "loop_4bar": 0,
         "cross_sys_loop": 0,
         "zero_bar_eos": 0,
     }
@@ -1694,9 +1828,18 @@ def generate_with_bar_kv_rewind(
                 opened_text_span = True
 
             if next_id == eos_id:
+                _reserved_csl_eos = (
+                    1
+                    if (
+                        rw_cfg.cross_sys_loop_enabled
+                        and int(rw_cfg.max_rewinds_per_page) >= 2
+                        and trigger_reasons.get("cross_sys_loop", 0) == 0
+                    )
+                    else 0
+                )
                 if (
                     rw_cfg.enabled
-                    and n_triggered < int(rw_cfg.max_rewinds_per_page)
+                    and n_triggered < int(rw_cfg.max_rewinds_per_page) - _reserved_csl_eos
                     and len(out_ids) >= 2
                     and monitor.evaluate_zero_bar_eos()
                 ):
@@ -1728,6 +1871,7 @@ def generate_with_bar_kv_rewind(
                         ignore_lp_drop=True,
                         past_ref_anchor=eos_past_ref,
                         vcd_alpha=eos_vcd_alpha,
+                        trig_reason="zero_bar_eos",
                     )
                     if win is not None:
                         win_ids, _win_lp, _win_errs = win
@@ -1841,11 +1985,27 @@ def generate_with_bar_kv_rewind(
                 trig_reason: Optional[str] = None
                 failed_errs: Dict[str, float] = {"meter_err": 0.0, "voice_err": 0.0, "staff_err": 0.0, "max_reg_jump": 0.0}
                 if rw_cfg.enabled and n_triggered < int(rw_cfg.max_rewinds_per_page) and anchor is not None:
+                    _reserved_csl = (
+                        1
+                        if (
+                            rw_cfg.cross_sys_loop_enabled
+                            and int(rw_cfg.max_rewinds_per_page) >= 2
+                            and trigger_reasons.get("cross_sys_loop", 0) == 0
+                        )
+                        else 0
+                    )
+                    _non_csl_budget = int(rw_cfg.max_rewinds_per_page) - _reserved_csl
                     trig_reason, failed_errs = monitor.evaluate_trigger_a(
                         bar_tok=bar_tok,
                         sys_visual_cos=_cur_sys_cos,
                     )
-                    if trig_reason is None and monitor.should_check_visual_kl():
+                    if trig_reason is not None and trig_reason != "cross_sys_loop" and n_triggered >= _non_csl_budget:
+                        trig_reason = None
+                    if (
+                        trig_reason is None
+                        and n_triggered < _non_csl_budget
+                        and monitor.should_check_visual_kl()
+                    ):
                         visual_kl_checks += 1
                         if cached_mem_blank is None:
                             blank_img = torch.ones_like(images)
@@ -1878,7 +2038,7 @@ def generate_with_bar_kv_rewind(
                         float(rw_cfg.vcd_alpha)
                         if (
                             float(rw_cfg.vcd_alpha) > 0.0
-                            and trig_reason in ("loop_2bar", "cross_sys_loop", "visual_kl", "zero_bar_eos")
+                            and trig_reason in ("loop_2bar", "loop_4bar", "cross_sys_loop", "visual_kl", "zero_bar_eos")
                         )
                         else 0.0
                     )
@@ -1895,6 +2055,8 @@ def generate_with_bar_kv_rewind(
                         device=device,
                         past_ref_anchor=bar_past_ref,
                         vcd_alpha=bar_vcd_alpha,
+                        trig_reason=trig_reason,
+                        failed_errs=failed_errs,
                     )
                     if win is not None:
                         win_ids, _win_lp, _win_errs = win

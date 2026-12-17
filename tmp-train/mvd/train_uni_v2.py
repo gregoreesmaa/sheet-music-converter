@@ -4458,9 +4458,10 @@ def compute_visual_grounding_loss(
             anchor_mask[b, :n_b] = 1.0
 
     # Gather decoder hidden states at <= 128 structural anchors
-    h_s = dec_h.gather(1, anchor_idx.unsqueeze(-1).expand(B, max_found, D))  # (B, S, D)
     last_layer = model.dec_layers[-1]
     ca = last_layer.cross_attn
+    proj_dtype = ca.q_proj.weight.dtype
+    h_s = dec_h.gather(1, anchor_idx.unsqueeze(-1).expand(B, max_found, D)).to(dtype=proj_dtype)  # (B, S, D)
     q_in = last_layer.norm2(h_s)
     if getattr(ca, "use_mode_gate", False):
         alpha = torch.sigmoid(ca.mode_gate(q_in)).to(q_in.dtype)
@@ -4494,9 +4495,11 @@ def compute_visual_grounding_loss(
             if getattr(lyr, "owns_cross_kv", False):
                 owner_layer = lyr
                 break
+        kv_dtype = owner_layer.cross_attn.k_proj.weight.dtype
+        _cf = router_info.get("coord_feat")
         k_bank, _ = owner_layer.cross_attn.project_kv(
-            mem_final,
-            coord_feat=router_info.get("coord_feat"),
+            mem_final.to(dtype=kv_dtype),
+            coord_feat=_cf.to(dtype=kv_dtype) if isinstance(_cf, torch.Tensor) else _cf,
         )
 
     if getattr(ca, "use_diff_attn", False):

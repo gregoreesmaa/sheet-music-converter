@@ -922,5 +922,279 @@ def test_evaluate_sys_loop_visual_band_cosine_gate():
     assert flagged_none is True
 
 
+class _ScriptedKvModel:
+    """Minimal CPU-only scripted KV model for deterministic _beam_redecode_bar / generate tests."""
+
+    def __init__(self, vocab_size: int, step_logits_fn):
+        self.vocab_size = int(vocab_size)
+        self._step_logits_fn = step_logits_fn
+        self.mtp_heads = None
+
+        class _Cfg:
+            def __init__(self, vs: int):
+                self.vocab_size = vs
+                self.bekern_full = True
+                self.mode_gate_conf_thresh = 0.5
+
+            def resolved_bos_id(self) -> int:
+                return bekern_full.BOS_ID
+
+            def resolved_eos_id(self) -> int:
+                return bekern_full.EOS_ID
+
+        self.cfg = _Cfg(vocab_size)
+        self.tok_emb_text = None
+        self.lm_head_text = None
+        self.text_mode_gate = None
+
+    def encode_image(self, images: torch.Tensor, return_aux: bool = True):
+        mem = torch.zeros((images.shape[0], 4, 8), dtype=torch.float32)
+        return mem, ({} if return_aux else None), {"coord_feat": None}
+
+    def precompute_cross_kv(self, mem: torch.Tensor, coord_feat=None):
+        return []
+
+    def _slice_music_prefix_kvs(self, past_kvs, start: int, end: int):
+        return list(past_kvs[start:end])
+
+    def _decode_tokens_impl(
+        self,
+        tok_ids: torch.Tensor,
+        memory=None,
+        return_mtp: bool = False,
+        return_aux: bool = False,
+        past_kvs=None,
+        use_cache: bool = True,
+        apply_tok_dropout: bool = False,
+        out_extra=None,
+    ):
+        hist = list(past_kvs) if past_kvs is not None else []
+        seq = tok_ids[0].tolist()
+        out_lg = []
+        for tid in seq:
+            hist.append(int(tid))
+            lg = self._step_logits_fn(list(hist), self.vocab_size)
+            out_lg.append(lg)
+        logits = torch.stack(out_lg, dim=0).unsqueeze(0)
+        return logits, None, None, None, hist
+
+
+def test_fix_a_visual_kl_rejects_barline_only_swap():
+    """Fix A: pure visual_kl rewind on a 0-err bar must NEVER accept a barline-only swap."""
+    t2i = bekern_full.FULL_TOKEN_TO_ID
+    vs = bekern_full.FULL_VOCAB_SIZE
+    cfg = bar_kv_rewind.BarRewindConfig(enabled=True, beam_k=4, max_lp_drop=2.5, visual_kl_enabled=True)
+    mon = bar_kv_rewind.BarAnchorMonitor(vocab_size=vs, cfg=cfg)
+    for tok in ("<schema:full>", "clef-G-2", "key+0", "time-4-4"):
+        mon.observe_token(t2i[tok])
+    anchor = mon.snapshot_anchor(
+        kv_len=4,
+        out_len=5,
+        trigger_id=t2i["time-4-4"],
+        guard_state=None,
+        text_span_count=0,
+        pending_close=False,
+    )
+    failed_toks = ["whole", "C", "4", "bar"]
+    failed_ids = [t2i[t] for t in failed_toks]
+
+    # Model strongly prefers the exact same body `whole C 4` and at the barline prefers
+    # `bar` (banned) then `bar-double` / `bar-light-heavy` (must also be rejected!).
+    def _logits_fn(hist, vocab_size):
+        lg = torch.full((vocab_size,), -20.0, dtype=torch.float32)
+        pos = len(hist) - 1  # 0 after trigger_id
+        if pos == 0:
+            lg[t2i["whole"]] = 10.0
+        elif pos == 1:
+            lg[t2i["C"]] = 10.0
+        elif pos == 2:
+            lg[t2i["4"]] = 10.0
+        elif pos == 3:
+            lg[t2i["bar"]] = 10.0
+            lg[t2i["bar-double"]] = 9.9
+            lg[t2i["bar-light-heavy"]] = 9.8
+        return lg
+
+    model = _ScriptedKvModel(vs, _logits_fn)
+    win = bar_kv_rewind._beam_redecode_bar(
+        model=model,
+        past_kvs_anchor=[],
+        anchor=anchor,
+        monitor=mon,
+        failed_bar_ids=failed_ids,
+        failed_raw_lp=-0.1,
+        eos_id=bekern_full.EOS_ID,
+        cfg=cfg,
+        device=torch.device("cpu"),
+        trig_reason="visual_kl",
+        failed_errs={"meter_err": 0.0, "voice_err": 0.0, "staff_err": 0.0, "max_reg_jump": 0.0},
+    )
+    assert win is None, f"visual_kl must never accept a barline-only swap, got {win}"
+
+
+def test_fix_b_rejects_partial_staff_fragment_bar_on_conductor_score():
+    """Fix B: reject rewind candidates that worsen |staves - header_staves| or fragment 8+st bars."""
+    t2i = bekern_full.FULL_TOKEN_TO_ID
+    vs = bekern_full.FULL_VOCAB_SIZE
+    cfg = bar_kv_rewind.BarRewindConfig(enabled=True, beam_k=4, max_lp_drop=5.0)
+    mon = bar_kv_rewind.BarAnchorMonitor(vocab_size=vs, cfg=cfg)
+    mon.observe_token(t2i["<schema:full>"])
+    for _ in range(8):
+        for tok in ("<part>", "<staff-def>", "clef-G-2", "key+0", "time-4-4"):
+            mon.observe_token(t2i[tok])
+    anchor = mon.snapshot_anchor(
+        kv_len=10,
+        out_len=11,
+        trigger_id=t2i["time-4-4"],
+        guard_state=None,
+        text_span_count=0,
+        pending_close=False,
+    )
+    # Failed bar had all 8 staves (7 <staff> separators) with a minor meter error on staff 0
+    failed_toks = ["half", "C", "4"] + ["<staff>", "whole", "C", "4"] * 7 + ["bar"]
+    failed_ids = [t2i[t] for t in failed_toks]
+
+    # Model proposes a 1-staff fragment bar (`whole C 4 bar`) — must be REJECTED!
+    def _logits_fn(hist, vocab_size):
+        lg = torch.full((vocab_size,), -20.0, dtype=torch.float32)
+        pos = len(hist) - 1
+        if pos == 0:
+            lg[t2i["whole"]] = 10.0
+        elif pos == 1:
+            lg[t2i["C"]] = 10.0
+        elif pos == 2:
+            lg[t2i["4"]] = 10.0
+        elif pos == 3:
+            lg[t2i["bar"]] = 10.0
+        return lg
+
+    model = _ScriptedKvModel(vs, _logits_fn)
+    win = bar_kv_rewind._beam_redecode_bar(
+        model=model,
+        past_kvs_anchor=[],
+        anchor=anchor,
+        monitor=mon,
+        failed_bar_ids=failed_ids,
+        failed_raw_lp=-0.5,
+        eos_id=bekern_full.EOS_ID,
+        cfg=cfg,
+        device=torch.device("cpu"),
+        trig_reason="meter",
+        failed_errs={"meter_err": 2.0, "voice_err": 0.0, "staff_err": 0.0, "max_reg_jump": 0.0},
+    )
+    assert win is None, f"8-staff conductor score must reject 1-staff fragment bar, got {win}"
+
+
+def test_fix_c_tab_staff_guard_and_4bar_percussion_loop():
+    """Fix C: TAB staves exempt from meter/visual_kl triggers; 4-bar unpitched loop caught at 3x."""
+    t2i = bekern_full.FULL_TOKEN_TO_ID
+    vs = bekern_full.FULL_VOCAB_SIZE
+    cfg = bar_kv_rewind.BarRewindConfig(
+        enabled=True,
+        visual_kl_enabled=True,
+        visual_kl_conf_thr=0.80,
+        loop_dice_thr=0.90,
+        loop_min_toks=6,
+    )
+    mon_tab = bar_kv_rewind.BarAnchorMonitor(vocab_size=vs, cfg=cfg)
+    for tok in ("<schema:full>", "<part>", "<staff-def>", "lines-6", "clef-T-6", "key+0", "time-4-4"):
+        mon_tab.observe_token(t2i[tok])
+    assert 0 in mon_tab.tab_staves
+    # Prime bar 0 so anacrusis exemption is off
+    for tok in ("whole", "E", "2"):
+        mon_tab.observe_token(t2i[tok])
+    mon_tab.observe_token(t2i["bar"])
+    mon_tab.commit_bar_close("bar")
+    # Bar 1: severe underfill/overflow (5 quarter notes in 4/4) on TAB staff -> meter_err MUST be 0.0
+    for _ in range(5):
+        for tok in ("quarter", "E", "2"):
+            mon_tab.observe_token(t2i[tok], prob=0.99, logprob=-0.01)
+    errs = mon_tab.compute_bar_errors("bar")
+    assert errs["meter_err"] == 0.0
+    assert mon_tab.should_check_visual_kl() is False
+
+    # 4-bar unpitched percussion cycle repeated 3 times (12 bars total)
+    mon_perc = bar_kv_rewind.BarAnchorMonitor(vocab_size=vs, cfg=cfg)
+    for tok in ("<schema:full>", "clef-G-2", "key+0", "time-4-4"):
+        mon_perc.observe_token(t2i[tok])
+    cycle4 = [
+        ["unpitched", "quarter", "nh-x", "unpitched", "quarter", "nh-x", "unpitched", "half", "nh-x"],
+        ["unpitched", "half", "nh-x", "unpitched", "half", "nh-x"],
+        ["unpitched", "quarter", "nh-x", "unpitched", "half", "nh-x", "unpitched", "quarter", "nh-x"],
+        ["unpitched", "whole", "nh-x"],
+    ]
+    for rep in range(3):
+        for b_i, bar_body in enumerate(cycle4):
+            for tok in bar_body:
+                mon_perc.observe_token(t2i[tok])
+            ev = mon_perc.observe_token(t2i["bar"])
+            assert ev == "bar_close"
+            reason, dice = mon_perc.evaluate_bar_loop()
+            if rep == 2 and b_i == 3:
+                assert reason == "loop_4bar"
+                assert dice >= 0.90
+            mon_perc.commit_bar_close("bar")
+
+
+def test_fix_d_header_barline_ignored_and_cross_sys_loop_slot_reserved():
+    """Fix D: ignore BAR_LIKES in leading header; reserve >=1 rewind slot for cross_sys_loop."""
+    t2i = bekern_full.FULL_TOKEN_TO_ID
+    vs = bekern_full.FULL_VOCAB_SIZE
+    cfg = bar_kv_rewind.BarRewindConfig(enabled=True, max_rewinds_per_page=3, cross_sys_loop_enabled=True)
+    mon = bar_kv_rewind.BarAnchorMonitor(vocab_size=vs, cfg=cfg)
+
+    for tok in ("<schema:full>", "<group>", "brace", "<part>", "<staff-def>"):
+        assert mon.observe_token(t2i[tok]) == "normal"
+    assert mon.in_leading_bar_header is True
+    # Stray barline inside leading header must be ignored (returns "normal", NOT "bar_close")
+    assert mon.observe_token(t2i["bar"]) == "normal"
+    assert mon.observe_token(t2i["bar-double"]) == "normal"
+    assert mon.in_leading_bar_header is True
+
+    # Now finish header and emit a real bar -> must return "bar_close"
+    for tok in ("clef-G-2", "key+0", "time-4-4", "whole", "C", "4"):
+        assert mon.observe_token(t2i[tok]) == "normal"
+    assert mon.in_leading_bar_header is False
+    assert mon.observe_token(t2i["bar"]) == "bar_close"
+
+    # End-to-end budget reservation test: 4 meter-failing bars in sys0 with max_rewinds_per_page=3
+    # must spend at most 2 slots on `meter`, preserving 1 dedicated slot for `cross_sys_loop`.
+    script = [
+        "<schema:full>", "clef-G-2", "key+0", "time-4-4",
+        # Bar 0 (valid)
+        "whole", "C", "4", "bar",
+        # Bar 1, 2, 3, 4 (all underfilled: half C 4 bar -> meter error)
+        "half", "C", "4", "bar",
+        "half", "D", "4", "bar",
+        "half", "E", "4", "bar",
+        "half", "F", "4", "bar",
+    ]
+    script_ids = [t2i[t] for t in script] + [bekern_full.EOS_ID]
+
+    def _script_logits(hist, vocab_size):
+        lg = torch.full((vocab_size,), -20.0, dtype=torch.float32)
+        idx = len(hist) - 1  # hist starts with [BOS]
+        if 0 <= idx < len(script_ids):
+            lg[script_ids[idx]] = 10.0
+        else:
+            lg[bekern_full.EOS_ID] = 10.0
+        return lg
+
+    model = _ScriptedKvModel(vs, _script_logits)
+    img = torch.zeros((1, 1, 32, 32), dtype=torch.float32)
+    _seq, stats = bar_kv_rewind.generate_with_bar_kv_rewind(
+        model,
+        img,
+        max_len=64,
+        cfg=bar_kv_rewind.BarRewindConfig(enabled=True, max_rewinds_per_page=3, cross_sys_loop_enabled=True),
+        use_grammar=False,
+        use_mtp_spec=False,
+    )
+    tel = stats["rewind_telemetry"]
+    assert tel["trigger_reasons"]["meter"] == 2, f"expected meter capped at 2 (1 slot reserved for cross_sys_loop), got {tel}"
+    assert tel["n_triggered"] == 2
+
+
+
 
 
