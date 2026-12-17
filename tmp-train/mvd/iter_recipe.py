@@ -968,6 +968,44 @@ def recipe_iter37() -> Recipe:
     )
 
 
+def recipe_iter38() -> Recipe:
+    """Iter 38: inherits iter37 + staff-stratified real_hw (v15_iter38), directed real_hw->multi-staff hw_sim G11 style transfer, and 24-part hw_sim JIT cap."""
+    base = recipe_iter37()
+    s2 = copy.deepcopy(base.stage("s2_full"))
+    s2.notes = (
+        "Iter 38 Two-Gear UniOMR-144M (v3_rebalanced_140m): inherits iter37 and enables "
+        "--stratified-preset v15_iter38 (staff-stratified real_hw_3plus 6% / real_hw_1_2 4% so 1-staff folk tunes "
+        "never drown out multi-staff real HW), --g11-directed-realhw-style-prob 0.35 (directed real_hw -> multi-staff "
+        "hw_sim staff-notched FDA + local-band style transfer), and --online-jit-hwsim-max-parts 24."
+    )
+    s2.flags.update(
+        {
+            "--stratified-preset": "v15_iter38",
+            "--max-run-epochs-per-bucket": (
+                "real_hw_3plus:16,real_hw_1_2:8,pre_engraved:12,orchestral_8plus:10,"
+                "printed_tails_perc_tab:10,real_hw_pseudo:4,neg_control:6"
+            ),
+            "--g11-directed-realhw-style-prob": 0.35,
+            "--online-jit-hwsim-max-parts": 24,
+        }
+    )
+    return Recipe(
+        tag="iter38",
+        preset="v3_rebalanced_140m",
+        description=(
+            "Iter 38 Two-Gear UniOMR-144M (v3_rebalanced_140m): inherits iter37 and adds "
+            "v15_iter38 staff-stratified real_hw_3plus/real_hw_1_2, directed real_hw -> multi-staff hw_sim "
+            "G11 style transfer (--g11-directed-realhw-style-prob 0.35), and --online-jit-hwsim-max-parts 24."
+        ),
+        stages=[
+            s2,
+            _make_rlvr_stage(preset="v3_rebalanced_140m", steps=600),
+            _make_prose_refresh_stage(preset="v3_rebalanced_140m", steps=2000),
+        ],
+        gates="iter16b",
+    )
+
+
 RECIPES = {
     "iter16a": recipe_iter16a,
     "iter16b": recipe_iter16b,
@@ -982,6 +1020,7 @@ RECIPES = {
     "iter35": recipe_iter35,
     "iter36": recipe_iter36,
     "iter37": recipe_iter37,
+    "iter38": recipe_iter38,
 }
 
 

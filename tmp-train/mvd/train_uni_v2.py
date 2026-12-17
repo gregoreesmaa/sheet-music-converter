@@ -4066,6 +4066,349 @@ def generate_gpu_photometric_view(images: torch.Tensor) -> torch.Tensor:
         return v.to(dtype=orig_dtype)
 
 
+class DirectedRealHWStyleTransfer:
+    """Directed ``real_hw -> multi-staff hw_sim`` G11 style transfer (0 params, <1 MB CPU ring buffer).
+
+    Maintains a lightweight FIFO ring buffer (``maxlen=64`` compact CPU float32 descriptors)
+    extracted from ``real_hw_gold`` / ``real_hw_archival`` / ``real_hw_pseudo`` pages seen
+    during training. When a multi-staff (``>= 3`` staves) ``hw_sim`` / ``synth_hw`` page is
+    drawn, applies staff-notched low-frequency rFFT2 amplitude transfer + mild horizontal
+    local-band tone matching from a sampled real-HW archival descriptor — breaking the
+    ``real archival texture => 1-staff`` decoder shortcut at $0 labeling cost.
+
+    Strictly BF16/FP32 safe, zero NaN/Inf, zero extra GPU VRAM overhead (<5 MB).
+    """
+
+    def __init__(
+        self,
+        p: float = 0.0,
+        *,
+        maxlen: int = 64,
+        freq_grid: int = 24,
+        n_bands: int = 4,
+        beta_range: Tuple[float, float] = (0.015, 0.08),
+        kx_notch_frac: float = 0.03,
+        fda_alpha_range: Tuple[float, float] = (0.55, 0.90),
+        band_blend_range: Tuple[float, float] = (0.20, 0.45),
+        seed: Optional[int] = None,
+    ) -> None:
+        self.p = float(max(0.0, min(1.0, p)))
+        self.maxlen = max(1, int(maxlen))
+        self.freq_grid = max(4, int(freq_grid))
+        self.n_bands = max(2, int(n_bands))
+        self.beta_min = float(max(0.005, min(0.12, beta_range[0])))
+        self.beta_max = float(max(self.beta_min, min(0.12, beta_range[1])))
+        self.kx_notch_frac = float(max(0.0, min(0.25, kx_notch_frac)))
+        self.fda_alpha_min = float(max(0.0, min(1.0, fda_alpha_range[0])))
+        self.fda_alpha_max = float(max(self.fda_alpha_min, min(1.0, fda_alpha_range[1])))
+        self.band_blend_min = float(max(0.0, min(1.0, band_blend_range[0])))
+        self.band_blend_max = float(max(self.band_blend_min, min(1.0, band_blend_range[1])))
+        self._rng = random.Random(seed) if seed is not None else random
+        # Each entry: (amp_top [C, K, K], amp_bot [C, K, K], band_mean [C, B], band_std [C, B]) on CPU float32
+        self._buffer: deque[Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]] = deque(
+            maxlen=self.maxlen
+        )
+        self.n_observed: int = 0
+        self.n_applied: int = 0
+
+    def __len__(self) -> int:
+        return len(self._buffer)
+
+    @staticmethod
+    def is_real_hw_donor(
+        domain: str = "",
+        meta: Optional[Mapping[str, Any]] = None,
+        is_neg_control: bool = False,
+    ) -> bool:
+        if is_neg_control:
+            return False
+        dom = str(domain or "").strip().lower()
+        m: Mapping[str, Any] = meta if isinstance(meta, Mapping) else {}
+        src = str(m.get("source") or "").strip().lower()
+        mdom = str(m.get("domain") or "").strip().lower()
+        if "neg_control" in dom or "neg_control" in src or "neg_control" in mdom:
+            return False
+        if any(tok in dom for tok in ("synth_hw", "hw_sim", "hwsim")):
+            return False
+        return (
+            "real_hw" in dom
+            or dom in ("hw_gold", "archival_hw", "real_hw_gold", "real_hw_pseudo", "real_hw_archival")
+            or "real_hw" in src
+            or "real_hw" in mdom
+        )
+
+    @staticmethod
+    def is_multistaff_hw_sim_target(
+        domain: str = "",
+        meta: Optional[Mapping[str, Any]] = None,
+        is_neg_control: bool = False,
+        n_staves: int = 0,
+    ) -> bool:
+        if is_neg_control:
+            return False
+        dom = str(domain or "").strip().lower()
+        m: Mapping[str, Any] = meta if isinstance(meta, Mapping) else {}
+        src = str(m.get("source") or "").strip().lower()
+        mdom = str(m.get("domain") or "").strip().lower()
+        rend = str(m.get("renderer") or m.get("jit_renderer") or "").strip().lower()
+        if "neg_control" in dom or "neg_control" in src or "neg_control" in mdom:
+            return False
+        is_hwsim = (
+            "synth_hw" in dom
+            or "hw_sim" in dom
+            or "hwsim" in dom
+            or "synth_hw" in mdom
+            or "hw_sim" in mdom
+            or "hw_sim" in src
+            or rend == "hw_sim"
+        )
+        if not is_hwsim:
+            return False
+        if "1_2" in dom or "1_2" in mdom:
+            return False
+        if any(tok in dom or tok in mdom for tok in ("3plus", "8plus")):
+            return True
+        var10 = m.get("var10") if isinstance(m.get("var10"), Mapping) else {}
+        tier = str(m.get("tier") or var10.get("tier") or "").strip().lower()
+        if tier in ("t3", "t4", "t5", "t6") or tier.startswith(("t3_", "t4_", "t5_", "t6_")):
+            return True
+        if tier in ("t1", "t2") or tier.startswith(("t1_", "t2_")):
+            return False
+        raw_st = n_staves
+        if raw_st <= 0:
+            for k in ("n_staves", "staves_per_system", "staves", "n_parts"):
+                v = m.get(k, var10.get(k))
+                if v is not None:
+                    try:
+                        raw_st = int(v)
+                        if raw_st > 0:
+                            break
+                    except Exception:
+                        pass
+        return raw_st >= 3
+
+    @staticmethod
+    def _infer_staves_from_seq_row(seq_row: torch.Tensor, staff_def_id: int) -> int:
+        if staff_def_id < 0 or seq_row.ndim != 1 or seq_row.numel() == 0:
+            return 0
+        head = seq_row[:64]
+        return int((head == staff_def_id).sum().item())
+
+    def _extract_descriptor(
+        self, img_chw: torch.Tensor
+    ) -> Optional[Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]]:
+        if img_chw.ndim != 3:
+            return None
+        C, H, W = int(img_chw.shape[0]), int(img_chw.shape[1]), int(img_chw.shape[2])
+        if H < 8 or W < 8:
+            return None
+        with torch.no_grad():
+            with torch.amp.autocast(device_type=img_chw.device.type, enabled=False):
+                xf = img_chw.detach().to(torch.float32)
+                if not bool(torch.isfinite(xf).all().item()):
+                    return None
+                xf = xf.clamp(0.0, 1.0)
+                fft_x = torch.fft.rfft2(xf, dim=(-2, -1), norm="forward")
+                amp = torch.abs(fft_x)
+                w_rfft = int(amp.shape[-1])
+                bh = max(2, min(self.freq_grid, H // 4))
+                bw = max(2, min(self.freq_grid, max(2, w_rfft // 2)))
+                top_raw = amp[:, :bh, :bw].unsqueeze(0)
+                bot_raw = amp[:, H - bh :, :bw].unsqueeze(0)
+                K = self.freq_grid
+                amp_top = F.interpolate(top_raw, size=(K, K), mode="bilinear", align_corners=False).squeeze(0)
+                amp_bot = F.interpolate(bot_raw, size=(K, K), mode="bilinear", align_corners=False).squeeze(0)
+                # Pin exact DC at (0, 0) so mean luminance survives resizing
+                amp_top[:, 0, 0] = amp[:, 0, 0]
+
+                nb = min(self.n_bands, H)
+                bands = torch.chunk(xf, nb, dim=1)
+                b_means = torch.stack([b.mean(dim=(1, 2)) for b in bands], dim=1)  # [C, nb]
+                b_stds = torch.stack([b.std(dim=(1, 2), unbiased=False).clamp(min=1e-4) for b in bands], dim=1)
+                if nb < self.n_bands:
+                    b_means = F.interpolate(b_means.unsqueeze(0), size=self.n_bands, mode="linear", align_corners=False).squeeze(0)
+                    b_stds = F.interpolate(b_stds.unsqueeze(0), size=self.n_bands, mode="linear", align_corners=False).squeeze(0)
+                return (
+                    amp_top.cpu().contiguous(),
+                    amp_bot.cpu().contiguous(),
+                    b_means.cpu().contiguous(),
+                    b_stds.cpu().contiguous(),
+                )
+
+    def observe_batch(
+        self,
+        images: torch.Tensor,
+        *,
+        domains: Optional[Sequence[str]] = None,
+        batch_stream_telemetry: Optional[Sequence[Optional[Mapping[str, Any]]]] = None,
+        is_neg_control: Optional[torch.Tensor] = None,
+    ) -> int:
+        """Extract compact CPU descriptors from any real-HW archival/pseudo images in the batch."""
+        if images.ndim != 4:
+            return 0
+        B = int(images.shape[0])
+        nc_list = (
+            is_neg_control.detach().cpu().tolist()
+            if (is_neg_control is not None and is_neg_control.numel() == B)
+            else [False] * B
+        )
+        added = 0
+        for i in range(B):
+            dom_i = str(domains[i]) if (domains is not None and i < len(domains)) else ""
+            meta_i = (
+                batch_stream_telemetry[i]
+                if (batch_stream_telemetry is not None and i < len(batch_stream_telemetry))
+                else None
+            )
+            if self.is_real_hw_donor(dom_i, meta_i, is_neg_control=bool(nc_list[i])):
+                desc = self._extract_descriptor(images[i])
+                if desc is not None:
+                    self._buffer.append(desc)
+                    self.n_observed += 1
+                    added += 1
+        return added
+
+    def _transfer_single(
+        self,
+        img_chw: torch.Tensor,
+        desc: Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor],
+    ) -> torch.Tensor:
+        orig_dtype = img_chw.dtype
+        device = img_chw.device
+        C, H, W = int(img_chw.shape[0]), int(img_chw.shape[1]), int(img_chw.shape[2])
+        if H < 8 or W < 8:
+            return img_chw
+        amp_top_cpu, amp_bot_cpu, b_mean_cpu, b_std_cpu = desc
+        if int(amp_top_cpu.shape[0]) != C:
+            if int(amp_top_cpu.shape[0]) == 1:
+                amp_top_cpu = amp_top_cpu.expand(C, -1, -1)
+                amp_bot_cpu = amp_bot_cpu.expand(C, -1, -1)
+                b_mean_cpu = b_mean_cpu.expand(C, -1)
+                b_std_cpu = b_std_cpu.expand(C, -1)
+            elif C == 1:
+                amp_top_cpu = amp_top_cpu.mean(dim=0, keepdim=True)
+                amp_bot_cpu = amp_bot_cpu.mean(dim=0, keepdim=True)
+                b_mean_cpu = b_mean_cpu.mean(dim=0, keepdim=True)
+                b_std_cpu = b_std_cpu.mean(dim=0, keepdim=True)
+            else:
+                return img_chw
+
+        beta = self._rng.uniform(self.beta_min, self.beta_max)
+        alpha = self._rng.uniform(self.fda_alpha_min, self.fda_alpha_max)
+        band_blend = self._rng.uniform(self.band_blend_min, self.band_blend_max)
+        w_rfft = (W // 2) + 1
+        bh = max(1, min(H // 2 - 1, int(round(H * beta * 0.5))))
+        bw = max(1, min(w_rfft - 1, int(round(W * beta * 0.5))))
+        kx_notch = max(1, int(round(W * self.kx_notch_frac)))
+        kx_notch = min(kx_notch, max(0, bw - 1))
+
+        with torch.no_grad():
+            with torch.amp.autocast(device_type=device.type, enabled=False):
+                xf = img_chw.detach().to(torch.float32)
+                if not bool(torch.isfinite(xf).all().item()):
+                    return img_chw
+                fft_t = torch.fft.rfft2(xf, dim=(-2, -1), norm="forward")
+                amp_t = torch.abs(fft_t)
+                pha_t = torch.angle(fft_t)
+
+                # Lazily move single compact descriptor (~14 KB) to device
+                a_top = amp_top_cpu.to(device=device, dtype=torch.float32)
+                a_bot = amp_bot_cpu.to(device=device, dtype=torch.float32)
+                ref_top = F.interpolate(a_top.unsqueeze(0), size=(bh, bw), mode="bilinear", align_corners=False).squeeze(0)
+                ref_bot = F.interpolate(a_bot.unsqueeze(0), size=(bh, bw), mode="bilinear", align_corners=False).squeeze(0)
+                ref_top[:, 0, 0] = a_top[:, 0, 0]
+
+                amp_ref = amp_t.clone()
+                amp_ref[:, :bh, :bw] = ref_top
+                amp_ref[:, H - bh :, :bw] = ref_bot
+
+                # Staff-notched low-frequency mask: protect horizontal staff-line harmonics along kx ~= 0, preserve DC (0, 0)
+                mask = torch.zeros((H, w_rfft), device=device, dtype=torch.float32)
+                mask[:bh, :bw] = 1.0
+                mask[H - bh :, :bw] = 1.0
+                if kx_notch > 0:
+                    mask[:, : kx_notch + 1] = 0.0
+                mask[0, 0] = 1.0
+
+                m3 = (mask * float(alpha)).unsqueeze(0)
+                amp_mix = amp_t * (1.0 - m3) + amp_ref * m3
+                rec = torch.fft.irfft2(torch.polar(amp_mix, pha_t), s=(H, W), dim=(-2, -1), norm="forward")
+
+                # Mild horizontal local-band tone matching (paper yellowing / archival contrast)
+                if band_blend > 0.0:
+                    nb = min(self.n_bands, H)
+                    bm_ref = b_mean_cpu.to(device=device, dtype=torch.float32)
+                    bs_ref = b_std_cpu.to(device=device, dtype=torch.float32)
+                    if nb != int(bm_ref.shape[1]):
+                        bm_ref = F.interpolate(bm_ref.unsqueeze(0), size=nb, mode="linear", align_corners=False).squeeze(0)
+                        bs_ref = F.interpolate(bs_ref.unsqueeze(0), size=nb, mode="linear", align_corners=False).squeeze(0)
+                    chunks = list(torch.chunk(rec, nb, dim=1))
+                    out_chunks: List[torch.Tensor] = []
+                    for bi_b, ch in enumerate(chunks):
+                        mu_c = ch.mean(dim=(1, 2), keepdim=True)
+                        sd_c = ch.std(dim=(1, 2), unbiased=False, keepdim=True).clamp(min=1e-4)
+                        mu_r = bm_ref[:, bi_b].view(C, 1, 1)
+                        sd_r = bs_ref[:, bi_b].view(C, 1, 1).clamp(min=1e-4)
+                        mu_mix = mu_c * (1.0 - band_blend) + mu_r * band_blend
+                        sd_mix = sd_c * (1.0 - band_blend) + sd_r * band_blend
+                        out_chunks.append((ch - mu_c) * (sd_mix / sd_c) + mu_mix)
+                    rec = torch.cat(out_chunks, dim=1)
+
+                if not bool(torch.isfinite(rec).all().item()):
+                    return img_chw
+                return rec.clamp(0.0, 1.0).to(dtype=orig_dtype)
+
+    def apply_batch(
+        self,
+        images: torch.Tensor,
+        *,
+        domains: Optional[Sequence[str]] = None,
+        batch_stream_telemetry: Optional[Sequence[Optional[Mapping[str, Any]]]] = None,
+        is_neg_control: Optional[torch.Tensor] = None,
+        staves_per_sample: Optional[Sequence[int]] = None,
+        seq: Optional[torch.Tensor] = None,
+        staff_def_id: int = -1,
+    ) -> torch.Tensor:
+        """Apply directed real-HW archival style transfer to eligible multi-staff ``hw_sim`` rows."""
+        if (
+            self.p <= 0.0
+            or len(self._buffer) == 0
+            or images.ndim != 4
+            or torch.onnx.is_in_onnx_export()
+        ):
+            return images
+        B = int(images.shape[0])
+        nc_list = (
+            is_neg_control.detach().cpu().tolist()
+            if (is_neg_control is not None and is_neg_control.numel() == B)
+            else [False] * B
+        )
+        out: Optional[torch.Tensor] = None
+        for i in range(B):
+            dom_i = str(domains[i]) if (domains is not None and i < len(domains)) else ""
+            meta_i = (
+                batch_stream_telemetry[i]
+                if (batch_stream_telemetry is not None and i < len(batch_stream_telemetry))
+                else None
+            )
+            st_i = int(staves_per_sample[i]) if (staves_per_sample is not None and i < len(staves_per_sample)) else 0
+            if st_i <= 0 and seq is not None and i < int(seq.shape[0]) and staff_def_id >= 0:
+                st_i = self._infer_staves_from_seq_row(seq[i], staff_def_id)
+            if not self.is_multistaff_hw_sim_target(
+                dom_i, meta_i, is_neg_control=bool(nc_list[i]), n_staves=st_i
+            ):
+                continue
+            if self.p < 1.0 and self._rng.random() >= self.p:
+                continue
+            desc = self._buffer[self._rng.randrange(len(self._buffer))]
+            styled = self._transfer_single(images[i], desc)
+            if out is None:
+                out = images.clone()
+            out[i] = styled
+            self.n_applied += 1
+        return out if out is not None else images
+
+
 class VisualGroupDRO:
     """Opt-in capped Visual-Group-DRO (``w_g in [0.5, 2.5]``) EMA per-sample loss re-weighting.
 
@@ -4654,6 +4997,7 @@ def forward_and_loss_v2(
     g11_dual_view_weight: float = 0.20,
     g11_visual_group_dro: Optional[VisualGroupDRO] = None,
     g11_visual_group_dro_defer_update: bool = False,
+    g11_directed_realhw_style: Optional[DirectedRealHWStyleTransfer] = None,
     batch_stream_telemetry: Optional[Sequence[Optional[Mapping[str, Any]]]] = None,
     kind: str = "fullpage",
     mtp_loss_weight: float = 0.30,
@@ -5039,13 +5383,37 @@ def forward_and_loss_v2(
         model.style_adv_head.set_lambda(_grl_lam)
     g11_is_neg_control: Optional[torch.Tensor] = None
     g11_offline_polarity: Optional[torch.Tensor] = None
-    if _g11_has_fda or _g11_has_pol or _g11_has_adv:
+    _g11_has_dir_realhw = (
+        model.training
+        and (g11_directed_realhw_style is not None)
+        and (float(getattr(g11_directed_realhw_style, "p", 0.0)) > 0.0)
+    )
+    if _g11_has_fda or _g11_has_pol or _g11_has_adv or _g11_has_dir_realhw:
         g11_is_neg_control, g11_offline_polarity = extract_g11_neg_control_and_polarity(
             batch_stream_telemetry=batch_stream_telemetry,
             domains=domains,
             has_content=has_content,
             batch_size=int(images.shape[0]),
             device=images.device,
+        )
+    if _g11_has_dir_realhw and g11_directed_realhw_style is not None:
+        _is_bf_dir = bool(getattr(model.cfg, "bekern_full", False))
+        _sd_tok_id = int(
+            (bekern_full.FULL_TOKEN_TO_ID if _is_bf_dir else data.TOKEN_TO_ID).get("<staff-def>", -1)
+        )
+        g11_directed_realhw_style.observe_batch(
+            images,
+            domains=domains,
+            batch_stream_telemetry=batch_stream_telemetry,
+            is_neg_control=g11_is_neg_control,
+        )
+        images = g11_directed_realhw_style.apply_batch(
+            images,
+            domains=domains,
+            batch_stream_telemetry=batch_stream_telemetry,
+            is_neg_control=g11_is_neg_control,
+            seq=seq,
+            staff_def_id=_sd_tok_id,
         )
 
     with amp_ctx:
@@ -7740,6 +8108,25 @@ STRATIFIED_FULLPAGE_WEIGHTS_V14_ITER30: Dict[str, float] = {
     "neg_control": 0.030,
 }
 
+# Iter 38 preset (12-bucket micro-epoch cyclic deck, sum == 1.000): splits real_hw_archival
+# into staff-stratified real_hw_3plus (6%, protected multi-staff real HW) and real_hw_1_2 (4%,
+# 1-2 staff folk/lead sheets) so 1-staff archival tunes never drown out multi-staff real HW
+# in decoder gradients, while preserving v14_iter30 100% untouched.
+STRATIFIED_FULLPAGE_WEIGHTS_V15_ITER38: Dict[str, float] = {
+    "legacy_printed": 0.180,
+    "non_musescore_engraved": 0.130,
+    "orchestral_8plus": 0.060,
+    "printed_tails_perc_tab": 0.040,
+    "pre_engraved": 0.050,
+    "real_hw_3plus": 0.060,
+    "real_hw_1_2": 0.040,
+    "real_hw_pseudo": 0.040,
+    "synth_hw_8plus": 0.060,
+    "synth_hw_3plus": 0.240,
+    "synth_hw_1_2": 0.070,
+    "neg_control": 0.030,
+}
+
 _NON_MUSESCORE_ENGRAVED_MARKERS: Tuple[str, ...] = (
     "verovio",
     "lilypond",
@@ -7917,10 +8304,12 @@ def classify_fullpage_bucket_v2(
     split_iter28_buckets: bool = False,
     split_iter29_buckets: bool = False,
     split_iter30_buckets: bool = False,
+    split_real_hw_staves: bool = False,
     engraver: str = "",
     tier: str = "",
+    n_staves: int = 0,
 ) -> str:
-    """Classify a full-page sample, optionally splitting archival/stitched/pseudo HW, synth_hw staff tiers (incl. synth_hw_8plus), pre_engraved, non_musescore_engraved, orchestral/printed_tails & neg_control."""
+    """Classify a full-page sample, optionally splitting archival/stitched/pseudo HW, real_hw staff tiers (1-2 vs 3+), synth_hw staff tiers (incl. synth_hw_8plus), pre_engraved, non_musescore_engraved, orchestral/printed_tails & neg_control."""
     dom = str(domain or "").strip().lower()
     p_str = str(img_path).replace("\\", "/").lower()
     eng = str(engraver or "").strip().lower()
@@ -7990,9 +8379,27 @@ def classify_fullpage_bucket_v2(
             return "synth_hw_3plus"
         if dom == "synth_hw_1_2" or "synth_hw_1_2" in p_str:
             return "synth_hw_1_2"
+    if split_real_hw_staves:
+        if dom == "real_hw_3plus" or "real_hw_3plus" in p_str:
+            return "real_hw_3plus"
+        if dom == "real_hw_1_2" or "real_hw_1_2" in p_str:
+            return "real_hw_1_2"
     if split_archival_hw and base == "real_hw":
         if not fold_stitched_to_archival and any(tok in p_str or tok in dom for tok in _STITCHED_HW_MARKERS):
             return "real_hw_stitched"
+        if split_real_hw_staves:
+            _eff_rhw_staves = int(n_staves or 0)
+            if _eff_rhw_staves <= 0:
+                _eff_rhw_staves = _get_hdr_staves()
+            if (
+                "3plus" in dom
+                or "3plus" in p_str
+                or tier_lo in ("t3", "t4", "t5", "t6")
+                or tier_lo.startswith(("t3_", "t4_", "t5_", "t6_"))
+                or _eff_rhw_staves >= 3
+            ):
+                return "real_hw_3plus"
+            return "real_hw_1_2"
         return "real_hw_archival"
     if split_synth_hw_staves and base == "synth_hw":
         if split_iter30_buckets and (
@@ -8054,7 +8461,7 @@ def parse_max_run_epochs_per_bucket(spec: Any) -> Dict[str, float]:
 
 
 class ArchivalStratifiedFullPageSampler(StratifiedFullPageSampler):
-    """Stratified full-page sampler supporting v2..v14_iter30 presets."""
+    """Stratified full-page sampler supporting v2..v15_iter38 presets."""
 
     def __init__(
         self,
@@ -8072,7 +8479,7 @@ class ArchivalStratifiedFullPageSampler(StratifiedFullPageSampler):
         preset_norm = str(preset or "v2").strip().lower()
         if epoch_size is not None:
             self.raw_epoch_size = int(epoch_size)
-        elif preset_norm == "v14_iter30" and self.num_samples > DEFAULT_MICRO_EPOCH_SIZE_V14:
+        elif preset_norm in ("v14_iter30", "v15_iter38") and self.num_samples > DEFAULT_MICRO_EPOCH_SIZE_V14:
             self.raw_epoch_size = DEFAULT_MICRO_EPOCH_SIZE_V14
         else:
             self.raw_epoch_size = self.num_samples
@@ -8091,6 +8498,8 @@ class ArchivalStratifiedFullPageSampler(StratifiedFullPageSampler):
         self._bucket_cursors: Dict[str, int] = {}
         if weights is not None:
             raw_weights = dict(weights)
+        elif preset_norm == "v15_iter38":
+            raw_weights = dict(STRATIFIED_FULLPAGE_WEIGHTS_V15_ITER38)
         elif preset_norm == "v14_iter30":
             raw_weights = dict(STRATIFIED_FULLPAGE_WEIGHTS_V14_ITER30)
         elif preset_norm == "v13_iter29":
@@ -8123,35 +8532,40 @@ class ArchivalStratifiedFullPageSampler(StratifiedFullPageSampler):
             preset_norm in (
                 "v3", "v4_hw70", "v5_iter16_24k", "v5_iter16b_24k",
                 "v6_hw85", "v7_hw85_full", "v8_iter20_pure", "v9_iter23",
-                "v10_iter24", "v11_iter26", "v12_iter28", "v13_iter29", "v14_iter30",
+                "v10_iter24", "v11_iter26", "v12_iter28", "v13_iter29", "v14_iter30", "v15_iter38",
             )
             or "real_hw_pseudo" in raw_weights
             or "neg_control" in raw_weights
         )
         split_synth_staves = (
-            preset_norm in ("v9_iter23", "v10_iter24", "v11_iter26", "v12_iter28", "v13_iter29", "v14_iter30")
+            preset_norm in ("v9_iter23", "v10_iter24", "v11_iter26", "v12_iter28", "v13_iter29", "v14_iter30", "v15_iter38")
             or "synth_hw_8plus" in raw_weights
             or "synth_hw_3plus" in raw_weights
             or "synth_hw_1_2" in raw_weights
         )
         split_iter24 = (
-            preset_norm in ("v10_iter24", "v11_iter26", "v12_iter28", "v13_iter29", "v14_iter30")
+            preset_norm in ("v10_iter24", "v11_iter26", "v12_iter28", "v13_iter29", "v14_iter30", "v15_iter38")
             or "orchestral_8plus" in raw_weights
             or "printed_tails" in raw_weights
             or "printed_tails_perc_tab" in raw_weights
         )
         split_iter28 = (
-            preset_norm in ("v12_iter28", "v13_iter29", "v14_iter30")
+            preset_norm in ("v12_iter28", "v13_iter29", "v14_iter30", "v15_iter38")
             or "pre_engraved" in raw_weights
             or "non_musescore_engraved" in raw_weights
         )
         split_iter29 = (
-            preset_norm in ("v13_iter29", "v14_iter30")
+            preset_norm in ("v13_iter29", "v14_iter30", "v15_iter38")
             or "printed_tails_perc_tab" in raw_weights
         )
         split_iter30 = (
-            preset_norm == "v14_iter30"
+            preset_norm in ("v14_iter30", "v15_iter38")
             or "synth_hw_8plus" in raw_weights
+        )
+        split_real_hw_staves = (
+            preset_norm == "v15_iter38"
+            or "real_hw_3plus" in raw_weights
+            or "real_hw_1_2" in raw_weights
         )
         fold_printed = split_synth_staves and (
             "multi_renderer_printed" not in raw_weights and "rare_printed" not in raw_weights
@@ -8159,6 +8573,7 @@ class ArchivalStratifiedFullPageSampler(StratifiedFullPageSampler):
         fold_stitched = split_synth_staves and ("real_hw_stitched" not in raw_weights)
         self.preset = preset_norm
         self.split_iter30_buckets = bool(split_iter30)
+        self.split_real_hw_staves = bool(split_real_hw_staves)
         self.raw_weights: Dict[str, float] = dict(raw_weights)
         self.buckets: Dict[str, List[int]] = {k: [] for k in raw_weights}
         self._row_work_keys: List[str] = []
@@ -8170,6 +8585,14 @@ class ArchivalStratifiedFullPageSampler(StratifiedFullPageSampler):
                 beks = entry.get("bekerns")
                 eng = str(entry.get("engraver") or "")
                 tier = str(entry.get("tier") or "")
+                n_st = 0
+                for _sk in ("n_staves", "staves_per_system", "staves"):
+                    if entry.get(_sk) is not None:
+                        try:
+                            n_st = int(entry.get(_sk))
+                            break
+                        except Exception:
+                            pass
                 if not eng and _has_non_musescore_engraver_meta(entry):
                     eng = str(entry.get("iter28_source") or entry.get("source") or "non_musescore")
                 if dom.strip().lower() in ("", "printed", "legacy_printed", "multi_renderer_printed", "rare_printed", "non_musescore_engraved"):
@@ -8181,6 +8604,7 @@ class ArchivalStratifiedFullPageSampler(StratifiedFullPageSampler):
                 beks = entry[1] if len(entry) > 1 else None
                 eng = ""
                 tier = ""
+                n_st = 0
             bname = classify_fullpage_bucket_v2(
                 img_p,
                 dom,
@@ -8194,8 +8618,10 @@ class ArchivalStratifiedFullPageSampler(StratifiedFullPageSampler):
                 split_iter28_buckets=split_iter28,
                 split_iter29_buckets=split_iter29,
                 split_iter30_buckets=split_iter30,
+                split_real_hw_staves=split_real_hw_staves,
                 engraver=eng,
                 tier=tier,
+                n_staves=n_st,
             )
             self.buckets.setdefault(bname, []).append(idx)
             wkey = _extract_work_key(entry)
@@ -9542,7 +9968,7 @@ def _build_datasets_and_iters(
             if strat_preset is None:
                 strat_preset = "v2" if bool(getattr(args, "split_archival_hw", False)) else "v1"
             strat_preset = str(strat_preset).strip().lower()
-            if strat_preset in ("v2", "v3", "v4_hw70", "v5_iter16_24k", "v5_iter16b_24k", "v6_hw85", "v7_hw85_full", "v8_iter20_pure", "v9_iter23", "v10_iter24", "v11_iter26", "v12_iter28", "v13_iter29", "v14_iter30"):
+            if strat_preset in ("v2", "v3", "v4_hw70", "v5_iter16_24k", "v5_iter16b_24k", "v6_hw85", "v7_hw85_full", "v8_iter20_pure", "v9_iter23", "v10_iter24", "v11_iter26", "v12_iter28", "v13_iter29", "v14_iter30", "v15_iter38"):
                 _planned_total_fp = int(getattr(args, "steps", 0)) * max(1, int(getattr(args, "batch_size", 1))) * max(1, int(getattr(args, "grad_accum", 1)))
                 fp_strat_sampler: Optional[StratifiedFullPageSampler] = ArchivalStratifiedFullPageSampler(
                     fp_tr,
@@ -9647,6 +10073,18 @@ def _build_datasets_and_iters(
             _jit_hwsim_sc_blend_raw = float(getattr(args, "online_jit_hwsim_scorestroke_blend", 0.0) or 0.0)
             _jit_hwsim_sc_blend = _jit_hwsim_sc_blend_raw if _jit_hwsim_sc_blend_raw > 0.0 else 0.35
             _jit_hwsim_jazz_prob = float(getattr(args, "online_jit_hwsim_jazz_prob", 0.0) or 0.0)
+            _jit_hwsim_max_parts = int(getattr(args, "online_jit_hwsim_max_parts", 16) or 16)
+            _jit_pool_extra: Dict[str, Any] = dict(_deficit_pool_kwargs)
+            try:
+                import inspect as _inspect_jit
+
+                _ajr_params = _inspect_jit.signature(AsyncJitRenderPool.__init__).parameters
+                if "hwsim_max_parts" in _ajr_params or any(
+                    _p.kind == _inspect_jit.Parameter.VAR_KEYWORD for _p in _ajr_params.values()
+                ):
+                    _jit_pool_extra["hwsim_max_parts"] = _jit_hwsim_max_parts
+            except Exception:
+                _jit_pool_extra["hwsim_max_parts"] = _jit_hwsim_max_parts
             jit_render_pool = AsyncJitRenderPool(
                 catalog_path=_jit_cat,
                 n_workers=_jit_workers,
@@ -9659,13 +10097,13 @@ def _build_datasets_and_iters(
                 hwsim_scorestroke_prob=_jit_hwsim_sc_prob,
                 hwsim_scorestroke_blend=_jit_hwsim_sc_blend,
                 hwsim_jazz_leadsheet_prob=_jit_hwsim_jazz_prob,
-                **_deficit_pool_kwargs,
+                **_jit_pool_extra,
             ).start()
             print(
                 f"[UniOMRv2 online-jit-render] enabled: workers={_jit_workers} queue_size={_jit_qsize} "
                 f"prob={_jit_prob:.2f} timeout_sec={_jit_timeout_sec:.1f} v64_perturb={_jit_v64_perturb} sym_perturb={_jit_sym_perturb_prob:.2f} "
                 f"cutmix={_jit_cutmix_prob:.2f} hwsim_sc={_jit_hwsim_sc_prob:.2f}/{_jit_hwsim_sc_blend:.2f} "
-                f"hwsim_jazz={_jit_hwsim_jazz_prob:.2f} deficit_json={_jit_deficit_json or 'none'} "
+                f"hwsim_jazz={_jit_hwsim_jazz_prob:.2f} hwsim_max_parts={_jit_hwsim_max_parts} deficit_json={_jit_deficit_json or 'none'} "
                 f"deficit_loaded={bool(_deficit_pool_kwargs)} catalog={_jit_cat}",
                 flush=True,
             )
@@ -10038,6 +10476,7 @@ def _build_online_hpo_val_slice(
     max_pages: int = 64,
     *,
     split_iter30_buckets: bool = True,
+    split_real_hw_staves: bool = False,
 ) -> List[Tuple[UniFullPageDataset, int, str]]:
     """Build a deterministic fixed stratified quarantined val slice (<= 64 pages, zero NorthStar leakage)."""
     cap = max(1, int(max_pages))
@@ -10072,6 +10511,7 @@ def _build_online_hpo_val_slice(
                 split_iter28_buckets=True,
                 split_iter29_buckets=True,
                 split_iter30_buckets=bool(split_iter30_buckets),
+                split_real_hw_staves=bool(split_real_hw_staves),
                 engraver=eng,
                 tier=tier,
             )
@@ -11562,6 +12002,12 @@ def run_train_v2(args: argparse.Namespace) -> Dict[str, Any]:
     g11_visual_group_dro: Optional[VisualGroupDRO] = (
         VisualGroupDRO() if bool(getattr(args, "g11_visual_group_dro", False)) else None
     )
+    g11_directed_realhw_style_prob = float(getattr(args, "g11_directed_realhw_style_prob", 0.0) or 0.0)
+    g11_directed_realhw_style: Optional[DirectedRealHWStyleTransfer] = (
+        DirectedRealHWStyleTransfer(p=g11_directed_realhw_style_prob, maxlen=64)
+        if g11_directed_realhw_style_prob > 0.0
+        else None
+    )
     if g11_visual_group_dro is not None and saved_visual_group_dro_state is not None:
         g11_visual_group_dro.load_state_dict(saved_visual_group_dro_state)
         print(
@@ -11776,11 +12222,16 @@ def run_train_v2(args: argparse.Namespace) -> Dict[str, Any]:
             fp_strat_sampler,
             getattr(args, "stratified_preset", None),
         )
+        _hpo_split_real_hw_staves = bool(
+            getattr(fp_strat_sampler, "split_real_hw_staves", False)
+            or str(getattr(args, "stratified_preset", "") or "").strip().lower() == "v15_iter38"
+        )
         online_hpo_val_slice = _build_online_hpo_val_slice(
             fullpage_val_ds,
             fullpage_hw_val_ds,
             max_pages=64,
             split_iter30_buckets=_hpo_split_iter30,
+            split_real_hw_staves=_hpo_split_real_hw_staves,
         )
         print(
             f"[UniOMRv2 online-hpo] enabled every={online_hpo_every} eta={online_hpo.eta:.2f} "
@@ -12279,6 +12730,7 @@ def run_train_v2(args: argparse.Namespace) -> Dict[str, Any]:
                         g11_dual_view_prob=(0.0 if step_dual_view_used else g11_dual_view_prob),
                         g11_visual_group_dro=g11_visual_group_dro,
                         g11_visual_group_dro_defer_update=(g11_visual_group_dro is not None),
+                        g11_directed_realhw_style=g11_directed_realhw_style,
                         batch_stream_telemetry=batch_stream_telemetry,
                         kind=kind,
                         mtp_loss_weight=float(args.mtp_loss_weight),
@@ -14143,9 +14595,9 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--stratified-fullpage", action="store_true", default=True)
     p.add_argument(
         "--stratified-preset",
-        choices=["v1", "v2", "v3", "v4_hw70", "v5_iter16_24k", "v5_iter16b_24k", "v6_hw85", "v7_hw85_full", "v8_iter20_pure", "v9_iter23", "v10_iter24", "v11_iter26", "v12_iter28", "v13_iter29", "v14_iter30"],
+        choices=["v1", "v2", "v3", "v4_hw70", "v5_iter16_24k", "v5_iter16b_24k", "v6_hw85", "v7_hw85_full", "v8_iter20_pure", "v9_iter23", "v10_iter24", "v11_iter26", "v12_iter28", "v13_iter29", "v14_iter30", "v15_iter38"],
         default=None,
-        help="Stratified full-page weight preset: v1..v13_iter29, v14_iter30 (11-bucket Iter 30 micro-epoch cyclic deck: 18%% legacy_printed, 13%% non_musescore_engraved, 6%% orchestral_8plus, 4%% printed_tails_perc_tab, 5%% pre_engraved, 9%% unclipped real_hw_archival, 4%% real_hw_pseudo, 6%% synth_hw_8plus, 24%% synth_hw_3plus, 8%% synth_hw_1_2, 3%% neg_control)",
+        help="Stratified full-page weight preset: v1..v13_iter29, v14_iter30 (11-bucket Iter 30 micro-epoch cyclic deck), v15_iter38 (12-bucket Iter 38 staff-stratified real_hw_3plus 6%% / real_hw_1_2 4%% deck)",
     )
     p.add_argument(
         "--real-substrate-dir",
@@ -14454,6 +14906,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
         default=False,
         help="Opt-in G11 capped Visual-Group-DRO (w_g in [0.5, 2.5]) EMA per-sample CE re-weighting over (engraver_style, capture, contrast, sp@1024) (default: False)",
     )
+    p.add_argument(
+        "--g11-directed-realhw-style-prob",
+        type=float,
+        default=0.0,
+        help="Opt-in G11 directed real_hw -> multi-staff (>=3 staves) hw_sim staff-notched FDA + local-band style transfer probability using a 64-slot CPU ring buffer (default: 0.0 = off)",
+    )
     # Iter37 opt-in heads, spatial bias, Joint-SFT HW JEPA SSL, and hwsim JIT flags (ALL default False / 0.0 / '')
     p.add_argument(
         "--use-upgear-head",
@@ -14562,6 +15020,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
         type=float,
         default=0.0,
         help="Probability of jazz leadsheet style inside AsyncJitRenderPool hw_sim synthesis (default: 0.0 = off)",
+    )
+    p.add_argument(
+        "--online-jit-hwsim-max-parts",
+        type=int,
+        default=16,
+        help="Maximum instrument parts for hw-score-sim synthesis inside AsyncJitRenderPool (default: 16)",
     )
     return p
 
