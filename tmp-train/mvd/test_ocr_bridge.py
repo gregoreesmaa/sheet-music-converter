@@ -2063,4 +2063,269 @@ def test_paddleocr_vl_generate_uses_kv_cache_and_compact_default_max_new_tokens(
     assert captured_kwargs.get("max_new_tokens") == 32
 
 
+# ---------------------------------------------------------------------------
+# Scout 3: Intra-Bar X-to-Onset Mapping & Multi-Staff Vertical Routing Tests
+# ---------------------------------------------------------------------------
+
+
+def _draw_five_line_staff(page: np.ndarray, y_center_frac: float, *, x0_frac: float = 0.08, x1_frac: float = 0.94, spacing_px: int = 4) -> None:
+    h_img, w_img = page.shape[:2]
+    x0 = max(0, int(round(x0_frac * w_img)))
+    x1 = min(w_img, int(round(x1_frac * w_img)))
+    yc = int(round(y_center_frac * h_img))
+    for k in (-2, -1, 0, 1, 2):
+        y = max(0, min(h_img - 1, yc + k * spacing_px))
+        page[y : y + 1, x0:x1, :] = 15
+
+
+def test_intra_bar_x_to_onset_mapping_multi_onset_and_collision_fix():
+    """Proportional intra-bar x-to-onset mapping places mid-bar chords/directives at their
+    actual musical beats rather than snapping to beat 0, and separates colliding @nidx spans.
+    """
+    tokens = [
+        "<schema:full>",
+        "<sys>",
+        "<part>", "<part_name>", "Lead", "</text_span>",
+        "<staff-def>", "clef-G-2", "key+0", "time-4-4",
+        # Measure 0: 4 quarter notes (@0..@3 at beats 0, 1, 2, 3)
+        "quarter", "C", "4", "quarter", "D", "4", "quarter", "E", "4", "quarter", "F", "4", "bar",
+        # Measure 1: 4 quarter notes (@4..@7 at beats 0, 1, 2, 3)
+        "quarter", "G", "4", "quarter", "A", "4", "quarter", "B", "4", "quarter", "C", "5", "bar",
+        # Colliding <harm> both snapped to @0 in m0, and <dir> snapped to @4 (beat 0) in m1
+        "<harm>", "@0", "Dm", "</text_span>",
+        "<harm>", "@0", "G", "</text_span>",
+        "<dir>", "@4", "rit", "</text_span>",
+    ]
+    geoms = ob._parse_bekern_systems_geometry(
+        tokens,
+        measure_x_bounds_by_sys={0: [(0.10, 0.50), (0.50, 0.90)]},
+    )
+    g0 = geoms[0]
+    assert g0.n_measures == 2
+    assert len(g0.notes) == 8
+
+    # Direct map_box_x_to_note_anchor checks across beats 0, 2, 3
+    n_b0 = ob.map_box_x_to_note_anchor(
+        [0.12, 0.08, 0.16, 0.14], g0.notes, g0.measure_x_bounds, g0.measure_durations, prefer_center=True
+    )
+    n_b2 = ob.map_box_x_to_note_anchor(
+        [0.29, 0.08, 0.33, 0.14], g0.notes, g0.measure_x_bounds, g0.measure_durations, prefer_center=True
+    )
+    n_b3 = ob.map_box_x_to_note_anchor(
+        [0.78, 0.25, 0.85, 0.31], g0.notes, g0.measure_x_bounds, g0.measure_durations, prefer_center=False
+    )
+    assert n_b0 is not None and (n_b0.nidx, n_b0.meas_idx, n_b0.onset_beats) == (0, 0, 0.0)
+    assert n_b2 is not None and (n_b2.nidx, n_b2.meas_idx, n_b2.onset_beats) == (2, 0, 2.0)
+    assert n_b3 is not None and (n_b3.nidx, n_b3.meas_idx, n_b3.onset_beats) == (7, 1, 3.0)
+
+    # End-to-end refine_bekern_with_ocr with page_det un-collides @0/@0 -> @0/@2 and moves @4 -> @7
+    page = np.full((300, 800, 3), 255, dtype=np.uint8)
+
+    class _MultiOnsetPageDetBackend:
+        name = "mock_multi_onset"
+
+        def detect_and_recognize_page(self, _img):
+            return [
+                {"bbox": [0.12, 0.08, 0.16, 0.14], "text": "Dm7", "conf": 0.96},
+                {"bbox": [0.29, 0.08, 0.33, 0.14], "text": "G7", "conf": 0.95},
+                {"bbox": [0.78, 0.26, 0.86, 0.32], "text": "rit.", "conf": 0.94},
+            ]
+
+        def recognize_crop(self, _crop):
+            return "", 0.0
+
+        def recognize_batch(self, crops):
+            return [("", 0.0) for _ in crops]
+
+    regions = [
+        {"span_idx": 0, "cls": "part_label", "bbox": [0.01, 0.15, 0.08, 0.25], "musical_anchor": {"system_index": 0}},
+        {"span_idx": 1, "cls": "chord_symbol", "bbox": [0.10, 0.07, 0.19, 0.15], "musical_anchor": {"system_index": 0, "tag": "<harm>"}},
+        {"span_idx": 2, "cls": "chord_symbol", "bbox": [0.26, 0.07, 0.36, 0.15], "musical_anchor": {"system_index": 0, "tag": "<harm>"}},
+        {"span_idx": 3, "cls": "verbal_directive_comment", "bbox": [0.76, 0.24, 0.88, 0.34], "musical_anchor": {"system_index": 0, "tag": "<dir>"}},
+    ]
+    refined, stats = ob.refine_bekern_with_ocr(
+        tokens,
+        page,
+        regions,
+        _MultiOnsetPageDetBackend(),
+        conf_thresh=0.65,
+        measure_x_bounds_by_sys={0: [(0.10, 0.50), (0.50, 0.90)]},
+    )
+    assert stats["ocr_spans_replaced"] == 3
+    assert stats["ocr_spans_reanchored"] == 2
+    assert refined[refined.index("<harm>") : refined.index("<harm>") + 4] == ["<harm>", "@0", "Dm7", "</text_span>"]
+    second_harm_idx = refined.index("<harm>", refined.index("<harm>") + 1)
+    assert refined[second_harm_idx : second_harm_idx + 4] == ["<harm>", "@2", "G7", "</text_span>"]
+    dir_idx = refined.index("<dir>")
+    assert refined[dir_idx : dir_idx + 4] == ["<dir>", "@7", "rit.", "</text_span>"]
+
+
+def test_vocal_vs_piano_staff_routing_lyrics_and_grand_staff_directives():
+    """Voice+Piano 3-staff score routes lyrics below Voice strictly to staff 0 (never Piano),
+    tempo/reh above Voice to staff 0, and grand-staff dynamics between Piano RH/LH to staff 1/2.
+    """
+    # Direct route_box_to_staff geometric contract on Voice (0) + Piano RH/LH (1, 2)
+    staff_bands = [(0.16, 0.22), (0.38, 0.44), (0.54, 0.60)]
+    staff_to_part = {0: 0, 1: 1, 2: 1}
+
+    # Above Voice -> staff 0
+    assert ob.route_box_to_staff([0.15, 0.08, 0.32, 0.13], "<tempo>", staff_bands, staff_to_part=staff_to_part) == 0
+    assert ob.route_box_to_staff([0.12, 0.10, 0.16, 0.14], "<reh>", staff_bands, staff_to_part=staff_to_part) == 0
+    assert ob.route_box_to_staff([0.20, 0.11, 0.35, 0.15], "<dir>", staff_bands, staff_to_part=staff_to_part) == 0
+    # Below Voice (between Voice=0.19 and Piano RH=0.41) -> staff 0 (Voice!)
+    assert ob.route_box_to_staff([0.15, 0.25, 0.85, 0.30], "<sys_lyr>", staff_bands, staff_to_part=staff_to_part) == 0
+    # Grand-staff centered dynamic between Piano RH (0.41) and Piano LH (0.57) -> staff 1 (Piano RH)
+    assert ob.route_box_to_staff([0.30, 0.47, 0.42, 0.51], "<dir>", staff_bands, staff_to_part=staff_to_part) == 1
+    # Grand-staff lower-hugging directive close to Piano LH -> staff 2 (Piano LH)
+    assert ob.route_box_to_staff([0.40, 0.52, 0.55, 0.56], "<dir>", staff_bands, staff_to_part=staff_to_part) == 2
+
+    # End-to-end refine_bekern_with_ocr on synthetic Vocal+Piano image with real drawn staves:
+    # OMR mistakenly anchored <sys_lyr> onto Piano RH (@0..@2) instead of Voice (@3..@5? Wait:
+    # put Voice bar-rest in m0 so Piano gets @0..@3 in m0, and Voice sings @4..@6 in m1,
+    # while OMR mistakenly anchored <sys_lyr> to Piano @0, @1, @2!).
+    H, W = 500, 900
+    page = np.full((H, W, 3), 255, dtype=np.uint8)
+    _draw_five_line_staff(page, 0.18, spacing_px=4)  # Voice (staff 0)
+    _draw_five_line_staff(page, 0.42, spacing_px=4)  # Piano RH (staff 1)
+    _draw_five_line_staff(page, 0.58, spacing_px=4)  # Piano LH (staff 2)
+
+    # Render spaced lyrics directly below Voice staff 0 (y ~= 0.25..0.32)
+    pil_page = Image.fromarray(page)
+    draw = ImageDraw.Draw(pil_page)
+    font = _load_font(30)
+    draw.text((480, 122), "Am", fill=(15, 15, 15), font=font)
+    draw.text((620, 122), "Bru", fill=(15, 15, 15), font=font)
+    draw.text((750, 122), "nnen", fill=(15, 15, 15), font=font)
+    page = np.asarray(pil_page, dtype=np.uint8)
+
+    tokens = [
+        "<schema:full>",
+        "<sys>",
+        "<part>", "<part_name>", "Voice", "</text_span>",
+        "<staff-def>", "clef-G-2", "time-3-4",
+        "<part>", "<part_name>", "Piano", "</text_span>",
+        "<staff-def>", "clef-G-2", "time-3-4",
+        "<staff-def>", "clef-F-4", "time-3-4",
+        # Measure 0: Voice rests, Piano plays @0..@3
+        "bar-rest",
+        "<staff>", "quarter", "C", "4", "quarter", "D", "4", "quarter", "E", "4",
+        "<staff>", "half", "C", "2", "dot", "bar",
+        # Measure 1: Voice sings @4, @5, @6; Piano plays @7..@9
+        "quarter", "G", "4", "quarter", "A", "4", "quarter", "B", "4",
+        "<staff>", "quarter", "G", "4", "quarter", "E", "4",
+        "<staff>", "half", "G", "2", "dot", "bar",
+        # OMR mistakenly anchored lyrics onto Piano @0, @1, @2 instead of Voice @4, @5, @6!
+        "<sys_lyr>", "v=1", "@0", "lyr-beg", "@1", "lyr-end", "@2", "</text_span>",
+        # Grand-staff <dir> mistakenly anchored to Voice @4 while its box is between Piano RH & LH
+        "<dir>", "@4", "dolc", "</text_span>",
+    ]
+
+    class _VocalPianoBackend:
+        name = "mock_vocal_piano"
+
+        def detect_and_recognize_page(self, _img):
+            return [
+                {"bbox": [0.53, 0.24, 0.59, 0.31], "text": "Am", "conf": 0.96},
+                {"bbox": [0.68, 0.24, 0.87, 0.31], "text": "Bru-nnen", "conf": 0.96},
+                # Grand-staff directive centered between Piano RH (0.42) and Piano LH (0.58)
+                {"bbox": [0.50, 0.48, 0.62, 0.52], "text": "dolce", "conf": 0.95},
+            ]
+
+        def recognize_crop(self, crop):
+            # Recognize lyric corridor strip when lyric_ocr_stitch crops it
+            return ("Am Bru nnen", 0.95)
+
+        def recognize_batch(self, crops):
+            return [self.recognize_crop(c) for c in crops]
+
+    regions = [
+        {"span_idx": 0, "cls": "part_label", "bbox": [0.01, 0.14, 0.08, 0.22], "musical_anchor": {"system_index": 0}},
+        {"span_idx": 1, "cls": "part_label", "bbox": [0.01, 0.38, 0.08, 0.62], "musical_anchor": {"system_index": 0}},
+        {"span_idx": 2, "cls": "lyric_block", "bbox": [0.46, 0.22, 0.92, 0.33], "musical_anchor": {"system_index": 0, "verse": 1}},
+        {"span_idx": 3, "cls": "verbal_directive_comment", "bbox": [0.46, 0.46, 0.66, 0.54], "musical_anchor": {"system_index": 0, "tag": "<dir>"}},
+    ]
+
+    refined, stats = ob.refine_bekern_with_ocr(
+        tokens,
+        page,
+        regions,
+        _VocalPianoBackend(),
+        conf_thresh=0.65,
+        sys_y_norms=[(0.14, 0.62)],
+    )
+    assert stats["ocr_lyric_staff_rerouted"] == 1
+    assert stats["ocr_spans_reanchored"] == 2
+    lyr_idx = refined.index("<sys_lyr>")
+    lyr_end = refined.index("</text_span>", lyr_idx)
+    lyr_span = refined[lyr_idx : lyr_end + 1]
+    # Must be rerouted onto Voice notes @4, @5, @6 (NOT Piano @0, @1, @2)!
+    assert [t for t in lyr_span if t.startswith("@")] == ["@4", "@5", "@6"]
+    assert "Am" in lyr_span and "Bru" in lyr_span and "nnen" in lyr_span
+    # Grand-staff <dir> between Piano RH & LH must route to Piano RH (@0 or @7, NOT Voice @4)!
+    dir_idx = refined.index("<dir>")
+    dir_anchor = int(refined[dir_idx + 1][1:])
+    geoms = ob._parse_bekern_systems_geometry(tokens)
+    assert geoms[0].note_by_nidx[dir_anchor].staff_idx == 1
+    assert refined[dir_idx + 2] == "dolce"
+
+
+def test_intra_bar_and_staff_routing_edge_cases():
+    """Edge cases: single-bar systems, empty/bar-rest bars, and 2-staff grand staff."""
+    # 1. Single-bar system (M == 1) proportional mapping across beats 0..3
+    single_bar_tokens = [
+        "<schema:full>", "<sys>", "<part>", "<staff-def>", "clef-G-2", "time-4-4",
+        "quarter", "C", "4", "quarter", "D", "4", "quarter", "E", "4", "quarter", "F", "4", "bar",
+    ]
+    g_single = ob._parse_bekern_systems_geometry(single_bar_tokens)[0]
+    assert g_single.n_measures == 1
+    assert g_single.measure_x_bounds == [(0.08, 0.96)]
+    n0 = ob.map_box_x_to_note_anchor([0.14, 0.1, 0.20, 0.15], g_single.notes, g_single.measure_x_bounds, g_single.measure_durations)
+    n2 = ob.map_box_x_to_note_anchor([0.54, 0.1, 0.60, 0.15], g_single.notes, g_single.measure_x_bounds, g_single.measure_durations)
+    assert n0 is not None and n0.nidx == 0 and n0.onset_beats == 0.0
+    assert n2 is not None and n2.nidx == 2 and n2.onset_beats == 2.0
+
+    # 2. Empty / bar-rest middle bar preserves proportional measure x-bounds & gracefully falls back
+    empty_mid_tokens = [
+        "<schema:full>", "<sys>", "<part>", "<staff-def>", "clef-G-2", "time-4-4",
+        "quarter", "C", "4", "quarter", "D", "4", "quarter", "E", "4", "quarter", "F", "4", "bar",
+        "bar-rest", "bar",
+        "quarter", "G", "4", "quarter", "A", "4", "quarter", "B", "4", "quarter", "C", "5", "bar",
+    ]
+    g_emp = ob._parse_bekern_systems_geometry(empty_mid_tokens)[0]
+    assert g_emp.n_measures == 3
+    m0_w = g_emp.measure_x_bounds[0][1] - g_emp.measure_x_bounds[0][0]
+    m1_w = g_emp.measure_x_bounds[1][1] - g_emp.measure_x_bounds[1][0]
+    m2_w = g_emp.measure_x_bounds[2][1] - g_emp.measure_x_bounds[2][0]
+    assert m1_w > 0.15  # Empty bar-rest measure preserves non-trivial width!
+    assert m2_w > m0_w * 0.7
+    # Box landing inside empty middle bar gracefully falls back to nearest pitched note without crashing
+    n_empty_fb = ob.map_box_x_to_note_anchor(
+        [0.50, 0.1, 0.56, 0.15], g_emp.notes, g_emp.measure_x_bounds, g_emp.measure_durations
+    )
+    assert n_empty_fb is not None and n_empty_fb.nidx in (3, 4)
+
+    # 3. 2-staff grand staff (Piano solo: staff 0 & staff 1 share part 0)
+    grand_bands = [(0.20, 0.28), (0.42, 0.50)]
+    grand_map = {0: 0, 1: 0}
+    # Centered inter-staff dynamic -> upper staff 0 (canonical grand-staff owner)
+    assert ob.route_box_to_staff([0.30, 0.33, 0.40, 0.37], "<dir>", grand_bands, staff_to_part=grand_map) == 0
+    # Lower-hugging dynamic near staff 1 -> lower staff 1
+    assert ob.route_box_to_staff([0.30, 0.40, 0.40, 0.44], "<dir>", grand_bands, staff_to_part=grand_map) == 1
+    # Chord symbol above staff 0 -> staff 0
+    assert ob.route_box_to_staff([0.30, 0.12, 0.38, 0.17], "<harm>", grand_bands, staff_to_part=grand_map) == 0
+
+    # 4. _reanchor_lyric_span_body never collapses multiple syllables onto @0 when OMR has excess slots
+    body_excess = ["v=1", "@0", "Am", "@1", "Bru", "@2", "nnen", "@3", "vor", "@4", "@5", "@6"]
+    target_notes_3 = [
+        ob._NoteEvent(nidx=10, sys_idx=0, meas_idx=0, staff_idx=0, part_idx=0, onset_beats=0.0, dur_beats=1.0, x_norm=0.20),
+        ob._NoteEvent(nidx=11, sys_idx=0, meas_idx=0, staff_idx=0, part_idx=0, onset_beats=1.0, dur_beats=1.0, x_norm=0.45),
+        ob._NoteEvent(nidx=12, sys_idx=0, meas_idx=0, staff_idx=0, part_idx=0, onset_beats=2.0, dur_beats=1.0, x_norm=0.70),
+    ]
+    reanchored = ob._reanchor_lyric_span_body(body_excess, target_notes_3, syllable_x_norms=[0.18, 0.44, 0.69])
+    assert reanchored is not None
+    assert [t for t in reanchored if t.startswith("@")] == ["@10", "@11", "@12"]
+    assert [t for t in reanchored if not t.startswith("@") and t != "v=1"] == ["Am", "Bru", "nnen"]
+
+
+
 

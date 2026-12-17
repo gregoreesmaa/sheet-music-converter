@@ -2536,6 +2536,918 @@ def _extract_page_det_lyric_x_norms(
 
 
 # ---------------------------------------------------------------------------
+# Musical Topology, Staff Routing & Intra-Bar X-to-Onset Alignment
+# ---------------------------------------------------------------------------
+
+_WORD_DUR_BEATS: Dict[str, float] = {
+    "longa": 16.0,
+    "breve": 8.0,
+    "whole": 4.0,
+    "half": 2.0,
+    "quarter": 1.0,
+    "eighth": 0.5,
+    "16th": 0.25,
+    "32nd": 0.125,
+    "64th": 0.0625,
+    "128th": 0.03125,
+}
+_COMPACT_KERN_RE = re.compile(r"^(\d+)(\.*)(.*)$")
+_TIME_SIG_RE = re.compile(r"^time-(\d+)-(\d+)$")
+_VOICE_TOK_RE = re.compile(r"^voice-(\d+)$")
+_PITCH_STEPS = frozenset({"A", "B", "C", "D", "E", "F", "G"})
+
+
+class _NoteEvent:
+    """Single pitched note anchor inside a ``bekern`` system."""
+
+    __slots__ = (
+        "nidx",
+        "sys_idx",
+        "meas_idx",
+        "staff_idx",
+        "part_idx",
+        "onset_beats",
+        "dur_beats",
+        "is_chord",
+        "x_norm",
+    )
+
+    def __init__(
+        self,
+        *,
+        nidx: int,
+        sys_idx: int,
+        meas_idx: int,
+        staff_idx: int,
+        part_idx: int,
+        onset_beats: float,
+        dur_beats: float,
+        is_chord: bool = False,
+        x_norm: float = 0.5,
+    ) -> None:
+        self.nidx = int(nidx)
+        self.sys_idx = int(sys_idx)
+        self.meas_idx = int(meas_idx)
+        self.staff_idx = int(staff_idx)
+        self.part_idx = int(part_idx)
+        self.onset_beats = float(onset_beats)
+        self.dur_beats = float(dur_beats)
+        self.is_chord = bool(is_chord)
+        self.x_norm = float(x_norm)
+
+
+class _SystemGeometry:
+    """Parsed musical structure and estimated horizontal measure bounds for one ``<sys>``."""
+
+    __slots__ = (
+        "sys_idx",
+        "n_measures",
+        "n_staves",
+        "staff_to_part",
+        "notes",
+        "note_by_nidx",
+        "measure_durations",
+        "measure_event_counts",
+        "measure_x_bounds",
+        "explicit_mbounds",
+    )
+
+    def __init__(
+        self,
+        *,
+        sys_idx: int,
+        n_measures: int,
+        n_staves: int,
+        staff_to_part: Dict[int, int],
+        notes: List[_NoteEvent],
+        measure_durations: List[float],
+        measure_event_counts: List[int],
+        measure_x_bounds: List[Tuple[float, float]],
+        explicit_mbounds: bool = False,
+    ) -> None:
+        self.sys_idx = int(sys_idx)
+        self.n_measures = int(n_measures)
+        self.n_staves = int(n_staves)
+        self.staff_to_part = dict(staff_to_part)
+        self.notes = list(notes)
+        self.note_by_nidx: Dict[int, _NoteEvent] = {n.nidx: n for n in self.notes}
+        self.measure_durations = list(measure_durations)
+        self.measure_event_counts = list(measure_event_counts)
+        self.measure_x_bounds = list(measure_x_bounds)
+        self.explicit_mbounds = bool(explicit_mbounds)
+
+
+def estimate_system_measure_x_bounds(
+    measure_durations: Sequence[float],
+    measure_event_counts: Sequence[int],
+    *,
+    sys_x0: float = 0.08,
+    sys_x1: float = 0.96,
+) -> List[Tuple[float, float]]:
+    """Estimate proportional normalized ``[(mx0, mx1), ...]`` bounds for measures in a system.
+
+    Handles single-bar systems (spanning ``[sys_x0, sys_x1]``) and empty/``bar-rest``
+    measures (preserving a minimum width floor so subsequent bars do not shift left).
+    """
+    n_meas = max(len(measure_durations), len(measure_event_counts))
+    if n_meas <= 0:
+        return []
+    x0 = _clamp01(float(sys_x0))
+    x1 = _clamp01(float(sys_x1))
+    if x1 <= x0 + 1e-4:
+        x0, x1 = 0.08, 0.96
+    if n_meas == 1:
+        return [(x0, x1)]
+
+    raw_weights: List[float] = []
+    for m in range(n_meas):
+        dur = float(measure_durations[m]) if m < len(measure_durations) else 4.0
+        ev = int(measure_event_counts[m]) if m < len(measure_event_counts) else 0
+        if ev <= 0:
+            raw_weights.append(0.0)
+        else:
+            w = max(1.0, 0.45 * max(1.0, dur) + 0.55 * float(ev))
+            raw_weights.append(w)
+
+    pos_weights = [w for w in raw_weights if w > 0.0]
+    mean_pos = float(sum(pos_weights) / len(pos_weights)) if pos_weights else 2.5
+    empty_floor = max(1.0, 0.65 * mean_pos)
+
+    eff_weights: List[float] = []
+    for m, rw in enumerate(raw_weights):
+        w = rw if rw > 0.0 else empty_floor
+        if m == 0:
+            w += 0.35  # clef/key/time prefix inside first measure of system
+        eff_weights.append(w)
+
+    total_w = max(1e-6, sum(eff_weights))
+    span = x1 - x0
+    bounds: List[Tuple[float, float]] = []
+    acc = 0.0
+    for m, w in enumerate(eff_weights):
+        bx0 = x0 + (acc / total_w) * span
+        acc += w
+        bx1 = x1 if m == n_meas - 1 else (x0 + (acc / total_w) * span)
+        bounds.append((bx0, bx1))
+    return bounds
+
+
+def _parse_bekern_systems_geometry(
+    tokens: Sequence[str],
+    *,
+    measure_x_bounds_by_sys: Optional[Mapping[int, Sequence[Tuple[float, float]]]] = None,
+) -> Dict[int, _SystemGeometry]:
+    """Parse ``bekern`` tokens per ``<sys>`` into pitched-note anchors and measure geometry."""
+    if not tokens:
+        return {}
+
+    # Split tokens into per-system slices identically to _analyze_token_systems
+    sys_slices: Dict[int, List[str]] = {}
+    cur_sys = 0
+    seen_non_header = False
+    i = 0
+    n = len(tokens)
+    while i < n:
+        tok = tokens[i]
+        if tok.startswith("<schema:"):
+            i += 1
+            continue
+        if tok == "<sys>":
+            if seen_non_header:
+                cur_sys += 1
+            i += 1
+            continue
+        seen_non_header = True
+        sys_slices.setdefault(cur_sys, []).append(tok)
+        i += 1
+
+    out: Dict[int, _SystemGeometry] = {}
+    for s_idx, s_toks in sys_slices.items():
+        staff_to_part: Dict[int, int] = {}
+        cur_part = -1
+        staff_defs_seen = 0
+        part_seen = False
+
+        notes: List[_NoteEvent] = []
+        meas_dur_map: Dict[int, float] = {}
+        meas_onsets_map: Dict[int, set] = {}
+        nidx = 0
+        meas_idx = 0
+        staff_idx = 0
+        max_staff_seen = 0
+        has_meas_content = False
+        time_sig_beats = 4.0
+
+        voice_cursors: Dict[Tuple[int, int], float] = {}
+        last_onset: Dict[Tuple[int, int], float] = {}
+        cur_voice = 1
+        pending_chord = False
+        pending_grace = False
+
+        def _commit_measure_tail() -> None:
+            if meas_idx not in meas_dur_map:
+                meas_dur_map[meas_idx] = max(0.0, max((v for v in voice_cursors.values()), default=0.0))
+
+        k = 0
+        m_len = len(s_toks)
+        while k < m_len:
+            tk = s_toks[k]
+            if _is_refinable_open_tag(tk):
+                k += 1
+                while k < m_len and s_toks[k] != TEXT_SPAN_CLOSE_TOKEN:
+                    k += 1
+                k += 1
+                continue
+
+            if tk == "<part>":
+                if part_seen:
+                    cur_part += 1
+                else:
+                    part_seen = True
+                    cur_part = 0
+                k += 1
+                continue
+
+            if tk == "<staff-def>":
+                if not part_seen:
+                    cur_part = 0
+                staff_to_part[staff_defs_seen] = max(0, cur_part)
+                staff_defs_seen += 1
+                k += 1
+                continue
+
+            tm = _TIME_SIG_RE.match(tk)
+            if tm is not None:
+                num = max(1, int(tm.group(1)))
+                den = max(1, int(tm.group(2)))
+                time_sig_beats = float(num) * (4.0 / float(den))
+                k += 1
+                continue
+
+            if tk == "<staff>" or (tk.startswith("<staff:") and tk.endswith(">")):
+                staff_idx += 1
+                max_staff_seen = max(max_staff_seen, staff_idx)
+                cur_voice = 1
+                pending_chord = False
+                pending_grace = False
+                has_meas_content = True
+                k += 1
+                continue
+
+            if tk.startswith("bar") and tk != "bar-rest":
+                _commit_measure_tail()
+                # Check if another non-span musical token follows before end of system
+                look = k + 1
+                more_music = False
+                while look < m_len:
+                    ltk = s_toks[look]
+                    if _is_refinable_open_tag(ltk):
+                        look += 1
+                        while look < m_len and s_toks[look] != TEXT_SPAN_CLOSE_TOKEN:
+                            look += 1
+                        look += 1
+                        continue
+                    more_music = True
+                    break
+                if more_music:
+                    meas_idx += 1
+                    staff_idx = 0
+                    cur_voice = 1
+                    voice_cursors.clear()
+                    last_onset.clear()
+                    pending_chord = False
+                    pending_grace = False
+                    has_meas_content = False
+                k += 1
+                continue
+
+            vm = _VOICE_TOK_RE.match(tk)
+            if vm is not None:
+                cur_voice = max(1, int(vm.group(1)))
+                pending_chord = False
+                k += 1
+                continue
+
+            if tk == "<chord>":
+                pending_chord = True
+                k += 1
+                continue
+
+            if tk == "grace":
+                pending_grace = True
+                k += 1
+                continue
+
+            if tk == "bar-rest":
+                has_meas_content = True
+                meas_dur_map[meas_idx] = max(meas_dur_map.get(meas_idx, 0.0), time_sig_beats)
+                pending_chord = False
+                pending_grace = False
+                k += 1
+                continue
+
+            if tk in _WORD_DUR_BEATS:
+                has_meas_content = True
+                base_dur = _WORD_DUR_BEATS[tk]
+                # Scan contiguous event tokens up to next structural/duration/event boundary
+                scan = k + 1
+                n_dots = 0
+                is_rest = False
+                is_pitched = False
+                while scan < m_len:
+                    stk = s_toks[scan]
+                    if (
+                        stk in _WORD_DUR_BEATS
+                        or stk in ("<chord>", "<staff>", "bar-rest", "<part>", "<staff-def>")
+                        or (stk.startswith("<staff:") and stk.endswith(">"))
+                        or (stk.startswith("bar") and stk != "bar-rest")
+                        or _VOICE_TOK_RE.match(stk) is not None
+                        or _is_refinable_open_tag(stk)
+                        or stk == TEXT_SPAN_CLOSE_TOKEN
+                    ):
+                        break
+                    if stk == "dot":
+                        n_dots += 1
+                    elif stk == "rest":
+                        is_rest = True
+                    elif stk in _PITCH_STEPS:
+                        is_pitched = True
+                    scan += 1
+
+                dur = base_dur * (2.0 - (0.5 ** n_dots)) if n_dots > 0 else base_dur
+                sv_key = (staff_idx, cur_voice)
+                cursor = voice_cursors.get(sv_key, 0.0)
+                if pending_chord:
+                    onset = last_onset.get(sv_key, cursor)
+                else:
+                    onset = cursor
+                if not pending_chord and not pending_grace:
+                    voice_cursors[sv_key] = cursor + dur
+                    last_onset[sv_key] = onset
+                    meas_dur_map[meas_idx] = max(meas_dur_map.get(meas_idx, 0.0), cursor + dur)
+                elif pending_grace and not pending_chord:
+                    last_onset[sv_key] = onset
+
+                if is_pitched and not is_rest:
+                    part_idx = staff_to_part.get(staff_idx, staff_idx if not staff_to_part else 0)
+                    notes.append(
+                        _NoteEvent(
+                            nidx=nidx,
+                            sys_idx=s_idx,
+                            meas_idx=meas_idx,
+                            staff_idx=staff_idx,
+                            part_idx=part_idx,
+                            onset_beats=onset,
+                            dur_beats=dur,
+                            is_chord=pending_chord,
+                        )
+                    )
+                    meas_onsets_map.setdefault(meas_idx, set()).add(round(onset, 4))
+                    nidx += 1
+
+                pending_chord = False
+                pending_grace = False
+                k = scan
+                continue
+
+            # Compact kern note/rest (e.g. "4c", "8.g#", "4r")
+            cm = _COMPACT_KERN_RE.match(tk)
+            if cm is not None and cm.group(3):
+                denom = max(1, int(cm.group(1)))
+                dots = len(cm.group(2))
+                rest_body = cm.group(3)
+                is_rest = "r" in rest_body.lower() and not any(ch in rest_body for ch in "abcdefgABCDEFG")
+                is_pitched = any(ch in rest_body for ch in "abcdefgABCDEFG")
+                if is_rest or is_pitched:
+                    has_meas_content = True
+                    base_dur = 4.0 / float(denom)
+                    dur = base_dur * (2.0 - (0.5 ** dots)) if dots > 0 else base_dur
+                    sv_key = (staff_idx, cur_voice)
+                    cursor = voice_cursors.get(sv_key, 0.0)
+                    onset = last_onset.get(sv_key, cursor) if pending_chord else cursor
+                    if not pending_chord and not pending_grace:
+                        voice_cursors[sv_key] = cursor + dur
+                        last_onset[sv_key] = onset
+                        meas_dur_map[meas_idx] = max(meas_dur_map.get(meas_idx, 0.0), cursor + dur)
+                    if is_pitched and not is_rest:
+                        part_idx = staff_to_part.get(staff_idx, staff_idx if not staff_to_part else 0)
+                        notes.append(
+                            _NoteEvent(
+                                nidx=nidx,
+                                sys_idx=s_idx,
+                                meas_idx=meas_idx,
+                                staff_idx=staff_idx,
+                                part_idx=part_idx,
+                                onset_beats=onset,
+                                dur_beats=dur,
+                                is_chord=pending_chord,
+                            )
+                        )
+                        meas_onsets_map.setdefault(meas_idx, set()).add(round(onset, 4))
+                        nidx += 1
+                    pending_chord = False
+                    pending_grace = False
+                    k += 1
+                    continue
+
+            k += 1
+
+        _commit_measure_tail()
+        n_measures = meas_idx + 1 if (has_meas_content or meas_idx == 0 or meas_dur_map) else meas_idx
+        n_measures = max(1, n_measures)
+        n_staves = max(1, max_staff_seen + 1, staff_defs_seen)
+        if not staff_to_part:
+            staff_to_part = {st: st for st in range(n_staves)}
+        else:
+            for st in range(n_staves):
+                staff_to_part.setdefault(st, cur_part if cur_part >= 0 else st)
+
+        measure_durations: List[float] = []
+        measure_event_counts: List[int] = []
+        for m in range(n_measures):
+            md = float(meas_dur_map.get(m, 0.0))
+            measure_durations.append(md if md > 1e-6 else time_sig_beats)
+            measure_event_counts.append(len(meas_onsets_map.get(m, set())))
+
+        explicit_mb = False
+        m_bounds: List[Tuple[float, float]] = []
+        if measure_x_bounds_by_sys and s_idx in measure_x_bounds_by_sys:
+            cand_mb = list(measure_x_bounds_by_sys[s_idx])
+            if len(cand_mb) == n_measures:
+                m_bounds = [(float(a), float(b)) for a, b in cand_mb]
+                explicit_mb = True
+        if not m_bounds:
+            m_bounds = estimate_system_measure_x_bounds(measure_durations, measure_event_counts)
+
+        # Assign page-normalized x_norm to every note event from its (measure, onset)
+        for note in notes:
+            m = max(0, min(n_measures - 1, note.meas_idx))
+            mx0, mx1 = m_bounds[m]
+            mw = max(1e-6, mx1 - mx0)
+            dur_m = max(1e-6, measure_durations[m])
+            pad_l = (0.08 if (m == 0 and not explicit_mb) else 0.03) * mw
+            u = _clamp01(note.onset_beats / dur_m)
+            note.x_norm = _clamp01(mx0 + pad_l + u * max(1e-6, mw - pad_l - 0.03 * mw))
+
+        out[s_idx] = _SystemGeometry(
+            sys_idx=s_idx,
+            n_measures=n_measures,
+            n_staves=n_staves,
+            staff_to_part=staff_to_part,
+            notes=notes,
+            measure_durations=measure_durations,
+            measure_event_counts=measure_event_counts,
+            measure_x_bounds=m_bounds,
+            explicit_mbounds=explicit_mb,
+        )
+
+    return out
+
+
+def _infer_system_y_bands(
+    image_rgb: Optional[np.ndarray],
+    ocr_regions: Sequence[Mapping[str, Any]],
+    n_systems: int,
+    *,
+    sys_y_norms: Optional[Sequence[Any]] = None,
+) -> List[Tuple[float, float]]:
+    """Resolve normalized ``(y_top, y_bot)`` bands for ``n_systems`` systems."""
+    if n_systems <= 0:
+        return []
+
+    if sys_y_norms:
+        first = sys_y_norms[0]
+        if isinstance(first, (tuple, list)) and len(first) >= 2:
+            bands = [
+                (_clamp01(float(item[0])), max(_clamp01(float(item[0])) + 0.02, _clamp01(float(item[1]))))
+                for item in sys_y_norms
+            ]
+            return bands[:n_systems]
+        centers = [_clamp01(float(v)) for v in sys_y_norms[:n_systems]]
+        half_h = 0.06 if len(centers) <= 1 else min(0.08, 0.35 * float(np.median(np.diff(centers))))
+        return [(_clamp01(c - half_h), _clamp01(c + half_h)) for c in centers]
+
+    # Try fast 1D horizontal ink projection from image_rgb when page has real ink
+    arr = _prepare_rgb_crop(image_rgb, min_side=1) if image_rgb is not None else None
+    if arr is not None and _has_ink(arr):
+        h_orig, w_orig = arr.shape[:2]
+        x0 = int(round(0.08 * w_orig))
+        x1 = max(x0 + 1, int(round(0.92 * w_orig)))
+        gray = (
+            0.299 * arr[:, x0:x1, 0].astype(np.float32)
+            + 0.587 * arr[:, x0:x1, 1].astype(np.float32)
+            + 0.114 * arr[:, x0:x1, 2].astype(np.float32)
+        ) / 255.0
+        bg = float(np.quantile(gray, 0.90))
+        ink = np.clip(bg - gray, 0.0, 1.0)
+        row_cover = (ink >= 0.12).mean(axis=1).astype(np.float32)
+        k_win = max(3, int(round(h_orig * 0.025)))
+        if k_win % 2 == 0:
+            k_win += 1
+        if h_orig >= k_win:
+            row_cover = np.convolve(row_cover, np.ones(k_win, dtype=np.float32) / float(k_win), mode="same")
+        peak = float(row_cover.max()) if h_orig > 0 else 0.0
+        if peak >= 0.05:
+            thr = max(0.02, 0.22 * peak)
+            active = row_cover >= thr
+            min_band = max(3, int(round(h_orig * 0.015)))
+            min_gap = max(2, int(round(h_orig * 0.010)))
+            img_bands: List[Tuple[float, float]] = []
+            in_b = False
+            b0 = 0
+            gap = min_gap
+            for r in range(h_orig):
+                if active[r]:
+                    if not in_b:
+                        if img_bands and gap < min_gap:
+                            b0 = int(round(img_bands.pop()[0] * h_orig))
+                        else:
+                            b0 = r
+                        in_b = True
+                    gap = 0
+                else:
+                    if in_b:
+                        if (r - b0) >= min_band:
+                            img_bands.append((float(b0) / float(h_orig), float(r) / float(h_orig)))
+                        in_b = False
+                    gap += 1
+            if in_b and (h_orig - b0) >= min_band:
+                img_bands.append((float(b0) / float(h_orig), 1.0))
+            while len(img_bands) > n_systems:
+                best_k = min(range(len(img_bands) - 1), key=lambda k: img_bands[k + 1][0] - img_bands[k][1])
+                img_bands[best_k : best_k + 2] = [(img_bands[best_k][0], img_bands[best_k + 1][1])]
+            if len(img_bands) == n_systems:
+                return img_bands
+
+    # Fallback: infer from ocr_regions part_label / lyric / directive boxes per system_index
+    by_sys: Dict[int, List[Tuple[float, float]]] = {}
+    for reg in ocr_regions or ():
+        if reg.get("is_dummy_bbox") or is_dummy_bbox(reg.get("bbox")):
+            continue
+        anchor = reg.get("musical_anchor") or {}
+        if "system_index" not in anchor:
+            continue
+        s_i = int(anchor["system_index"])
+        bb = reg["bbox"]
+        cls_name = str(reg.get("cls", ""))
+        if cls_name == "part_label":
+            by_sys.setdefault(s_i, []).append((float(bb[1]), float(bb[3])))
+    if len(by_sys) >= 1:
+        out_bands: List[Tuple[float, float]] = []
+        for s_i in range(n_systems):
+            if s_i in by_sys:
+                ys = by_sys[s_i]
+                out_bands.append((min(a for a, _ in ys), max(b for _, b in ys)))
+            else:
+                step = 0.80 / float(n_systems)
+                out_bands.append((0.08 + s_i * step, 0.08 + (s_i + 0.8) * step))
+        return out_bands
+
+    step = 0.80 / float(n_systems)
+    return [(0.08 + s_i * step, 0.08 + (s_i + 0.8) * step) for s_i in range(n_systems)]
+
+
+def _detect_staff_y_bands_in_system(
+    image_rgb: Optional[np.ndarray],
+    sys_band: Tuple[float, float],
+    n_staves: int,
+) -> Tuple[List[Tuple[float, float]], bool]:
+    """Detect individual ``n_staves`` vertical ``(sy0, sy1)`` bands inside ``sys_band``.
+
+    Returns ``(bands, from_image_ink)``. When ``image_rgb`` has crisp staff-line ink peaks
+    spanning ``x in [0.10, 0.92]``, returns exact detected staff bands with
+    ``from_image_ink=True``; otherwise falls back to uniform subdivision with
+    ``from_image_ink=False``.
+    """
+    y_top = _clamp01(float(sys_band[0]))
+    y_bot = max(y_top + 0.02, _clamp01(float(sys_band[1])))
+    ns = max(1, int(n_staves))
+    if ns == 1:
+        arr_1 = _prepare_rgb_crop(image_rgb, min_side=1) if image_rgb is not None else None
+        return [(y_top, y_bot)], bool(arr_1 is not None and _has_ink(arr_1))
+
+    arr = _prepare_rgb_crop(image_rgb, min_side=1) if image_rgb is not None else None
+    if arr is not None and _has_ink(arr):
+        h_img, w_img = arr.shape[:2]
+        r0 = max(0, int(round(y_top * h_img)))
+        r1 = min(h_img, max(r0 + 1, int(round(y_bot * h_img))))
+        c0 = max(0, int(round(0.10 * w_img)))
+        c1 = min(w_img, max(c0 + 1, int(round(0.92 * w_img))))
+        crop = arr[r0:r1, c0:c1]
+        band_h = r1 - r0
+        if band_h >= ns * 4 and crop.shape[1] >= 8:
+            gray = (
+                0.299 * crop[:, :, 0].astype(np.float32)
+                + 0.587 * crop[:, :, 1].astype(np.float32)
+                + 0.114 * crop[:, :, 2].astype(np.float32)
+            ) / 255.0
+            bg = float(np.quantile(gray, 0.90))
+            ink = np.clip(bg - gray, 0.0, 1.0)
+            row_cover = (ink >= 0.15).mean(axis=1).astype(np.float32)
+            k = max(3, int(round(float(band_h) / max(1.0, float(ns) * 3.2))))
+            if k % 2 == 0:
+                k += 1
+            sm = np.convolve(row_cover, np.ones(k, dtype=np.float32) / float(k), mode="same")
+            min_sep = max(3, int(round(float(band_h) / max(1.0, float(ns) * 1.45))))
+            order = np.argsort(-sm)
+            peaks: List[int] = []
+            for idx in order:
+                if float(sm[idx]) < 0.08:
+                    break
+                if all(abs(int(idx) - p) >= min_sep for p in peaks):
+                    peaks.append(int(idx))
+                    if len(peaks) == ns:
+                        break
+            if len(peaks) == ns:
+                peaks.sort()
+                half_h = 0.5 * float(k) / float(h_img)
+                bands = [
+                    (
+                        _clamp01(float(r0 + p) / float(h_img) - half_h),
+                        _clamp01(float(r0 + p) / float(h_img) + half_h),
+                    )
+                    for p in peaks
+                ]
+                return bands, True
+
+    slot_h = (y_bot - y_top) / float(ns)
+    uniform = [
+        (
+            _clamp01(y_top + (k + 0.22) * slot_h),
+            _clamp01(y_top + (k + 0.78) * slot_h),
+        )
+        for k in range(ns)
+    ]
+    return uniform, False
+
+
+def route_box_to_staff(
+    bbox: Sequence[float],
+    tag: str,
+    staff_bands: Sequence[Tuple[float, float]],
+    *,
+    staff_to_part: Optional[Mapping[int, int]] = None,
+    below_limit: float = 1.0,
+) -> int:
+    """Route an OCR bounding box ``[x0, y0, x1, y1]`` to its target 0-based staff index.
+
+    Purely geometric (zero wordlists) engraving placement conventions:
+      - ``<tempo>``, ``<reh>``: system-level top markings -> staff ``0``.
+      - ``<harm>``: chord symbols sit above their staff -> nearest staff at/below ``y_center``.
+      - ``<sys_lyr>``: lyrics sit below their vocal staff -> closest staff ``k`` **above**
+        ``y_center`` (never misrouting vocal lyrics to a Piano staff below).
+      - ``<dir>``: above top staff -> ``0``; below bottom staff -> ``n_staves - 1``;
+        between grand-staff staves (same ``part``) -> upper staff ``k`` unless hugging
+        lower staff ``k+1`` (``rel >= 0.70``); between distinct parts -> closer staff
+        with a mild below-staff bias (``rel <= 0.58`` -> ``k``, else ``k+1``).
+    """
+    del below_limit
+    ns = len(staff_bands)
+    if ns <= 1 or len(bbox) < 4:
+        return 0
+
+    canon_tag = _canonical_open_tag(tag)
+    if canon_tag in ("<tempo>", "<reh>"):
+        return 0
+
+    y_cy = 0.5 * (float(bbox[1]) + float(bbox[3]))
+    centers = [0.5 * (float(a) + float(b)) for a, b in staff_bands]
+    heights = [max(0.008, float(b) - float(a)) for a, b in staff_bands]
+
+    if canon_tag == "<harm>":
+        if y_cy <= centers[0]:
+            return 0
+        for k in range(ns):
+            if y_cy <= float(staff_bands[k][1]) + 0.35 * heights[k]:
+                return k
+        return min(range(ns), key=lambda k: abs(y_cy - centers[k]))
+
+    if canon_tag == "<sys_lyr>":
+        # Lyrics sit below their own vocal staff: pick the lowest staff k whose center
+        # lies above (or at the bottom edge of) the lyric box.
+        if y_cy < centers[0]:
+            return 0
+        candidates = [k for k in range(ns) if centers[k] <= y_cy + 0.25 * heights[k]]
+        if not candidates:
+            return 0
+        chosen = candidates[-1]
+        # In Vocal + Piano (or Choir + Piano) where the bottom two staves form a grand staff
+        # (same part_id), a lyric box below the bottom grand-staff staff is unusual unless
+        # there is no vocal part above; if chosen is strictly inside a grand-staff gap
+        # below an upper vocal part while y_cy < centers[chosen + 1], chosen is already right.
+        if (
+            staff_to_part is not None
+            and chosen == ns - 1
+            and ns >= 2
+            and staff_to_part.get(ns - 2) == staff_to_part.get(ns - 1)
+            and y_cy <= float(staff_bands[-1][1]) + 0.4 * heights[-1]
+        ):
+            # Inside lower grand-staff region -> still avoid stealing from solo vocal above
+            # if a vocal staff exists above and y_cy is above staff (ns-1) bottom
+            pass
+        return chosen
+
+    # <dir>: directives, expression text, dynamics
+    if y_cy <= float(staff_bands[0][0]) + 0.25 * heights[0]:
+        return 0
+    if y_cy >= float(staff_bands[-1][1]) - 0.15 * heights[-1]:
+        return ns - 1
+
+    for k in range(ns - 1):
+        if centers[k] <= y_cy <= centers[k + 1]:
+            span = max(1e-6, centers[k + 1] - centers[k])
+            rel = (y_cy - centers[k]) / span
+            same_part_grand_staff = (
+                staff_to_part is not None
+                and k in staff_to_part
+                and (k + 1) in staff_to_part
+                and staff_to_part[k] == staff_to_part[k + 1]
+            )
+            if same_part_grand_staff:
+                return k if rel < 0.70 else (k + 1)
+            return k if rel <= 0.58 else (k + 1)
+
+    return min(range(ns), key=lambda k: abs(y_cy - centers[k]))
+
+
+def map_box_x_to_note_anchor(
+    bbox: Sequence[float],
+    notes: Sequence[_NoteEvent],
+    measure_x_bounds: Sequence[Tuple[float, float]],
+    measure_durations: Sequence[float],
+    *,
+    target_staff: int = 0,
+    prefer_center: bool = False,
+    allow_cross_staff_on_empty_bar: bool = False,
+) -> Optional[_NoteEvent]:
+    """Map an OCR box ``[x0, y0, x1, y1]`` proportionally onto the nearest pitched note onset."""
+    if not notes or not measure_x_bounds or len(bbox) < 4:
+        return None
+
+    bx0, _, bx1, _ = [float(v) for v in bbox[:4]]
+    bw = max(0.0, bx1 - bx0)
+    x_anchor = (0.5 * (bx0 + bx1)) if prefer_center else (bx0 + min(0.018, 0.40 * bw))
+
+    n_meas = len(measure_x_bounds)
+    m_target = 0
+    best_m_dist = math.inf
+    for m, (mx0, mx1) in enumerate(measure_x_bounds):
+        if mx0 <= x_anchor <= mx1:
+            m_target = m
+            best_m_dist = 0.0
+            break
+        d = (mx0 - x_anchor) if x_anchor < mx0 else (x_anchor - mx1)
+        if d < best_m_dist:
+            best_m_dist = d
+            m_target = m
+
+    mx0, mx1 = measure_x_bounds[m_target]
+    mw = max(1e-6, mx1 - mx0)
+    pad_l = (0.08 if m_target == 0 else 0.03) * mw
+    eff_w = max(1e-6, mw - pad_l - 0.03 * mw)
+    u_bar = _clamp01((x_anchor - (mx0 + pad_l)) / eff_w)
+    dur_m = float(measure_durations[m_target]) if m_target < len(measure_durations) else 4.0
+    target_onset = u_bar * max(1e-6, dur_m)
+
+    cands = [n for n in notes if n.meas_idx == m_target and n.staff_idx == target_staff and not n.is_chord]
+    if not cands:
+        cands = [n for n in notes if n.meas_idx == m_target and n.staff_idx == target_staff]
+    if not cands and allow_cross_staff_on_empty_bar:
+        cands = [n for n in notes if n.meas_idx == m_target and not n.is_chord]
+        if not cands:
+            cands = [n for n in notes if n.meas_idx == m_target]
+    if not cands:
+        # Empty / bar-rest measure on target_staff: nearest pitched note on target_staff by x_norm
+        staff_notes = [n for n in notes if n.staff_idx == target_staff and not n.is_chord]
+        if not staff_notes:
+            staff_notes = [n for n in notes if n.staff_idx == target_staff]
+        if not staff_notes:
+            staff_notes = [n for n in notes if not n.is_chord] or list(notes)
+        return min(staff_notes, key=lambda n: (abs(n.x_norm - x_anchor), n.nidx))
+
+    return min(
+        cands,
+        key=lambda n: (round(abs(n.onset_beats - target_onset), 5), n.onset_beats, n.nidx),
+    )
+
+
+def _reanchor_non_lyric_span_tokens(body_tokens: Sequence[str], new_nidx: int) -> List[str]:
+    """Update the ``@nidx`` anchor inside a non-lyric span body while preserving payload."""
+    out: List[str] = []
+    replaced = False
+    for tok in body_tokens:
+        if not replaced and _ANCHOR_RE.match(tok):
+            out.append(f"@{int(new_nidx)}")
+            replaced = True
+        else:
+            out.append(tok)
+    if not replaced:
+        out.insert(0, f"@{int(new_nidx)}")
+    return out
+
+
+def _reanchor_lyric_span_body(
+    body_tokens: Sequence[str],
+    target_notes: Sequence[_NoteEvent],
+    syllable_x_norms: Optional[Sequence[float]] = None,
+) -> Optional[List[str]]:
+    """Monotonically re-anchor ``<sys_lyr>`` ``@nidx`` slots onto ``target_notes`` by ``x_norm``.
+
+    Assigns each lyric slot strictly 1-to-1 in ascending order onto distinct non-chord
+    notes of ``target_notes`` whenever ``n_active <= len(target_notes)``, preserving
+    ``v=N`` prefix, ``lyr-*`` affixes, and OCR syllable tokens verbatim. When the OMR
+    model hallucinated more slots than pitched notes on ``target_staff``, prioritizes
+    text-bearing slots so two syllables in the same verse never collapse onto ``@0``.
+    """
+    if not body_tokens or not target_notes:
+        return None
+    parsed = _parse_lyric_body_slots(body_tokens)
+    if parsed is None:
+        return None
+    prefix_tokens, slots, text_slot_indices = parsed
+
+    notes_sorted = sorted([n for n in target_notes if not n.is_chord], key=lambda n: n.nidx)
+    if not notes_sorted:
+        notes_sorted = sorted(target_notes, key=lambda n: n.nidx)
+    k_cnt = len(notes_sorted)
+    if k_cnt == 0:
+        return None
+
+    # Prefer text-bearing slots if total slots exceed target_notes on the vocal staff
+    populated_indices = [idx for idx in text_slot_indices if slots[idx]["text_toks"]]
+    if len(text_slot_indices) > k_cnt and populated_indices:
+        active_indices = populated_indices[:k_cnt]
+    else:
+        active_indices = list(text_slot_indices)
+
+    m_cnt = len(active_indices)
+    if m_cnt == 0:
+        return None
+
+    if syllable_x_norms is not None and len(syllable_x_norms) == m_cnt:
+        slot_xs = [float(x) for x in syllable_x_norms]
+    else:
+        slot_xs = [(float(j) + 0.5) / float(max(1, m_cnt)) for j in range(m_cnt)]
+
+    # Strict 1-to-1 monotonic DP mapping m_cnt slots -> k_cnt target notes minimizing x distance
+    if m_cnt <= k_cnt:
+        inf = 1e9
+        dp = [[inf] * (k_cnt + 1) for _ in range(m_cnt + 1)]
+        bt = [[-1] * (k_cnt + 1) for _ in range(m_cnt + 1)]
+        for j in range(k_cnt + 1):
+            dp[0][j] = 0.0
+        for i in range(1, m_cnt + 1):
+            xi = slot_xs[i - 1]
+            for j in range(i, k_cnt + 1):
+                best = dp[i][j - 1]
+                move = 0
+                cand = dp[i - 1][j - 1] + abs(xi - notes_sorted[j - 1].x_norm)
+                if cand < best:
+                    best = cand
+                    move = 1
+                dp[i][j] = best
+                bt[i][j] = move
+        assigned_note_idx: List[int] = [0] * m_cnt
+        ci, cj = m_cnt, k_cnt
+        while ci > 0 and cj > 0:
+            if bt[ci][cj] == 1:
+                assigned_note_idx[ci - 1] = notes_sorted[cj - 1].nidx
+                ci -= 1
+                cj -= 1
+            else:
+                cj -= 1
+        if ci > 0:
+            return None
+    else:
+        # Fallback if even populated syllables > k_cnt: advance strictly until remaining == remaining
+        assigned_note_idx = []
+        min_j = 0
+        for idx_s, xi in enumerate(slot_xs):
+            rem_slots = m_cnt - idx_s
+            max_j = k_cnt - 1 if rem_slots >= (k_cnt - min_j) else (k_cnt - 1)
+            best_j = min(range(min_j, max_j + 1), key=lambda j: abs(xi - notes_sorted[j].x_norm))
+            assigned_note_idx.append(notes_sorted[best_j].nidx)
+            if min_j < k_cnt - 1 and (k_cnt - best_j - 1) >= 1:
+                min_j = best_j + 1
+            else:
+                min_j = best_j
+
+    slot_new_anchor: Dict[int, str] = {
+        s_idx: f"@{nidx_val}" for s_idx, nidx_val in zip(active_indices, assigned_note_idx)
+    }
+    active_set = set(active_indices)
+    out: List[str] = list(prefix_tokens)
+    for idx, s in enumerate(slots):
+        if idx not in active_set and len(text_slot_indices) > k_cnt:
+            continue
+        out.append(slot_new_anchor.get(idx, s["anchor"]))
+        out.extend(s["pre_affix"])
+        out.extend(s["text_toks"])
+        out.extend(s["post_affix"])
+    return out
+
+
+# ---------------------------------------------------------------------------
 # Main Upstream Refinement Entrypoint
 # ---------------------------------------------------------------------------
 
@@ -2568,6 +3480,9 @@ def refine_bekern_with_ocr(
     extract_crop_fn: Optional[Callable[..., np.ndarray]] = None,
     use_page_det: bool = True,
     max_tier2_crops_per_page: int = 24,
+    sys_y_norms: Optional[Sequence[Any]] = None,
+    measure_x_bounds_by_sys: Optional[Mapping[int, Sequence[Tuple[float, float]]]] = None,
+    staff_bands_by_sys: Optional[Mapping[int, Sequence[Tuple[float, float]]]] = None,
 ) -> Tuple[List[str], Dict[str, Any]]:
     """Refine Layer-3 ``bekern`` text spans in-place using an ``OCRBackend``.
 
@@ -2581,8 +3496,9 @@ def refine_bekern_with_ocr(
     syllables.
     When ``use_page_det=True`` and ``backend`` supports ``detect_and_recognize_page``,
     runs full-page ``det+rec`` ONCE per page and performs tight spatial matching,
-    per-staff ``<part_name>`` subdivision, page-top header exclusion, and strict
-    structural tag-specific validation.
+    per-staff ``<part_name>`` subdivision, page-top header exclusion, strict
+    structural tag-specific validation, proportional intra-bar x-to-onset re-anchoring,
+    and multi-staff Voice-vs-Piano / grand-staff vertical routing.
     """
     t0 = time.perf_counter()
     backend_name = str(getattr(backend, "name", type(backend).__name__))
@@ -2596,6 +3512,8 @@ def refine_bekern_with_ocr(
         "ocr_spans_rejected_validator": 0,
         "ocr_lyric_strips_stitched": 0,
         "ocr_lyric_syllables_recovered": 0,
+        "ocr_spans_reanchored": 0,
+        "ocr_lyric_staff_rerouted": 0,
         "ocr_spans_total": 0,
         "ocr_page_det_boxes": 0,
         "ocr_mode": "page_det" if page_det_active else "crop_rec",
@@ -2627,6 +3545,28 @@ def refine_bekern_with_ocr(
     regions_list = list(ocr_regions or ())
     used_region_indices: set = set()
     used_det_indices: set = set()
+
+    # Parse system musical geometry & detect per-system / per-staff vertical bands
+    sys_geoms = _parse_bekern_systems_geometry(
+        tokens, measure_x_bounds_by_sys=measure_x_bounds_by_sys
+    )
+    n_total_sys = max(len(sys_geoms), (max(staves_per_sys.keys()) + 1) if staves_per_sys else 1)
+    inferred_sys_bands = _infer_system_y_bands(
+        image_rgb, regions_list, n_total_sys, sys_y_norms=sys_y_norms
+    )
+    staff_bands_resolved: Dict[int, Tuple[List[Tuple[float, float]], bool]] = {}
+    for s_k in range(n_total_sys):
+        ns_k = staves_per_sys.get(s_k, 1)
+        if staff_bands_by_sys and s_k in staff_bands_by_sys:
+            sb_explicit = [(float(a), float(b)) for a, b in staff_bands_by_sys[s_k]]
+            staff_bands_resolved[s_k] = (sb_explicit, True)
+        elif s_k < len(inferred_sys_bands):
+            staff_bands_resolved[s_k] = _detect_staff_y_bands_in_system(
+                image_rgb, inferred_sys_bands[s_k], ns_k
+            )
+        else:
+            staff_bands_resolved[s_k] = ([(0.1, 0.9)], False)
+    claimed_non_lyric_anchors: Dict[Tuple[int, str], set] = {}
 
     # Collect per-system part_label bboxes and lyric_block corridors for geometric isolation
     part_bboxes_by_sys: Dict[int, List[Sequence[float]]] = {}
@@ -2716,6 +3656,54 @@ def refine_bekern_with_ocr(
                 else:
                     stats["ocr_regions_cropped"] += 1
                     handled_by_lyric_stitch = False
+                    stitched_syl_page_xs: Optional[List[float]] = None
+                    claimed_dets: List[int] = []
+
+                    r_anchor_meta = reg.get("musical_anchor") or {}
+                    span_sys = int(r_anchor_meta.get("system_index", sys_idx))
+                    if span_sys not in sys_geoms:
+                        span_sys = sys_idx
+                    sys_geom = sys_geoms.get(span_sys)
+                    cur_staff_bands, staff_bands_evidenced = staff_bands_resolved.get(
+                        span_sys, ([(0.1, 0.9)], False)
+                    )
+
+                    # Build geometry-grounded musical_anchor copy for <sys_lyr> DP alignment
+                    # when ca_xy_stats was absent (synthetic x_norms).
+                    eff_lyric_anchor = reg.get("musical_anchor")
+                    if is_lyric and sys_geom is not None and sys_geom.notes:
+                        lyr_bbox = reg.get("bbox")
+                        est_lyr_staff = (
+                            route_box_to_staff(
+                                lyr_bbox,
+                                "<sys_lyr>",
+                                cur_staff_bands,
+                                staff_to_part=sys_geom.staff_to_part,
+                            )
+                            if (isinstance(lyr_bbox, (list, tuple, np.ndarray)) and len(lyr_bbox) >= 4)
+                            else 0
+                        )
+                        raw_anchor_dict = dict(eff_lyric_anchor) if isinstance(eff_lyric_anchor, Mapping) else {}
+                        raw_syls = raw_anchor_dict.get("syllables")
+                        if isinstance(raw_syls, Sequence) and not isinstance(raw_syls, (str, bytes)):
+                            updated_syls: List[Dict[str, Any]] = []
+                            for sy_ent in raw_syls:
+                                if not isinstance(sy_ent, Mapping):
+                                    continue
+                                sy_copy = dict(sy_ent)
+                                ni_val = sy_copy.get("note_index")
+                                if ni_val is not None:
+                                    try:
+                                        ni_int = int(ni_val)
+                                        ne = sys_geom.note_by_nidx.get(ni_int)
+                                        if ne is not None:
+                                            sy_copy["x_norm"] = float(ne.x_norm)
+                                    except (TypeError, ValueError):
+                                        pass
+                                updated_syls.append(sy_copy)
+                            raw_anchor_dict["syllables"] = updated_syls
+                            raw_anchor_dict.setdefault("target_staff_est", est_lyr_staff)
+                            eff_lyric_anchor = raw_anchor_dict
 
                     # For <sys_lyr> spans, attempt dash-free compacted corridor stitching first
                     if is_lyric:
@@ -2773,7 +3761,7 @@ def refine_bekern_with_ocr(
                                     cand_body = _replace_lyric_body_from_recovered(
                                         body,
                                         chosen_syls,
-                                        musical_anchor=reg.get("musical_anchor"),
+                                        musical_anchor=eff_lyric_anchor,
                                         corridor_bbox=reg.get("bbox"),
                                     )
                                     if cand_body is not None:
@@ -2782,6 +3770,13 @@ def refine_bekern_with_ocr(
                                         stats["ocr_lyric_strips_stitched"] += 1
                                         stats["ocr_lyric_syllables_recovered"] += len(chosen_syls)
                                         handled_by_lyric_stitch = True
+                                        c_bb = reg.get("bbox")
+                                        if isinstance(c_bb, (list, tuple, np.ndarray)) and len(c_bb) >= 4:
+                                            cx0, cx1 = float(c_bb[0]), float(c_bb[2])
+                                            stitched_syl_page_xs = [
+                                                cx0 + float(getattr(rs, "x_center_norm", 0.5)) * max(1e-6, cx1 - cx0)
+                                                for rs in chosen_syls
+                                            ]
                         except Exception as exc:
                             logger.debug("Lyric corridor stitch fallback for %s: %s", open_tok, exc)
 
@@ -2905,11 +3900,12 @@ def refine_bekern_with_ocr(
                                 cand_body = _replace_lyric_body(
                                     body,
                                     clean_text,
-                                    musical_anchor=reg.get("musical_anchor"),
+                                    musical_anchor=eff_lyric_anchor,
                                     ocr_x_norms=lyric_ocr_x_norms,
                                 )
                                 if cand_body is not None:
                                     refined_body = cand_body
+                                    stitched_syl_page_xs = lyric_ocr_x_norms
                                     stats["ocr_spans_replaced"] += 1
                                     used_det_indices.update(claimed_dets)
                             elif canon_tag == "<tempo>" and _has_omr_metronome_token(body):
@@ -2932,6 +3928,172 @@ def refine_bekern_with_ocr(
                         else:
                             if not is_lyric:
                                 stats["ocr_spans_kept_omr"] += 1
+
+                    # Geometric re-anchoring & Voice-vs-Piano / multi-staff routing
+                    if is_lyric and refined_body is not None and sys_geom is not None and sys_geom.notes:
+                        lyr_parsed = _parse_lyric_body_slots(refined_body)
+                        if lyr_parsed is not None and sys_geom.n_staves >= 2:
+                            _, lyr_slots, lyr_tidxs = lyr_parsed
+                            # Determine geometric corridor bbox (prefer matched page_dets span)
+                            corr_bb = reg.get("bbox")
+                            if page_det_active and claimed_dets:
+                                det_bbs = [page_dets[di]["bbox"] for di in claimed_dets if 0 <= di < len(page_dets)]
+                                if det_bbs:
+                                    corr_bb = [
+                                        min(float(b[0]) for b in det_bbs),
+                                        min(float(b[1]) for b in det_bbs),
+                                        max(float(b[2]) for b in det_bbs),
+                                        max(float(b[3]) for b in det_bbs),
+                                    ]
+                            if isinstance(corr_bb, (list, tuple, np.ndarray)) and len(corr_bb) >= 4:
+                                target_lyr_staff = route_box_to_staff(
+                                    corr_bb,
+                                    "<sys_lyr>",
+                                    cur_staff_bands,
+                                    staff_to_part=sys_geom.staff_to_part,
+                                )
+                                orig_staves: List[int] = []
+                                pop_lyr_tidxs = [
+                                    s_i_l for s_i_l in lyr_tidxs if lyr_slots[s_i_l]["text_toks"]
+                                ]
+                                check_tidxs = pop_lyr_tidxs if pop_lyr_tidxs else lyr_tidxs
+                                for s_i_l in check_tidxs:
+                                    at = str(lyr_slots[s_i_l]["anchor"])
+                                    if at.startswith("@") and at[1:].isdigit():
+                                        ne = sys_geom.note_by_nidx.get(int(at[1:]))
+                                        if ne is not None:
+                                            orig_staves.append(ne.staff_idx)
+                                distinct_parts = len(set(sys_geom.staff_to_part.values()))
+                                sys_y_band = (
+                                    inferred_sys_bands[span_sys]
+                                    if span_sys < len(inferred_sys_bands)
+                                    else (0.0, 1.0)
+                                )
+                                corr_cy = 0.5 * (float(corr_bb[1]) + float(corr_bb[3]))
+                                in_internal_gap = (
+                                    sys_geom.n_staves >= 3
+                                    and distinct_parts >= 2
+                                    and sys_y_band[0] <= corr_cy <= sys_y_band[1]
+                                )
+                                if orig_staves and (staff_bands_evidenced or in_internal_gap):
+                                    wrong_staff_cnt = sum(1 for st in orig_staves if st != target_lyr_staff)
+                                    if wrong_staff_cnt > (len(orig_staves) // 2):
+                                        target_staff_notes = [
+                                            n for n in sys_geom.notes if n.staff_idx == target_lyr_staff
+                                        ]
+                                        if target_staff_notes:
+                                            rerouted_body = _reanchor_lyric_span_body(
+                                                refined_body,
+                                                target_staff_notes,
+                                                syllable_x_norms=stitched_syl_page_xs,
+                                            )
+                                            if rerouted_body is not None and rerouted_body != refined_body:
+                                                refined_body = rerouted_body
+                                                stats["ocr_lyric_staff_rerouted"] += 1
+                                                stats["ocr_spans_reanchored"] += 1
+
+                    elif (
+                        not is_lyric
+                        and canon_tag in ("<dir>", "<harm>", "<tempo>", "<reh>")
+                        and sys_geom is not None
+                        and sys_geom.notes
+                    ):
+                        # Only re-anchor when we have a real spatial box (matched page_det box,
+                        # or explicit region bbox with explicit measure/staff bounds).
+                        spatial_bbox: Optional[Sequence[float]] = None
+                        if page_det_active and claimed_dets:
+                            di0 = claimed_dets[0]
+                            if 0 <= di0 < len(page_dets):
+                                spatial_bbox = page_dets[di0].get("bbox")
+                        elif sys_geom.explicit_mbounds or (
+                            staff_bands_by_sys is not None and span_sys in staff_bands_by_sys
+                        ):
+                            spatial_bbox = reg.get("bbox")
+
+                        cur_body_for_anchor = refined_body if refined_body is not None else body
+                        orig_nidx: Optional[int] = None
+                        for bt in cur_body_for_anchor:
+                            if _ANCHOR_RE.match(bt):
+                                orig_nidx = int(bt[1:])
+                                break
+
+                        if spatial_bbox is not None and len(spatial_bbox) >= 4:
+                            target_st = route_box_to_staff(
+                                spatial_bbox,
+                                canon_tag,
+                                cur_staff_bands,
+                                staff_to_part=sys_geom.staff_to_part,
+                            )
+                            mapped_note = map_box_x_to_note_anchor(
+                                spatial_bbox,
+                                sys_geom.notes,
+                                sys_geom.measure_x_bounds,
+                                sys_geom.measure_durations,
+                                target_staff=target_st,
+                                prefer_center=(canon_tag in ("<harm>", "<reh>")),
+                                allow_cross_staff_on_empty_bar=(canon_tag in ("<tempo>", "<reh>")),
+                            )
+                            if mapped_note is not None:
+                                orig_note = (
+                                    sys_geom.note_by_nidx.get(orig_nidx)
+                                    if orig_nidx is not None
+                                    else None
+                                )
+                                bx0_s, _, bx1_s, _ = [float(v) for v in spatial_bbox[:4]]
+                                x_anc = (
+                                    0.5 * (bx0_s + bx1_s)
+                                    if canon_tag in ("<harm>", "<reh>")
+                                    else (bx0_s + min(0.018, 0.40 * max(0.0, bx1_s - bx0_s)))
+                                )
+                                claim_key = (span_sys, canon_tag)
+                                claimed_set = claimed_non_lyric_anchors.setdefault(claim_key, set())
+                                is_collision = orig_nidx is not None and orig_nidx in claimed_set
+
+                                should_reanchor = False
+                                if orig_note is None:
+                                    should_reanchor = True
+                                elif is_collision and mapped_note.nidx != orig_note.nidx:
+                                    should_reanchor = True
+                                elif (
+                                    staff_bands_evidenced
+                                    and canon_tag in ("<dir>", "<harm>")
+                                    and mapped_note.staff_idx != orig_note.staff_idx
+                                ):
+                                    should_reanchor = True
+                                elif mapped_note.meas_idx != orig_note.meas_idx:
+                                    omx0, omx1 = sys_geom.measure_x_bounds[
+                                        min(orig_note.meas_idx, len(sys_geom.measure_x_bounds) - 1)
+                                    ]
+                                    if sys_geom.explicit_mbounds or x_anc < omx0 - 0.03 or x_anc > omx1 + 0.03:
+                                        should_reanchor = True
+                                elif mapped_note.nidx != orig_note.nidx:
+                                    meas_dur = max(
+                                        1e-6,
+                                        sys_geom.measure_durations[
+                                            min(orig_note.meas_idx, len(sys_geom.measure_durations) - 1)
+                                        ],
+                                    )
+                                    omx0, omx1 = sys_geom.measure_x_bounds[
+                                        min(orig_note.meas_idx, len(sys_geom.measure_x_bounds) - 1)
+                                    ]
+                                    mw = max(1e-6, omx1 - omx0)
+                                    if sys_geom.explicit_mbounds:
+                                        if abs(mapped_note.onset_beats - orig_note.onset_beats) > 1e-3:
+                                            should_reanchor = True
+                                    elif (
+                                        abs(mapped_note.onset_beats - orig_note.onset_beats) >= 0.24 * meas_dur
+                                        and abs(x_anc - orig_note.x_norm) >= 0.18 * mw
+                                    ):
+                                        should_reanchor = True
+
+                                if should_reanchor and (orig_nidx is None or mapped_note.nidx != orig_nidx):
+                                    refined_body = _reanchor_non_lyric_span_tokens(
+                                        cur_body_for_anchor, mapped_note.nidx
+                                    )
+                                    stats["ocr_spans_reanchored"] += 1
+                                    claimed_set.add(mapped_note.nidx)
+                                elif orig_nidx is not None:
+                                    claimed_set.add(orig_nidx)
 
             out_tokens.append(open_tok)
             if refined_body is not None:
@@ -2961,5 +4123,8 @@ __all__ = [
     "build_ocr_backend",
     "is_dummy_bbox",
     "validate_ocr_text_for_tag",
+    "estimate_system_measure_x_bounds",
+    "route_box_to_staff",
+    "map_box_x_to_note_anchor",
     "refine_bekern_with_ocr",
 ]
