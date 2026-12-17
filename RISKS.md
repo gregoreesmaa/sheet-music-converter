@@ -1,6 +1,6 @@
 # Open Legal, Licensing & Product Risks (`sheet-music-converter`)
 
-**Last Updated:** `2026-12-13` *(aligned with `docs/superpowers/specs/2026-12-13-practical-edge-omr-library-design.md` Final v14)*
+**Last Updated:** `2026-12-17` *(aligned with `VARIANCE.md v6` §6.1 3-Tier Policy, `EU_LOCAL_ONLY` + 30-day purge TTL, and `audit_hw_variance.py --tier1-only` lineage governance)*
 
 This document tracks legal, licensing, data-provenance, privacy, and IP risks that have **not yet been fully mitigated**, along with current status and concrete recommended solutions.
 
@@ -18,12 +18,14 @@ This document tracks legal, licensing, data-provenance, privacy, and IP risks th
 
 ## P0 — Must Mitigate Before Commercial Model Release
 
-### R1. Historical Warm-Start Lineage Hygiene (`iter14–iter16` vs. `iter19–iter29` & Phase-4 `144M`)
-- **Status (`2026-12-13`):** **Partially mitigated in training data (`iter19..iter29` and Phase-4 `144M` train strictly on the `VARIANCE.md v5` commercial-clean allowlist; `Debussy`/BnF Gallica, `CVC-MUSCIMA`, and `OpenEWLD` remain strictly quarantined).** However, `iter19..iter29` evolved via sequential warm-starts from earlier `iter14–iter16` weights (`80` legacy Debussy pages inside historical `iter14_base` shards and unfiltered `PDMX` rows in Iter 14/15/16), and Phase 4 warm-starts `144M` from `iter29_s2`.
-- **Severity / Likelihood:** High / Medium (for strict enterprise/EU commercial IP due diligence).
+### R1. Historical Warm-Start Lineage Hygiene & Tier-1 vs. Tier-2 (`ART4`) Separation
+- **Status (`2026-12-17`):** **Enforced via 3-Tier `VARIANCE.md` §6.1 Policy + `manifest_lineage_tier` tracking (`TIER1_CLEAN_ROOM` vs. `TIER2_ART4_PRIVATE_TRAIN`) + `audit_hw_variance.py --tier1-only` (`--disallow-art4`) clean-room gate.**
+  - Active training runs use either **Tier-1 Clean-Room** (`PDM-1.0`, `CC0-1.0`, `CC-BY-4.0`, `MIT`, `BSD`, `Apache-2.0`) or **Tier-2 Art. 4 Private-Training-Only** (`musicorpus`, `cvc-muscima`/`muscima++`, `meertens-mtc` — strictly **`EU_LOCAL_ONLY`** on Local RTX 4080 SUPER in Estonia, zero US cloud upload, **30-day post-training local purge TTL**, zero redistribution, never bundled into `hw-score-sim` sprites).
+  - Historical `iter14–iter16` weights included legacy Debussy/BnF rows (`80` pages) and unfiltered `PDMX`, and `iter19–iter35` warm-started along that chain.
+- **Severity / Likelihood:** High / Medium (for strict enterprise/EU commercial IP due diligence or if BGH/CJEU narrows *Kneschke v. LAION* Art. 4 commercial TDM).
 - **Potential Solutions:**
-  1. **Clean-room commercial retrain from scratch (Recommended before commercial GA):** Once the Phase-4 Unified Two-Gear `144M` architecture and recipe converge, run a clean-room commercial training run **from random initialization** (including Stage-0 SSL if used, with zero warm-start or KD from pre-`iter19` weights) strictly on the audited `VARIANCE.md v5` Commercial-Clean Manifest.
-  2. Alternatively, obtain a written commercial reuse license from BnF (*Gallica*) for the 33 Debussy manuscripts if ever relying on pre-`iter19` lineage.
+  1. **Clean-room `--tier1-only` commercial retrain from scratch (Recommended before commercial GA or upon any adverse BGH/CJEU Art. 4 ruling):** Run a clean-room training run from random initialization strictly gated by `audit_hw_variance.py --strict --tier1-only` (`manifest_lineage_tier == "TIER1_CLEAN_ROOM"`, `art4_private_train_rows == 0`, zero warm-start or KD from pre-`iter19` or Tier-2 weights).
+  2. Maintain strict **Estonia `EU_LOCAL_ONLY`** execution + **30-day post-training purge TTL** for all Tier-2 Art. 4 private-training corpora (avoiding US 17 U.S.C. § 106(1) reproduction and complying with EU Art. 4(2) / Estonian AutÕS § 19²(3)).
 
 ### R2. Unfiltered `PDMX` UGC & `IMSLP / Internet Archive` Territorial / Edition Rights
 - **Status (`2026-12-13`):** Partially mitigated via `VARIANCE.md v5` §6.1 4-line rule (`<= 1950` death gate & `<rights>` sanitizer) in active harvesters; legacy `PDMX` rows require full re-verification before final clean-room release.
@@ -36,13 +38,13 @@ This document tracks legal, licensing, data-provenance, privacy, and IP risks th
   1. Enforce a strict metadata filter for `PDMX` and `IMSLP/IA` requiring **composer & lyricist death year `<= 1950`** (clears US PD + EU life+70) **AND edition/engraving year `<= 1995`** (clears 25-year EU/UK typographic/critical edition rights); drop rows lacking verified composer metadata.
   2. For maximum clean-room certainty, restrict the final commercial training manifest to verified `CC0` / `PDM 1.0` / `CC-BY-4.0` corpora (`OpenScore`, `DCML`, `NIFC`, verified IIIF archives, `hw-score-sim`).
 
-### R3. Broken Provenance Chain-of-Title in Anonymized Shards & Missing Pre-Train Gate
-- **Status (`2026-12-13`):** `audit_hw_variance.py --strict` enforces `license`, `domain`, `source_id`, `xml_ref`, and quarantine blocklists on JSONL manifests, and `VARIANCE.md v5` specifies the 14-field canonical row schema + `hw_meta`. Full immutable per-shard-row `provenance_ledger` resolution remains open for clean-room GA.
-- **Risk:** Repacking training data into anonymized shards (`pages/shard_XX/...`) can drop upstream URLs, institution sigla, composer death years, edition dates, and license URIs needed for enterprise due diligence or selective purging.
-- **Severity / Likelihood:** Medium–High / High.
+### R3. Broken Provenance Chain-of-Title in Anonymized Shards & Pre-Train Gate Hygiene
+- **Status (`2026-12-17`):** **Substantially mitigated in `audit_hw_variance.py`:** `--strict` enforces the 3-Tier Policy (Tier-1 Commercial Allowlist, Tier-2 Art. 4 `EU_LOCAL_ONLY` lane requiring both `ART4_PRIVATE_TRAIN_SLUGS` membership AND `Decision: PULLED (Private Training Only` in `harvests/<slug>/REASONING.md` with no license-less bypass, and Tier-3 permanent hard-blocked denylist), `--tier1-only` (`--disallow-art4`) enforces clean-room zero-Art.4 builds, and `--emit-legal-ledger` emits `manifest_lineage_tier` + `art4_private_train_slugs` into `eu_ai_act_art53_summary.json` while preventing `CC-BY-NC` / `CC-BY-NC-SA` / `ART4_FAIR_USE_PRIVATE_TRAIN` leakage into public `cc_by_attributions.md`. Full immutable per-shard-row `provenance_ledger` resolution remains open for clean-room GA.
+- **Risk:** Repacking training data into anonymized shards (`pages/shard_XX/...`) can drop upstream URLs, institution sigla, composer death years, edition dates, and license URIs needed for enterprise due diligence or selective 30-day Art. 4(2) purging.
+- **Severity / Likelihood:** Medium–High / Medium.
 - **Potential Solutions:**
-  1. Maintain an immutable sidecar **`provenance_ledger.parquet` / `.jsonl`** mapping every `shard_row_id` → `{source_corpus, upstream_url_or_ark, institution, composer, composer_death_year, edition_year, license_spdx_or_uri, tdm_optout_checked, sha256, ingested_at}`.
-  2. Enforce an automated pre-training **License & Quarantine Gate** asserting `0` NC/ND/SA/InC rows, `0` `gallica.bnf.fr` / `btv1b` ARKs, `0` `cvc-muscima` hashes, `0` `openewld` unverified post-1950 rows, and `100%` ledger resolution before any commercial training job starts.
+  1. Maintain an immutable sidecar **`provenance_ledger.parquet` / `.jsonl`** mapping every `shard_row_id` → `{source_corpus, lineage_tier, upstream_url_or_ark, institution, composer, composer_death_year, edition_year, license_spdx_or_uri, tdm_optout_checked, sha256, ingested_at, purge_by_utc}`.
+  2. Enforce `audit_hw_variance.py --strict --require-legal-chain --emit-legal-ledger <dir>` (plus `--tier1-only` for clean-room GA builds) before every training job, and execute the mandatory **30-day post-training local purge TTL** on all Tier-2 Art. 4 raw archives and extracted caches.
 
 ---
 

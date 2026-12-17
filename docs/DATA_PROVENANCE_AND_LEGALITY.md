@@ -8,7 +8,11 @@ This document establishes the commercial-clean legal posture, public-domain poli
 
 - **100% Permissive Shipping Software Stack (`MIT OR Apache-2.0`):** All shipping Rust crates (`converter/*`, `data-gen/*`, `mscz-rs`, `doc-photo-degrade`), WebUI assets, and the compiled `web/wasm/mscz_wasm.wasm` module are dual-licensed under `MIT OR Apache-2.0` with **zero GPL or AGPL runtime dependencies**. Transitive crates are strictly permissive (`MIT`, `Apache-2.0`, `BSD-2-Clause`, `BSD-3-Clause`, `ISC`, `Zlib`, `Unicode-3.0`, `IJG`).
 - **Strict Offline Boundary for Copyleft Data-Prep Tools:** External engraving tools (`Verovio` LGPL-3.0-or-later, `MuseScore 4` GPL-3.0, `LilyPond` GPL-3.0-or-later) are invoked strictly offline as standalone subprocesses/bindings during synthetic training-data rendering and are never linked into, bundled with, or required by any shipping converter, WASM module, WebUI, or ONNX inference runtime. Unused GPL/AGPL Python development packages (`pymupdf`, `Levenshtein`, `python-Levenshtein`, `html2text`) have been removed from the repository `.venv`.
-- **Training Corpus & Warm-Start Lineage (`iter19–iter29+` & Phase-4 `144M`):** `iter19–iter29+` and Phase-4 `UniOMR-144M` train strictly on the [`VARIANCE.md`](../VARIANCE.md) (`v5`) commercial-clean allowlist (zero AGPL/GPL or `CC-BY-NC` datasets in active manifests). Model weights are governed separately from the MIT source-code license (see [`THIRD_PARTY_NOTICES.md`](../THIRD_PARTY_NOTICES.md)); pre-`iter19` warm-start lineage tracking for clean-room commercial GA signoff is documented in [`RISKS.md`](../RISKS.md) (`R1`).
+- **3-Tier Training Corpus & Lineage Policy (`VARIANCE.md` §6.1):**
+  - **Tier 1 (`TIER1_CLEAN_ROOM`):** Public commercial allowlist (`PDM-1.0`, `CC0-1.0`, `CC-BY-4.0`, `MIT`, `BSD`, `Apache-2.0`, `EU-POPC2-PD-Art14`). Enforced as a hard clean-room gate via `audit_hw_variance.py --strict --tier1-only` (`--disallow-art4`).
+  - **Tier 2 (`TIER2_ART4_PRIVATE_TRAIN` — STRICT `EU_LOCAL_ONLY`):** Lawfully accessed, zero-opt-out, zero-click-wrap academic corpora (`musicorpus`, `cvc-muscima` / `muscima++`, `meertens-mtc`) documented in `harvests/<slug>/REASONING.md` (`Decision: PULLED (Private Training Only...`), grounded in **EU CDSM Art. 4 / Estonian AutÕS § 19² + Chapter VIII¹ § 75⁴/§ 75⁶ + CC 4.0 § 2(a)(2)**. Mandatory guardrails: **(1) STRICT `EU_LOCAL_ONLY`** (train solely on Local RTX 4080 SUPER in Estonia — NEVER upload raw archives or shards to US-hosted Hugging Face, Kaggle, Colab, or Modal); **(2) 30-day post-training local purge TTL** (Art. 4(2) / AutÕS § 19²(3)); **(3) Zero redistribution** (never committed to Git, never bundled into `hw-score-sim` sprites, never emitted into public `cc_by_attributions.md`); **(4) Explicit `manifest_lineage_tier` tracking** in `eu_ai_act_art53_summary.json`.
+  - **Tier 3 (Permanent HARD-BLOCKED `[P0]` Denylist):** BnF/Gallica/Debussy/CollabScore, Beethoven-Haus/Werkstatt, Morgan Library, DoReMi, MuseScore-Live, `adactio/thesession-data`, `rism-pdm-hw-intl`, `EU_BANNED_POET_IDS`, and `_quarantine`.
+  - Model weights are governed separately from the MIT source-code license (see [`THIRD_PARTY_NOTICES.md`](../THIRD_PARTY_NOTICES.md)); warm-start and Tier-1 vs. Tier-2 lineage tracking is documented in [`RISKS.md`](../RISKS.md) (`R1`, `R3`).
 - **Cryptographic Zero-Contamination Proof (`iter19–iter29+`):** Across `152,796` audited rows (`54,352` unique images) in `iter19–iter23` and up through the **`56,665`-row `iter29`** corpus under [`VARIANCE.md`](../VARIANCE.md) (`v5`), automated SHA-256 and provenance auditing (`tmp-train/mvd/audit_hw_variance.py --strict`) verified **zero quarantined sources**, **zero non-commercial (`CC-BY-NC` / BnF Gallica NC) rows**, **zero banned EU `life+70` copyrighted works**, and **zero evaluation-set leakage** against `suite31_hw`, `OMR-NorthStar v0.2/v0.3`, and `gate20`.
 
 ---
@@ -52,10 +56,11 @@ The following sources are **strictly quarantined** and hard-blocked as `[P0]` CI
 
 | Source / Pattern | Reason for Quarantine | Permitted Use |
 |---|---|---|
-| `cvc-muscima`, `corpus10x-nc` | Licensed `CC-BY-NC` (Non-Commercial) | Quarantined — never train |
-| `debussy-omr`, `real-hw-train-debussy`, `hw-debussy-*`, `deb_*`, `gallica`, `bnf.fr`, `btv1b`, `12148_btv1b` | BnF Gallica non-commercial reuse ToS | Strictly internal evaluation only; zero training |
-| `openewld` | EU `life+70` territorial copyright risk (20c jazz standards) | Blocked unless BOTH `composer_death_year <= 1950` and `lyricist_death_year <= 1950` |
-| `DoReMi` | Unlicensed / unclear upstream redistribution rights | Quarantined — never train |
+| `musicorpus`, `cvc-muscima` / `muscima++`, `meertens-mtc` | Tier-2 Art. 4 / AutÕS § 19² (`CC-BY-NC-SA 4.0`, zero opt-out, zero click-wrap) | **STRICT `EU_LOCAL_ONLY` private training only** (30-day post-train purge TTL; zero US cloud upload; zero redistribution; rejected by `--tier1-only`) |
+| `corpus10x-nc` | Unaudited non-commercial bundle | Tier-3 hard-blocked — never train |
+| `debussy-omr`, `real-hw-train-debussy`, `hw-debussy-*`, `deb_*`, `gallica`, `bnf.fr`, `btv1b`, `12148_btv1b`, `collabscore` | BnF Gallica non-commercial reuse ToS / paid AI license | Strictly internal evaluation only; zero training |
+| `beethoven-haus`, `beethovens-werkstatt`, `morgan-library` | Explicit `robots.txt` / `Content-Signal: ai-train=no` TDM opt-out | Tier-3 hard-blocked — never train |
+| `doremi`, `musescore-live`, `adactio/thesession-data` | Unlicensed / explicit AI-training ToS ban | Tier-3 hard-blocked — never train |
 | `norbeck`, `nottingham`, `session-org` | Traditional tune archives with mixed/unverified redistribution rights | Excluded from commercial training builds |
 | `rism-pdm-hw-intl` | Opening-staff incipits only (not full-page aligned) | Data-hygiene quarantine |
 | `hw-sim-train-v03-clean/stage2_strips` | Legacy `80.8%` barline-corrupted synthetic strips | Data-hygiene quarantine |
@@ -98,9 +103,11 @@ To support EU AI Act Article 53(1)(d) general-purpose AI training-data transpare
    - `schema_version`: `"eu_ai_act_art53_v1"`
    - `generated_at_utc`: ISO-8601 UTC generation timestamp
    - `total_rows` and audited `manifests` list
+   - `manifest_lineage_tier`: `"TIER1_CLEAN_ROOM"` or `"TIER2_ART4_PRIVATE_TRAIN"`
+   - `art4_private_train_slugs`: per-slug row counts for any Tier-2 Art. 4 sources present
    - `corpus_source_counts`: row counts per upstream archive/corpus
    - `license_breakdown`: row counts and shares per normalized license class + compliance pass/fail counts
    - `era_breakdown`: row counts and shares across `<=18c`, `19c`, `20c_21c` (including v4 sub-buckets `early_20c_1900_1959` & `contemporary_1960_2026`), `unknown`
    - `domain_breakdown`: row counts and shares across `printed`, `pre_engraved`, `hw_sim`, `real_hw_gold`, `real_hw_stitched`, `neg_control`
    - `p0_pass`: boolean gate verdict
-2. **`<out_dir>/cc_by_attributions.md`** — human-readable Markdown attribution notice enumerating all detected `CC-BY` corpora/sources in the audited manifests for direct inclusion in release bundles and `THIRD_PARTY_NOTICES.md`.
+2. **`<out_dir>/cc_by_attributions.md`** — human-readable Markdown attribution notice enumerating all detected Tier-1 `CC-BY` corpora/sources in the audited manifests for direct inclusion in release bundles and `THIRD_PARTY_NOTICES.md` (`CC-BY-NC`, `CC-BY-NC-SA`, and `ART4_FAIR_USE_PRIVATE_TRAIN` rows are strictly excluded so private Tier-2 TDM sources never leak into public attribution notices).

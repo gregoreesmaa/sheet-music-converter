@@ -247,6 +247,7 @@ ART4_PRIVATE_TRAIN_SLUGS: Tuple[str, ...] = (
     "jazzmus",
     "cvc-muscima",
     "muscima++",
+    "meertens-mtc",
     "openewld",
     "praig-smb",
 )
@@ -259,10 +260,19 @@ _ART4_SLUG_ALIASES: Dict[str, str] = {
     "muscima_pp": "muscima++",
     "muscima-pp": "muscima++",
     "muscimapp": "muscima++",
+    "meertens-mtc": "meertens-mtc",
+    "meertens_mtc": "meertens-mtc",
     "openewld": "openewld",
     "praig-smb": "praig-smb",
     "praig_smb": "praig-smb",
 }
+_ART4_REASONING_DIR_MAP: Dict[str, str] = {
+    "muscima++": "cvc-muscima",
+}
+_ART4_DECISION_LINE_RE = re.compile(
+    r"^\s*[-*]?\s*\*{0,2}Decision:\*{0,2}\s*`?PULLED\s*\(Private Training Only",
+    re.IGNORECASE,
+)
 _ART4_SLUG_RE = re.compile(
     "|".join(re.escape(k) for k in sorted(_ART4_SLUG_ALIASES, key=len, reverse=True)),
     re.IGNORECASE,
@@ -1695,12 +1705,27 @@ def _extract_death_year(row: Dict[str, Any]) -> Optional[int]:
 
 
 def _has_art4_reasoning_doc(slug: str, repo_root: Optional[Path] = None) -> bool:
-    """Return True if `harvests/<slug>/REASONING.md` exists on disk."""
-    s = str(slug or "").strip()
+    """Return True ONLY if `slug` is in `ART4_PRIVATE_TRAIN_SLUGS` AND its
+    `harvests/<slug>/REASONING.md` contains `PULLED (Private Training Only` in its `Decision:` line.
+    """
+    s = str(slug or "").strip().lower()
     if not s or not _SAFE_SLUG_RE.match(s):
         return False
+    canon = _ART4_SLUG_ALIASES.get(s, s)
+    if canon not in ART4_PRIVATE_TRAIN_SLUGS:
+        return False
     root = repo_root if repo_root is not None else _REPO_ROOT
-    return (root / "harvests" / s / "REASONING.md").is_file()
+    doc_dir = _ART4_REASONING_DIR_MAP.get(canon, canon)
+    doc_path = root / "harvests" / doc_dir / "REASONING.md"
+    if not doc_path.is_file():
+        return False
+    try:
+        for line in doc_path.read_text(encoding="utf-8", errors="ignore").splitlines()[:40]:
+            if _ART4_DECISION_LINE_RE.search(line):
+                return True
+    except OSError:
+        return False
+    return False
 
 
 def _detect_art4_slug(
@@ -1711,12 +1736,15 @@ def _detect_art4_slug(
     """Match a cleared Tier-2 Art. 4 / § 107 private-training-only slug."""
     m = _ART4_SLUG_RE.search(blob)
     if m:
-        return _ART4_SLUG_ALIASES[m.group(0).lower()]
+        canon = _ART4_SLUG_ALIASES[m.group(0).lower()]
+        if _has_art4_reasoning_doc(canon, repo_root=repo_root):
+            return canon
+        return None
     if isinstance(row, dict):
         for k in ("slug", "source", "source_id", "archive", "archive_source"):
             cand = str(row.get(k, "") or "").strip()
             if cand and _has_art4_reasoning_doc(cand, repo_root=repo_root):
-                return cand.lower()
+                return _ART4_SLUG_ALIASES.get(cand.lower(), cand.lower())
     return None
 
 
@@ -1827,8 +1855,6 @@ def check_license_compliance(row: Dict[str, Any]) -> Tuple[bool, str]:
                         return False, f"quarantined_strip:{st_art4}"
 
     if not licenses_found:
-        if art4_slug and is_art4_flag:
-            return True, f"ART4_FAIR_USE_PRIVATE_TRAIN:{art4_slug}"
         return False, "missing_or_unknown_license"
 
     # --- Tier 2: Art. 4 / § 107 Private-Training-Only Lane ---
@@ -3590,6 +3616,7 @@ def audit_rows(
     require_v3_schema: bool = False,
     require_bekern_full: bool = False,
     require_legal_chain: bool = False,
+    tier1_only: bool = False,
     joint_coverage_mode: str = "warn",
     min_joint_rows: int = DEFAULT_MIN_JOINT_ROWS,
     v5_10d: bool = False,
@@ -4764,6 +4791,13 @@ def audit_rows(
             f"{legal_chain_fail_count} rows failed --require-legal-chain custody requirements.",
             legal_chain_samples,
         )
+    if tier1_only and art4_private_train_rows > 0:
+        add_p0(
+            6,
+            "tier1_only_art4_disallowed",
+            f"--tier1-only enforced: {art4_private_train_rows} Tier-2 Art. 4 / § 107 private-training-only rows detected ({dict(art4_slug_counts.most_common())}).",
+            dict(art4_slug_counts.most_common()),
+        )
 
     # -----------------------------------------------------------------------
     # Assemble [P1] WARN Trackers (never Exit 2)
@@ -5291,6 +5325,9 @@ def audit_rows(
             "non_full_music_count": non_bekern_full_count,
             "non_full_music_samples": non_bekern_full_samples,
         },
+        "manifest_lineage_tier": (
+            "TIER2_ART4_PRIVATE_TRAIN" if art4_private_train_rows > 0 else "TIER1_CLEAN_ROOM"
+        ),
         "art4_private_train_rows": art4_private_train_rows,
         "art4_private_train_status": ART4_PASS_STATUS if art4_private_train_rows > 0 else "NONE",
         "license_compliance": {
@@ -5579,7 +5616,10 @@ def render_markdown(report: Dict[str, Any]) -> str:
     return "\n".join(lines)
 
 
-_CC_BY_RE = re.compile(r"\bcc[\s\-]*by\b", re.IGNORECASE)
+_CC_BY_RE = re.compile(
+    r"\bcc[\s\-]*by(?![\s\-]*nc\b)(?![\s\-]*nd\b)(?![\s\-]*sa\b)\b",
+    re.IGNORECASE,
+)
 
 
 def emit_legal_ledger(
@@ -5612,11 +5652,24 @@ def emit_legal_ledger(
             str(r.get(k) or "")
             for k in ("license_spdx", "license", "manuscript_license", "digital_license")
         )
-        if _CC_BY_RE.search(lic_str):
+        is_art4_row = (
+            r.get("private_train_art4") is True
+            or "art4_fair_use_private_train" in lic_str.lower()
+            or bool(BLOCKED_LICENSE_RE.search(lic_str))
+            or any(
+                bool(ART4_ALLOWED_LICENSE_RE.match(str(r.get(k) or "").strip()))
+                for k in ("license_spdx", "license", "manuscript_license", "digital_license")
+            )
+        )
+        if not is_art4_row and _CC_BY_RE.search(lic_str):
             cc_by_sources[src] += 1
             attr = r.get("attribution_text")
             if isinstance(attr, str) and attr.strip():
                 cc_by_attributions[src].add(attr.strip())
+
+    art4_rows = int(primary.get("art4_private_train_rows", 0) or 0)
+    art4_slugs = primary.get("license_compliance", {}).get("art4_private_train_slugs", {})
+    lineage_tier = "TIER2_ART4_PRIVATE_TRAIN" if art4_rows > 0 else "TIER1_CLEAN_ROOM"
 
     summary_payload = {
         "schema_version": "eu_ai_act_art53_v1",
@@ -5624,14 +5677,18 @@ def emit_legal_ledger(
         "total_rows": len(rows),
         "manifests": list(report.get("manifests", {}).keys()),
         "p0_pass": bool(primary.get("p0_pass", True)),
+        "manifest_lineage_tier": lineage_tier,
+        "art4_private_train_slugs": art4_slugs,
         "corpus_source_counts": dict(source_counts.most_common()),
         "license_breakdown": primary.get("license_compliance", {}).get("license_distribution", {}),
         "license_compliance": {
             "compliant_count": primary.get("license_compliance", {}).get("compliant_count", 0),
             "non_compliant_count": primary.get("license_compliance", {}).get("non_compliant_count", 0),
             "pass": bool(primary.get("license_compliance", {}).get("pass", True)),
-            "art4_private_train_rows": primary.get("art4_private_train_rows", 0),
+            "manifest_lineage_tier": lineage_tier,
+            "art4_private_train_rows": art4_rows,
             "art4_private_train_status": primary.get("art4_private_train_status", "NONE"),
+            "art4_private_train_slugs": art4_slugs,
         },
         "era_breakdown": primary.get("era_distribution", {}),
         "domain_breakdown": primary.get("domain_distribution", {}),
@@ -5690,6 +5747,13 @@ def main(argv: Optional[List[str]] = None) -> int:
         "--require-legal-chain",
         action="store_true",
         help="Opt-in [P0] blocker: require legal chain-of-custody fields (license_spdx, source_url, rights_statement_raw, fetched_at_utc, sha256, commercial_use_allowed==True).",
+    )
+    ap.add_argument(
+        "--tier1-only",
+        "--disallow-art4",
+        dest="tier1_only",
+        action="store_true",
+        help="Clean-room [P0] gate: fail Exit 2 if ANY Tier-2 Art. 4 / § 107 private-training-only rows (art4_private_train_rows > 0) are present.",
     )
     ap.add_argument(
         "--emit-legal-ledger",
@@ -5826,6 +5890,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         require_v3_schema=args.require_v3_schema,
         require_bekern_full=args.require_bekern_full,
         require_legal_chain=args.require_legal_chain,
+        tier1_only=bool(args.tier1_only),
         joint_coverage_mode=args.joint_coverage_mode,
         min_joint_rows=args.min_joint_rows,
         v5_10d=bool(args.v5_10d or args.emit_deficits),
@@ -5932,6 +5997,10 @@ def main(argv: Optional[List[str]] = None) -> int:
         return 2
     if args.anti_fingerprint and any_af_p0_fail:
         return 2
+    if args.tier1_only:
+        target_sec = combined if combined is not None else next(iter(manifest_reports.values()), None)
+        if isinstance(target_sec, dict) and int(target_sec.get("art4_private_train_rows", 0) or 0) > 0:
+            return 2
     if args.strict and any_p0_fail:
         return 2
     if args.joint_coverage_mode == "strict" and any_joint_p0_fail:

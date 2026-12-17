@@ -1685,13 +1685,101 @@ def test_three_tier_license_allowlist_art4_private_train_and_hard_denylist(tmp_p
     # Eval leakage MUST still fail P0 even on cleared Tier-2 sources
     leak_row = _make_v3_row(
         950,
-        source="jazzmus",
-        license="CC-BY-NC-4.0",
+        source="musicorpus",
+        license="CC-BY-NC-SA-4.0",
         title="Dichterliebe Op. 48",
     )
     rep_leak = ahv.audit_rows([leak_row], p_on=0.62)
     assert rep_leak["p0_pass"] is False
     assert "eval_leakage" in {b["code"] for b in rep_leak["p0_blockers"]}
+
+
+def test_art4_governance_hardening_tier1_only_ledger_and_decision_gate(tmp_path: Path):
+    """Verify governance hardening fixes:
+    1. --tier1-only / --disallow-art4 fails [P0] Exit 2 when art4_private_train_rows > 0.
+    2. emit_legal_ledger() never leaks CC-BY-NC / CC-BY-NC-SA / ART4 into cc_by_attributions.md.
+    3. eu_ai_act_art53_summary.json emits manifest_lineage_tier and art4_private_train_slugs.
+    4. _has_art4_reasoning_doc() requires BOTH slug in ART4_PRIVATE_TRAIN_SLUGS AND
+       'PULLED (Private Training Only' on its Decision: line.
+    5. License-less bypass is removed (private_train_art4=True without license fails P0).
+    """
+    # 1. License-less bypass removed
+    ok_nolic, reason_nolic = ahv.check_license_compliance({
+        "source": "musicorpus",
+        "private_train_art4": True,
+    })
+    assert ok_nolic is False
+    assert reason_nolic == "missing_or_unknown_license"
+
+    # 2. _has_art4_reasoning_doc() checks BOTH allowlist membership AND Decision: line
+    fake_repo = tmp_path / "repo"
+    # (a) Allowlisted slug with PULLED (Private Training Only -> True
+    d_ok = fake_repo / "harvests" / "musicorpus"
+    d_ok.mkdir(parents=True)
+    (d_ok / "REASONING.md").write_text(
+        "# Legal\n- **Decision:** `PULLED (Private Training Only — Zero Redistribution)`\n",
+        encoding="utf-8",
+    )
+    assert ahv._has_art4_reasoning_doc("musicorpus", repo_root=fake_repo) is True
+
+    # (b) Allowlisted slug reclassified to PRUNED -> False
+    d_pruned = fake_repo / "harvests" / "cvc-muscima"
+    d_pruned.mkdir(parents=True)
+    (d_pruned / "REASONING.md").write_text(
+        "# Legal\n- **Decision:** `PRUNED / HARD_BLOCKED_UNLAWFUL_SOURCE`\n",
+        encoding="utf-8",
+    )
+    assert ahv._has_art4_reasoning_doc("cvc-muscima", repo_root=fake_repo) is False
+
+    # (c) Non-allowlisted slug even with PULLED Decision -> False
+    d_unlisted = fake_repo / "harvests" / "random-site"
+    d_unlisted.mkdir(parents=True)
+    (d_unlisted / "REASONING.md").write_text(
+        "# Legal\n- **Decision:** `PULLED (Private Training Only)`\n",
+        encoding="utf-8",
+    )
+    assert ahv._has_art4_reasoning_doc("random-site", repo_root=fake_repo) is False
+
+    # 3. --tier1-only / --disallow-art4 + emit_legal_ledger non-leakage & lineage fields
+    r_ccby = _make_v3_row(1, license="CC-BY 4.0", archive="nifc")
+    r_ccby["archive_institution"] = "NIFC (polishscores.org)"
+    r_ccby["attribution_text"] = "Fryderyk Chopin Institute (NIFC), CC-BY-4.0"
+
+    r_art4 = _make_v3_row(2, license="CC-BY-NC-SA-4.0", source="musicorpus", archive="musicorpus")
+    r_art4["license_spdx"] = "CC-BY-NC-SA-4.0"
+    r_art4["archive_institution"] = "MusiCorpus (LINDAT)"
+    r_art4["private_train_art4"] = True
+
+    mf_mixed = tmp_path / "mixed_t1_t2.jsonl"
+    mf_mixed.write_text(json.dumps(r_ccby) + "\n" + json.dumps(r_art4) + "\n", encoding="utf-8")
+
+    ledger_mixed = tmp_path / "ledger_mixed"
+    assert ahv.main([str(mf_mixed), "--strict", "--emit-legal-ledger", str(ledger_mixed)]) == 0
+    # --tier1-only and --disallow-art4 MUST fail Exit 2 on mixed manifest
+    assert ahv.main([str(mf_mixed), "--tier1-only"]) == 2
+    assert ahv.main([str(mf_mixed), "--disallow-art4"]) == 2
+    assert ahv.main([str(mf_mixed), "--strict", "--tier1-only"]) == 2
+
+    summary_mixed = json.loads((ledger_mixed / "eu_ai_act_art53_summary.json").read_text(encoding="utf-8"))
+    assert summary_mixed["manifest_lineage_tier"] == "TIER2_ART4_PRIVATE_TRAIN"
+    assert summary_mixed["art4_private_train_slugs"] == {"musicorpus": 1}
+    assert summary_mixed["license_compliance"]["manifest_lineage_tier"] == "TIER2_ART4_PRIVATE_TRAIN"
+    assert summary_mixed["license_compliance"]["art4_private_train_slugs"] == {"musicorpus": 1}
+
+    ccby_md = (ledger_mixed / "cc_by_attributions.md").read_text(encoding="utf-8")
+    assert "NIFC (polishscores.org)" in ccby_md
+    assert "MusiCorpus (LINDAT)" not in ccby_md
+    assert "musicorpus" not in ccby_md.lower()
+
+    # Pure Tier-1 manifest passes --tier1-only and emits TIER1_CLEAN_ROOM
+    mf_t1 = tmp_path / "tier1_only.jsonl"
+    mf_t1.write_text(json.dumps(r_ccby) + "\n", encoding="utf-8")
+    ledger_t1 = tmp_path / "ledger_t1"
+    assert ahv.main([str(mf_t1), "--strict", "--tier1-only", "--emit-legal-ledger", str(ledger_t1)]) == 0
+    summary_t1 = json.loads((ledger_t1 / "eu_ai_act_art53_summary.json").read_text(encoding="utf-8"))
+    assert summary_t1["manifest_lineage_tier"] == "TIER1_CLEAN_ROOM"
+    assert summary_t1["art4_private_train_slugs"] == {}
+
 
 
 

@@ -1,8 +1,8 @@
 # Reasoning — `openscore-string-quartets` (OSSQ-OMR Real-HW Manuscript Autographs)
 
-## License & Commercial Clearance (`CC0-1.0` / `MIT`)
+## License & Commercial Clearance (`CC0-1.0` Symbolic + Verified PD/PDM-1.0 Archival Scans)
 - **Upstream Corpus:** `MALerLab/ossq-omr` (`D:\tmp\ossq_omr\repo\`), a fork of `OpenScore/StringQuartets` releasing all MuseScore/MusicXML annotation sources and derived symbolic formats under **Creative Commons Zero (`CC0-1.0`, `LICENSE.txt`)**.
-- **Underlying Works & IMSLP Manuscript Scans:** All `6` manuscript-type (`type == 0` in `data/scanned_score_types.tsv`) string quartets are 19th-century public-domain instrumental works (no vocal lyrics, zero copyright/life+70 ambiguity):
+- **Underlying Works & Verified Institutional Manuscript Scans (`4× Staatsbibliothek zu Berlin D-B [PDM-1.0]` + `2× Musik- och teaterbiblioteket Sweden [PD]`):** All `6` manuscript-type (`type == 0` in `data/scanned_score_types.tsv`) string quartets are 19th-century public-domain instrumental works (no vocal lyrics, zero copyright/life+70 ambiguity):
   1. `sq7313978` — Elfrida Andrée, *String Quartet in A major* (1861, IMSLP `#415720`, 57 PDF pages on disk)
   2. `sq7577795` — Fanny Hensel (Mendelssohn), *String Quartet in E-flat major, Op. 277* (IMSLP `#746532`, 46 PDF pages on disk)
   3. `sq7551068` — Amanda Maier, *String Quartet in A major* (IMSLP `#562387`, 69 PDF pages on disk)
