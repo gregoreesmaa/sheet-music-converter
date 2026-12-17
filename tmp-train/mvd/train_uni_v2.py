@@ -344,6 +344,17 @@ def _build_cfg_from_args(
         _on_res = bool(isinstance(_rcfg_diff, Mapping) and _rcfg_diff.get(_diff_flag, False))
         if _on_cli or _on_res:
             cfg_overrides[_diff_flag] = True
+    # Iter37 opt-in heads & bounded spatial bias (all default False; preserve on --resume)
+    for _i37_cli, _i37_cfg in (
+        ("use_upgear_head", "use_upgear_head"),
+        ("use_system_ribbon_head", "use_system_ribbon_head"),
+        ("query_spatial_bias", "use_query_spatial_bias"),
+        ("use_tag_insert_editor", "use_tag_insert_editor"),
+    ):
+        _on_cli = bool(getattr(args, _i37_cli, False))
+        _on_res = bool(isinstance(_rcfg_diff, Mapping) and _rcfg_diff.get(_i37_cfg, False))
+        if _on_cli or _on_res:
+            cfg_overrides[_i37_cfg] = True
     if float(getattr(args, "part_name_drop_prob", 0.0) or 0.0) > 0.0:
         cfg_overrides["part_name_drop_prob"] = float(args.part_name_drop_prob)
     # G11 GPU Model Visual Invariance (strictly opt-in; default 0.0 / False)
@@ -4692,6 +4703,11 @@ def forward_and_loss_v2(
     prefix_corrupt_prob: float = 0.0,
     unlikelihood_weight: float = 0.0,
     visual_grounding_loss_weight: float = 0.0,
+    tag_insert_loss_weight: float = 0.0,
+    upgear_loss_weight: float = 0.0,
+    system_ribbon_loss_weight: float = 0.0,
+    upgear_targets: Optional[Dict[str, torch.Tensor]] = None,
+    system_ribbon_targets: Optional[Dict[str, torch.Tensor]] = None,
     scale_id: Optional[torch.Tensor] = None,
     y_range_norm: Optional[torch.Tensor] = None,
     amp_dtype: Optional[torch.dtype] = None,
@@ -5201,7 +5217,13 @@ def forward_and_loss_v2(
                     out["text_gate_logits"] = cass_extra["text_gate_logits"]
                 if "dec_h" in cass_extra:
                     out["dec_h"] = cass_extra["dec_h"]
-                if model.bd3_repair_head is not None or model.cfg.bekern_full or float(g11_dual_view_prob) > 0.0 or want_visual_grounding:
+                if (
+                    model.bd3_repair_head is not None
+                    or model.cfg.bekern_full
+                    or float(g11_dual_view_prob) > 0.0
+                    or want_visual_grounding
+                    or getattr(model, "tag_insert_editor", None) is not None
+                ):
                     out["mem_final"] = mem_levels[-1]
                 if model.cfg.bekern_full:
                     out["mem_levels"] = mem_levels
@@ -6291,6 +6313,124 @@ def forward_and_loss_v2(
         losses["visual_grounding_loss"] = _vg_loss
         losses["loss"] = losses["loss"] + float(visual_grounding_loss_weight) * _vg_loss
 
+    # Iter37: Optional 1-pass TagInsertEditorHead loss (--tag-insert-loss-weight > 0, default 0.0)
+    ti_w = float(tag_insert_loss_weight)
+    _raw_m_ti = model._orig_mod if hasattr(model, "_orig_mod") else model
+    _ti_head = getattr(_raw_m_ti, "tag_insert_editor", None)
+    if (
+        ti_w > 0.0
+        and _ti_head is not None
+        and out.get("mem_final") is not None
+        and int(tgt_out_for_loss.shape[1]) > 0
+    ):
+        from tag_insert_editor import (  # type: ignore
+            build_levenshtein_edit_targets,
+            compute_tag_insert_loss,
+            corrupt_hyp_for_tag_insert,
+        )
+
+        canvas_len_ti = int(getattr(_ti_head, "canvas_len", 48))
+        mem_ti = out["mem_final"]
+        bsz_ti = int(tgt_out_for_loss.shape[0])
+        v_ti = int(_raw_m_ti.cfg.vocab_size)
+        prot_ids_ti: set[int] = {
+            int(pad_tok_eff),
+            int(_raw_m_ti.cfg.resolved_bos_id()),
+            int(_raw_m_ti.cfg.resolved_eos_id()),
+            int(_raw_m_ti.cfg.resolved_sys_id()),
+        }
+        if bool(getattr(_raw_m_ti.cfg, "bekern_full", False)):
+            prot_ids_ti.update(int(x) for x in bekern_full.SCHEMA_TOKEN_IDS)
+            prot_ids_ti.update(int(x) for x in bekern_full.MODE_SWITCH_TOKEN_IDS)
+            prot_ids_ti.add(int(bekern_full.PREV_STATE_OPEN_ID))
+            prot_ids_ti.add(int(bekern_full.PREV_STATE_CLOSE_ID))
+        prot_tuple_ti = tuple(sorted(prot_ids_ti))
+
+        tgt_cpu_rows = tgt_out_for_loss.detach().cpu().tolist()
+        cps_cpu_ti = eff_close_ps_idx.detach().cpu().tolist() if eff_close_ps_idx is not None else [-1] * bsz_ti
+        hyp_rows_ti: List[List[int]] = []
+        valid_rows_ti: List[List[bool]] = []
+        tgt_dicts_ti: List[Dict[str, torch.Tensor]] = []
+        for bi_ti in range(bsz_ti):
+            row_ids = [int(x) for x in tgt_cpu_rows[bi_ti]]
+            start_ti = max(0, int(cps_cpu_ti[bi_ti]) + 1) if cps_cpu_ti[bi_ti] >= 0 else 0
+            clean_ids = [x for x in row_ids[start_ti:] if x != pad_tok_eff and 0 <= x < v_ti]
+            if len(clean_ids) > canvas_len_ti:
+                off_ti = random.randint(0, len(clean_ids) - canvas_len_ti)
+                win_gt = clean_ids[off_ti : off_ti + canvas_len_ti]
+            else:
+                win_gt = clean_ids
+            if len(win_gt) >= 3:
+                hyp_list = corrupt_hyp_for_tag_insert(
+                    win_gt,
+                    vocab_size=v_ti,
+                    protected_ids=prot_tuple_ti,
+                    corrupt_rate=0.14,
+                )[:canvas_len_ti]
+                tdict = build_levenshtein_edit_targets(
+                    hyp_list,
+                    win_gt,
+                    pad_id=pad_tok_eff,
+                    protected_ids=prot_tuple_ti,
+                    canvas_len=canvas_len_ti,
+                )
+            else:
+                hyp_list = []
+                tdict = build_levenshtein_edit_targets(
+                    [],
+                    [],
+                    pad_id=pad_tok_eff,
+                    protected_ids=prot_tuple_ti,
+                    canvas_len=canvas_len_ti,
+                )
+            vlen_ti = len(hyp_list)
+            hyp_rows_ti.append(hyp_list + [pad_tok_eff] * (canvas_len_ti - vlen_ti))
+            valid_rows_ti.append([idx_c < vlen_ti for idx_c in range(canvas_len_ti)])
+            tgt_dicts_ti.append(tdict)
+
+        hyp_t_ti = torch.tensor(hyp_rows_ti, device=mem_ti.device, dtype=torch.long)
+        valid_t_ti = torch.tensor(valid_rows_ti, device=mem_ti.device, dtype=torch.bool)
+        stacked_targets_ti = {
+            k: torch.stack([td[k] for td in tgt_dicts_ti], dim=0).to(device=mem_ti.device)
+            for k in ("op_targets", "sub_targets", "ins1_targets", "ins2_targets", "protected_flags")
+        }
+        mem_valid_ti = out.get("router_info", {}).get("enc_valid_mask")
+        with amp_ctx:
+            ti_out_dict = compute_tag_insert_loss(
+                _ti_head,
+                _raw_m_ti.tok_emb,
+                _raw_m_ti.lm_head,
+                mem_ti,
+                hyp_t_ti,
+                stacked_targets_ti,
+                valid_mask=valid_t_ti,
+                mem_valid_mask=mem_valid_ti,
+            )
+        ti_loss = ti_out_dict["loss"].to(dtype=losses["loss"].dtype)
+        losses["tag_insert_loss"] = ti_loss
+        losses["loss"] = losses["loss"] + ti_w * ti_loss
+
+    # Iter37: Optional UpgearHead & SystemRibbonHead supervised losses when oracle targets exist
+    ug_w = float(upgear_loss_weight)
+    eff_ug_tgt = upgear_targets or (l3_packed.get("upgear_targets") if isinstance(l3_packed, Mapping) else None)
+    if ug_w > 0.0 and out.get("upgear_pred") is not None and isinstance(eff_ug_tgt, Mapping):
+        from upgear_ribbon_head import compute_upgear_loss  # type: ignore
+
+        ug_loss = compute_upgear_loss(out["upgear_pred"], **eff_ug_tgt).to(dtype=losses["loss"].dtype)
+        losses["upgear_loss"] = ug_loss
+        losses["loss"] = losses["loss"] + ug_w * ug_loss
+
+    sr_head_w = float(system_ribbon_loss_weight)
+    eff_sr_tgt = system_ribbon_targets or (
+        l3_packed.get("system_ribbon_targets") if isinstance(l3_packed, Mapping) else None
+    )
+    if sr_head_w > 0.0 and out.get("system_ribbons") is not None and isinstance(eff_sr_tgt, Mapping):
+        from upgear_ribbon_head import compute_system_ribbon_loss  # type: ignore
+
+        sr_head_loss = compute_system_ribbon_loss(out["system_ribbons"], **eff_sr_tgt).to(dtype=losses["loss"].dtype)
+        losses["system_ribbon_loss"] = sr_head_loss
+        losses["loss"] = losses["loss"] + sr_head_w * sr_head_loss
+
     # G11 Visual-Group-DRO per-sample CE re-weighting for non-bekern_full-dead-ce paths (0 extra forward pass)
     if (
         g11_visual_group_dro is not None
@@ -6643,6 +6783,7 @@ def rlvr_grpo_step(
             if (
                 getattr(model, "eos_progress_gate", None) is not None
                 or getattr(model, "band_bias_alpha", None) is not None
+                or bool(getattr(model.cfg, "use_query_spatial_bias", False))
             ):
                 sys_emitted_offset = torch.zeros(B * G, dtype=torch.float32, device=dev)
                 staves_emitted_offset = torch.zeros(B * G, dtype=torch.float32, device=dev)
@@ -9502,6 +9643,10 @@ def _build_datasets_and_iters(
                     deficit_json_mtime = float(Path(_jit_deficit_json).stat().st_mtime)
                 except OSError:
                     deficit_json_mtime = None
+            _jit_hwsim_sc_prob = float(getattr(args, "online_jit_hwsim_scorestroke_prob", 0.0) or 0.0)
+            _jit_hwsim_sc_blend_raw = float(getattr(args, "online_jit_hwsim_scorestroke_blend", 0.0) or 0.0)
+            _jit_hwsim_sc_blend = _jit_hwsim_sc_blend_raw if _jit_hwsim_sc_blend_raw > 0.0 else 0.35
+            _jit_hwsim_jazz_prob = float(getattr(args, "online_jit_hwsim_jazz_prob", 0.0) or 0.0)
             jit_render_pool = AsyncJitRenderPool(
                 catalog_path=_jit_cat,
                 n_workers=_jit_workers,
@@ -9511,12 +9656,16 @@ def _build_datasets_and_iters(
                 enable_v64_perturb=_jit_v64_perturb,
                 sym_perturb_prob=_jit_sym_perturb_prob,
                 cutmix_prob=_jit_cutmix_prob,
+                hwsim_scorestroke_prob=_jit_hwsim_sc_prob,
+                hwsim_scorestroke_blend=_jit_hwsim_sc_blend,
+                hwsim_jazz_leadsheet_prob=_jit_hwsim_jazz_prob,
                 **_deficit_pool_kwargs,
             ).start()
             print(
                 f"[UniOMRv2 online-jit-render] enabled: workers={_jit_workers} queue_size={_jit_qsize} "
                 f"prob={_jit_prob:.2f} timeout_sec={_jit_timeout_sec:.1f} v64_perturb={_jit_v64_perturb} sym_perturb={_jit_sym_perturb_prob:.2f} "
-                f"cutmix={_jit_cutmix_prob:.2f} deficit_json={_jit_deficit_json or 'none'} "
+                f"cutmix={_jit_cutmix_prob:.2f} hwsim_sc={_jit_hwsim_sc_prob:.2f}/{_jit_hwsim_sc_blend:.2f} "
+                f"hwsim_jazz={_jit_hwsim_jazz_prob:.2f} deficit_json={_jit_deficit_json or 'none'} "
                 f"deficit_loaded={bool(_deficit_pool_kwargs)} catalog={_jit_cat}",
                 flush=True,
             )
@@ -10735,6 +10884,42 @@ def run_train_v2(args: argparse.Namespace) -> Dict[str, Any]:
     if out_dir is not None and not args.dry_run:
         out_dir.mkdir(parents=True, exist_ok=True)
 
+    # Iter37 opt-in Joint-SFT + EMA-Anchored HW JEPA SSL (external to UniOMRv2Net; 0 overhead when off)
+    jepa_prob = float(getattr(args, "jepa_prob", 0.0) or 0.0)
+    jepa_manifest_str = str(getattr(args, "jepa_unlabeled_manifest", "") or "").strip()
+    jepa_head: Optional[Any] = None
+    jepa_opt: Optional[torch.optim.Optimizer] = None
+    jepa_loader: Optional[Any] = None
+    if jepa_prob > 0.0 and jepa_manifest_str and not args.dry_run:
+        from jepa_hw_ssl import (  # type: ignore
+            JointSFTJEPAHead,
+            UnlabeledRealHWManifestLoader,
+            build_jepa_optimizer,
+            load_jepa_checkpoint,
+        )
+
+        jepa_head = JointSFTJEPAHead(d_model=int(cfg.d_model)).to(device)
+        jepa_opt = build_jepa_optimizer(
+            jepa_head,
+            lr=float(args.lr),
+            weight_decay=float(args.weight_decay),
+        )
+        if had_resume and resume_path is not None:
+            sib_jepa_path = resume_path.parent / "jepa_head_latest.pt"
+            if sib_jepa_path.is_file():
+                load_jepa_checkpoint(sib_jepa_path, jepa_head=jepa_head, optimizer=jepa_opt, map_location=device)
+                print(f"[UniOMRv2 JEPA-HW-SSL] restored JointSFTJEPAHead from {sib_jepa_path}", flush=True)
+        jepa_loader = UnlabeledRealHWManifestLoader(
+            jepa_manifest_str,
+            max_dim=int(getattr(args, "fullpage_max_dim", 1280) or 1280),
+            seed=int(args.seed),
+        )
+        print(
+            f"[UniOMRv2 JEPA-HW-SSL] enabled: prob={jepa_prob:.3f}, records={len(jepa_loader)}, "
+            f"manifest={jepa_manifest_str}",
+            flush=True,
+        )
+
     ds_bundle: Dict[str, Any] = {
         "strip_train_iter": None,
         "hw_strip_train_iter": None,
@@ -11368,6 +11553,8 @@ def run_train_v2(args: argparse.Namespace) -> Dict[str, Any]:
         "logit_z_loss",
         "style_adv_loss",
         "g11_dual_view_loss",
+        "tag_insert_loss",
+        "jepa_loss",
     )
     _kd_gate_acc_idx = _acc_keys.index("kd_gate_frac")
     g11_style_adv_weight = float(getattr(args, "g11_style_adv_weight", 0.0) or 0.0)
@@ -11779,8 +11966,145 @@ def run_train_v2(args: argparse.Namespace) -> Dict[str, Any]:
                 g11_visual_group_dro.clear_buffer()
             step_rlvr_acc: Optional[Dict[str, float]] = None
             step_rlvr_w_sum: float = 0.0
+            jepa_step_ran = False
+            if jepa_opt is not None:
+                jepa_opt.zero_grad(set_to_none=True)
 
             while (accum_samples < target_fp_eff_bs) if use_dyn_step else (micro < step_ga):
+                use_jepa_micro = (
+                    step_is_fp
+                    and micro > 0
+                    and jepa_head is not None
+                    and jepa_loader is not None
+                    and jepa_prob > 0.0
+                    and random.random() < jepa_prob
+                )
+                if use_jepa_micro:
+                    from jepa_hw_ssl import (  # type: ignore
+                        anisotropic_staff_measure_mask,
+                        compute_jepa_hw_ssl_loss,
+                    )
+
+                    assert jepa_head is not None and jepa_loader is not None
+                    _t_jd0 = time.perf_counter()
+                    jepa_bs = max(1, int(args.batch_size))
+                    jepa_imgs = jepa_loader.sample_batch(jepa_bs).to(device=device, non_blocking=(device.type == "cuda"))
+                    step_data_wait_s += time.perf_counter() - _t_jd0
+                    micro_bs = max(1, int(jepa_imgs.shape[0]))
+                    micro_w = (float(micro_bs) / float(target_fp_eff_bs)) if use_dyn_step else inv_ga
+                    try:
+                        _raw_m_j = model._orig_mod if hasattr(model, "_orig_mod") else model
+                        _need_band_sc_j = (
+                            getattr(_raw_m_j, "band_bias_alpha", None) is not None
+                            and getattr(_raw_m_j, "vprofile_struct_head", None) is None
+                        )
+                        _eff_hog_w_j = float(args.stroke_hog_weight)
+                        _need_hog_j = _eff_hog_w_j > 0.0 and getattr(_raw_m_j, "stroke_hog_head", None) is not None
+                        _amp_ctx_j = (
+                            torch.autocast(device_type=device.type, dtype=torch.bfloat16)
+                            if (use_bf16 and device.type == "cuda")
+                            else contextlib.nullcontext()
+                        )
+                        was_tr_j = model.training
+                        model.eval()
+                        try:
+                            with torch.no_grad(), _amp_ctx_j:
+                                if gpu_ema is not None:
+                                    ema_out_j = torch.func.functional_call(
+                                        model,
+                                        gpu_ema.shadow,
+                                        args=(jepa_imgs,),
+                                        kwargs={"tgt_ids": None, "encode_only": True, "return_aux": False},
+                                    )
+                                else:
+                                    ema_out_j = model(
+                                        jepa_imgs,
+                                        tgt_ids=None,
+                                        encode_only=True,
+                                        return_aux=False,
+                                    )
+                        finally:
+                            model.train(was_tr_j)
+
+                        ema_rinfo_j = ema_out_j["router_info"]
+                        mem_ema_j = ema_out_j["mem_final"].detach()
+                        _m_min_raw = float(getattr(args, "jepa_mask_min", 0.0) or 0.0)
+                        _m_max_raw = float(getattr(args, "jepa_mask_max", 0.0) or 0.0)
+                        _m_min = _m_min_raw if _m_min_raw > 0.0 else 0.30
+                        _m_max = _m_max_raw if _m_max_raw > 0.0 else 0.50
+                        fg_mask_j = anisotropic_staff_measure_mask(
+                            ema_rinfo_j["grid_hw"],
+                            ema_rinfo_j["kept_idx"],
+                            mask_min=_m_min,
+                            mask_max=_m_max,
+                        )
+                        with _amp_ctx_j:
+                            with _skip_dead_aux_heads(
+                                model,
+                                skip_sys_y=True,
+                                skip_sys_count=not _need_band_sc_j,
+                                skip_staff_seg=True,
+                                skip_stroke_hog=not _need_hog_j,
+                            ):
+                                stu_mem_levels_j, stu_aux_j, stu_rinfo_j = _raw_m_j.encode_image(
+                                    jepa_imgs,
+                                    return_aux=_need_hog_j,
+                                    forced_router_state=ema_rinfo_j,
+                                    jepa_fg_mask=fg_mask_j,
+                                    jepa_mask_token=jepa_head.mask_token,
+                                )
+                            jepa_losses = compute_jepa_hw_ssl_loss(
+                                jepa_head,
+                                stu_mem_levels_j[-1],
+                                mem_ema_j,
+                                fg_mask_j,
+                                vis_anchor_weight=float(getattr(args, "jepa_vis_anchor_weight", 0.0) or 0.0),
+                                vicreg_var_weight=float(getattr(args, "jepa_vicreg_var_weight", 0.0) or 0.0),
+                                vicreg_cov_weight=float(getattr(args, "jepa_vicreg_cov_weight", 0.0) or 0.0),
+                                stroke_hog_pred=stu_aux_j.get("stroke_hog_pred"),
+                                images=jepa_imgs,
+                                stroke_hog_weight=_eff_hog_w_j,
+                            )
+                        _j_w_raw = float(getattr(args, "jepa_loss_weight", 0.0) or 0.0)
+                        _eff_j_w = _j_w_raw if _j_w_raw > 0.0 else 1.0
+                        _j_total = jepa_losses["loss"] * _eff_j_w
+                        (_j_total * micro_w).backward()
+                        with torch.no_grad():
+                            zero_s_j = _j_total.new_zeros((), dtype=torch.float32)
+                            acc_t.add_(
+                                torch.stack(
+                                    [
+                                        _j_total.detach().float()
+                                        if k_name in ("loss", "jepa_loss")
+                                        else (
+                                            jepa_losses["stroke_hog_loss"].detach().float()
+                                            if k_name == "stroke_hog_loss"
+                                            else zero_s_j
+                                        )
+                                        for k_name in _acc_keys
+                                    ]
+                                ),
+                                alpha=micro_w,
+                            )
+                        jepa_step_ran = True
+                        last_n_in = int(stu_rinfo_j["n_in"])
+                        last_n_out = int(stu_rinfo_j["n_out"])
+                        last_kind = "jepa_hw_ssl"
+                        accum_samples += micro_bs
+                        micro += 1
+                        del ema_out_j, mem_ema_j, stu_mem_levels_j, stu_aux_j, jepa_losses, jepa_imgs
+                        continue
+                    except Exception as e:
+                        if device.type == "cuda" and "out of memory" in str(e).lower():
+                            print(f"  [WARN OOM skip] step {step} micro {micro} kind=jepa_hw_ssl", flush=True)
+                            oom_hit = True
+                            opt.zero_grad(set_to_none=True)
+                            if jepa_opt is not None:
+                                jepa_opt.zero_grad(set_to_none=True)
+                            torch.cuda.empty_cache()
+                            break
+                        raise
+
                 _t_d0 = time.perf_counter()
                 (
                     images,
@@ -11974,6 +12298,9 @@ def run_train_v2(args: argparse.Namespace) -> Dict[str, Any]:
                         prefix_corrupt_prob=_cur_pc_prob,
                         unlikelihood_weight=float(getattr(args, "unlikelihood_weight", 0.0) or 0.0),
                         visual_grounding_loss_weight=float(getattr(args, "visual_grounding_loss_weight", 0.0) or 0.0),
+                        tag_insert_loss_weight=float(getattr(args, "tag_insert_loss_weight", 0.0) or 0.0),
+                        upgear_loss_weight=float(getattr(args, "upgear_loss_weight", 0.0) or 0.0),
+                        system_ribbon_loss_weight=float(getattr(args, "system_ribbon_loss_weight", 0.0) or 0.0),
                         text_aux_loss_weight=(
                             float(text_aux_loss_weight) * cur_text_aux_scale
                             if text_aux_loss_weight is not None
@@ -12103,6 +12430,8 @@ def run_train_v2(args: argparse.Namespace) -> Dict[str, Any]:
                         flush=True,
                     )
                     opt.zero_grad(set_to_none=True)
+                    if jepa_opt is not None:
+                        jepa_opt.zero_grad(set_to_none=True)
                     if prose_grad_scaler is not None and prose_grad_scaler.is_enabled():
                         prose_grad_scaler.update()
                     skipped_step = True
@@ -12114,6 +12443,16 @@ def run_train_v2(args: argparse.Namespace) -> Dict[str, Any]:
                     prose_grad_scaler.update()
                 else:
                     opt.step()
+                if jepa_head is not None and jepa_opt is not None and jepa_step_ran:
+                    for _pg_j in jepa_opt.param_groups:
+                        _pg_j["lr"] = cur_lr
+                    if grad_clip > 0.0:
+                        _j_gn = torch.nn.utils.clip_grad_norm_(jepa_head.parameters(), grad_clip)
+                    else:
+                        _j_gn = torch.zeros((), device=device)
+                    if bool(torch.isfinite(_j_gn).item()):
+                        jepa_opt.step()
+                    jepa_opt.zero_grad(set_to_none=True)
                 if lm_head_max_sigma > 0.0:
                     clamp_lm_head_spectral_norm_(model, max_sigma=lm_head_max_sigma, n_iters=1)
                 opt.zero_grad(set_to_none=True)
@@ -12207,6 +12546,16 @@ def run_train_v2(args: argparse.Namespace) -> Dict[str, Any]:
                         if (float(getattr(args, "bd3_repair_weight", 0.0)) > 0.0 or last_row.get("bd3_repair_loss", 0.0) > 0.0)
                         else ""
                     )
+                    ti_note = (
+                        f", ti={last_row['tag_insert_loss']:.4f}"
+                        if (float(getattr(args, "tag_insert_loss_weight", 0.0)) > 0.0 or last_row.get("tag_insert_loss", 0.0) > 0.0)
+                        else ""
+                    )
+                    jepa_note = (
+                        f", jepa={last_row['jepa_loss']:.4f}"
+                        if last_row.get("jepa_loss", 0.0) > 0.0
+                        else ""
+                    )
                     gn_note = (
                         f" | gn_m={last_row['grad_norm_muon']:.2f} gn_a={last_row['grad_norm_adamw']:.2f}"
                         if opt.mode == "muon+adamw"
@@ -12233,7 +12582,7 @@ def run_train_v2(args: argparse.Namespace) -> Dict[str, Any]:
                         f"[UniOMRv2 {'dry-run' if args.dry_run else 'train'} | {last_kind}] "
                         f"step {step}/{steps} | lr={cur_lr:.2e} | loss={last_row['loss']:.4f} "
                         f"(ce={last_row['ce_loss']:.4f}, mtp={last_row['mtp_loss']:.4f}, "
-                        f"hog={last_row['stroke_hog_loss']:.4f}{sys_y_note}{txt_note}{bd3_note}, "
+                        f"hog={last_row['stroke_hog_loss']:.4f}{sys_y_note}{txt_note}{bd3_note}{ti_note}{jepa_note}, "
                         f"kd={last_row['kd_loss']:.4f}{kd_gate_note})"
                         f"{gn_note}{diff_note}{rlvr_note}{strip_note} | tokens {last_n_in}->{last_n_out} "
                         f"(ink_rec={last_row['train_ink_recall']:.3f})",
@@ -12760,6 +13109,8 @@ def run_train_v2(args: argparse.Namespace) -> Dict[str, Any]:
             best_ema_ser=best_ema_ser,
             preset=str(getattr(args, "preset", "") or ""),
         )
+        if jepa_head is not None:
+            jepa_head.save_checkpoint(out_dir / "jepa_head_latest.pt", optimizer=jepa_opt, step=steps)
         _atomic_write_json(out_dir / "train_log.json", history)
         for _cand in (
             out_dir / f"uni_omr_v2_ema_step{int(steps):06d}.pt",
@@ -14102,6 +14453,115 @@ def build_arg_parser() -> argparse.ArgumentParser:
         action="store_true",
         default=False,
         help="Opt-in G11 capped Visual-Group-DRO (w_g in [0.5, 2.5]) EMA per-sample CE re-weighting over (engraver_style, capture, contrast, sp@1024) (default: False)",
+    )
+    # Iter37 opt-in heads, spatial bias, Joint-SFT HW JEPA SSL, and hwsim JIT flags (ALL default False / 0.0 / '')
+    p.add_argument(
+        "--use-upgear-head",
+        action="store_true",
+        default=False,
+        help="Opt-in UpgearHead (sp_px, gear_logit, tilt_rad, music_conf) on UniOMRv2Net (default: False)",
+    )
+    p.add_argument(
+        "--upgear-loss-weight",
+        type=float,
+        default=0.0,
+        help="Weight for supervised UpgearHead oracle loss when targets exist (default: 0.0 = off)",
+    )
+    p.add_argument(
+        "--use-system-ribbon-head",
+        action="store_true",
+        default=False,
+        help="Opt-in SystemRibbonHead (16-slot 6-DOF system geometry) on UniOMRv2Net (default: False)",
+    )
+    p.add_argument(
+        "--system-ribbon-loss-weight",
+        type=float,
+        default=0.0,
+        help="Weight for supervised SystemRibbonHead oracle loss when targets exist (default: 0.0 = off)",
+    )
+    p.add_argument(
+        "--query-spatial-bias",
+        action="store_true",
+        default=False,
+        help="Opt-in QueryBoundedSpatialBias [-0.357, 0.0] on decoder cross-attention (default: False)",
+    )
+    p.add_argument(
+        "--use-tag-insert-editor",
+        action="store_true",
+        default=False,
+        help="Opt-in <=5M shared-vocab 1-pass TagInsertEditorHead on UniOMRv2Net (default: False)",
+    )
+    p.add_argument(
+        "--tag-insert-loss-weight",
+        type=float,
+        default=0.0,
+        help="Loss weight for TagInsertEditorHead 5-op edit CE + token CE (default: 0.0 = off)",
+    )
+    p.add_argument(
+        "--jepa-unlabeled-manifest",
+        type=str,
+        default="",
+        help="JSONL manifest of commercial-clean unlabeled real-HW pages for Joint-SFT HW JEPA SSL (default: '')",
+    )
+    p.add_argument(
+        "--jepa-prob",
+        type=float,
+        default=0.0,
+        help="Micro-batch probability (on micro > 0 full-page batches) of running Joint-SFT EMA-anchored HW JEPA SSL (default: 0.0 = off)",
+    )
+    p.add_argument(
+        "--jepa-loss-weight",
+        type=float,
+        default=0.0,
+        help="Multiplier for Joint-SFT HW JEPA SSL loss (0.0 uses effective 1.0 when --jepa-prob > 0; default: 0.0)",
+    )
+    p.add_argument(
+        "--jepa-vis-anchor-weight",
+        type=float,
+        default=0.0,
+        help="Visible foreground token L2 anchor weight against EMA teacher during HW JEPA SSL (default: 0.0)",
+    )
+    p.add_argument(
+        "--jepa-vicreg-var-weight",
+        type=float,
+        default=0.0,
+        help="VICReg variance hinge weight during HW JEPA SSL (default: 0.0)",
+    )
+    p.add_argument(
+        "--jepa-vicreg-cov-weight",
+        type=float,
+        default=0.0,
+        help="VICReg off-diagonal covariance weight during HW JEPA SSL (default: 0.0)",
+    )
+    p.add_argument(
+        "--jepa-mask-min",
+        type=float,
+        default=0.0,
+        help="Minimum anisotropic staff/measure mask ratio in JEPA SSL (0.0 uses 0.30 default; default: 0.0)",
+    )
+    p.add_argument(
+        "--jepa-mask-max",
+        type=float,
+        default=0.0,
+        help="Maximum anisotropic staff/measure mask ratio in JEPA SSL (0.0 uses 0.50 default; default: 0.0)",
+    )
+    p.add_argument(
+        "--online-jit-hwsim-scorestroke-prob",
+        type=float,
+        default=0.0,
+        help="Probability of hw-score-sim ScoreStroke Ink Synthesizer inside AsyncJitRenderPool (default: 0.0 = off)",
+    )
+    p.add_argument(
+        "--online-jit-hwsim-scorestroke-blend",
+        type=float,
+        default=0.0,
+        help="ScoreStroke blend factor inside AsyncJitRenderPool (0.0 uses 0.35 when scorestroke active; default: 0.0)",
+    )
+    p.add_argument(
+        "--online-jit-hwsim-jazz-prob",
+        type=float,
+        default=0.0,
+        help="Probability of jazz leadsheet style inside AsyncJitRenderPool hw_sim synthesis (default: 0.0 = off)",
     )
     return p
 

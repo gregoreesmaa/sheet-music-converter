@@ -32,6 +32,7 @@ INPUT_PATH_FLAGS: Tuple[str, ...] = (
     "--fullpage-dirs",
     "--fullpage-manifest",
     "--rism-style-dir",
+    "--jepa-unlabeled-manifest",
 )
 # Lower-cased substrings. Eval sets + licence/quality-quarantined sources (AGENTS.md).
 PATH_DENYLIST: Tuple[str, ...] = (
@@ -920,6 +921,52 @@ def recipe_iter36() -> Recipe:
     )
 
 
+def recipe_iter37() -> Recipe:
+    """Iter 37: inherits iter36 + Upgear/SystemRibbon heads, QueryBoundedSpatialBias, TagInsertEditor, Joint-SFT HW JEPA SSL, and hwsim scorestroke/jazz."""
+    base = recipe_iter36()
+    s2 = copy.deepcopy(base.stage("s2_full"))
+    s2.notes = (
+        "Iter 37 Two-Gear UniOMR-144M (v3_rebalanced_140m): inherits iter36 and enables "
+        "UpgearHead, SystemRibbonHead, QueryBoundedSpatialBias, TagInsertEditorHead (--tag-insert-loss-weight 0.20), "
+        "Joint-SFT EMA-anchored HW JEPA SSL (--jepa-prob 0.125, VICReg + stroke_hog 0.05), "
+        "and hw-score-sim scorestroke (0.35) + jazz leadsheet (0.15) JIT rendering."
+    )
+    s2.flags.update(
+        {
+            "--use-upgear-head": True,
+            "--use-system-ribbon-head": True,
+            "--query-spatial-bias": True,
+            "--use-tag-insert-editor": True,
+            "--tag-insert-loss-weight": 0.20,
+            "--stroke-hog-weight": 0.05,
+            "--jepa-prob": 0.125,
+            "--jepa-vis-anchor-weight": 0.15,
+            "--jepa-vicreg-var-weight": 0.10,
+            "--jepa-vicreg-cov-weight": 0.004,
+            "--jepa-unlabeled-manifest": r"D:\tmp\iter36_europeana_cc0_pdm_hw.jsonl",
+            "--online-jit-hwsim-scorestroke-prob": 0.35,
+            "--online-jit-hwsim-jazz-prob": 0.15,
+            "--fullpage-manifest": r"D:\tmp\uni_fullpage_v3_140m_v7_iter36_final.jsonl",
+            "--online-jit-render-catalog": r"D:\tmp\symbolic_score_catalog_iter36.jsonl",
+        }
+    )
+    return Recipe(
+        tag="iter37",
+        preset="v3_rebalanced_140m",
+        description=(
+            "Iter 37 Two-Gear UniOMR-144M (v3_rebalanced_140m): inherits iter36 and enables "
+            "UpgearHead, SystemRibbonHead, QueryBoundedSpatialBias, TagInsertEditorHead, "
+            "Joint-SFT HW JEPA SSL (--jepa-prob 0.125), and hwsim scorestroke/jazz JIT rendering."
+        ),
+        stages=[
+            s2,
+            _make_rlvr_stage(preset="v3_rebalanced_140m", steps=600),
+            _make_prose_refresh_stage(preset="v3_rebalanced_140m", steps=2000),
+        ],
+        gates="iter16b",
+    )
+
+
 RECIPES = {
     "iter16a": recipe_iter16a,
     "iter16b": recipe_iter16b,
@@ -933,6 +980,7 @@ RECIPES = {
     "iter34": recipe_iter34,
     "iter35": recipe_iter35,
     "iter36": recipe_iter36,
+    "iter37": recipe_iter37,
 }
 
 

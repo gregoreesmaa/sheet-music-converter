@@ -50,6 +50,7 @@ if str(_THIS_DIR) not in sys.path:
 import bekern_full  # noqa: E402
 import data  # noqa: E402
 import uni_omr_v2  # noqa: E402
+from tag_insert_editor import export_tag_insert_editor_onnx  # noqa: E402
 
 
 DEFAULT_OUT_DIR = REPO_ROOT / "web" / "models_v2"
@@ -293,6 +294,112 @@ def _prose_layout_head_onnx(
     return heatmap, boxes_norm, orient_logits
 
 
+def _system_ribbon_head_onnx(
+    head: nn.Module,
+    p3: torch.Tensor,
+    static_hw: Optional[Tuple[int, int]] = None,
+) -> torch.Tensor:
+    """Dynamic/static opset-17 ONNX mirror of ``SystemRibbonHead.forward`` (rank <= 4)."""
+    x = p3.detach() if bool(getattr(head, "detach_input", True)) else p3
+    device = x.device
+    dtype = x.dtype
+
+    feat = head.stem(x)
+    feat = head.dw_block(feat)
+    feat = head.strip_block(feat)
+
+    slot_logits = head.slot_attn(feat)  # (1, S, H3, W3)
+    attn = F.softmax(slot_logits.flatten(2).float(), dim=-1)  # (1, S, H3*W3)
+    feat_flat = feat.flatten(2).transpose(1, 2).float()
+    slot_feat = torch.bmm(attn, feat_flat) + head.slot_pos_emb.float()
+
+    if static_hw is not None:
+        h3 = int(static_hw[0]) // 8
+        w3 = int(static_hw[1]) // 8
+        h_px: Any = float(max(1, h3 * 8))
+        w_px: Any = float(max(1, w3 * 8))
+        cy_px = (torch.arange(h3, device=device, dtype=torch.float32).view(1, h3, 1) + 0.5) * 8.0
+        cx_px = (torch.arange(w3, device=device, dtype=torch.float32).view(1, 1, w3) + 0.5) * 8.0
+    else:
+        p3_shape = torch._shape_as_tensor(x)
+        h3_dyn = x.shape[2]
+        w3_dyn = x.shape[3]
+        h_px = (p3_shape[2].to(torch.float32) * 8.0).clamp(min=1.0).view(1, 1, 1)
+        w_px = (p3_shape[3].to(torch.float32) * 8.0).clamp(min=1.0).view(1, 1, 1)
+        cy_px = (torch.arange(h3_dyn, device=device, dtype=torch.float32).view(1, -1, 1) + 0.5) * 8.0
+        cx_px = (torch.arange(w3_dyn, device=device, dtype=torch.float32).view(1, 1, -1) + 0.5) * 8.0
+
+    zeros_spatial = feat[:, :1, :, :].squeeze(1).float() * 0.0
+    y_grid = ((cy_px / h_px).clamp(0.0, 1.0) + zeros_spatial).reshape(1, 1, -1)
+    x_grid = ((cx_px / w_px).clamp(0.0, 1.0) + zeros_spatial).reshape(1, 1, -1)
+
+    y_mean = (attn * y_grid).sum(dim=-1)
+    y_var = (attn * (y_grid - y_mean.unsqueeze(-1)).pow(2)).sum(dim=-1)
+    y_std = torch.sqrt(y_var + 1e-6)
+
+    w_L = torch.sigmoid((1.0 / 3.0 - x_grid) * 12.0)
+    w_R = torch.sigmoid((x_grid - 2.0 / 3.0) * 12.0)
+    w_M = (1.0 - w_L - w_R).clamp(min=0.0)
+
+    aw_L = attn * w_L
+    aw_M = attn * w_M
+    aw_R = attn * w_R
+    y_L_soft = ((aw_L * y_grid).sum(dim=-1) + 1e-4 * y_mean) / (aw_L.sum(dim=-1) + 1e-4)
+    y_M_soft = ((aw_M * y_grid).sum(dim=-1) + 1e-4 * y_mean) / (aw_M.sum(dim=-1) + 1e-4)
+    y_R_soft = ((aw_R * y_grid).sum(dim=-1) + 1e-4 * y_mean) / (aw_R.sum(dim=-1) + 1e-4)
+
+    moments = torch.stack((y_L_soft, y_M_soft, y_R_soft, y_std), dim=-1)
+    slot_in = torch.cat((slot_feat, moments), dim=-1).to(dtype=dtype)
+
+    raw = head.head_mlp(slot_in).float()
+    y_L = torch.sigmoid(raw[..., 0])
+    y_R = torch.sigmoid(raw[..., 1])
+    curve_mid = 0.25 * torch.tanh(raw[..., 2])
+    half_h = 0.04 * torch.exp(raw[..., 3].clamp(-3.0, 2.5))
+    active_logit = raw[..., 4]
+    mode_a_flag = raw[..., 5]
+    return torch.stack((y_L, y_R, curve_mid, half_h, active_logit, mode_a_flag), dim=-1).to(dtype=dtype)
+
+
+def _upgear_p3_summary_onnx(head: nn.Module, p3: torch.Tensor) -> torch.Tensor:
+    """Opset-17 ONNX-safe ``UpgearHead.encode_p3_summary`` without shape baking."""
+    x = p3.detach() if bool(getattr(head, "detach_p3", True)) else p3
+    feat = head.p3_proj(x)
+    p3_mean = feat.mean(dim=(2, 3))
+    p3_max = feat.flatten(2).amax(dim=-1)
+    return torch.cat((p3_mean, p3_max), dim=-1)
+
+
+def _upgear_from_summary_onnx(
+    head: nn.Module,
+    p3_summary: torch.Tensor,
+    mem_final: torch.Tensor,
+    enc_valid_len: Optional[torch.Tensor] = None,
+) -> torch.Tensor:
+    """Opset-17 ONNX-safe ``UpgearHead.forward_from_summary`` using ``amax``."""
+    dtype = mem_final.dtype
+    if enc_valid_len is not None:
+        l_len = mem_final.shape[1]
+        idx = torch.arange(l_len, device=mem_final.device, dtype=torch.int64).view(1, l_len, 1)
+        valid_len_i64 = enc_valid_len.to(torch.int64).view(1, 1, 1)
+        valid_mask = (idx < valid_len_i64).to(dtype)
+        denom = enc_valid_len.to(dtype).clamp(min=1.0).view(1, 1)
+        mem_mean = (mem_final * valid_mask).sum(dim=1) / denom
+        mem_max = (mem_final + (1.0 - valid_mask) * (-1e4)).amax(dim=1)
+    else:
+        mem_mean = mem_final.mean(dim=1)
+        mem_max = mem_final.amax(dim=1)
+    mem_pool = torch.cat((mem_mean, mem_max), dim=-1)
+    mem_feat = head.mem_proj(head.mem_norm(mem_pool))
+    fused = torch.cat((p3_summary.to(dtype=dtype), mem_feat), dim=-1)
+    raw = head.head_mlp(fused).float()
+    sp_px_pred = 12.0 * torch.exp(raw[:, 0].clamp(-2.5, 2.5))
+    gear_logit = raw[:, 1]
+    tilt_rad = 0.25 * torch.tanh(raw[:, 2])
+    music_conf = raw[:, 3]
+    return torch.stack((sp_px_pred, gear_logit, tilt_rad, music_conf), dim=-1).to(dtype=dtype)
+
+
 def _rotate_half(x: torch.Tensor) -> torch.Tensor:
     half = x.shape[-1] // 2
     return torch.cat((-x[..., half:], x[..., :half]), dim=-1)
@@ -388,20 +495,31 @@ def _cross_attn_layer_onnx(
     n_heads: int,
     head_dim: int,
     cross_pad_bias: Optional[torch.Tensor] = None,
+    mem_y_norm: Optional[torch.Tensor] = None,
     return_probs1: bool = False,
 ) -> Any:
     """One cross-attention layer matching ``GroupedQueryAttention`` inference (strictly <= 4D).
 
     Covers the stock GQA path, the Differential path (with or without
     CoordKey, batched 2H 4D Q-fold SDPA + SubLN tail + per-layer lambda scalar),
-    and the CoordKey-only path (content+spatial concatenated Q/K). Mode-gate and
-    per-head temperature are applied when the modules carry them (spike 4);
-    both are absent (None) on earlier models.
+    and the CoordKey-only path (content+spatial concatenated Q/K). Mode-gate,
+    per-head temperature, and ``QueryBoundedSpatialBias`` are applied when the
+    modules carry them; all are absent (None) on earlier models.
     """
     n_kv = int(ca.n_kv_heads)  # type: ignore[attr-defined]
     n_rep = n_heads // n_kv
     use_diff = bool(getattr(ca, "use_diff_attn", False))
     use_coord = bool(getattr(ca, "use_coordkey", False))
+
+    eff_cross_bias = cross_pad_bias
+    qsb = getattr(ca, "query_spatial_bias", None)
+    if qsb is not None and mem_y_norm is not None:
+        q_bias = qsb(h2, mem_y_norm)
+        if use_diff:
+            q_bias = q_bias.repeat(1, 2, 1, 1)
+        eff_cross_bias = (
+            q_bias if eff_cross_bias is None else (q_bias + eff_cross_bias.to(q_bias.dtype))
+        )
 
     # ModeGate (spike 4) modulates q_in before both content and coord Q-projs.
     mg = getattr(ca, "mode_gate", None)
@@ -442,14 +560,14 @@ def _cross_attn_layer_onnx(
         v12 = v.repeat(1, 2, 1, 1)
         if return_probs1:
             attn12, probs12 = _gqa_sdpa_qfold(
-                q12, k, v12, 2 * n_kv, n_rep, causal_bias=cross_pad_bias, return_probs=True
+                q12, k, v12, 2 * n_kv, n_rep, causal_bias=eff_cross_bias, return_probs=True
             )
             t_len = q1.shape[2]
             k_mem = k.shape[2]
             probs1 = probs12[:, :n_kv, :, :].reshape(1, n_heads, t_len, k_mem)
         else:
             attn12 = _gqa_sdpa_qfold(
-                q12, k, v12, 2 * n_kv, n_rep, causal_bias=cross_pad_bias
+                q12, k, v12, 2 * n_kv, n_rep, causal_bias=eff_cross_bias
             )
             probs1 = None
         attn1, attn2 = attn12.chunk(2, dim=1)
@@ -473,10 +591,10 @@ def _cross_attn_layer_onnx(
     if ht is not None:
         q = q * ht.to(q.dtype)
     if return_probs1:
-        out, probs = _gqa_sdpa_qfold(q, k, v, n_kv, n_rep, causal_bias=cross_pad_bias, return_probs=True)
+        out, probs = _gqa_sdpa_qfold(q, k, v, n_kv, n_rep, causal_bias=eff_cross_bias, return_probs=True)
         probs1 = probs.reshape(1, n_heads, q.shape[2], k.shape[2])
         return ca.o_proj(out.transpose(1, 2).reshape(1, -1, ca.d_model)), probs1  # type: ignore[attr-defined]
-    out = _gqa_sdpa_qfold(q, k, v, n_kv, n_rep, causal_bias=cross_pad_bias)
+    out = _gqa_sdpa_qfold(q, k, v, n_kv, n_rep, causal_bias=eff_cross_bias)
     return ca.o_proj(out.transpose(1, 2).reshape(1, -1, ca.d_model))  # type: ignore[attr-defined]
 
 
@@ -531,9 +649,12 @@ def _gqa_sdpa_qfold(
     q_fold = q.reshape(1, n_kv_heads, n_rep * t_len, hd)
     scores = torch.matmul(q_fold, k.transpose(-2, -1)) * scale
     if causal_bias is not None:
-        # Guard: only repeat along dim=2 when bias.shape[2] == t_len; a (1, 1, 1, L_k)
-        # key-padding bias adds directly via broadcast.
-        if causal_bias.shape[2] == t_len and causal_bias.shape[2] != 1:
+        # Per-head (1, n_kv_heads * n_rep, t_len, Lk) bias folds cleanly across dim=1/2;
+        # shared (1, 1, t_len, Lk) causal masks replicate across n_rep; (1, 1, 1, Lk) broadcasts.
+        if int(causal_bias.shape[1]) == n_kv_heads * n_rep:
+            bias_fold = causal_bias.reshape(1, n_kv_heads, n_rep * t_len, causal_bias.shape[3])
+            scores = scores + bias_fold
+        elif causal_bias.shape[2] == t_len and causal_bias.shape[2] != 1:
             bias_rep = torch.cat([causal_bias] * n_rep, dim=2)
             scores = scores + bias_rep
         else:
@@ -633,6 +754,8 @@ class UniOMRv2EncoderONNX(nn.Module):
         static_k_mem: Optional[int] = None,
         export_sys_count_head: Optional[bool] = None,
         export_prose_head: Optional[bool] = None,
+        export_upgear_head: Optional[bool] = None,
+        export_system_ribbon_head: Optional[bool] = None,
     ) -> None:
         super().__init__()
         _assert_no_unsupported_iter15_flags(model.cfg, model=model)
@@ -656,6 +779,17 @@ class UniOMRv2EncoderONNX(nn.Module):
             bool(export_prose_head) and (raw_prose_head is not None)
         )
         self.prose_layout_head: Optional[nn.Module] = raw_prose_head if want_prose else None
+        raw_upgear_head = getattr(model, "upgear_head", None)
+        want_upgear = (raw_upgear_head is not None) if export_upgear_head is None else (
+            bool(export_upgear_head) and (raw_upgear_head is not None)
+        )
+        self.upgear_head: Optional[nn.Module] = raw_upgear_head if want_upgear else None
+        raw_ribbon_head = getattr(model, "system_ribbon_head", None)
+        want_ribbon = (raw_ribbon_head is not None) if export_system_ribbon_head is None else (
+            bool(export_system_ribbon_head) and (raw_ribbon_head is not None)
+        )
+        self.system_ribbon_head: Optional[nn.Module] = raw_ribbon_head if want_ribbon else None
+        self.use_query_spatial_bias: bool = bool(getattr(model.cfg, "use_query_spatial_bias", False))
 
         # Backbone submodules
         bb = model.backbone
@@ -1169,14 +1303,22 @@ class UniOMRv2EncoderONNX(nn.Module):
         scale_id: Optional[torch.Tensor] = None,
     ) -> Tuple[torch.Tensor, ...]:
         need_p2 = getattr(self.patch_merger, "p2_proj", None) is not None
+        need_p3 = (
+            (self.prose_layout_head is not None)
+            or (self.upgear_head is not None)
+            or (self.system_ribbon_head is not None)
+        )
         p2_feat: Optional[torch.Tensor] = None
-        if self.prose_layout_head is not None:
+        p3: Optional[torch.Tensor] = None
+        if need_p3:
             if need_p2:
                 feat_2d, p3, p2_feat = self._backbone_onnx(image, return_p3=True, return_p2=True)
             else:
                 feat_2d, p3 = self._backbone_onnx(image, return_p3=True)  # (1, D, H/8, W/8), (1, C3, H/8, W/8)
-            prose_outs: List[torch.Tensor] = list(
-                _prose_layout_head_onnx(self.prose_layout_head, p3, static_hw=self.static_hw, content_hw_px=None)
+            prose_outs: List[torch.Tensor] = (
+                list(_prose_layout_head_onnx(self.prose_layout_head, p3, static_hw=self.static_hw, content_hw_px=None))
+                if self.prose_layout_head is not None
+                else []
             )
         else:
             if need_p2:
@@ -1298,6 +1440,13 @@ class UniOMRv2EncoderONNX(nn.Module):
         )
         if prose_outs:
             extra_outs.extend(prose_outs)
+        if self.upgear_head is not None and p3 is not None:
+            p3_sum_ug = _upgear_p3_summary_onnx(self.upgear_head, p3)
+            extra_outs.append(_upgear_from_summary_onnx(self.upgear_head, p3_sum_ug, mem_final))
+        if self.system_ribbon_head is not None and p3 is not None:
+            extra_outs.append(_system_ribbon_head_onnx(self.system_ribbon_head, p3, static_hw=self.static_hw))
+        if self.use_query_spatial_bias:
+            extra_outs.append((routed_coords[..., 0] / y_denom).clamp(0.0, 1.0))
 
         # Encoder-side DeepStackFusion + pre-projected Cross-K/V (compact n_kv_heads).
         level_mems = (mem_post_merger, mem_global_mid)
@@ -1412,7 +1561,14 @@ class UniOMRv2DecoderDynamicONNX(nn.Module):
         self.use_chained_mtp = bool(model.cfg.use_chained_mtp)
         self.use_diff_attn = bool(model.cfg.use_diff_cross_attn)
         self.use_coordkey = bool(model.cfg.use_coordkey_ca)
-        self.use_xattn_branch = (self.use_diff_attn or self.use_coordkey or int(model.cfg.mode_gate_layers) > 0 or bool(model.cfg.use_quantvla_head_temp))
+        self.use_query_spatial_bias = bool(getattr(model.cfg, "use_query_spatial_bias", False))
+        self.use_xattn_branch = (
+            self.use_diff_attn
+            or self.use_coordkey
+            or int(model.cfg.mode_gate_layers) > 0
+            or bool(model.cfg.use_quantvla_head_temp)
+            or self.use_query_spatial_bias
+        )
         self.register_buffer(
             "rope1d_inv_freq",
             model.rope1d.inv_freq.detach().clone().to(torch.float32),
@@ -1431,6 +1587,7 @@ class UniOMRv2DecoderDynamicONNX(nn.Module):
         past_vs: Sequence[torch.Tensor],
         cross_ks: Sequence[torch.Tensor],
         cross_vs: Sequence[torch.Tensor],
+        mem_y_norm: Optional[torch.Tensor] = None,
     ) -> Tuple[torch.Tensor, ...]:
         """YOCO-CLA bank-routed decode loop (dynamic KV slice).
 
@@ -1530,7 +1687,8 @@ class UniOMRv2DecoderDynamicONNX(nn.Module):
             ca = layer.cross_attn
             if self.use_xattn_branch:
                 x = x + _cross_attn_layer_onnx(
-                    ca, h2, cross_ks[idx], cross_vs[idx], self.n_heads, self.head_dim
+                    ca, h2, cross_ks[idx], cross_vs[idx], self.n_heads, self.head_dim,
+                    mem_y_norm=mem_y_norm,
                 )
             else:
                 cq = _rms_norm_onnx(
@@ -1587,6 +1745,7 @@ class UniOMRv2DecoderDynamicONNX(nn.Module):
         past_vs = kv_tensors[L : 2 * L]
         cross_ks = kv_tensors[2 * L : 3 * L]
         cross_vs = kv_tensors[3 * L : 4 * L]
+        mem_y_norm = kv_tensors[4 * L] if self.use_query_spatial_bias else None
 
         x = self.tok_emb(token_ids)  # (1, T, D)
         t_len = token_ids.shape[1]
@@ -1613,6 +1772,7 @@ class UniOMRv2DecoderDynamicONNX(nn.Module):
             return self._forward_yoco(
                 x, t_len, pos0, cos1d, sin1d, causal_bias,
                 past_ks, past_vs, cross_ks, cross_vs,
+                mem_y_norm=mem_y_norm,
             )
 
         present_ks: List[torch.Tensor] = []
@@ -1677,7 +1837,8 @@ class UniOMRv2DecoderDynamicONNX(nn.Module):
             ca = layer.cross_attn
             if self.use_xattn_branch:
                 x = x + _cross_attn_layer_onnx(
-                    ca, h2, cross_ks[idx], cross_vs[idx], self.n_heads, self.head_dim
+                    ca, h2, cross_ks[idx], cross_vs[idx], self.n_heads, self.head_dim,
+                    mem_y_norm=mem_y_norm,
                 )
             else:
                 cq = _rms_norm_onnx(
@@ -1780,7 +1941,14 @@ class UniOMRv2DecoderNPUONNX(nn.Module):
         self.use_chained_mtp = bool(model.cfg.use_chained_mtp)
         self.use_diff_attn = bool(model.cfg.use_diff_cross_attn)
         self.use_coordkey = bool(model.cfg.use_coordkey_ca)
-        self.use_xattn_branch = (self.use_diff_attn or self.use_coordkey or int(model.cfg.mode_gate_layers) > 0 or bool(model.cfg.use_quantvla_head_temp))
+        self.use_query_spatial_bias = bool(getattr(model.cfg, "use_query_spatial_bias", False))
+        self.use_xattn_branch = (
+            self.use_diff_attn
+            or self.use_coordkey
+            or int(model.cfg.mode_gate_layers) > 0
+            or bool(model.cfg.use_quantvla_head_temp)
+            or self.use_query_spatial_bias
+        )
         self.register_buffer(
             "rope1d_inv_freq",
             model.rope1d.inv_freq.detach().clone().to(torch.float32),
@@ -1823,6 +1991,7 @@ class UniOMRv2DecoderNPUONNX(nn.Module):
         cross_ks: Sequence[torch.Tensor],
         cross_vs: Sequence[torch.Tensor],
         cross_pad_bias: Optional[torch.Tensor] = None,
+        mem_y_norm: Optional[torch.Tensor] = None,
     ) -> Tuple[torch.Tensor, ...]:
         """YOCO-CLA bank-routed decode loop (static ring buffer).
 
@@ -1902,6 +2071,7 @@ class UniOMRv2DecoderNPUONNX(nn.Module):
                 x = x + _cross_attn_layer_onnx(
                     ca, h2, cross_ks[idx], cross_vs[idx], self.n_heads, self.head_dim,
                     cross_pad_bias=cross_pad_bias,
+                    mem_y_norm=mem_y_norm,
                 )
             else:
                 cq = _rms_norm_onnx(
@@ -1962,6 +2132,7 @@ class UniOMRv2DecoderNPUONNX(nn.Module):
         past_vs = kv_list[L : 2 * L]
         cross_ks = kv_list[2 * L : 3 * L]
         cross_vs = kv_list[3 * L : 4 * L]
+        mem_y_norm = kv_list[4 * L] if self.use_query_spatial_bias else None
 
         x = self.tok_emb(token_ids)  # (1, T, D)
 
@@ -1992,6 +2163,7 @@ class UniOMRv2DecoderNPUONNX(nn.Module):
             return self._forward_yoco_npu(
                 x, T, step_pos, cos1d, sin1d, causal_bias, write_idx,
                 past_ks, past_vs, cross_ks, cross_vs, cross_pad_bias=cross_pad_bias,
+                mem_y_norm=mem_y_norm,
             )
 
         present_ks: List[torch.Tensor] = []
@@ -2055,6 +2227,7 @@ class UniOMRv2DecoderNPUONNX(nn.Module):
                 x = x + _cross_attn_layer_onnx(
                     ca, h2, cross_ks[idx], cross_vs[idx], self.n_heads, self.head_dim,
                     cross_pad_bias=cross_pad_bias,
+                    mem_y_norm=mem_y_norm,
                 )
             else:
                 cq = _rms_norm_onnx(
@@ -3256,6 +3429,7 @@ def _export_dynamic_target(
     export_sys_count_head: bool = True,
     export_prose_head: bool = True,
     exclude_encoder_conv_from_int8: bool = False,
+    export_tag_insert_editor: bool = True,
 ) -> Dict[str, Any]:
     target_dir.mkdir(parents=True, exist_ok=True)
     n_dec = int(cfg.n_dec_layers)
@@ -3297,6 +3471,9 @@ def _export_dynamic_target(
 
     has_sys_count_head = enc_wrapper.sys_count_head is not None
     has_prose_layout_head = enc_wrapper.prose_layout_head is not None
+    has_upgear_head = enc_wrapper.upgear_head is not None
+    has_system_ribbon_head = enc_wrapper.system_ribbon_head is not None
+    has_query_spatial_bias = dec_wrapper.use_query_spatial_bias
     has_text_mode_gate = dec_wrapper.text_mode_gate is not None
     quant_format = "fp32"
     try:
@@ -3307,6 +3484,9 @@ def _export_dynamic_target(
             enc_kv_out_names
             + (["sys_count_pred"] if has_sys_count_head else [])
             + (list(PROSE_LAYOUT_OUTPUT_NAMES) if has_prose_layout_head else [])
+            + (["upgear_pred"] if has_upgear_head else [])
+            + (["system_ribbons"] if has_system_ribbon_head else [])
+            + (["mem_y_norm"] if has_query_spatial_bias else [])
         )
         enc_dyn_axes: Dict[str, Dict[int, str]] = {"image": {2: "height", 3: "width"}}
         for name in enc_kv_out_names:
@@ -3315,6 +3495,8 @@ def _export_dynamic_target(
             enc_dyn_axes["prose_heatmap"] = {2: "h8", 3: "w8"}
             enc_dyn_axes["prose_boxes_norm"] = {1: "h8", 2: "w8"}
             enc_dyn_axes["prose_orient_logits"] = {1: "h8", 2: "w8"}
+        if has_query_spatial_bias:
+            enc_dyn_axes["mem_y_norm"] = {1: "n_mem"}
 
         has_scale_id = bool(getattr(enc_wrapper, "has_scale_id", False))
         enc_args: Tuple[torch.Tensor, ...] = (
@@ -3350,6 +3532,7 @@ def _export_dynamic_target(
             + [f"past_v_{i}" for i in range(n_dec)]
             + [f"cross_k_{i}" for i in range(n_dec)]
             + [f"cross_v_{i}" for i in range(n_dec)]
+            + (["mem_y_norm"] if has_query_spatial_bias else [])
         )
         mtp_out_names = [f"mtp_logits_{i}" for i in range(n_mtp_heads)]
         dec_out_names = (
@@ -3363,6 +3546,8 @@ def _export_dynamic_target(
             "token_ids": {1: "seq_len"},
             "logits": {1: "seq_len"},
         }
+        if has_query_spatial_bias:
+            dec_dyn_axes["mem_y_norm"] = {1: "n_mem"}
         if has_text_mode_gate:
             dec_dyn_axes["text_gate_prob"] = {1: "seq_len"}
         for m_name in mtp_out_names:
@@ -3375,10 +3560,14 @@ def _export_dynamic_target(
             dec_dyn_axes[f"present_k_{i}"] = {2: "total_len"}
             dec_dyn_axes[f"present_v_{i}"] = {2: "total_len"}
 
+        dec_args_dyn: Tuple[torch.Tensor, ...] = (
+            dummy_toks, dummy_pos, *dummy_past_ks, *dummy_past_vs, *dummy_cross_ks, *dummy_cross_vs,
+            *([torch.zeros(1, 16, dtype=torch.float32)] if has_query_spatial_bias else []),
+        )
         with torch.no_grad():
             torch.onnx.export(
                 dec_wrapper,
-                (dummy_toks, dummy_pos, *dummy_past_ks, *dummy_past_vs, *dummy_cross_ks, *dummy_cross_vs),
+                dec_args_dyn,
                 str(dec_fp32_path),
                 input_names=dec_in_names,
                 output_names=dec_out_names,
@@ -3535,6 +3724,9 @@ def _export_npu_target(
 
     has_sys_count_head = enc_wrapper.sys_count_head is not None
     has_prose_layout_head = enc_wrapper.prose_layout_head is not None
+    has_upgear_head = enc_wrapper.upgear_head is not None
+    has_system_ribbon_head = enc_wrapper.system_ribbon_head is not None
+    has_query_spatial_bias = dec_wrapper.use_query_spatial_bias
     has_text_mode_gate = dec_wrapper.text_mode_gate is not None
     quant_format = "fp32"
     try:
@@ -3545,6 +3737,9 @@ def _export_npu_target(
             + [f"cross_v_{i}" for i in range(n_dec)]
             + (["sys_count_pred"] if has_sys_count_head else [])
             + (list(PROSE_LAYOUT_OUTPUT_NAMES) if has_prose_layout_head else [])
+            + (["upgear_pred"] if has_upgear_head else [])
+            + (["system_ribbons"] if has_system_ribbon_head else [])
+            + (["mem_y_norm"] if has_query_spatial_bias else [])
         )
         has_scale_id_npu = bool(getattr(enc_wrapper, "has_scale_id", False))
         enc_args_npu: Tuple[torch.Tensor, ...] = (
@@ -3579,6 +3774,7 @@ def _export_npu_target(
             + [f"past_v_{i}" for i in range(n_dec)]
             + [f"cross_k_{i}" for i in range(n_dec)]
             + [f"cross_v_{i}" for i in range(n_dec)]
+            + (["mem_y_norm"] if has_query_spatial_bias else [])
         )
         mtp_out_names = [f"mtp_logits_{i}" for i in range(n_mtp_heads)]
         dec_out_names = (
@@ -3588,10 +3784,14 @@ def _export_npu_target(
             + [f"present_v_{i}" for i in range(n_dec)]
             + (["text_gate_prob"] if has_text_mode_gate else [])
         )
+        dec_args_npu: Tuple[torch.Tensor, ...] = (
+            dummy_toks, dummy_pos, *dummy_past_ks, *dummy_past_vs, *dummy_cross_ks, *dummy_cross_vs,
+            *([torch.zeros(1, eff_k_mem, dtype=torch.float32)] if has_query_spatial_bias else []),
+        )
         with torch.no_grad():
             torch.onnx.export(
                 dec_wrapper,
-                (dummy_toks, dummy_pos, *dummy_past_ks, *dummy_past_vs, *dummy_cross_ks, *dummy_cross_vs),
+                dec_args_npu,
                 str(dec_fp32_path),
                 input_names=dec_in_names,
                 output_names=dec_out_names,
@@ -3707,6 +3907,7 @@ def export_all_targets(
     export_sys_count_head: bool = True,
     export_prose_head: bool = True,
     exclude_encoder_conv_from_int8: bool = False,
+    export_tag_insert_editor: bool = True,
 ) -> Dict[str, Any]:
     _assert_no_unsupported_iter15_flags(cfg, model=model)
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -3791,6 +3992,21 @@ def export_all_targets(
     has_prose_layout_head = bool(export_prose_head) and (
         getattr(getattr(model, "encoder", None), "prose_layout_head", None) is not None
     )
+    has_upgear_head = getattr(model, "upgear_head", None) is not None
+    has_system_ribbon_head = getattr(model, "system_ribbon_head", None) is not None
+    has_query_spatial_bias = bool(getattr(cfg, "use_query_spatial_bias", False))
+    tag_editor_mod = getattr(model, "tag_insert_editor", None)
+    tag_editor_meta: Optional[Dict[str, Any]] = None
+    if bool(export_tag_insert_editor) and tag_editor_mod is not None:
+        tag_editor_meta = export_tag_insert_editor_onnx(
+            tag_editor_mod,
+            model.tok_emb,
+            model.lm_head,
+            out_dir / "tag_insert_editor.onnx",
+            static_k_mem=int(npu_k_mem),
+            opset=int(opset),
+            verify_parity=False,
+        )
     cross_k_pack_heads, cross_k_pack_width = _cross_k_pack_dims(cfg)
     manifest: Dict[str, Any] = {
         "schema_version": 2,
@@ -3819,6 +4035,11 @@ def export_all_targets(
             and (getattr(model, "text_mode_gate", None) is not None),
             "has_text_span_decoder": bool(text_decoder_exported),
             "has_sys_count_head": has_sys_count_head,
+            "has_upgear_head": has_upgear_head,
+            "has_system_ribbon_head": has_system_ribbon_head,
+            "use_query_spatial_bias": has_query_spatial_bias,
+            "has_tag_insert_editor": tag_editor_meta is not None,
+            "tag_insert_editor_file": "tag_insert_editor.onnx" if tag_editor_meta is not None else None,
             **_prose_layout_head_meta(has_prose_layout_head),
             "mode_gate_conf_thresh": float(getattr(cfg, "mode_gate_conf_thresh", 0.75)),
             "music_vocab_end": int(cfg.resolved_music_vocab_end()),
@@ -4433,6 +4654,9 @@ def export_v2_bundle(
             dec_wrapper = UniOMRv2DecoderDynamicONNX(model).eval()
             has_sys_count_head = enc_wrapper.sys_count_head is not None
             has_prose_layout_head_wg = enc_wrapper.prose_layout_head is not None
+            has_upgear_head_wg = enc_wrapper.upgear_head is not None
+            has_system_ribbon_head_wg = enc_wrapper.system_ribbon_head is not None
+            has_query_spatial_bias_wg = dec_wrapper.use_query_spatial_bias
             has_text_mode_gate = dec_wrapper.text_mode_gate is not None
 
             enc_fp32 = wg_dir / "encoder_fp32.onnx"
@@ -4446,6 +4670,9 @@ def export_v2_bundle(
                     enc_kv_out
                     + (["sys_count_pred"] if has_sys_count_head else [])
                     + (list(PROSE_LAYOUT_OUTPUT_NAMES) if has_prose_layout_head_wg else [])
+                    + (["upgear_pred"] if has_upgear_head_wg else [])
+                    + (["system_ribbons"] if has_system_ribbon_head_wg else [])
+                    + (["mem_y_norm"] if has_query_spatial_bias_wg else [])
                 )
                 enc_dyn: Dict[str, Dict[int, str]] = {
                     "image": {2: "height", 3: "width"},
@@ -4455,6 +4682,8 @@ def export_v2_bundle(
                     enc_dyn["prose_heatmap"] = {2: "h8", 3: "w8"}
                     enc_dyn["prose_boxes_norm"] = {1: "h8", 2: "w8"}
                     enc_dyn["prose_orient_logits"] = {1: "h8", 2: "w8"}
+                if has_query_spatial_bias_wg:
+                    enc_dyn["mem_y_norm"] = {1: "n_mem"}
                 has_scale_id_wg = bool(getattr(enc_wrapper, "has_scale_id", False))
                 enc_args_wg: Tuple[torch.Tensor, ...] = (
                     (dummy_img, torch.zeros(1, dtype=torch.long)) if has_scale_id_wg else (dummy_img,)
@@ -4479,6 +4708,7 @@ def export_v2_bundle(
                     ["token_ids", "step_pos"]
                     + [f"past_k_{i}" for i in range(n_dec)] + [f"past_v_{i}" for i in range(n_dec)]
                     + [f"cross_k_{i}" for i in range(n_dec)] + [f"cross_v_{i}" for i in range(n_dec)]
+                    + (["mem_y_norm"] if has_query_spatial_bias_wg else [])
                 )
                 mtp_out_names = [f"mtp_logits_{i}" for i in range(n_mtp_heads)]
                 dec_out_names = (
@@ -4487,6 +4717,8 @@ def export_v2_bundle(
                     + (["text_gate_prob"] if has_text_mode_gate else [])
                 )
                 dec_dyn: Dict[str, Dict[int, str]] = {"token_ids": {1: "seq_len"}, "logits": {1: "seq_len"}}
+                if has_query_spatial_bias_wg:
+                    dec_dyn["mem_y_norm"] = {1: "n_mem"}
                 if has_text_mode_gate:
                     dec_dyn["text_gate_prob"] = {1: "seq_len"}
                 for mn in mtp_out_names:
@@ -4498,10 +4730,14 @@ def export_v2_bundle(
                     dec_dyn[f"cross_v_{i}"] = {2: "n_mem"}
                     dec_dyn[f"present_k_{i}"] = {2: "total_len"}
                     dec_dyn[f"present_v_{i}"] = {2: "total_len"}
+                dec_args_wg: Tuple[torch.Tensor, ...] = (
+                    dummy_toks, dummy_pos, *dummy_past_ks, *dummy_past_vs, *dummy_cross_ks, *dummy_cross_vs,
+                    *([torch.zeros(1, 16, dtype=torch.float32)] if has_query_spatial_bias_wg else []),
+                )
                 with torch.no_grad():
                     torch.onnx.export(
                         dec_wrapper,
-                        (dummy_toks, dummy_pos, *dummy_past_ks, *dummy_past_vs, *dummy_cross_ks, *dummy_cross_vs),
+                        dec_args_wg,
                         str(dec_fp32), input_names=dec_in_names, output_names=dec_out_names,
                         dynamic_axes=dec_dyn, opset_version=int(opset_webgpu),
                         do_constant_folding=True, dynamo=False,

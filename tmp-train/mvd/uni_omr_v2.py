@@ -686,6 +686,13 @@ class UniOMRv2Config:
     g11_style_adv_hidden_dim: int = 256
     g11_style_adv_lambda: float = 1.0
 
+    # Iter 37 upgrades (ALL default False/48 for 100% backward & iter36 checkpoint parity)
+    use_upgear_head: bool = False
+    use_system_ribbon_head: bool = False
+    use_query_spatial_bias: bool = False
+    use_tag_insert_editor: bool = False
+    tag_insert_canvas_len: int = 48
+
     # Model iteration number: bump on EVERY model change. Stamped into every
     # checkpoint; --resume refuses cross-iteration continuation (warm-start
     # across iterations via --init-from instead). Legacy presets leave 0.
@@ -809,6 +816,11 @@ class UniOMRv2Config:
         self.g11_style_adv_num_classes = max(2, int(self.g11_style_adv_num_classes))
         self.g11_style_adv_hidden_dim = max(32, int(self.g11_style_adv_hidden_dim))
         self.g11_style_adv_lambda = float(max(0.0, self.g11_style_adv_lambda))
+        self.use_upgear_head = bool(self.use_upgear_head)
+        self.use_system_ribbon_head = bool(self.use_system_ribbon_head)
+        self.use_query_spatial_bias = bool(self.use_query_spatial_bias)
+        self.use_tag_insert_editor = bool(self.use_tag_insert_editor)
+        self.tag_insert_canvas_len = max(1, int(self.tag_insert_canvas_len))
 
     def resolved_pad_id(self) -> int:
         """Return explicit ``pad_id`` if set, else bekern-full/legacy fallback."""
@@ -2366,6 +2378,8 @@ class InkTokenRouterV2(nn.Module):
         keep_ratio_override: Optional[float] = None,
         feat_nhwc: Optional[torch.Tensor] = None,
         content_hw_px: Optional[torch.Tensor] = None,
+        forced_kept_idx: Optional[torch.Tensor] = None,
+        forced_paper_gate: Optional[torch.Tensor] = None,
     ) -> Tuple[torch.Tensor, torch.Tensor, Dict[str, Any]]:
         B, D, H_p, W_p = feat_2d.shape
         N = H_p * W_p
@@ -2453,6 +2467,7 @@ class InkTokenRouterV2(nn.Module):
 
         ink_target: Optional[torch.Tensor] = None
         paper_mask_grid: Optional[torch.Tensor] = None
+        paper_gate_out: Optional[torch.Tensor] = None
         if images is not None:
             if self.ink_max_weight_logit is not None:
                 ink_max_f32, ink_avg_f32, paper_gate, paper_mask_grid = self._compute_ink_and_paper_gate(
@@ -2477,7 +2492,11 @@ class InkTokenRouterV2(nn.Module):
                     ink_max_weight=self.effective_ink_max_weight(),
                 )
             local_ink_grid = local_ink_grid_f32.to(saliency_logits.dtype)
-            paper_gate = paper_gate.to(saliency_logits.dtype)
+            if forced_paper_gate is not None:
+                paper_gate = forced_paper_gate.to(device=saliency_logits.device, dtype=saliency_logits.dtype)
+            else:
+                paper_gate = paper_gate.to(saliency_logits.dtype)
+            paper_gate_out = paper_gate
             saliency_prob = saliency_prob * paper_gate
             flat_ink: Optional[torch.Tensor] = None
             if getattr(self, "adaptive_ink_target", False):
@@ -2527,7 +2546,11 @@ class InkTokenRouterV2(nn.Module):
             else:
                 score = saliency_prob
         else:
-            score = saliency_prob
+            if forced_paper_gate is not None:
+                paper_gate_out = forced_paper_gate.to(device=saliency_logits.device, dtype=saliency_logits.dtype)
+                score = saliency_prob * paper_gate_out
+            else:
+                score = saliency_prob
 
         score_flat = score.flatten(1)
         tokens_flat = (
@@ -2554,7 +2577,7 @@ class InkTokenRouterV2(nn.Module):
         grid_coords = base_coords_ext[:N].unsqueeze(0).expand(B, -1, -1)
 
         # Per-sample N_content[b] routing when batch contains right/bottom-padded canvases (exact B>1 vs B=1 parity).
-        if has_grid_pad and valid_grid is not None and hp_list is not None and wp_list is not None:
+        if has_grid_pad and valid_grid is not None and hp_list is not None and wp_list is not None and forced_kept_idx is None:
             v_flat = valid_grid.flatten(1)  # (B, N)
             score_sel = score_flat.masked_fill(~v_flat, float("-inf"))
             active_thr = self.active_eval_saliency_thr
@@ -2738,7 +2761,9 @@ class InkTokenRouterV2(nn.Module):
             }
             return out_tokens, out_coords, info
 
-        if self.dynamic_routing and keep_ratio_override is None:
+        if forced_kept_idx is not None:
+            k = int(forced_kept_idx.shape[1])
+        elif self.dynamic_routing and keep_ratio_override is None:
             if self.training and not bool(getattr(self, "adaptive_k_train", False)):
                 max_k = min(N, max(1, self.max_mem_tokens - self.n_bg_summary))
                 k = min(max(int(math.ceil(N * self.max_keep_ratio)), 1), max_k)
@@ -2827,6 +2852,7 @@ class InkTokenRouterV2(nn.Module):
                 "eval_saliency_thr_override": self.eval_saliency_thr,
                 "train_keep_ratio": train_keep_ratio,
                 "eval_keep_ratio": 1.0,
+                "paper_gate": paper_gate_out,
             }
             return out_tokens, grid_coords, info
 
@@ -2834,11 +2860,15 @@ class InkTokenRouterV2(nn.Module):
         k = max(1, min(k, N - 1 if N > 1 else 1, max_kept))
 
         in_onnx = torch.onnx.is_in_onnx_export()
-        _, topk_idx = torch.topk(score_flat.detach(), k=k, dim=1, largest=True, sorted=False)
-        if (not in_onnx) and N <= 2_147_483_647:
-            kept_idx = torch.sort(topk_idx.to(torch.int32), dim=1).values.to(torch.long)
+        if forced_kept_idx is not None:
+            kept_idx = forced_kept_idx.to(device=feat_2d.device, dtype=torch.long)
+            k = int(kept_idx.shape[1])
         else:
-            kept_idx, _ = torch.sort(topk_idx, dim=1)
+            _, topk_idx = torch.topk(score_flat.detach(), k=k, dim=1, largest=True, sorted=False)
+            if (not in_onnx) and N <= 2_147_483_647:
+                kept_idx = torch.sort(topk_idx.to(torch.int32), dim=1).values.to(torch.long)
+            else:
+                kept_idx, _ = torch.sort(topk_idx, dim=1)
 
         kept_scores = torch.gather(score_flat, 1, kept_idx)
         kept_gate = (0.5 + 0.5 * torch.sigmoid(kept_scores)).unsqueeze(-1)
@@ -2914,6 +2944,7 @@ class InkTokenRouterV2(nn.Module):
             "eval_saliency_thr_override": self.eval_saliency_thr,
             "train_keep_ratio": train_keep_ratio,
             "eval_keep_ratio": float(k) / float(max(1, N)),
+            "paper_gate": paper_gate_out,
         }
         return out_tokens, out_coords, info
 
@@ -3181,6 +3212,9 @@ class HybridAxialMergerEncoder(nn.Module):
         scale_id: Optional[torch.Tensor] = None,
         y_range_norm: Optional[torch.Tensor] = None,
         content_hw_px: Optional[torch.Tensor] = None,
+        forced_router_state: Optional[Mapping[str, Any]] = None,
+        jepa_fg_mask: Optional[torch.Tensor] = None,
+        jepa_mask_token: Optional[torch.Tensor] = None,
     ) -> Tuple[Tuple[torch.Tensor, torch.Tensor, torch.Tensor], Dict[str, Any]]:
         """Encode ``(B, D, H', W')`` into DeepStack multi-level memory
         ``mem_levels = (mem_post_merger, mem_global_mid, mem_final)``, each
@@ -3211,18 +3245,32 @@ class HybridAxialMergerEncoder(nn.Module):
         merged_2d = merged.permute(0, 3, 1, 2)
 
         # InkTokenRouter with 2-patch eroded paper_gate + max_mem_tokens cap
+        forced_kept_idx = (
+            forced_router_state.get("kept_idx") if forced_router_state is not None else None
+        )
+        forced_paper_gate = (
+            forced_router_state.get("paper_gate") if forced_router_state is not None else None
+        )
         routed_tokens, routed_coords, router_info = self.router(
             merged_2d,
             images=images,
             keep_ratio_override=keep_ratio_override,
             feat_nhwc=merged,
             content_hw_px=content_hw_px,
+            forced_kept_idx=forced_kept_idx,
+            forced_paper_gate=forced_paper_gate,
         )
         router_info["routed_coords"] = routed_coords
         router_info["axial_grid_hw"] = (H_p, W_p)
 
         # G11 opt-in EncPatchDrop (5-15% routed foreground token drop before global_layers; 0 eval cost)
-        if self.training and self.enc_patch_drop is not None and (not torch.onnx.is_in_onnx_export()):
+        if (
+            self.training
+            and self.enc_patch_drop is not None
+            and (not torch.onnx.is_in_onnx_export())
+            and (jepa_fg_mask is None)
+            and (forced_router_state is None)
+        ):
             n_bg_d = int(router_info["n_bg_summary"])
             routed_tokens, drop_keep_idx = self.enc_patch_drop(routed_tokens, n_bg_summary=n_bg_d)
             if drop_keep_idx is not None:
@@ -3278,7 +3326,12 @@ class HybridAxialMergerEncoder(nn.Module):
         n_bg = int(router_info["n_bg_summary"])
         is_full_grid = bool(router_info.get("is_full_grid", False))
         coord_jitter: Optional[Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]] = None
-        if self.training and self.rope2d.rope_jitter > 0.0:
+        if (
+            self.training
+            and self.rope2d.rope_jitter > 0.0
+            and (jepa_fg_mask is None)
+            and (forced_router_state is None)
+        ):
             j = self.rope2d.rope_jitter
             bcast_shape = (routed_coords.shape[0],) + (1,) * max(0, routed_coords.ndim - 2)
             scale_y = 1.0 + (torch.rand(bcast_shape, device=routed_coords.device, dtype=torch.float32) * 2.0 - 1.0) * j
@@ -3326,8 +3379,21 @@ class HybridAxialMergerEncoder(nn.Module):
                 y_range_norm=y_range_norm,
                 coord_jitter=coord_jitter,
             )
-        if self.training and self.coord_dropout > 0.0:
+        if self.training and self.coord_dropout > 0.0 and (jepa_fg_mask is None) and (forced_router_state is None):
             pos2d = F.dropout(pos2d, p=self.coord_dropout, training=True)
+        if jepa_fg_mask is not None and jepa_mask_token is not None:
+            _k_m = int(jepa_fg_mask.shape[1])
+            _j_mask = jepa_fg_mask.to(device=routed_tokens.device, dtype=torch.bool).unsqueeze(-1)
+            _mtok = (
+                jepa_mask_token.to(device=routed_tokens.device, dtype=routed_tokens.dtype)
+                .reshape(1, 1, -1)
+                .expand(routed_tokens.shape[0], _k_m, -1)
+            )
+            _fg_masked = torch.where(_j_mask, _mtok, routed_tokens[:, :_k_m, :])
+            if routed_tokens.shape[1] > _k_m:
+                routed_tokens = torch.cat((_fg_masked, routed_tokens[:, _k_m:, :]), dim=1)
+            else:
+                routed_tokens = _fg_masked
         mem = routed_tokens + pos2d
 
         n_reg = int(self.cfg.n_register_tokens) if self.register_tokens is not None else 0
@@ -4426,6 +4492,7 @@ class GroupedQueryAttention(nn.Module):
         use_head_temp: bool = False,
         attn_dropout: float = 0.0,
         v_res_scale: float = 1.0,
+        use_query_spatial_bias: bool = False,
     ) -> None:
         super().__init__()
         if d_model % n_heads != 0:
@@ -4549,6 +4616,17 @@ class GroupedQueryAttention(nn.Module):
             self.head_temp: Optional[torch.Tensor] = None
         self._ht_ver: Optional[Tuple[int, int]] = None
         self._ht_is_unit: bool = True
+
+        # Iter 37 opt-in QueryBoundedSpatialBias (cross-attention only; 0 legacy params when False)
+        self.use_query_spatial_bias: bool = bool(use_query_spatial_bias)
+        if self.use_query_spatial_bias:
+            from upgear_ribbon_head import QueryBoundedSpatialBias
+
+            self.query_spatial_bias: Optional[QueryBoundedSpatialBias] = QueryBoundedSpatialBias(
+                d_model=d_model, n_heads=n_heads, floor_weight=0.70
+            )
+        else:
+            self.query_spatial_bias = None
 
     _COORDKEY_LOG_SCALE_MIN: float = math.log(0.1)
     _COORDKEY_LOG_SCALE_MAX: float = math.log(4.0)
@@ -4782,8 +4860,23 @@ class GroupedQueryAttention(nn.Module):
         shared_kv: Optional[Tuple[torch.Tensor, torch.Tensor]] = None,
         v0: Optional[torch.Tensor] = None,
         return_v_cur: bool = False,
+        mem_y_norm: Optional[torch.Tensor] = None,
     ) -> Any:
         B, Lq, _ = q_in.shape
+
+        if self.query_spatial_bias is not None and is_cross and mem_y_norm is not None:
+            q_bias = self.query_spatial_bias(q_in, mem_y_norm)
+            if attn_mask is None:
+                attn_mask = q_bias
+            elif attn_mask.dtype == torch.bool:
+                attn_mask = (
+                    torch.zeros(q_bias.shape, device=q_bias.device, dtype=q_bias.dtype).masked_fill(
+                        ~attn_mask, float("-inf")
+                    )
+                    + q_bias
+                )
+            else:
+                attn_mask = attn_mask.to(dtype=q_bias.dtype) + q_bias
 
         # ModeGate modulates q_in -> q_mod BEFORE both q_proj and q_coord_proj
         if self.use_mode_gate:
@@ -4889,6 +4982,8 @@ class GroupedQueryAttention(nn.Module):
                 if (attn_mask is not None and attn_mask.ndim == 4 and attn_mask.shape[1] == self.n_heads)
                 else attn_mask
             )
+            if attn_mask_12 is not None and attn_mask_12.is_floating_point() and attn_mask_12.dtype != q12.dtype:
+                attn_mask_12 = attn_mask_12.to(dtype=q12.dtype)
 
             d_qk = int(q12.shape[-1])
             d_v = int(v12.shape[-1])
@@ -5057,6 +5152,8 @@ class GroupedQueryAttention(nn.Module):
 
         use_causal_flag = is_causal and (attn_mask is None)
         eff_mask = attn_mask
+        if eff_mask is not None and eff_mask.is_floating_point() and eff_mask.dtype != q.dtype:
+            eff_mask = eff_mask.to(dtype=q.dtype)
         if use_causal_flag and not is_cross and k.shape[2] > Lq:
             past_len = k.shape[2] - Lq
             if Lq == 1:
@@ -5153,6 +5250,7 @@ class GQADecoderLayer(nn.Module):
         use_head_temp: bool = False,
         visual_gated_xattn: bool = False,
         sa_attn_dropout: float = 0.0,
+        use_query_spatial_bias: bool = False,
     ) -> None:
         super().__init__()
         self.use_rope = bool(use_rope)
@@ -5188,6 +5286,7 @@ class GQADecoderLayer(nn.Module):
             use_mode_gate=use_mode_gate,
             mode_gate_rank=mode_gate_rank,
             use_head_temp=use_head_temp,
+            use_query_spatial_bias=use_query_spatial_bias,
         )
         self.norm3 = RMSNorm(d_model)
         # Residual self.drop already wraps self.ffn(...); pass dropout=0.0 to avoid double-dropout.
@@ -5241,6 +5340,7 @@ class GQADecoderLayer(nn.Module):
         return_bank_state: bool = False,
         self_attn_mask: Optional[torch.Tensor] = None,
         cross_attn_mask: Optional[torch.Tensor] = None,
+        mem_y_norm: Optional[torch.Tensor] = None,
     ) -> Any:
         h = self.norm1(x)
         r_cos = rope_cos if self.use_rope else None
@@ -5277,6 +5377,7 @@ class GQADecoderLayer(nn.Module):
                 shared_kv=None if self.owns_cross_kv else shared_cross_kv,
                 v0=cross_v0,
                 return_v_cur=True,
+                mem_y_norm=mem_y_norm,
             )
             ca_drop = self.drop(ca_out)
             x = self._apply_visual_gated_residual(x, sa_drop, ca_drop) if self.visual_gate is not None else (x_sa + ca_drop)
@@ -5308,6 +5409,7 @@ class GQADecoderLayer(nn.Module):
                 use_cache=True,
                 is_cross=True,
                 coord_feat=coord_feat,
+                mem_y_norm=mem_y_norm,
             )
             ca_drop = self.drop(ca_out)
             x = self._apply_visual_gated_residual(x, sa_drop, ca_drop) if self.visual_gate is not None else (x_sa + ca_drop)
@@ -5335,6 +5437,7 @@ class GQADecoderLayer(nn.Module):
                 past_kv=cross_past,
                 is_cross=True,
                 coord_feat=coord_feat,
+                mem_y_norm=mem_y_norm,
             )
         )
         x = self._apply_visual_gated_residual(x, sa_drop, ca_drop) if self.visual_gate is not None else (x_sa + ca_drop)
@@ -5897,6 +6000,23 @@ class UniOMRv2Net(nn.Module):
             if (self.backbone is not None and c.enable_vprofile_struct_head)
             else None
         )
+        # Iter 37 opt-in UpgearHead & SystemRibbonHead (inference-capable; None by default)
+        if self.backbone is not None and (c.use_upgear_head or c.use_system_ribbon_head):
+            from upgear_ribbon_head import SystemRibbonHead, UpgearHead
+
+            self.upgear_head: Optional[nn.Module] = (
+                UpgearHead(p3_ch=int(self.backbone.p3_ch), d_model=c.d_model, hidden_ch=128)
+                if c.use_upgear_head
+                else None
+            )
+            self.system_ribbon_head: Optional[nn.Module] = (
+                SystemRibbonHead(in_ch=int(self.backbone.p3_ch))
+                if c.use_system_ribbon_head
+                else None
+            )
+        else:
+            self.upgear_head = None
+            self.system_ribbon_head = None
 
         # 4. GQA Causal Decoder (Llama 4 iRoPE / YOCO-3Bank + CLA-2:1 + ResFormer + Diff/CoordKey/ModeGate)
         _resolved_pad = c.resolved_pad_id()
@@ -5971,6 +6091,7 @@ class UniOMRv2Net(nn.Module):
                     use_head_temp=c.use_quantvla_head_temp,
                     visual_gated_xattn=c.visual_gated_xattn,
                     sa_attn_dropout=float(c.sa_attn_dropout),
+                    use_query_spatial_bias=bool(c.use_query_spatial_bias),
                 )
             )
         self.dec_layers = nn.ModuleList(dec_layers)
@@ -6031,6 +6152,18 @@ class UniOMRv2Net(nn.Module):
             if c.use_bd3_repair_head
             else None
         )
+
+        # 5b. Iter 37 opt-in 1-pass TagInsertEditorHead (inference-capable; None by default)
+        if c.use_tag_insert_editor:
+            from tag_insert_editor import TagInsertEditorHead
+
+            self.tag_insert_editor: Optional[nn.Module] = TagInsertEditorHead(
+                d_model=c.d_model,
+                canvas_len=int(c.tag_insert_canvas_len),
+                dropout=float(c.dropout),
+            )
+        else:
+            self.tag_insert_editor = None
 
         # 6. EXP-DIFF-01: Optional clamped Kendall homoscedastic task-loss weights (training-only, 0% infer cost)
         self.task_weights: Optional[LearnableTaskWeights] = (
@@ -6111,6 +6244,9 @@ class UniOMRv2Net(nn.Module):
             self.mtp_heads = nn.ModuleList()
             if hasattr(self.encoder, "prose_layout_head"):
                 self.encoder.prose_layout_head = None
+            self.upgear_head = None
+            self.system_ribbon_head = None
+            self.tag_insert_editor = None
         return self
 
     def attach_qat_int4(self, block_size: int = 32, enabled: bool = False) -> QATInt4ControllerV2:
@@ -6128,6 +6264,9 @@ class UniOMRv2Net(nn.Module):
         return_prose: Optional[bool] = None,
         is_neg_control: Optional[torch.Tensor] = None,
         offline_polarity: Optional[torch.Tensor] = None,
+        forced_router_state: Optional[Mapping[str, Any]] = None,
+        jepa_fg_mask: Optional[torch.Tensor] = None,
+        jepa_mask_token: Optional[torch.Tensor] = None,
     ) -> Tuple[Tuple[torch.Tensor, torch.Tensor, torch.Tensor], Dict[str, Optional[torch.Tensor]], Dict[str, Any]]:
         """Encode arbitrary-resolution ``(B, 3, H, W)`` images into DeepStack ``mem_levels``."""
         want_aux = self.training if return_aux is None else bool(return_aux)
@@ -6167,11 +6306,21 @@ class UniOMRv2Net(nn.Module):
         need_geom_field = bool(getattr(self.cfg, "staff_geometry_field", False)) and isinstance(
             self.staff_seg_head, StaffGeometryField
         )
+        need_upgear = getattr(self, "upgear_head", None) is not None
+        need_sys_ribbon = getattr(self, "system_ribbon_head", None) is not None
         prose_head = getattr(self.encoder, "prose_layout_head", None)
         want_prose = (not self.training) if return_prose is None else bool(return_prose)
         need_prose = (prose_head is not None) and want_prose
-        need_pyramid = need_vprofile or need_p2_pack or need_geom_field or need_prose or (
-            want_aux and ((self.staff_seg_head is not None) or (self.stroke_hog_head is not None))
+        need_pyramid = (
+            need_vprofile
+            or need_p2_pack
+            or need_geom_field
+            or need_prose
+            or need_upgear
+            or need_sys_ribbon
+            or (
+                want_aux and ((self.staff_seg_head is not None) or (self.stroke_hog_head is not None))
+            )
         )
 
         if need_pyramid:
@@ -6194,6 +6343,9 @@ class UniOMRv2Net(nn.Module):
             scale_id=scale_id,
             y_range_norm=y_range_norm,
             content_hw_px=content_hw_px,
+            forced_router_state=forced_router_state,
+            jepa_fg_mask=jepa_fg_mask,
+            jepa_mask_token=jepa_mask_token,
         )
         mem_final = mem_levels[-1]
 
@@ -6230,6 +6382,8 @@ class UniOMRv2Net(nn.Module):
             "rect_dy": self.backbone._last_rect_dy,
             "vprofile_sys_pred": None,
             "vprofile_staves_pred": None,
+            "upgear_pred": None,
+            "system_ribbons": None,
         }
         if seg_logits_for_vp is not None:
             if want_aux:
@@ -6244,12 +6398,29 @@ class UniOMRv2Net(nn.Module):
             aux_enc["vprofile_staves_pred"] = vp_staves
             router_info["vprofile_sys_pred"] = vp_sys
             router_info["vprofile_staves_pred"] = vp_staves
-        if self.band_bias_alpha is not None and router_info.get("routed_coords") is not None:
+        if (
+            self.band_bias_alpha is not None
+            or bool(getattr(self.cfg, "use_query_spatial_bias", False))
+        ) and router_info.get("routed_coords") is not None:
             rc = router_info["routed_coords"]
             gh = max(1, int((router_info.get("grid_hw") or (1, 1))[0]))
             router_info["mem_y_norm"] = (
                 rc[:, : mem_final.shape[1], 0].to(torch.float32) / float(max(1, gh - 1))
             ).clamp(0.0, 1.0)
+        if p3 is not None:
+            if getattr(self, "upgear_head", None) is not None:
+                upgear_pred = self.upgear_head(
+                    p3,
+                    mem_final,
+                    content_hw_px=content_hw_px,
+                    enc_valid_mask=router_info.get("enc_valid_mask"),
+                )
+                aux_enc["upgear_pred"] = upgear_pred
+                router_info["upgear_pred"] = upgear_pred
+            if getattr(self, "system_ribbon_head", None) is not None:
+                sys_ribbons = self.system_ribbon_head(p3, content_hw_px=content_hw_px)
+                aux_enc["system_ribbons"] = sys_ribbons
+                router_info["system_ribbons"] = sys_ribbons
         if want_aux or (self.band_bias_alpha is not None and router_info.get("vprofile_sys_pred") is None):
             if self.sys_count_head is not None:
                 sc_pred = self.sys_count_head(
@@ -6588,6 +6759,14 @@ class UniOMRv2Net(nn.Module):
             if not bool(evm.all().item()):
                 enc_valid_bool_4d = evm[:, None, None, :]  # (B, 1, 1, Lk)
 
+        mem_y_norm_t: Optional[torch.Tensor] = None
+        if (
+            not use_text_emb
+            and out_extra is not None
+            and out_extra.get("mem_y_norm") is not None
+        ):
+            mem_y_norm_t = out_extra["mem_y_norm"].to(device=x.device, dtype=torch.float32)
+
         def _combine_cross_mask(
             _bd2: Optional[torch.Tensor],
             _balpha: Optional[torch.Tensor],
@@ -6661,6 +6840,7 @@ class UniOMRv2Net(nn.Module):
                         return_bank_state=True,
                         self_attn_mask=self_attn_mask,
                         cross_attn_mask=layer_cross_mask,
+                        mem_y_norm=mem_y_norm_t,
                     )
                 elif use_dec_full_ckpt:
                     ss_k = None if (layer.owns_self_kv or cur_self_kv is None) else cur_self_kv[0]
@@ -6696,6 +6876,7 @@ class UniOMRv2Net(nn.Module):
                         _bd2: Optional[torch.Tensor],
                         _balpha: Optional[torch.Tensor],
                         _ev_bool: Optional[torch.Tensor],
+                        _myn: Optional[torch.Tensor],
                         _layer: GQADecoderLayer = layer,
                     ) -> Any:
                         _ss = (_ssk, _ssv) if (_ssk is not None and _ssv is not None) else None
@@ -6721,6 +6902,7 @@ class UniOMRv2Net(nn.Module):
                             cross_v0=_cv0,
                             return_bank_state=True,
                             cross_attn_mask=_cmask,
+                            mem_y_norm=_myn,
                         )
 
                     x, self_kv_out, cross_kv_out, self_v_cur, cross_v_cur = _ckpt_call(
@@ -6742,6 +6924,7 @@ class UniOMRv2Net(nn.Module):
                         band_d2,
                         band_alpha_l,
                         enc_valid_bool_4d,
+                        mem_y_norm_t,
                     )
                 else:
                     layer_cross_mask = _band_cross_mask(idx)
@@ -6767,6 +6950,7 @@ class UniOMRv2Net(nn.Module):
                         return_bank_state=True,
                         self_attn_mask=self_attn_mask,
                         cross_attn_mask=layer_cross_mask,
+                        mem_y_norm=mem_y_norm_t,
                     )
 
                 if layer.owns_self_kv:
@@ -6823,6 +7007,7 @@ class UniOMRv2Net(nn.Module):
                         past_kv=layer_past, use_cache=True, coord_feat=coord_feat,
                         self_attn_mask=self_attn_mask,
                         cross_attn_mask=layer_cross_mask,
+                        mem_y_norm=mem_y_norm_t,
                     )
                     if layer_past is not None and isinstance(layer_past[0], StaticSelfKVCache):
                         new_past_kvs.append((layer_past[0], layer_kv[1]))
@@ -6840,6 +7025,7 @@ class UniOMRv2Net(nn.Module):
                             _bd2: Optional[torch.Tensor],
                             _balpha: Optional[torch.Tensor],
                             _ev_bool: Optional[torch.Tensor],
+                            _myn: Optional[torch.Tensor],
                             _l: GQADecoderLayer = layer,
                         ) -> Any:
                             _cmask = _combine_cross_mask(_bd2, _balpha, _ev_bool, _x.dtype)
@@ -6851,6 +7037,7 @@ class UniOMRv2Net(nn.Module):
                                 use_cache=True,
                                 coord_feat=_cf,
                                 cross_attn_mask=_cmask,
+                                mem_y_norm=_myn,
                             )
                             return _out, _skv[0], _skv[1], _ckv[0], _ckv[1]
 
@@ -6865,6 +7052,7 @@ class UniOMRv2Net(nn.Module):
                             band_d2,
                             band_alpha_l,
                             enc_valid_bool_4d,
+                            mem_y_norm_t,
                         )
                         new_past_kvs.append(((_sk.detach(), _sv.detach()), (_ck, _cv)))
                     else:
@@ -6877,10 +7065,11 @@ class UniOMRv2Net(nn.Module):
                             _bd2: Optional[torch.Tensor],
                             _balpha: Optional[torch.Tensor],
                             _ev_bool: Optional[torch.Tensor],
+                            _myn: Optional[torch.Tensor],
                             _l: GQADecoderLayer = layer,
                         ) -> Any:
                             _cmask = _combine_cross_mask(_bd2, _balpha, _ev_bool, _x.dtype)
-                            return _l(_x, _m, _c, _s, coord_feat=_cf, cross_attn_mask=_cmask)
+                            return _l(_x, _m, _c, _s, coord_feat=_cf, cross_attn_mask=_cmask, mem_y_norm=_myn)
 
                         x = _ckpt_call(
                             layer,
@@ -6893,6 +7082,7 @@ class UniOMRv2Net(nn.Module):
                             band_d2,
                             band_alpha_l,
                             enc_valid_bool_4d,
+                            mem_y_norm_t,
                         )
                 elif want_music_kv:
                     layer_cross_mask = _band_cross_mask(idx)
@@ -6901,6 +7091,7 @@ class UniOMRv2Net(nn.Module):
                         past_kv=layer_past, use_cache=True, coord_feat=coord_feat,
                         self_attn_mask=self_attn_mask,
                         cross_attn_mask=layer_cross_mask,
+                        mem_y_norm=mem_y_norm_t,
                     )
                     if layer_past is not None and isinstance(layer_past[0], StaticSelfKVCache):
                         new_past_kvs.append((layer_past[0], layer_kv[1]))
@@ -6914,6 +7105,7 @@ class UniOMRv2Net(nn.Module):
                         checkpoint_ffn=use_dec_ffn_ckpt, coord_feat=coord_feat,
                         self_attn_mask=self_attn_mask,
                         cross_attn_mask=layer_cross_mask,
+                        mem_y_norm=mem_y_norm_t,
                     )
             if use_cache:
                 new_past_kvs_out = new_past_kvs
@@ -7670,7 +7862,11 @@ class UniOMRv2Net(nn.Module):
         gen_extra: Optional[Dict[str, Any]] = None
         sys_emitted_offset: Optional[torch.Tensor] = None
         staves_emitted_offset: Optional[torch.Tensor] = None
-        if self.eos_progress_gate is not None or self.band_bias_alpha is not None:
+        if (
+            self.eos_progress_gate is not None
+            or self.band_bias_alpha is not None
+            or bool(getattr(self.cfg, "use_query_spatial_bias", False))
+        ):
             sys_emitted_offset = torch.zeros(B, dtype=torch.float32, device=device)
             staves_emitted_offset = torch.zeros(B, dtype=torch.float32, device=device)
             gen_extra = {
@@ -7776,7 +7972,7 @@ class UniOMRv2Net(nn.Module):
     def forward(
         self,
         images: torch.Tensor,
-        tgt_ids: torch.Tensor,
+        tgt_ids: Optional[torch.Tensor] = None,
         keep_ratio_override: Optional[float] = None,
         return_aux: Optional[bool] = None,
         return_mtp: Optional[bool] = None,
@@ -7788,6 +7984,10 @@ class UniOMRv2Net(nn.Module):
         is_neg_control: Optional[torch.Tensor] = None,
         offline_polarity: Optional[torch.Tensor] = None,
         return_dec_h: bool = False,
+        encode_only: bool = False,
+        forced_router_state: Optional[Mapping[str, Any]] = None,
+        jepa_fg_mask: Optional[torch.Tensor] = None,
+        jepa_mask_token: Optional[torch.Tensor] = None,
     ) -> Dict[str, Any]:
         mem, aux_enc, router_info = self.encode_image(
             images,
@@ -7798,7 +7998,25 @@ class UniOMRv2Net(nn.Module):
             content_hw_px=content_hw_px,
             is_neg_control=is_neg_control,
             offline_polarity=offline_polarity,
+            forced_router_state=forced_router_state,
+            jepa_fg_mask=jepa_fg_mask,
+            jepa_mask_token=jepa_mask_token,
         )
+        if encode_only:
+            enc_out: Dict[str, Any] = {
+                "mem_levels": mem,
+                "mem_final": mem[-1],
+                "aux_enc": aux_enc,
+                "router_info": router_info,
+                "stroke_hog_pred": aux_enc.get("stroke_hog_pred"),
+            }
+            if aux_enc.get("upgear_pred") is not None:
+                enc_out["upgear_pred"] = aux_enc["upgear_pred"]
+            if aux_enc.get("system_ribbons") is not None:
+                enc_out["system_ribbons"] = aux_enc["system_ribbons"]
+            return enc_out
+        if tgt_ids is None:
+            raise ValueError("tgt_ids must be provided when encode_only=False")
         eff_coord_feat = coord_feat if coord_feat is not None else router_info.get("coord_feat")
         extra: Dict[str, Any] = {}
         if return_dec_h and self.training and (not torch.onnx.is_in_onnx_export()):
@@ -7841,6 +8059,10 @@ class UniOMRv2Net(nn.Module):
         if aux_enc.get("vprofile_sys_pred") is not None:
             out["vprofile_sys_pred"] = aux_enc["vprofile_sys_pred"]
             out["vprofile_staves_pred"] = aux_enc["vprofile_staves_pred"]
+        if aux_enc.get("upgear_pred") is not None:
+            out["upgear_pred"] = aux_enc["upgear_pred"]
+        if aux_enc.get("system_ribbons") is not None:
+            out["system_ribbons"] = aux_enc["system_ribbons"]
         if "mtp_logits_stacked" in extra:
             out["mtp_logits_stacked"] = extra["mtp_logits_stacked"]
         if text_logits is not None:
@@ -7849,7 +8071,12 @@ class UniOMRv2Net(nn.Module):
             out["text_gate_logits"] = extra["text_gate_logits"]
         if "dec_h" in extra:
             out["dec_h"] = extra["dec_h"]
-        if getattr(self, "bd3_repair_head", None) is not None or self.cfg.bekern_full or ("dec_h" in extra):
+        if (
+            getattr(self, "bd3_repair_head", None) is not None
+            or getattr(self, "tag_insert_editor", None) is not None
+            or self.cfg.bekern_full
+            or ("dec_h" in extra)
+        ):
             out["mem_final"] = mem[-1]
         if self.cfg.bekern_full:
             out["mem_levels"] = mem

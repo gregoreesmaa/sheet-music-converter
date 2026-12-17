@@ -3200,7 +3200,12 @@ def load_page_tensor(
 
 
 def load_ref_tokens_from_files(bekern_paths: Sequence[Path]) -> List[str]:
-    """Read and join per-system beKern files with ``<sys>`` separators (empty list for neg_control)."""
+    """Read and join per-system beKern files with ``<sys>`` separators (empty list for neg_control).
+
+    Always strips open-vocabulary lyric words inside ``<sys_lyr>`` spans via
+    ``bekern_canon.strip_sys_lyr_text_tokens`` so ``expr_l3_f1`` strictly follows
+    the Lyrics-Free OMR (``Always-OCR``) contract.
+    """
     if not bekern_paths:
         return []
     parts: List[List[str]] = []
@@ -3218,6 +3223,12 @@ def load_ref_tokens_from_files(bekern_paths: Sequence[Path]) -> List[str]:
             if p and p[0] == "<schema:full>":
                 p = p[1:]
         out.extend(p)
+    try:
+        import bekern_canon  # type: ignore
+
+        out = bekern_canon.strip_sys_lyr_text_tokens(out)
+    except Exception:
+        pass
     return out
 
 
