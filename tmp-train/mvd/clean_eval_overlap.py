@@ -648,20 +648,40 @@ def _norm_id_token(text: Any) -> str:
     return s
 
 
-def damerau_levenshtein_similarity(a: str, b: str) -> float:
-    """Normalized optimal-string-alignment (Damerau-Levenshtein) similarity in [0, 1]."""
+def damerau_levenshtein_similarity(a: str, b: str, min_sim: float = 0.0) -> float:
+    """Normalized optimal-string-alignment (Damerau-Levenshtein) similarity in [0, 1].
+
+    When ``min_sim > 0.0``, applies exact mathematical lower-bound pruning
+    (length ratio, character multiset overlap, and per-row DP floor) and returns
+    ``0.0`` whenever the true similarity is guaranteed ``< min_sim``.
+    """
     if a == b:
         return 1.0
     la, lb = len(a), len(b)
     if la == 0 or lb == 0:
         return 0.0
-    max_len = max(la, lb)
+    max_len = la if la >= lb else lb
+    max_dist: Optional[int] = None
+    if min_sim > 0.0:
+        max_dist = int(math.floor((1.0 - min_sim) * max_len + 1e-9))
+        if abs(la - lb) > max_dist:
+            return 0.0
+        # Exact character-multiset upper bound: every unmatched char requires >= 1 edit
+        common = 0
+        for ch in set(a):
+            cb = b.count(ch)
+            if cb:
+                ca = a.count(ch)
+                common += ca if ca < cb else cb
+        if (max_len - common) > max_dist:
+            return 0.0
     # Fast DP matrix
     prev2: List[int] = []
     prev1 = list(range(lb + 1))
     for i in range(1, la + 1):
         curr = [i] + [0] * lb
         ai = a[i - 1]
+        row_min = i
         for j in range(1, lb + 1):
             cost = 0 if ai == b[j - 1] else 1
             best = prev1[j] + 1  # deletion
@@ -681,6 +701,10 @@ def damerau_levenshtein_similarity(a: str, b: str) -> float:
                 if trans < best:
                     best = trans
             curr[j] = best
+            if best < row_min:
+                row_min = best
+        if max_dist is not None and row_min > max_dist:
+            return 0.0
         prev2 = prev1
         prev1 = curr
     dist = prev1[lb]
@@ -732,7 +756,7 @@ def token_set_overlap(tokens_a: Sequence[str], tokens_b: Sequence[str]) -> float
             for tb in sb:
                 if tb in used_b or len(tb) < 5:
                     continue
-                sim = damerau_levenshtein_similarity(ta, tb)
+                sim = damerau_levenshtein_similarity(ta, tb, min_sim=0.85)
                 if sim > best_sim:
                     best_sim = sim
                     best_tb = tb
@@ -2177,6 +2201,17 @@ class EvalOverlapCleaner:
         if not row_title_norm and not row_cat_keys and not row_comps:
             return None
 
+        cache_key = (
+            tuple(row_comps),
+            row_title_norm,
+            tuple(sorted(row_cat_keys)),
+            tuple(sorted(row_work_nums)),
+        )
+        if not hasattr(self, "_layer2_cache"):
+            self._layer2_cache: Dict[Any, Optional[OverlapMatch]] = {}
+        if cache_key in self._layer2_cache:
+            return self._layer2_cache[cache_key]
+
         row_generic_only = _is_generic_only_title(row_title_norm, row_cat_keys)
         best_match: Optional[OverlapMatch] = None
 
@@ -2227,22 +2262,25 @@ class EvalOverlapCleaner:
                     continue
 
                 if row_generic_only and not (
-                    comp_ok and (a == b or damerau_levenshtein_similarity(a, b) >= 0.90)
+                    comp_ok and (a == b or damerau_levenshtein_similarity(a, b, min_sim=0.90) >= 0.90)
                 ):
                     continue
 
-                # Length bound skip before DL
+                # Exact length & multiset bound pruning inside DL
                 len_max = max(len(a), len(b))
                 if len_max == 0:
                     continue
 
-                dl_sim = damerau_levenshtein_similarity(a, b)
-                raw_dl = damerau_levenshtein_similarity(row_title_norm, e_tnorm)
+                dl_sim = damerau_levenshtein_similarity(a, b, min_sim=self.dl_threshold)
+                raw_dl = damerau_levenshtein_similarity(row_title_norm, e_tnorm, min_sim=self.dl_threshold)
                 dl_best = max(dl_sim, raw_dl)
 
                 inter_3g = len(row_title_3g & e_3g)
                 union_3g = len(row_title_3g | e_3g)
                 j3 = (inter_3g / union_3g) if union_3g > 0 else 0.0
+
+                if dl_best < self.dl_threshold and j3 < self.jaccard_threshold and not comp_ok:
+                    continue
 
                 tok_ov = token_set_overlap(row_title_toks, e_toks)
 
@@ -2256,6 +2294,13 @@ class EvalOverlapCleaner:
 
                 if not title_matched:
                     continue
+
+                # Compute exact dl_best for scoring if pruned earlier
+                if dl_best == 0.0:
+                    dl_best = max(
+                        damerau_levenshtein_similarity(a, b),
+                        damerau_levenshtein_similarity(row_title_norm, e_tnorm),
+                    )
 
                 # Require composer match if title is short/ambiguous and both sides or eval has composer
                 if (ent.title_is_ambiguous or len(b) < 7) and ent.composer_surnames and not comp_ok:
@@ -2277,6 +2322,7 @@ class EvalOverlapCleaner:
                 if best_match is None or cand.score > best_match.score:
                     best_match = cand
 
+        self._layer2_cache[cache_key] = best_match
         return best_match
 
     # ------------------------------------------------------------------
