@@ -235,6 +235,10 @@ class RustPhotoDegradeWorkerPool:
         fast_banks: Optional[bool] = None,
     ) -> List[str]:
         cmd = [str(self.bin_path), "--stdin-worker"]
+        # Keep online training degradation on CPU so persistent stdin-workers
+        # never grab WGPU VRAM on the training GPU (avoids Windows WDDM swap cliff).
+        if "--gpu" not in self.extra_args and "--cpu" not in self.extra_args:
+            cmd.append("--cpu")
         if profile:
             cmd.extend(["--profile", str(profile)])
         elif profile_mix and str(profile_mix).strip().lower() != "single":
