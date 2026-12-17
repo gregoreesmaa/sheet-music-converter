@@ -33,7 +33,8 @@ from pathlib import Path
 import random
 import re
 import sys
-from typing import Any, Dict, Iterable, List, Optional, Set, Tuple
+from typing import Any, Dict, Iterable, List, Optional, Sequence, Set, Tuple
+import unicodedata
 import zipfile
 
 os.environ["CUDA_VISIBLE_DEVICES"] = ""
@@ -109,11 +110,70 @@ TIER_TO_DEFAULT_STAVES: Dict[str, int] = {
 }
 
 
+DEFAULT_V03_BLOCKLIST = Path(r"D:\tmp\northstar-eval-pack-v0.3\v03_eval_blocklist.json")
+DEFAULT_NORTHSTAR_V02_MANIFEST = Path(r"D:\tmp\northstar-eval-pack-v0.2\manifest.json")
+DEFAULT_VAULT60_MANIFEST = Path(r"D:\tmp\northstar-vault-60\manifest.json")
+
+# Known OpenScore lc*/sq* IDs belonging to NorthStar v0.3, suite31_hw, and Vault-60 (Haydn Op.20)
+KNOWN_EVAL_LCSQ_IDS: Tuple[str, ...] = (
+    # NorthStar v0.3 / suite31_hw
+    "lc4999602", "lc4976769", "lc30707789", "lc5016466", "lc5051346",
+    "lc6491478", "lc5000459", "lc6024601", "lc6034442", "lc7374512",
+    "sq12397213", "sq7103818", "sq7294793", "sq7075297", "sq7078259",
+    "sq7093885", "sq7397765", "sq10502527", "sq8071278", "sq10372717",
+    "sq12113164", "sq7353137", "sq9010547",
+    # Vault-60 Haydn Op.20 string quartets
+    "sq8075304", "sq8088531", "sq8455808", "sq8509238", "sq8796660", "sq8807040",
+)
+
+# Ambiguous short/generic titles that must only match when paired with composer or exact sha/path
+_AMBIGUOUS_EVAL_TITLES: Set[str] = {
+    "krakowiak", "vocalise", "melody_chain", "sonata_b_minor", "sonata_g_minor",
+    "sonate_pour_piano_et_violoncelle", "first_grand_trio", "prelude_in_g_minor",
+    "botschaft", "titel", "national_anthem_of_the_usa_the_star_spangled_banner",
+    "holy_holy_holy_gospel_hymn", "march_in_c",
+}
+
+# Composer + work/title rules covering eval works across NorthStar v0.3, Vault-60, and suite31
+_COMPOSER_TITLE_RULES: Tuple[Tuple[Tuple[str, ...], Tuple[str, ...], str], ...] = (
+    (("beethoven",), ("grosse_fuge", "op_133", "op133", "op_135", "op135", "op_18_no_1", "op18_no1", "opus18no1", "blumchen_wunderhold", "symphony_no_1", "symphony_no_2", "symphony_no_3", "symphony_no_7", "op_21", "op_36", "op_55", "op_92"), "beethoven_eval"),
+    (("mozart",), ("k_155", "k155", "k_387", "k387", "k_421", "k421", "k_458", "k458", "k_464", "k464"), "mozart_eval"),
+    (("haydn",), ("op_20", "op20", "hob_iii31", "hob_iii32", "hob_iii33", "hob_iii34", "hob_iii35", "hob_iii36", "hob_iii_31", "hob_iii_32", "hob_iii_33", "hob_iii_34", "hob_iii_35", "hob_iii_36", "op_74_no_1", "hob_iii72", "hob_iii_72"), "haydn_eval"),
+    (("schubert",), ("d_810", "d810", "death_and_the_maiden", "tod_und_das_madchen", "der_lindenbaum", "lindenbaum"), "schubert_eval"),
+    (("schumann",), ("aus_meinen_tranen", "op_41_no_1", "op41_no1"), "schumann_eval"),
+    (("brahms",), ("ein_deutsches_requiem", "symphony_no_2", "symphony_no_3", "op_45", "op_73", "op_90"), "brahms_eval"),
+    (("cornelius",), ("botschaft",), "cornelius_botschaft"),
+    (("hensel",), ("im_herbste", "morgengruss"), "hensel_eval"),
+    (("mendelssohn",), ("herbstlied",), "mendelssohn_herbstlied"),
+    (("schoenberg", "schonberg"), ("op_19", "op19"), "schoenberg_op19"),
+    (("chaminade",), ("les_reves", "les_r_ves"), "chaminade_les_reves"),
+    (("chopin",), ("zyczenie", "yczenie", "smutna_rzeka", "krakowiak", "op_14", "op_65", "op_74_no_1", "op_74_no_3", "mazurka_op_6_no_2", "op_6_no_2"), "chopin_eval"),
+    (("joplin",), ("maple_leaf", "mapleleaf"), "joplin_maple_leaf"),
+    (("verdi",), ("la_donna_e_mobile", "ladonnaemobile"), "verdi_la_donna"),
+    (("foster",), ("jeanie_with_the_light_brown_hair", "fosterbrownhair"), "foster_jeanie"),
+    (("elgar",), ("enigma_variations",), "elgar_enigma"),
+    (("faure",), ("sanctus",), "faure_sanctus"),
+    (("lully",), ("bois_epais",), "lully_bois_epais"),
+    (("mussorgsky", "moussorgsky", "ravel"), ("tableaux_d_une_exposition", "pictures_at_an_exhibition", "pictures_at_an_exposition"), "mussorgsky_tableaux"),
+    (("holst",), ("mars_the_bringer_of_war",), "holst_mars"),
+    (("rachmaninoff", "rachmaninov"), ("vocalise", "prelude_in_g_minor", "op_23", "op_34"), "rachm_eval"),
+    (("hume",), ("love_s_farewell", "loves_farewell"), "hume_loves_farewell"),
+    (("dowland",), ("can_she_excuse",), "dowland_can_she_excuse"),
+    (("bach",), ("bwv66_6", "bwv_66_6", "bwv_846", "bwv846", "bwv_847", "bwv847", "bwv_848", "bwv848", "bwv_849", "bwv849", "bwv_850", "bwv850", "bwv_851", "bwv851", "bwv_852", "bwv852", "bwv_853", "bwv853", "bwv_854", "bwv854", "bwv_855", "bwv855", "bwv_856", "bwv856", "bwv_857", "bwv857", "bwv_858", "bwv858"), "bach_eval"),
+)
+
+
 def norm_token(s: str) -> str:
     s = str(s or "").lower().strip()
     s = re.sub(r"\.(musicxml|mxl|xml|mscx|mscz|krn|abc|mei|png|jpg|jpeg|txt|json)$", "", s)
     s = re.sub(r"[^a-z0-9]+", "_", s).strip("_")
     return s
+
+
+def _norm_ascii_token(s: str) -> str:
+    txt = unicodedata.normalize("NFKD", str(s or ""))
+    txt = "".join(ch for ch in txt if not unicodedata.combining(ch))
+    return norm_token(txt)
 
 
 def is_commercial_clean_license(license_str: str, commercial_flag: Optional[bool] = None) -> bool:
@@ -298,78 +358,237 @@ def _scan_batch_worker(paths: List[str]) -> List[Dict[str, Any]]:
 
 
 class CatalogQuarantineFilter:
-    """Unified quarantine checker combining ExclusionPolicy, NorthStar v0.3, Vault-60, gate20, and suite31."""
+    """Unified quarantine checker combining ExclusionPolicy, NorthStar v0.3/v0.2, v03_eval_blocklist, Vault-60, gate20, and suite31."""
 
     def __init__(
         self,
         repo_root: Path = REPO_ROOT,
         northstar_manifest: Path = DEFAULT_NORTHSTAR_MANIFEST,
+        v03_blocklist_path: Optional[Path] = None,
+        vault60_blocklist_path: Optional[Path] = None,
+        extra_eval_manifests: Optional[Sequence[Path]] = None,
     ) -> None:
         self.policy: Any = None
         self.vault60_bl: Optional[Dict[str, Any]] = None
         self._check_vault60: Any = None
         self.blocked_norms: Set[str] = set()
         self.blocked_substrings: List[str] = []
+        self.blocked_sha64: Set[str] = set()
+        self.blocked_sha16: Set[str] = set()
+        self.blocked_source_paths: Set[str] = set()
+        self.blocked_unambiguous_titles: Set[str] = set()
+        self.blocked_lcsq_ids: Set[str] = set(KNOWN_EVAL_LCSQ_IDS)
 
-        # 1. Existing ExclusionPolicy (gate20 + suite31 + NC tokens)
+        # 1. Existing ExclusionPolicy (gate20 + suite31 + NC tokens + gate20 upstream lc/sq IDs)
         try:
             import build_unlabeled_10k  # type: ignore
 
             self.policy = build_unlabeled_10k.ExclusionPolicy.from_repo(repo_root)
+            self.blocked_lcsq_ids.update(self.policy.gate20_upstream_ids)
         except Exception:
             self.policy = None
 
-        # 2. Vault-60 blocklist (audit_hw_variance.py)
+        # 2. Vault-60 blocklist (audit_hw_variance.py) + [:16] source_sha256 stems
+        v60_path = vault60_blocklist_path
+        if v60_path is None:
+            env_v60 = os.environ.get("OMR_VAULT60_BLOCKLIST_PATH", "").strip()
+            if env_v60:
+                v60_path = Path(env_v60)
+            else:
+                v60_path = repo_root / "tmp-train" / "mvd" / "vault60_blocklist.json"
         try:
             import audit_hw_variance  # type: ignore
 
-            self.vault60_bl = audit_hw_variance.load_vault60_blocklist()
+            self.vault60_bl = audit_hw_variance.load_vault60_blocklist(v60_path)
             self._check_vault60 = audit_hw_variance.check_vault60_blocklist
         except Exception:
             self.vault60_bl = None
             self._check_vault60 = None
-
-        # 3. suite31_hw_manifest.json + mozart-k458
-        s31_hw = repo_root / "data-gen" / "score-corpus" / "suite31" / "suite31_hw_manifest.json"
-        if s31_hw.is_file():
+        if v60_path and v60_path.is_file():
             try:
-                obj = json.loads(s31_hw.read_text(encoding="utf-8"))
-                for p in obj.get("pieces", []):
-                    slug = str(p.get("slug", "")).strip().lower()
-                    if slug:
-                        self.blocked_norms.add(norm_token(slug))
-                        if slug.startswith("hw-"):
-                            self.blocked_norms.add(norm_token(slug[3:]))
-                            base = re.sub(r"-\d+$", "", slug[3:])
-                            if len(base) >= 6:
-                                self.blocked_norms.add(norm_token(base))
+                v60_raw = json.loads(v60_path.read_text(encoding="utf-8"))
+                for fk in ("image_sha256s", "source_sha256s", "gt_sha256s"):
+                    for h in v60_raw.get(fk, []):
+                        hs = str(h or "").strip().lower()
+                        if len(hs) == 64:
+                            self.blocked_sha64.add(hs)
+                        if fk == "source_sha256s" and len(hs) >= 16:
+                            self.blocked_sha16.add(hs[:16])
+                for fk in ("work_ids", "page_ids", "manuscript_ids"):
+                    for raw in v60_raw.get(fk, []):
+                        nt = _norm_ascii_token(str(raw))
+                        if len(nt) >= 6:
+                            self.blocked_norms.add(nt)
             except Exception:
                 pass
+
+        # 3. suite31_hw_manifest.json + suite31_manifest.json + mozart-k458
+        for s31_name in ("suite31_hw_manifest.json", "suite31_manifest.json"):
+            s31_p = repo_root / "data-gen" / "score-corpus" / "suite31" / s31_name
+            if s31_p.is_file():
+                try:
+                    obj = json.loads(s31_p.read_text(encoding="utf-8"))
+                    for p in obj.get("pieces", []):
+                        slug = str(p.get("slug", "")).strip().lower()
+                        if slug:
+                            self.blocked_norms.add(norm_token(slug))
+                            if slug.startswith("hw-"):
+                                self.blocked_norms.add(norm_token(slug[3:]))
+                                base = re.sub(r"-\d+$", "", slug[3:])
+                                if len(base) >= 6:
+                                    self.blocked_norms.add(norm_token(base))
+                except Exception:
+                    pass
         self.blocked_norms.add("mozart_k458")
         self.blocked_norms.add("k458")
 
-        # 4. OMR-NorthStar v0.3 manifest
-        if northstar_manifest.is_file():
+        # 4. OMR-NorthStar v0.3 + v0.2 + Vault-60 manifests
+        ns_manifests: List[Path] = [northstar_manifest]
+        if extra_eval_manifests is not None:
+            ns_manifests.extend(extra_eval_manifests)
+        else:
+            ns_manifests.extend([DEFAULT_NORTHSTAR_V02_MANIFEST, DEFAULT_VAULT60_MANIFEST])
+        for m_path in ns_manifests:
+            if not m_path or not m_path.is_file():
+                continue
             try:
-                ns = json.loads(northstar_manifest.read_text(encoding="utf-8"))
+                ns = json.loads(m_path.read_text(encoding="utf-8"))
                 pages = ns.get("pages") or ns.get("items") or ns.get("entries") or []
                 for it in pages:
-                    for k in ("page_id", "work_id", "paired_anchor_id", "source_id"):
+                    for k in ("page_id", "work_id", "paired_anchor_id", "source_id", "manuscript_id"):
                         v = it.get(k)
                         if v:
-                            nt = norm_token(str(v))
-                            if len(nt) >= 4:
+                            nt = _norm_ascii_token(str(v))
+                            if len(nt) >= 6:
                                 self.blocked_norms.add(nt)
                     for k in ("image_path", "gt_musicxml", "musicxml_path"):
                         v = it.get(k)
                         if v:
-                            nt = norm_token(Path(str(v)).stem)
-                            if len(nt) >= 4:
+                            nt = _norm_ascii_token(Path(str(v)).stem)
+                            if len(nt) >= 6:
                                 self.blocked_norms.add(nt)
+                    prov = it.get("provenance") if isinstance(it.get("provenance"), dict) else {}
+                    sp = str(it.get("source_path") or prov.get("source_path") or "").strip()
+                    if sp:
+                        self.blocked_source_paths.add(os.path.normcase(os.path.normpath(sp)))
+                        sp_stem = _norm_ascii_token(Path(sp).stem)
+                        if len(sp_stem) >= 6:
+                            self.blocked_norms.add(sp_stem)
+                        for m in re.findall(r"(?:lc|sq)\d+", sp.lower()):
+                            self.blocked_lcsq_ids.add(m)
             except Exception:
                 pass
 
-        self.blocked_substrings = sorted(b for b in self.blocked_norms if len(b) >= 8)
+        # 5. v03_eval_blocklist.json (source_paths, source_sha256s[:16], work_ids, normalized_titles)
+        v03_candidates: List[Path] = []
+        if v03_blocklist_path is not None:
+            v03_candidates.append(v03_blocklist_path)
+        else:
+            env_v03 = os.environ.get("OMR_V03_BLOCKLIST_PATH", "").strip()
+            if env_v03:
+                v03_candidates.append(Path(env_v03))
+            v03_candidates.extend([
+                northstar_manifest.parent / "v03_eval_blocklist.json",
+                DEFAULT_V03_BLOCKLIST,
+                repo_root / "tmp-train" / "mvd" / "v03_eval_blocklist.json",
+            ])
+        for v03_p in v03_candidates:
+            if not v03_p or not v03_p.is_file():
+                continue
+            try:
+                v03 = json.loads(v03_p.read_text(encoding="utf-8"))
+                for fk in ("source_sha256s", "image_sha256s", "gt_sha256s"):
+                    for h in v03.get(fk, []):
+                        hs = str(h or "").strip().lower()
+                        if len(hs) == 64:
+                            self.blocked_sha64.add(hs)
+                        if fk == "source_sha256s" and len(hs) >= 16:
+                            self.blocked_sha16.add(hs[:16])
+                for sp in v03.get("source_paths", []):
+                    sp_s = str(sp or "").strip()
+                    if not sp_s:
+                        continue
+                    self.blocked_source_paths.add(os.path.normcase(os.path.normpath(sp_s)))
+                    st = _norm_ascii_token(Path(sp_s).stem)
+                    if len(st) >= 6:
+                        self.blocked_norms.add(st)
+                    for m in re.findall(r"(?:lc|sq)\d+", sp_s.lower()):
+                        self.blocked_lcsq_ids.add(m)
+                for wid in v03.get("work_ids", []):
+                    ws = str(wid or "").strip().lower()
+                    if not ws or "nc03" in ws:
+                        continue
+                    nt = _norm_ascii_token(ws)
+                    if len(nt) >= 6:
+                        self.blocked_norms.add(nt)
+                    if ws.startswith("work-"):
+                        short = _norm_ascii_token(ws[5:])
+                        if len(short) >= 8 and short not in _AMBIGUOUS_EVAL_TITLES:
+                            self.blocked_norms.add(short)
+                for ttl in v03.get("normalized_titles", []):
+                    for nt in (norm_token(ttl), _norm_ascii_token(ttl)):
+                        if len(nt) >= 10 and nt not in _AMBIGUOUS_EVAL_TITLES:
+                            self.blocked_unambiguous_titles.add(nt)
+                break
+            except Exception:
+                pass
+
+        # 6. Exact non-ambiguous folk/eval stems & titles (Vault-60 + suite31 + NIFC)
+        for tok in (
+            "42dhighlandregimentstrathspey",
+            "acrobatshornpipe",
+            "anniehughesjig",
+            "aftertheharereel",
+            "after_the_hare",
+            "bonniekatesreel",
+            "bonnie_kate",
+            "butchersmarchjig",
+            "butcher_s_march",
+            "butchers_march",
+            "bashful_bachelor",
+            "boys_of_the_lough",
+            "bird_in_the_tree",
+            "bonny_anne",
+            "fosterbrownhair",
+            "jeanie_with_the_light_brown_hair",
+            "ladonnaemobile",
+            "la_donna_e_mobile",
+            "maple_leaf_rag",
+            "mapleleaf",
+            "enigma_variations",
+            "008_1b_w_001_violoncello",
+            "014_1_ki",
+            "014_1a_sm",
+            "065_1_bh_001",
+            "065_1_bh_004",
+            "065_1_br_002",
+            "074_1_g_001",
+            "074_1_g_003",
+        ):
+            self.blocked_norms.add(tok)
+
+        # Avoid overly generic single-token collisions in substring matching
+        _skip_sub = {"p0001", "p0003", "schoenberg", "h_186", "op_18_1"}
+        self.blocked_substrings = sorted(b for b in self.blocked_norms if len(b) >= 8 and b not in _skip_sub)
+
+        self._sub_re: Optional[re.Pattern[str]] = (
+            re.compile(r"_(?:" + "|".join(re.escape(s) for s in sorted(self.blocked_substrings, key=len, reverse=True)) + r")_")
+            if self.blocked_substrings
+            else None
+        )
+        self._lcsq_re: Optional[re.Pattern[str]] = (
+            re.compile(r"(?<![a-z0-9])(?:" + "|".join(re.escape(x) for x in sorted(self.blocked_lcsq_ids)) + r")(?![0-9])")
+            if self.blocked_lcsq_ids
+            else None
+        )
+        self._sha16_re: Optional[re.Pattern[str]] = (
+            re.compile(r"(?<![0-9a-f])(?:" + "|".join(re.escape(x) for x in sorted(self.blocked_sha16)) + r")(?![0-9a-f])")
+            if self.blocked_sha16
+            else None
+        )
+        self._nifc_re = re.compile(r"(?<![a-z0-9])(?:008-1b|014-1-|014-1a-|065-1-|074-1-|074-1c-)", re.I)
+        self._bach_wtc_re = re.compile(r"(?<![a-z0-9])bwv[\s_.-]*8(?:4[6-9]|5[0-8])(?![0-9])", re.I)
+        self._orch_v60_re = re.compile(r"openscore_orch(?:estra)?.*(?:beethoven_op_(?:21|36|55|92)|brahms_op_(?:45|73|90))", re.I)
 
     def reason_if_blocked(
         self,
@@ -383,6 +602,23 @@ class CatalogQuarantineFilter:
         for tok in FORBIDDEN_DIR_TOKENS:
             if tok in low_path:
                 return f"forbidden_dir:{tok}"
+
+        norm_p = os.path.normcase(os.path.normpath(str(path_str)))
+        if norm_p in self.blocked_source_paths:
+            return "v03_source_path"
+
+        sha_l = str(sha256 or "").strip().lower()
+        if sha_l:
+            if sha_l in self.blocked_sha64:
+                return f"eval_sha64:{sha_l[:12]}"
+            if len(sha_l) >= 16 and sha_l[:16] in self.blocked_sha16:
+                return f"eval_sha16:{sha_l[:16]}"
+
+        if self._sha16_re is not None:
+            stem_str = Path(str(path_str)).stem.lower()
+            m_sha = self._sha16_re.search(stem_str) or (self._sha16_re.search(str(work_id).lower()) if work_id else None)
+            if m_sha:
+                return f"eval_sha16_stem:{m_sha.group(0)}"
 
         if self.policy is not None:
             if self.policy.is_forbidden_nc(path_str):
@@ -403,15 +639,42 @@ class CatalogQuarantineFilter:
             if v_reason:
                 return f"vault60:{v_reason}"
 
-        stem_n = norm_token(Path(path_str).stem)
-        wid_n = norm_token(work_id)
+        id_blob = f"{path_str} {work_id}".lower()
+        if self._lcsq_re is not None:
+            m_id = self._lcsq_re.search(id_blob)
+            if m_id:
+                return f"eval_lcsq:{m_id.group(0)}"
+        if self._nifc_re.search(id_blob):
+            return "eval_nifc_chopin"
+        if self._orch_v60_re.search(id_blob):
+            return "vault60_openscore_orch"
+
+        wtc_blob = f"{path_str} {work_id} {title}".lower()
+        if self._bach_wtc_re.search(wtc_blob):
+            return "vault60_bach_wtc"
+
+        stem_n = _norm_ascii_token(Path(path_str).stem)
+        wid_n = _norm_ascii_token(work_id)
         if stem_n in self.blocked_norms or (wid_n and wid_n in self.blocked_norms):
             return "northstar_or_eval_exact"
 
-        norm_full = f"_{norm_token(path_str)}_"
-        for sub in self.blocked_substrings:
-            if f"_{sub}_" in norm_full:
-                return f"eval_sub:{sub}"
+        title_raw_n = norm_token(title)
+        title_asc_n = _norm_ascii_token(title)
+        if title_raw_n in self.blocked_unambiguous_titles or title_asc_n in self.blocked_unambiguous_titles:
+            return f"v03_title:{title_asc_n[:32]}"
+
+        # Composer + work/title matching across path, work_id, title, composer
+        full_norm = f"_{_norm_ascii_token(path_str)}_{_norm_ascii_token(work_id)}_{title_asc_n}_{_norm_ascii_token(composer)}_"
+        if self._sub_re is not None:
+            m_sub = self._sub_re.search(full_norm)
+            if m_sub:
+                return f"eval_sub:{m_sub.group(0).strip('_')}"
+
+        for comp_kws, work_kws, reason_tag in _COMPOSER_TITLE_RULES:
+            if any(f"_{ck}" in full_norm or f"{ck}_" in full_norm for ck in comp_kws):
+                if any(f"_{wk}_" in full_norm for wk in work_kws):
+                    return f"composer_work:{reason_tag}"
+
         return None
 
 
@@ -638,7 +901,10 @@ def build_catalog(
                     license_str=str(d.get("license_spdx") or d.get("license") or ""),
                     fmt=Path(xr).suffix.lstrip("."),
                     n_staves=infer_n_staves(d),
+                    sha256=str(d.get("sha256") or ""),
                     commercial_flag=d.get("commercial_use_allowed", True),
+                    title=str(d.get("title") or ""),
+                    composer=str(d.get("composer") or ""),
                 )
 
     # 4. data-gen/score-corpus/ (big500 & mscx-5000 OpenScore CC0)

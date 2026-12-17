@@ -8197,11 +8197,12 @@ class _StratifiedEpochSampler(torch.utils.data.Sampler[int]):
 
 
 def _check_startup_eval_leakage(fp_pairs: Sequence[Tuple[Any, ...]]) -> None:
-    """Fast startup check verifying zero path/slug overlap with local suite31_hw / NorthStar eval manifests."""
+    """Fast O(N) startup check verifying zero overlap with suite31_hw / NorthStar / v03_eval_blocklist / Vault-60 / gate20."""
     if not fp_pairs:
         return
     repo_root = Path(__file__).resolve().parent.parent.parent
     suite31_manifest = repo_root / "data-gen" / "score-corpus" / "suite31" / "suite31_hw_manifest.json"
+    gate20_manifest = repo_root / "data-gen" / "score-corpus" / "gate20" / "gate_manifest.json"
     northstar_candidates = [
         Path(r"D:\tmp\northstar-eval-pack-v0.3\manifest.json"),
         Path(r"D:\tmp\northstar-eval-pack-v0.2\manifest.json"),
@@ -8235,20 +8236,28 @@ def _check_startup_eval_leakage(fp_pairs: Sequence[Tuple[Any, ...]]) -> None:
     eval_slugs: set[str] = set()
     eval_paths: set[str] = set()
     eval_sha256s: set[str] = set()
+    eval_sha16s: set[str] = set()
     eval_source_ids: set[str] = set()
+    eval_lcsq_ids: set[str] = {
+        "lc4999602", "lc4976769", "lc30707789", "lc5016466", "lc5051346",
+        "lc6491478", "lc5000459", "lc6024601", "lc6034442", "lc7374512",
+        "sq12397213", "sq7103818", "sq7294793", "sq7075297", "sq7078259",
+        "sq7093885", "sq7397765", "sq10502527", "sq8071278", "sq10372717",
+        "sq12113164", "sq7353137", "sq9010547",
+        "sq8075304", "sq8088531", "sq8455808", "sq8509238", "sq8796660", "sq8807040",
+    }
     n_manifests = 0
 
+    _non_alnum_re = re.compile(r"[^a-z0-9]+")
+    _alnum_tok_re = re.compile(r"[a-z0-9]+")
+    _hex16_re = re.compile(r"(?<![0-9a-f])[0-9a-f]{16}(?![0-9a-f])")
+    _lcsq_any_re = re.compile(r"(?<![a-z0-9])(?:lc|sq)\d+(?![0-9])")
+
     def _norm_slug(s: str) -> str:
-        out = []
-        prev_dash = False
-        for ch in str(s).lower():
-            if ch.isalnum():
-                out.append(ch)
-                prev_dash = False
-            elif not prev_dash:
-                out.append("-")
-                prev_dash = True
-        return "".join(out).strip("-")
+        return _non_alnum_re.sub("-", str(s).lower()).strip("-")
+
+    def _norm_win_path(p_str: str) -> str:
+        return os.path.normcase(os.path.normpath(p_str))
 
     if suite31_manifest.is_file():
         try:
@@ -8273,6 +8282,16 @@ def _check_startup_eval_leakage(fp_pairs: Sequence[Tuple[Any, ...]]) -> None:
         except Exception:
             pass
 
+    if gate20_manifest.is_file():
+        try:
+            gd = json.loads(gate20_manifest.read_text(encoding="utf-8"))
+            for pg in gd.get("pages", []):
+                for m_id in re.findall(r"(?:lc|sq)\d+", str(pg.get("source", "")).lower()):
+                    eval_lcsq_ids.add(m_id)
+            n_manifests += 1
+        except Exception:
+            pass
+
     for ns_path in northstar_candidates:
         if ns_path.is_file():
             try:
@@ -8280,15 +8299,18 @@ def _check_startup_eval_leakage(fp_pairs: Sequence[Tuple[Any, ...]]) -> None:
                 for p in d.get("pages", []):
                     ip = str(p.get("image_path", "")).strip()
                     if ip:
-                        eval_paths.add(os.path.normcase(os.path.normpath(ip)))
+                        eval_paths.add(_norm_win_path(ip))
                         ip_stem = _norm_slug(Path(ip).stem)
-                        if len(ip_stem) >= 6:
+                        for pfx in ("gt-p1-", "cdr-", "als-", "rwp-", "hwm-", "als03-", "rwp03-", "clean-", "photo-"):
+                            if ip_stem.startswith(pfx):
+                                ip_stem = ip_stem[len(pfx):]
+                        if ip_stem.startswith("hw-") and len(ip_stem[3:]) >= 6:
+                            eval_slugs.add(ip_stem[3:])
+                        elif len(ip_stem) >= 6:
                             eval_slugs.add(ip_stem)
-                            if ip_stem.startswith("hw-") and len(ip_stem[3:]) >= 6:
-                                eval_slugs.add(ip_stem[3:])
                     for fld in ("page_id", "work_id", "paired_anchor_id", "manuscript_id"):
                         val = _norm_slug(str(p.get(fld, "")))
-                        for pfx in ("cdr-", "als-", "rwp-", "hwm-", "work-", "anchor-"):
+                        for pfx in ("cdr-", "als-", "rwp-", "hwm-", "als03-", "rwp03-", "work-", "anchor-", "clean-", "photo-"):
                             if val.startswith(pfx):
                                 val = val[len(pfx):]
                         if len(val) >= 5:
@@ -8296,6 +8318,11 @@ def _check_startup_eval_leakage(fp_pairs: Sequence[Tuple[Any, ...]]) -> None:
                             if val.startswith("hw-"):
                                 eval_slugs.add(val[3:])
                     prov = p.get("provenance") if isinstance(p.get("provenance"), dict) else {}
+                    sp = str(p.get("source_path") or prov.get("source_path") or "").strip()
+                    if sp:
+                        eval_paths.add(_norm_win_path(sp))
+                        for m_id in re.findall(r"(?:lc|sq)\d+", sp.lower()):
+                            eval_lcsq_ids.add(m_id)
                     sha = str(p.get("image_sha256") or prov.get("image_sha256") or "").strip().lower()
                     if sha:
                         eval_sha256s.add(sha)
@@ -8306,55 +8333,257 @@ def _check_startup_eval_leakage(fp_pairs: Sequence[Tuple[Any, ...]]) -> None:
             except Exception:
                 pass
 
+    # Load v03_eval_blocklist.json (source_paths, source_sha256s[:16], lc*/sq* IDs, work_ids)
+    v03_candidates: List[Path] = []
+    env_v03 = os.environ.get("OMR_V03_BLOCKLIST_PATH", "").strip()
+    if env_v03:
+        v03_candidates.append(Path(env_v03))
+    v03_candidates.extend([
+        Path(r"D:\tmp\northstar-eval-pack-v0.3\v03_eval_blocklist.json"),
+        repo_root / "tmp-train" / "mvd" / "v03_eval_blocklist.json",
+    ])
+    for ns_path in northstar_candidates:
+        v03_candidates.append(ns_path.parent / "v03_eval_blocklist.json")
+    for v03_p in v03_candidates:
+        if not v03_p.is_file():
+            continue
+        try:
+            v03 = json.loads(v03_p.read_text(encoding="utf-8"))
+            for fk in ("source_sha256s", "image_sha256s", "gt_sha256s"):
+                for h in v03.get(fk, []):
+                    hs = str(h or "").strip().lower()
+                    if len(hs) == 64:
+                        eval_sha256s.add(hs)
+                    if fk == "source_sha256s" and len(hs) >= 16:
+                        eval_sha16s.add(hs[:16])
+            for sp in v03.get("source_paths", []):
+                sp_s = str(sp or "").strip()
+                if not sp_s:
+                    continue
+                eval_paths.add(_norm_win_path(sp_s))
+                sp_stem = _norm_slug(Path(sp_s).stem)
+                if len(sp_stem) >= 6:
+                    eval_slugs.add(sp_stem)
+                for m_id in re.findall(r"(?:lc|sq)\d+", sp_s.lower()):
+                    eval_lcsq_ids.add(m_id)
+            _ambig = {"krakowiak", "vocalise", "melody-chain", "sonata-b-minor", "sonata-g-minor", "first-grand-trio", "sonate-pour-piano-et-violoncelle"}
+            for wid in v03.get("work_ids", []):
+                ws = _norm_slug(str(wid or ""))
+                if not ws or "nc03" in ws:
+                    continue
+                if len(ws) >= 6:
+                    eval_slugs.add(ws)
+                if ws.startswith("work-") and len(ws[5:]) >= 8 and ws[5:] not in _ambig:
+                    eval_slugs.add(ws[5:])
+            n_manifests += 1
+            break
+        except Exception:
+            pass
+
+    # Load vault60_blocklist.json (SHA-256 + source_sha256s[:16] + work/manuscript IDs)
+    env_v60 = os.environ.get("OMR_VAULT60_BLOCKLIST_PATH", "").strip()
+    v60_path = Path(env_v60) if env_v60 else (repo_root / "tmp-train" / "mvd" / "vault60_blocklist.json")
+    if v60_path.is_file():
+        try:
+            v60 = json.loads(v60_path.read_text(encoding="utf-8"))
+            for fk in ("image_sha256s", "source_sha256s", "gt_sha256s"):
+                for h in v60.get(fk, []):
+                    hs = str(h or "").strip().lower()
+                    if len(hs) == 64:
+                        eval_sha256s.add(hs)
+                    if fk == "source_sha256s" and len(hs) >= 16:
+                        eval_sha16s.add(hs[:16])
+            for fk in ("work_ids", "page_ids", "manuscript_ids"):
+                for raw in v60.get(fk, []):
+                    tok = _norm_slug(str(raw or ""))
+                    if len(tok) >= 8:
+                        eval_slugs.add(tok)
+            n_manifests += 1
+        except Exception:
+            pass
+
     if n_manifests == 0 or (
-        not eval_slugs and not eval_paths and not eval_sha256s and not eval_source_ids
+        not eval_slugs and not eval_paths and not eval_sha256s and not eval_sha16s and not eval_source_ids and not eval_lcsq_ids
     ):
         return
 
-    slug_list = sorted(eval_slugs, key=len, reverse=True)
+    # Prune redundant super-slugs (e.g. if "mozart-k421" is present, drop "gt-p1-hw-mozart-k421")
+    # and keep long/exact stems in O(1) exact set rather than the NFA regex.
+    eval_slugs_exact: set[str] = set(eval_slugs)
+    short_slugs = [s for s in sorted(eval_slugs, key=len) if len(s) <= 40]
+    pruned_slugs: List[str] = []
+    for sl in short_slugs:
+        padded_sl = f"-{sl}-"
+        if not any(f"-{prev}-" in padded_sl for prev in pruned_slugs):
+            pruned_slugs.append(sl)
+    slug_list = sorted(pruned_slugs, key=len, reverse=True)
     slug_re = (
         re.compile(r"-(?:" + "|".join(re.escape(sl) for sl in slug_list) + r")-")
         if slug_list
         else None
     )
+    # Mathematically exact O(1) necessary-condition anchor index:
+    # For any slug "a-b-c" to match "-(?:a-b-c)-" in norm_str, EVERY token of that slug must appear in norm_str.split("-").
+    # Pick the longest (rarest) token of each slug as its required anchor token.
+    _tok_freq: Dict[str, int] = {}
+    for sl in slug_list:
+        for t in sl.split("-"):
+            if t:
+                _tok_freq[t] = _tok_freq.get(t, 0) + 1
+    slug_anchor_tokens: set[str] = set()
+    for sl in eval_slugs_exact:
+        parts = [t for t in sl.split("-") if t]
+        if parts:
+            best_t = min(parts, key=lambda t: (_tok_freq.get(t, 0), -len(t)))
+            slug_anchor_tokens.add(best_t)
+    nifc_re = re.compile(r"(?<![a-z0-9])(?:008-1b|014-1-|014-1a-|065-1-|074-1-|074-1c-)", re.I)
+
     hits: List[str] = []
+    has_eval_paths = bool(eval_paths)
+    has_sha256s = bool(eval_sha256s)
+    has_sha16s = bool(eval_sha16s)
+    has_src_ids = bool(eval_source_ids)
+    has_lcsq = bool(eval_lcsq_ids)
+    is_nt = os.name == "nt"
+    find_alnum = _alnum_tok_re.findall
+    find_hex16 = _hex16_re.findall
+    find_lcsq = _lcsq_any_re.findall
+    _wid_pfxs = ("pdmx_", "xml_", "openscore_lieder_", "openscore_sq_", "ossq_omr_")
+    src_cache: Dict[str, Optional[str]] = {}
+    wid_cache: Dict[str, Optional[str]] = {}
+
+    def _check_text_leak(txt_low: str, label: str) -> Optional[str]:
+        if has_lcsq and ("lc" in txt_low or "sq" in txt_low):
+            for m_lc in find_lcsq(txt_low):
+                if m_lc in eval_lcsq_ids:
+                    return f"lcsq:{m_lc} in {label}"
+        if "-1" in txt_low and nifc_re.search(txt_low):
+            return f"nifc_eval in {label}"
+        toks = find_alnum(txt_low)
+        if has_sha16s:
+            for t in toks:
+                if len(t) == 16:
+                    if t in eval_sha16s:
+                        return f"sha16_match:{t} in {label}"
+                elif len(t) > 16:
+                    if t[:16] in eval_sha16s:
+                        return f"sha16_match:{t[:16]} in {label}"
+                    for h in find_hex16(t):
+                        if h in eval_sha16s:
+                            return f"sha16_match:{h} in {label}"
+        if toks and not slug_anchor_tokens.isdisjoint(toks):
+            norm_s = "-".join(toks)
+            if norm_s in eval_slugs_exact:
+                return f"slug:{norm_s} in {label}"
+            if slug_re is not None:
+                m_sl = slug_re.search(f"-{norm_s}-")
+                if m_sl is not None:
+                    return f"slug:{m_sl.group(0)[1:-1]} in {label}"
+        return None
+
     for entry in fp_pairs:
         is_dict = isinstance(entry, dict)
         img_str = str(entry["image"] if is_dict else entry[0])
-        if eval_paths and os.path.normcase(os.path.normpath(img_str)) in eval_paths:
-            hits.append(f"path:{img_str}")
-            if len(hits) >= 5:
-                break
-            continue
-        if is_dict:
-            row_sha = str(entry.get("image_sha256", "")).strip().lower()
-            if row_sha and eval_sha256s and row_sha in eval_sha256s:
-                hits.append(f"sha256:{row_sha[:12]} in {img_str}")
+        img_low = img_str.lower()
+        if has_eval_paths:
+            img_norm_p = (img_low.replace("/", "\\") if "/" in img_low else img_low) if is_nt else img_str
+            if img_norm_p in eval_paths:
+                hits.append(f"path:{img_str}")
                 if len(hits) >= 5:
                     break
                 continue
-            row_src = str(entry.get("source_id", "")).strip()
-            if row_src:
-                row_src_low = row_src.lower()
-                if eval_source_ids and row_src_low in eval_source_ids:
-                    hits.append(f"source_id:{row_src} in {img_str}")
+        if is_dict:
+            if has_sha256s or has_sha16s:
+                sha_hit = False
+                for sha_k in ("image_sha256", "source_sha256", "xml_sha256"):
+                    row_sha = entry.get(sha_k)
+                    if not row_sha:
+                        continue
+                    row_sha_low = str(row_sha).strip().lower()
+                    if has_sha256s and row_sha_low in eval_sha256s:
+                        hits.append(f"sha256:{row_sha_low[:12]} in {img_str}")
+                        sha_hit = True
+                        break
+                    if has_sha16s and len(row_sha_low) >= 16 and row_sha_low[:16] in eval_sha16s:
+                        hits.append(f"sha16:{row_sha_low[:16]} in {img_str}")
+                        sha_hit = True
+                        break
+                if sha_hit:
                     if len(hits) >= 5:
                         break
                     continue
-                if slug_re is not None:
-                    m_src = slug_re.search(f"-{_norm_slug(row_src)}-")
-                    if m_src is not None:
-                        hits.append(f"source_slug:{m_src.group(0)[1:-1]} in {row_src}")
+
+            row_wid = entry.get("work_id")
+            if row_wid:
+                wid_key = str(row_wid).strip()
+                if wid_key:
+                    wid_res = wid_cache.get(wid_key, "")
+                    if wid_res == "":
+                        wid_low = wid_key.lower()
+                        wid_res = None
+                        if has_sha16s:
+                            wid_trimmed = wid_low
+                            for pfx in _wid_pfxs:
+                                if wid_trimmed.startswith(pfx):
+                                    wid_trimmed = wid_trimmed[len(pfx):]
+                                    break
+                            if len(wid_trimmed) >= 16 and wid_trimmed[:16] in eval_sha16s:
+                                wid_res = f"wid_sha16:{wid_trimmed[:16]} in {wid_key}"
+                        if wid_res is None:
+                            wid_res = _check_text_leak(wid_low, wid_key)
+                        wid_cache[wid_key] = wid_res
+                    if wid_res is not None:
+                        hits.append(wid_res)
                         if len(hits) >= 5:
                             break
                         continue
-        if slug_re is not None:
-            padded = f"-{_norm_slug(img_str)}-"
-            m = slug_re.search(padded)
-            if m is not None:
-                hits.append(f"slug:{m.group(0)[1:-1]} in {img_str}")
-                if len(hits) >= 5:
-                    break
+
+            row_src = entry.get("source_id")
+            if row_src:
+                src_key = str(row_src).strip()
+                if src_key:
+                    src_res = src_cache.get(src_key, "")
+                    if src_res == "":
+                        src_low = src_key.lower()
+                        src_res = None
+                        if has_src_ids and src_low in eval_source_ids:
+                            src_res = f"source_id:{src_key}"
+                        else:
+                            src_toks = find_alnum(src_low)
+                            if src_toks and not slug_anchor_tokens.isdisjoint(src_toks):
+                                src_slug = "-".join(src_toks)
+                                if src_slug in eval_slugs_exact:
+                                    src_res = f"source_slug:{src_slug} in {src_key}"
+                                elif slug_re is not None:
+                                    m_src = slug_re.search(f"-{src_slug}-")
+                                    if m_src is not None:
+                                        src_res = f"source_slug:{m_src.group(0)[1:-1]} in {src_key}"
+                        src_cache[src_key] = src_res
+                    if src_res is not None:
+                        hits.append(f"{src_res} ({img_str})")
+                        if len(hits) >= 5:
+                            break
+                        continue
+
+            row_xml = entry.get("xml_entry")
+            row_grp = entry.get("group")
+            row_slug = entry.get("slug")
+            row_wt = entry.get("winning_title")
+            row_ss = entry.get("source_score")
+            if row_xml or row_grp or row_slug or row_wt or row_ss:
+                extra_low = f"{row_xml or ''} {row_grp or ''} {row_slug or ''} {row_wt or ''} {row_ss or ''}".lower()
+                extra_hit = _check_text_leak(extra_low, img_str)
+                if extra_hit is not None:
+                    hits.append(extra_hit)
+                    if len(hits) >= 5:
+                        break
+                    continue
+
+        img_hit = _check_text_leak(img_low, img_str)
+        if img_hit is not None:
+            hits.append(img_hit)
+            if len(hits) >= 5:
+                break
 
     if hits:
         raise RuntimeError(
@@ -8363,7 +8592,7 @@ def _check_startup_eval_leakage(fp_pairs: Sequence[Tuple[Any, ...]]) -> None:
         )
     print(
         f"[UniOMRv2 data] startup eval leakage check PASSED "
-        f"({len(fp_pairs)} rows vs {len(slug_list)} eval slugs, {len(eval_paths)} eval paths)",
+        f"({len(fp_pairs)} rows vs {len(slug_list)} eval slugs, {len(eval_paths)} eval paths, {len(eval_sha16s)} sha16s)",
         flush=True,
     )
 
@@ -8642,11 +8871,20 @@ def load_fullpage_manifest_rows(
                 rows.append((img_p, beks, domain, bekern_version, row_lm))
             else:
                 rows.append((img_p, beks, domain, bekern_version))
+            xr_obj = rec.get("xml_ref")
             raw_recs.append(
                 {
                     "image": str(img_p),
                     "image_sha256": rec.get("image_sha256", ""),
+                    "source_sha256": rec.get("source_sha256", ""),
+                    "xml_sha256": xr_obj.get("sha256", "") if isinstance(xr_obj, dict) else "",
+                    "xml_entry": xr_obj.get("xml_entry", "") if isinstance(xr_obj, dict) else (xr_obj if isinstance(xr_obj, str) else ""),
+                    "work_id": rec.get("work_id", ""),
                     "source_id": rec.get("source_id", ""),
+                    "group": rec.get("group", ""),
+                    "slug": rec.get("slug", ""),
+                    "winning_title": rec.get("winning_title", ""),
+                    "source_score": rec.get("source_score", ""),
                 }
             )
     if raw_recs:
