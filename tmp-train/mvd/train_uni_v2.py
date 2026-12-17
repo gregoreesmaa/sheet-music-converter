@@ -781,6 +781,8 @@ def load_v2_checkpoint(
         "unexpected_keys": unexpected_keys_out,
         "shape_skipped": shape_skipped,
         "src_iteration": _ckpt_iteration(ck),
+        "src_cfg": (ck.get("cfg") or ck.get("config")) if isinstance(ck, dict) else None,
+        "src_vocab": ck.get("vocab") if isinstance(ck, dict) else None,
     }
     if siglip2_summary is not None:
         out_meta["siglip2_warm_start"] = siglip2_summary
@@ -2579,8 +2581,49 @@ def check_preset_compatible(
     return got
 
 
+def _lazy_import_prelaunch_gates() -> Optional[Any]:
+    """Lazily import ``prelaunch_gates`` (returns ``None`` if unavailable)."""
+    this_dir = str(Path(__file__).resolve().parent)
+    if this_dir not in sys.path:
+        sys.path.insert(0, this_dir)
+    try:
+        import prelaunch_gates  # type: ignore
+
+        return prelaunch_gates
+    except ImportError:
+        return None
+
+
+def _check_payload_tensors_finite_fallback(obj: Any, prefix: str = "") -> None:
+    """Inline fallback finiteness guard when ``prelaunch_gates`` is not yet importable."""
+    if isinstance(obj, torch.Tensor):
+        if (obj.is_floating_point() or obj.is_complex()) and not bool(torch.isfinite(obj).all().item()):
+            loc = prefix or "<tensor>"
+            raise RuntimeError(
+                f"Refusing to save checkpoint: non-finite tensor detected at {loc} "
+                f"(shape={tuple(obj.shape)}, dtype={obj.dtype})."
+            )
+        return
+    if isinstance(obj, Mapping):
+        for k, v in obj.items():
+            _check_payload_tensors_finite_fallback(v, f"{prefix}.{k}" if prefix else str(k))
+    elif isinstance(obj, (list, tuple)):
+        for i, v in enumerate(obj):
+            _check_payload_tensors_finite_fallback(v, f"{prefix}[{i}]")
+
+
 def atomic_save_checkpoint(path: Path, payload: Dict[str, Any]) -> None:
-    """Atomically save a PyTorch checkpoint via ``.tmp`` -> ``os.replace``."""
+    """Atomically save a PyTorch checkpoint via ``.tmp`` -> ``os.replace``.
+
+    Refuses to write (raising ``RuntimeError`` / ``PrelaunchGateError``) if any
+    floating-point tensor in ``payload`` contains NaN or Inf so a corrupted step
+    can never overwrite a healthy checkpoint on disk.
+    """
+    _pg = _lazy_import_prelaunch_gates()
+    if _pg is not None and hasattr(_pg, "check_tensors_finite"):
+        _pg.check_tensors_finite(payload)
+    else:
+        _check_payload_tensors_finite_fallback(payload)
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp_path = path.with_name(path.name + ".tmp")
     torch.save(payload, str(tmp_path))
@@ -2747,6 +2790,75 @@ def _snapshot_ema_state_dict(
     return ema_sd
 
 
+def _extract_guardrail_metadata(
+    args: Optional[Any] = None,
+    guardrail_meta: Optional[Mapping[str, Any]] = None,
+) -> Dict[str, bool]:
+    """Return permanent escape-hatch flags recorded in every checkpoint payload (Gate 4)."""
+    if guardrail_meta is not None:
+        return {
+            "unsafe_skip_prelaunch_gate": bool(guardrail_meta.get("unsafe_skip_prelaunch_gate", False)),
+            "unsafe_skip_canary": bool(guardrail_meta.get("unsafe_skip_canary", False)),
+            "allow_multi_head_bundle": bool(guardrail_meta.get("allow_multi_head_bundle", False)),
+        }
+    return {
+        "unsafe_skip_prelaunch_gate": bool(getattr(args, "unsafe_skip_prelaunch_gate", False)),
+        "unsafe_skip_canary": bool(getattr(args, "unsafe_skip_canary", False)),
+        "allow_multi_head_bundle": bool(getattr(args, "allow_multi_head_bundle", False)),
+    }
+
+
+def build_ema_checkpoint_payload(
+    model: UniOMRv2Net,
+    cfg: UniOMRv2Config,
+    step: int,
+    gpu_ema: Optional[GPUEmaShadow] = None,
+    *,
+    best_ema_ser: float = float("inf"),
+    ema_decay: Optional[float] = None,
+    copy_cpu_tensors: bool = False,
+    preset: str = "",
+    extra_fields: Optional[Mapping[str, Any]] = None,
+    guardrail_meta: Optional[Mapping[str, Any]] = None,
+) -> Dict[str, Any]:
+    """Unified EMA checkpoint payload serializer (Meta-Guardrails Gate 2.1 + Gate 4).
+
+    Routes all 4 EMA save paths (``prepare_v2_latest_payloads``, ``prepare_v2_ema_milestone_payload``,
+    ``ensure_v2_best_checkpoints``, and inline ``ema_best_payload``) through one helper so
+    ``cfg``, ``config``, ``vocab``, ``ema_decay``, ``model``, iteration stamps, and
+    escape-hatch metadata stay 100% consistent.
+    """
+    cfg_dict = asdict(cfg)
+    if gpu_ema is not None:
+        ema_sd = _snapshot_ema_state_dict(gpu_ema, model, copy_cpu_tensors=copy_cpu_tensors)
+        decay_val = float(gpu_ema.decay) if ema_decay is None else float(ema_decay)
+    else:
+        ema_sd = (
+            _snapshot_to_cpu(model.state_dict())
+            if copy_cpu_tensors
+            else {k: v.detach().cpu() for k, v in model.state_dict().items()}
+        )
+        decay_val = 0.0 if ema_decay is None else float(ema_decay)
+    meta = _extract_guardrail_metadata(guardrail_meta=guardrail_meta)
+    payload: Dict[str, Any] = {
+        "cfg": cfg_dict,
+        "config": cfg_dict,
+        "vocab": _model_vocab_list(cfg),
+        "step": int(step),
+        "best_val_ser": float(best_ema_ser),
+        "val_ser": float(best_ema_ser),
+        "ema_decay": decay_val,
+        "model": ema_sd,
+        "unsafe_skip_prelaunch_gate": bool(meta["unsafe_skip_prelaunch_gate"]),
+        "unsafe_skip_canary": bool(meta["unsafe_skip_canary"]),
+        "allow_multi_head_bundle": bool(meta["allow_multi_head_bundle"]),
+    }
+    if extra_fields:
+        for k, v in extra_fields.items():
+            payload[k] = v
+    return _stamp_iteration(payload, cfg, preset)
+
+
 def prepare_v2_latest_payloads(
     out_dir: Path,
     model: UniOMRv2Net,
@@ -2761,6 +2873,7 @@ def prepare_v2_latest_payloads(
     preset: str = "",
     online_hpo_state: Optional[Dict[str, Any]] = None,
     visual_group_dro_state: Optional[Dict[str, Any]] = None,
+    guardrail_meta: Optional[Mapping[str, Any]] = None,
 ) -> Tuple[Path, Dict[str, Any], Optional[Path], Optional[Dict[str, Any]]]:
     """Build CPU-resident payloads for ``uni_omr_v2_latest.pt`` and optional ``uni_omr_v2_ema_latest.pt``.
 
@@ -2769,6 +2882,7 @@ def prepare_v2_latest_payloads(
     CPU copy on the calling thread so subsequent optimizer steps cannot mutate serialized data.
     """
     cfg_dict = asdict(cfg)
+    meta = _extract_guardrail_metadata(guardrail_meta=guardrail_meta)
     latest_path = out_dir / "uni_omr_v2_latest.pt"
     if copy_cpu_tensors:
         model_sd = _snapshot_to_cpu(model.state_dict())
@@ -2784,6 +2898,9 @@ def prepare_v2_latest_payloads(
             "best_ema_ser": float(best_ema_ser),
             "warm_start_old_registers": int(getattr(model, "_warm_start_old_registers", 0)),
             "model": model_sd,
+            "unsafe_skip_prelaunch_gate": bool(meta["unsafe_skip_prelaunch_gate"]),
+            "unsafe_skip_canary": bool(meta["unsafe_skip_canary"]),
+            "allow_multi_head_bundle": bool(meta["allow_multi_head_bundle"]),
         },
         cfg,
         preset,
@@ -2806,19 +2923,15 @@ def prepare_v2_latest_payloads(
     ema_payload: Optional[Dict[str, Any]] = None
     if gpu_ema is not None:
         ema_path = out_dir / "uni_omr_v2_ema_latest.pt"
-        ema_sd = _snapshot_ema_state_dict(gpu_ema, model, copy_cpu_tensors=copy_cpu_tensors)
-        ema_payload = _stamp_iteration(
-            {
-                "cfg": cfg_dict,
-                "config": cfg_dict,
-                "vocab": _model_vocab_list(cfg),
-                "step": int(step),
-                "best_val_ser": float(best_ema_ser),
-                "ema_decay": float(gpu_ema.decay),
-                "model": ema_sd,
-            },
-            cfg,
-            preset,
+        ema_payload = build_ema_checkpoint_payload(
+            model=model,
+            cfg=cfg,
+            step=step,
+            gpu_ema=gpu_ema,
+            best_ema_ser=best_ema_ser,
+            copy_cpu_tensors=copy_cpu_tensors,
+            preset=preset,
+            guardrail_meta=meta,
         )
     return latest_path, latest_payload, ema_path, ema_payload
 
@@ -2853,6 +2966,7 @@ def atomic_save_v2_latest(
     preset: str = "",
     online_hpo_state: Optional[Dict[str, Any]] = None,
     visual_group_dro_state: Optional[Dict[str, Any]] = None,
+    guardrail_meta: Optional[Mapping[str, Any]] = None,
 ) -> Tuple[Path, Optional[Path]]:
     """Atomically save BOTH ``uni_omr_v2_latest.pt`` (with resume state) and ``uni_omr_v2_ema_latest.pt``."""
     latest_path, latest_payload, ema_path, ema_payload = prepare_v2_latest_payloads(
@@ -2869,6 +2983,7 @@ def atomic_save_v2_latest(
         preset=preset,
         online_hpo_state=online_hpo_state,
         visual_group_dro_state=visual_group_dro_state,
+        guardrail_meta=guardrail_meta,
     )
     return _write_v2_latest_payloads(latest_path, latest_payload, ema_path, ema_payload)
 
@@ -3004,25 +3119,22 @@ def prepare_v2_ema_milestone_payload(
     zero_pad_step: bool = False,
     copy_cpu_tensors: bool = False,
     preset: str = "",
+    guardrail_meta: Optional[Mapping[str, Any]] = None,
 ) -> Tuple[Optional[Path], Optional[Dict[str, Any]]]:
     """Build CPU-resident payload for an EMA milestone checkpoint ``uni_omr_v2_ema_step{N}.pt``."""
     if gpu_ema is None:
         return None, None
-    cfg_dict = asdict(cfg)
     fname = f"uni_omr_v2_ema_step{int(step):06d}.pt" if zero_pad_step else f"uni_omr_v2_ema_step{int(step)}.pt"
     milestone_path = out_dir / fname
-    payload = _stamp_iteration(
-        {
-            "cfg": cfg_dict,
-            "config": cfg_dict,
-            "vocab": _model_vocab_list(cfg),
-            "step": int(step),
-            "best_val_ser": float(best_ema_ser),
-            "ema_decay": float(gpu_ema.decay),
-            "model": _snapshot_ema_state_dict(gpu_ema, model, copy_cpu_tensors=copy_cpu_tensors),
-        },
-        cfg,
-        preset,
+    payload = build_ema_checkpoint_payload(
+        model=model,
+        cfg=cfg,
+        step=step,
+        gpu_ema=gpu_ema,
+        best_ema_ser=best_ema_ser,
+        copy_cpu_tensors=copy_cpu_tensors,
+        preset=preset,
+        guardrail_meta=guardrail_meta,
     )
     return milestone_path, payload
 
@@ -3067,6 +3179,7 @@ def atomic_save_v2_ema_milestone(
     zero_pad_step: bool = False,
     protected_steps: Optional[set[int]] = None,
     preset: str = "",
+    guardrail_meta: Optional[Mapping[str, Any]] = None,
 ) -> Optional[Path]:
     """Atomically save a periodic/exact EMA milestone checkpoint ``uni_omr_v2_ema_step{N}.pt``.
 
@@ -3085,6 +3198,7 @@ def atomic_save_v2_ema_milestone(
         zero_pad_step=zero_pad_step,
         copy_cpu_tensors=False,
         preset=preset,
+        guardrail_meta=guardrail_meta,
     )
     if milestone_path is None or payload is None:
         return None
@@ -3106,6 +3220,7 @@ def ensure_v2_best_checkpoints(
     gpu_ema: Optional[GPUEmaShadow] = None,
     best_ema_ser: float = float("inf"),
     preset: str = "",
+    guardrail_meta: Optional[Mapping[str, Any]] = None,
 ) -> Tuple[Path, Path]:
     """Guarantee ``uni_omr_v2_best.pt`` and ``uni_omr_v2_ema_best.pt`` exist on disk before exit.
 
@@ -3114,6 +3229,7 @@ def ensure_v2_best_checkpoints(
     stages (e.g. ``--init-from .../uni_omr_v2_ema_best.pt``) can never hit ``FileNotFoundError``.
     """
     cfg_dict = asdict(cfg)
+    meta = _extract_guardrail_metadata(guardrail_meta=guardrail_meta)
     best_path = out_dir / "uni_omr_v2_best.pt"
     ema_best_path = out_dir / "uni_omr_v2_ema_best.pt"
 
@@ -3128,6 +3244,9 @@ def ensure_v2_best_checkpoints(
                     "config": cfg_dict,
                     "vocab": _model_vocab_list(cfg),
                     "model": {k: v.detach().cpu() for k, v in model.state_dict().items()},
+                    "unsafe_skip_prelaunch_gate": bool(meta["unsafe_skip_prelaunch_gate"]),
+                    "unsafe_skip_canary": bool(meta["unsafe_skip_canary"]),
+                    "allow_multi_head_bundle": bool(meta["allow_multi_head_bundle"]),
                 },
                 cfg,
                 preset,
@@ -3136,25 +3255,17 @@ def ensure_v2_best_checkpoints(
         print(f"  [handoff] saved fallback {best_path.name} at step {step}", flush=True)
 
     if not ema_best_path.is_file():
-        ema_state = (
-            gpu_ema.cpu_state_dict(model)
-            if gpu_ema is not None
-            else {k: v.detach().cpu() for k, v in model.state_dict().items()}
-        )
         atomic_save_checkpoint(
             ema_best_path,
-            _stamp_iteration(
-                {
-                    "step": int(step),
-                    "val_ser": float(best_ema_ser),
-                    "ema_decay": float(gpu_ema.decay) if gpu_ema is not None else 0.0,
-                    "cfg": cfg_dict,
-                    "config": cfg_dict,
-                    "vocab": _model_vocab_list(cfg),
-                    "model": ema_state,
-                },
-                cfg,
-                preset,
+            build_ema_checkpoint_payload(
+                model=model,
+                cfg=cfg,
+                step=step,
+                gpu_ema=gpu_ema,
+                best_ema_ser=best_ema_ser,
+                copy_cpu_tensors=False,
+                preset=preset,
+                guardrail_meta=meta,
             ),
         )
         print(f"  [handoff] saved fallback {ema_best_path.name} at step {step}", flush=True)
@@ -10207,6 +10318,14 @@ def _build_datasets_and_iters(
             gear2_cotrain_prob=float(getattr(args, "gear2_cotrain_prob", 0.0) or 0.0),
         )
         if fp_train_ds.online_rust_degrade:
+            _rd_pool = fp_train_ds._get_rust_degrade_pool()
+            if hasattr(_rd_pool, "_build_cmd"):
+                _rd_cmd = list(_rd_pool._build_cmd(profile_mix=fp_train_ds.online_rust_degrade_profile_mix or None))
+                if "--cpu" not in _rd_cmd or "--gpu" in _rd_cmd:
+                    raise RuntimeError(
+                        f"[Gate 1.5 online-rust-degrade] RustPhotoDegradeWorkerPool MUST pass --cpu and never --gpu "
+                        f"(got cmd={_rd_cmd})"
+                    )
             print(
                 f"[UniOMRv2 online-rust-degrade] enabled: prob={fp_train_ds.online_rust_degrade_prob:.2f} "
                 f"real_prob={fp_train_ds.online_rust_degrade_real_prob:.2f} "
@@ -10975,11 +11094,20 @@ def run_train_v2(args: argparse.Namespace) -> Dict[str, Any]:
         return {"precomputed_samples": n_cached, "cache_dir": str(args.teacher_cache_dir)}
 
     model = UniOMRv2Net(cfg).to(device)
+    guardrail_meta = _extract_guardrail_metadata(args=args)
+    parent_ckpt_cfg: Optional[Any] = None
+    parent_ckpt_vocab: Optional[Sequence[str]] = None
+    ckpt_load_missing_keys: List[str] = []
+    ckpt_load_unexpected_keys: List[str] = []
+    ckpt_load_shape_skipped: List[str] = []
     if resume_ckpt is not None and resume_path is not None:
         check_iteration_compatible(resume_ckpt, cfg, context="--resume")
         check_preset_compatible(
             resume_ckpt, str(getattr(args, "preset", "") or ""), context="--resume"
         )
+        if isinstance(resume_ckpt, dict):
+            parent_ckpt_cfg = resume_ckpt.get("cfg") or resume_ckpt.get("config")
+            parent_ckpt_vocab = resume_ckpt.get("vocab")
         _res_sd = _extract_state_dict(resume_ckpt)
         try:
             model.load_state_dict(_res_sd, strict=True)
@@ -11003,6 +11131,9 @@ def run_train_v2(args: argparse.Namespace) -> Dict[str, Any]:
                 _bad_unexp = [k for k in _incomp.unexpected_keys if not k.startswith("encoder.prose_layout_head.")]
                 if _bad_missing or _bad_unexp:
                     raise _res_exc
+                ckpt_load_missing_keys = list(_incomp.missing_keys)
+                ckpt_load_unexpected_keys = list(_incomp.unexpected_keys)
+                ckpt_load_shape_skipped = list(_skipped_prose)
                 _diff_missing = [k for k in _incomp.missing_keys if is_diff_hparam_key(k)]
                 print(
                     f"[UniOMRv2 resume] strict-matched all OMR weights "
@@ -11031,6 +11162,11 @@ def run_train_v2(args: argparse.Namespace) -> Dict[str, Any]:
         if args.init_from:
             _init_meta = load_v2_checkpoint(model, args.init_from, encoder_only=False)
             if isinstance(_init_meta, dict):
+                parent_ckpt_cfg = _init_meta.get("src_cfg")
+                parent_ckpt_vocab = _init_meta.get("src_vocab")
+                ckpt_load_missing_keys = list(_init_meta.get("missing_keys") or [])
+                ckpt_load_unexpected_keys = list(_init_meta.get("unexpected_keys") or [])
+                ckpt_load_shape_skipped = list(_init_meta.get("shape_skipped") or [])
                 check_iteration_compatible(
                     {"iteration": _init_meta.get("src_iteration", 0)},
                     cfg,
@@ -11101,13 +11237,8 @@ def run_train_v2(args: argparse.Namespace) -> Dict[str, Any]:
         model.encoder.prose_layout_head.train()
     else:
         model.train()
-    _maybe_compile_v2_model(
-        model,
-        enabled=bool(getattr(args, "torch_compile", False)),
-        mode=str(getattr(args, "torch_compile_mode", "default")),
-        device=device,
-        fixed_hw_buckets=bool(getattr(args, "fixed_hw_buckets", False)),
-    )
+    # Note: _maybe_compile_v2_model is deferred until AFTER opt, GPUEmaShadow,
+    # _build_datasets_and_iters, and Tier B run_prelaunch_gate() (Meta-Guardrails v17).
 
     # Optional online frozen v1 teacher & offline Top-K cache
     teacher_v1: Optional[UniOMRNet] = (
@@ -11450,6 +11581,196 @@ def run_train_v2(args: argparse.Namespace) -> Dict[str, Any]:
     if saved_rng_state is not None:
         _restore_rng_state(saved_rng_state)
         saved_rng_state = None
+
+    # -----------------------------------------------------------------------
+    # Meta-Guardrails Tier B Startup Gate + Canary Verification + Circuit Breaker
+    # (runs on the uncompiled live model AFTER opt, GPUEmaShadow, and ds_bundle,
+    # and BEFORE _maybe_compile_v2_model).
+    # -----------------------------------------------------------------------
+    _perf_gate_req = bool(getattr(args, "perf_gate", False))
+    _unsafe_skip_gate = bool(getattr(args, "unsafe_skip_prelaunch_gate", False))
+    _unsafe_skip_canary = bool(getattr(args, "unsafe_skip_canary", False))
+    _allow_multi_head_bundle = bool(getattr(args, "allow_multi_head_bundle", False))
+    _is_sft_gated_run = (
+        int(steps) >= 1000
+        and (not train_prose_head_only)
+        and (not rlvr_enabled)
+        and (not _perf_gate_req)
+        and (not bool(args.dry_run))
+    )
+    _canary_manifest_arg = str(getattr(args, "canary_manifest", "tmp-train/mvd/internal_canary12.jsonl") or "").strip()
+    _canary_root_arg = getattr(args, "canary_root", None)
+    _canary_cache_dir_arg = str(getattr(args, "canary_cache_dir", "tmp-train/mvd/.canary_cache") or "").strip()
+    _canary_steps_set: set[int] = set()
+    _canary_enabled = bool(_is_sft_gated_run and (not _unsafe_skip_canary) and _canary_manifest_arg)
+    if _canary_enabled:
+        _canary_steps_set = parse_ema_milestone_steps(str(getattr(args, "canary_steps", "500,1000,5000") or ""))
+        _canary_steps_set.add(int(steps))
+    _run_post_rlvr_canary = bool(getattr(args, "_run_post_rlvr_canary", False)) and (not _unsafe_skip_canary)
+    _post_rlvr_canary_baseline: Optional[Dict[str, Any]] = getattr(args, "_post_sft_rlvr_canary_baseline", None)
+    _sft_final_canary_result: Optional[Dict[str, Any]] = None
+    _canary_step0_baseline: Optional[Dict[str, Any]] = None
+
+    _pg_mod = _lazy_import_prelaunch_gates()
+    circuit_breaker: Optional[Any] = None
+    if _is_sft_gated_run:
+        if _unsafe_skip_gate:
+            print(
+                "[WARN Meta-Guardrails] --unsafe-skip-prelaunch-gate active; skipping Tier B startup gate "
+                "and InLoopCircuitBreaker (permanently logged in checkpoint metadata).",
+                flush=True,
+            )
+            if _canary_enabled and _pg_mod is not None and hasattr(_pg_mod, "verify_canary_manifest_at_startup"):
+                _pg_mod.verify_canary_manifest_at_startup(
+                    _canary_manifest_arg,
+                    canary_root=_canary_root_arg,
+                )
+        elif _pg_mod is not None:
+            _ckpt_vocab_dict = {"vocab": parent_ckpt_vocab} if parent_ckpt_vocab is not None else None
+            _pg_report = _pg_mod.run_prelaunch_gate(
+                model=model,
+                opt=opt,
+                gpu_ema=gpu_ema,
+                steps=int(steps),
+                train_prose_head_only=train_prose_head_only,
+                rlvr_grpo=rlvr_enabled,
+                perf_gate=_perf_gate_req,
+                dry_run=bool(args.dry_run),
+                unsafe_skip_prelaunch_gate=_unsafe_skip_gate,
+                unsafe_skip_canary=_unsafe_skip_canary,
+                allow_multi_head_bundle=_allow_multi_head_bundle,
+                parent_cfg=parent_ckpt_cfg,
+                ckpt=_ckpt_vocab_dict,
+                live_vocab=_model_vocab_list(cfg),
+                missing_keys=ckpt_load_missing_keys,
+                unexpected_keys=ckpt_load_unexpected_keys,
+                shape_skipped=ckpt_load_shape_skipped,
+                is_resume=had_resume,
+                is_warm_start=bool(args.init_from),
+                canary_manifest_path=(_canary_manifest_arg if _canary_enabled else None),
+                canary_root=_canary_root_arg,
+                device=device,
+            )
+            print(
+                f"[Meta-Guardrails Tier B] startup gate PASSED in {_pg_report.get('elapsed_s', 0.0):.3f}s",
+                flush=True,
+            )
+            if teacher_cache is not None and hasattr(_pg_mod, "check_teacher_cache_vocab"):
+                _pg_mod.check_teacher_cache_vocab(teacher_cache, _model_vocab_list(cfg))
+            if should_run_auto_post_sft_rlvr(args):
+                _rlvr_man = getattr(args, "post_sft_rlvr_manifest", None)
+                if _rlvr_man:
+                    if not Path(str(_rlvr_man)).is_file():
+                        raise FileNotFoundError(
+                            f"[Gate 1.5 RLVR Startup] --post-sft-rlvr-manifest not found: {_rlvr_man}"
+                        )
+                else:
+                    if not any(Path(c).is_file() for c in (DEFAULT_POST_SFT_RLVR_TAR, FALLBACK_POST_SFT_RLVR_TAR)):
+                        print(
+                            "[WARN Gate 1.5 RLVR Startup] Default post-SFT RLVR tar not found locally; "
+                            "post-SFT RLVR will fall back to --fullpage-manifest.",
+                            flush=True,
+                        )
+            # Construct zero-per-step-sync InLoopCircuitBreaker
+            _missing_set = set(ckpt_load_missing_keys)
+            _hb_configs: List[Any] = []
+            _HBC = _pg_mod.HeadBreakerConfig
+            if bool(getattr(cfg, "use_chained_mtp", False)) and float(getattr(args, "mtp_weight", 0.0) or 0.0) > 0.0:
+                _hb_configs.append(
+                    _HBC(
+                        name="mtp",
+                        trigger_prob=1.0,
+                        detached=False,
+                        is_new_head=any(k.startswith("mtp_") for k in _missing_set),
+                    )
+                )
+            if bool(getattr(cfg, "use_stroke_hog_head", False)) and float(getattr(args, "stroke_hog_weight", 0.0) or 0.0) > 0.0:
+                _hb_configs.append(
+                    _HBC(
+                        name="stroke_hog",
+                        trigger_prob=1.0,
+                        detached=False,
+                        is_new_head=any(k.startswith("stroke_hog_head.") for k in _missing_set),
+                    )
+                )
+            if bool(getattr(cfg, "use_sys_y_aux", False)) and float(getattr(args, "sys_y_weight", 0.0) or 0.0) > 0.0:
+                _hb_configs.append(
+                    _HBC(
+                        name="sys_y",
+                        trigger_prob=1.0,
+                        detached=False,
+                        is_new_head=any(k.startswith("sys_y_head.") for k in _missing_set),
+                    )
+                )
+            if bool(getattr(cfg, "use_sys_count_aux", False)) and float(getattr(args, "sys_count_weight", 0.0) or 0.0) > 0.0:
+                _hb_configs.append(
+                    _HBC(
+                        name="sys_count",
+                        trigger_prob=1.0,
+                        detached=False,
+                        is_new_head=any(k.startswith("sys_count_head.") for k in _missing_set),
+                    )
+                )
+            if bool(getattr(cfg, "use_text_aux_head", False)) and float(getattr(args, "text_aux_weight", 0.0) or 0.0) > 0.0:
+                _hb_configs.append(
+                    _HBC(
+                        name="text_aux",
+                        trigger_prob=1.0,
+                        detached=False,
+                        is_new_head=any(k.startswith("text_aux_head.") for k in _missing_set),
+                    )
+                )
+            if bool(getattr(cfg, "use_bd3_repair_head", False)) and float(getattr(args, "bd3_repair_weight", 0.0) or 0.0) > 0.0:
+                _hb_configs.append(
+                    _HBC(
+                        name="bd3_repair",
+                        trigger_prob=1.0,
+                        detached=False,
+                        is_new_head=any(k.startswith("bd3_repair_head.") for k in _missing_set),
+                    )
+                )
+            if bool(getattr(cfg, "g11_enable_style_adv_head", False)) and float(getattr(args, "g11_style_adv_weight", 0.0) or 0.0) > 0.0:
+                _hb_configs.append(
+                    _HBC(
+                        name="style_adv",
+                        trigger_prob=1.0,
+                        detached=False,
+                        is_new_head=any(k.startswith("g11_style_adv_head.") for k in _missing_set),
+                    )
+                )
+            if bool(getattr(cfg, "use_tag_insert_editor", False)) and float(getattr(args, "tag_insert_loss_weight", 0.0) or 0.0) > 0.0:
+                _hb_configs.append(
+                    _HBC(
+                        name="tag_insert",
+                        trigger_prob=1.0,
+                        detached=True,
+                        is_new_head=any(k.startswith("tag_insert_editor.") for k in _missing_set),
+                    )
+                )
+            if jepa_prob > 0.0 and jepa_loader is not None:
+                _hb_configs.append(
+                    _HBC(
+                        name="jepa",
+                        trigger_prob=float(jepa_prob),
+                        detached=False,
+                        is_new_head=True,
+                    )
+                )
+            circuit_breaker = _pg_mod.InLoopCircuitBreaker(
+                _hb_configs,
+                device=device,
+                resume_step=int(start_step),
+                warmup_steps=int(getattr(args, "warmup_steps", 0) or 0),
+                is_warm_start=bool(had_resume or bool(args.init_from)),
+            )
+
+    _maybe_compile_v2_model(
+        model,
+        enabled=bool(getattr(args, "torch_compile", False)),
+        mode=str(getattr(args, "torch_compile_mode", "default")),
+        device=device,
+        fixed_hw_buckets=bool(getattr(args, "fixed_hw_buckets", False)),
+    )
 
     strip_train_iter = ds_bundle["strip_train_iter"]
     hw_strip_train_iter = ds_bundle["hw_strip_train_iter"]
@@ -12092,6 +12413,76 @@ def run_train_v2(args: argparse.Namespace) -> Dict[str, Any]:
         "jepa_loss",
     )
     _kd_gate_acc_idx = _acc_keys.index("kd_gate_frac")
+    _acc_idx = {k: i for i, k in enumerate(_acc_keys)}
+
+    def _run_inprocess_canary_step(
+        cur_step: int,
+        *,
+        baseline: Optional[Dict[str, Any]] = None,
+        tag: str = "sft",
+    ) -> Optional[Dict[str, Any]]:
+        """Run OMR-only EMA in-process canary under force_eager + inference_mode (Gate 3)."""
+        if opt is not None:
+            opt.zero_grad(set_to_none=True)
+        if device.type == "cuda":
+            torch.cuda.empty_cache()
+            torch.cuda.reset_peak_memory_stats(device)
+        was_training = bool(model.training)
+        _amp_dt: Optional[torch.dtype] = None
+        if use_bf16 and device.type == "cuda":
+            try:
+                from amp_utils import resolve_cuda_amp_dtype  # type: ignore
+
+                _amp_dt = resolve_cuda_amp_dtype(device)
+            except Exception:
+                _amp_dt = torch.bfloat16
+        _compiler_mod = getattr(torch, "compiler", None)
+        _eager_ctx = (
+            _compiler_mod.set_stance("force_eager")
+            if (_compiler_mod is not None and hasattr(_compiler_mod, "set_stance"))
+            else contextlib.nullcontext()
+        )
+        _ema_ctx = (
+            gpu_ema.swap_into(model, qat_ctrl=qat_ctrl)
+            if gpu_ema is not None
+            else contextlib.nullcontext()
+        )
+        try:
+            with _ema_ctx, _eager_ctx, torch.inference_mode():
+                model.eval()
+                _canary_fn = getattr(_pg_mod, "run_inprocess_canary", None) if _pg_mod is not None else None
+                if _canary_fn is None:
+                    try:
+                        import canary_eval  # type: ignore
+
+                        _canary_fn = getattr(canary_eval, "run_inprocess_canary", None)
+                    except ImportError:
+                        _canary_fn = None
+                if _canary_fn is None:
+                    print(
+                        f"[Meta-Guardrails Canary | {tag} @ step {cur_step}] "
+                        f"in-process canary runner not yet installed; EMA swap + eager/inference_mode verified.",
+                        flush=True,
+                    )
+                    return None
+                return _canary_fn(
+                    model=model,
+                    cfg=cfg,
+                    manifest_path=_canary_manifest_arg,
+                    canary_root=_canary_root_arg,
+                    cache_dir=_canary_cache_dir_arg,
+                    step=int(cur_step),
+                    device=device,
+                    amp_dtype=_amp_dt,
+                    baseline=baseline,
+                    is_warm_start=bool(had_resume or bool(args.init_from)),
+                    init_ckpt_path=(getattr(args, "resume", None) or getattr(args, "init_from", None)),
+                )
+        finally:
+            model.train(was_training)
+            if device.type == "cuda":
+                torch.cuda.empty_cache()
+                torch.cuda.reset_peak_memory_stats(device)
     g11_style_adv_weight = float(getattr(args, "g11_style_adv_weight", 0.0) or 0.0)
     g11_dual_view_prob = float(getattr(args, "g11_dual_view_prob", 0.0) or 0.0)
     g11_visual_group_dro: Optional[VisualGroupDRO] = (
@@ -13060,8 +13451,33 @@ def run_train_v2(args: argparse.Namespace) -> Dict[str, Any]:
                 pending_history_vals.append(acc_t)
                 pending_history_gn.append(gn_step_t)
                 pending_history_rlvr.append(step_rlvr_row)
+                if circuit_breaker is not None:
+                    _cb_hwl: Dict[str, Optional[torch.Tensor]] = {
+                        "mtp": acc_t[_acc_idx["mtp_loss"]],
+                        "stroke_hog": acc_t[_acc_idx["stroke_hog_loss"]],
+                        "sys_y": acc_t[_acc_idx["sys_y_loss"]],
+                        "sys_count": acc_t[_acc_idx["sys_count_loss"]],
+                        "text_aux": acc_t[_acc_idx["text_aux_loss"]],
+                        "bd3_repair": acc_t[_acc_idx["bd3_repair_loss"]],
+                        "style_adv": acc_t[_acc_idx["style_adv_loss"]],
+                        "tag_insert": acc_t[_acc_idx["tag_insert_loss"]],
+                        "jepa": acc_t[_acc_idx["jepa_loss"]] if jepa_step_ran else None,
+                    }
+                    circuit_breaker.record_step(
+                        ce_loss=acc_t[_acc_idx["ce_loss"]],
+                        head_weighted_losses=_cb_hwl,
+                        is_nonfinite_loss=(~torch.isfinite(acc_t[_acc_idx["loss"]])),
+                        is_nonfinite_grad=(~torch.isfinite(gn_step_t).all()),
+                        grad_scaler=prose_grad_scaler,
+                    )
                 if step == 1 or (step % log_every == 0) or step == steps:
                     _flush_pending_history()
+                    if circuit_breaker is not None:
+                        circuit_breaker.check_at_log(
+                            step,
+                            model=model,
+                            gpu_ema=gpu_ema,
+                        )
                     recent_rows = history[last_logged_hist_idx:]
                     last_logged_hist_idx = len(history)
                     last_row = history[-1]
@@ -13280,6 +13696,7 @@ def run_train_v2(args: argparse.Namespace) -> Dict[str, Any]:
                             if g11_visual_group_dro is not None
                             else None
                         ),
+                        guardrail_meta=guardrail_meta,
                     )
                     pending_ckpt_future = ckpt_executor.submit(
                         _write_v2_latest_payloads,
@@ -13309,6 +13726,7 @@ def run_train_v2(args: argparse.Namespace) -> Dict[str, Any]:
                             if g11_visual_group_dro is not None
                             else None
                         ),
+                        guardrail_meta=guardrail_meta,
                     )
                     ema_note = f" + {ep.name}" if ep is not None else ""
                     print(f"  [autosave @ step {step}] saved {lp.name}{ema_note} (train_log.jsonl)", flush=True)
@@ -13389,6 +13807,7 @@ def run_train_v2(args: argparse.Namespace) -> Dict[str, Any]:
                         zero_pad_step=True,
                         copy_cpu_tensors=True,
                         preset=str(getattr(args, "preset", "") or ""),
+                        guardrail_meta=guardrail_meta,
                     )
                     if mp is not None and mp_payload is not None:
                         pending_ckpt_future = ckpt_executor.submit(
@@ -13411,6 +13830,7 @@ def run_train_v2(args: argparse.Namespace) -> Dict[str, Any]:
                         keep_last=0,
                         zero_pad_step=True,
                         preset=str(getattr(args, "preset", "") or ""),
+                        guardrail_meta=guardrail_meta,
                     )
                     if mp is not None:
                         print(f"  [milestone-exact @ step {step}] saved {mp.name}", flush=True)
@@ -13436,6 +13856,7 @@ def run_train_v2(args: argparse.Namespace) -> Dict[str, Any]:
                         zero_pad_step=False,
                         copy_cpu_tensors=True,
                         preset=str(getattr(args, "preset", "") or ""),
+                        guardrail_meta=guardrail_meta,
                     )
                     if mp is not None and mp_payload is not None:
                         pending_ckpt_future = ckpt_executor.submit(
@@ -13458,6 +13879,7 @@ def run_train_v2(args: argparse.Namespace) -> Dict[str, Any]:
                         keep_last=keep_ema_milestones,
                         protected_steps=ema_milestone_steps,
                         preset=str(getattr(args, "preset", "") or ""),
+                        guardrail_meta=guardrail_meta,
                     )
                     if mp is not None:
                         print(f"  [milestone @ step {step}] saved {mp.name}", flush=True)
@@ -13541,26 +13963,22 @@ def run_train_v2(args: argparse.Namespace) -> Dict[str, Any]:
                         ema_best_path = out_dir / "uni_omr_v2_ema_best.pt"
                         if ckpt_executor is not None:
                             _wait_pending_ckpt()
-                        ema_best_payload = _stamp_iteration(
-                            {
-                                "step": step,
-                                "val_ser": best_ema_ser,
+                        ema_best_payload = build_ema_checkpoint_payload(
+                            model=model,
+                            cfg=cfg,
+                            step=step,
+                            gpu_ema=gpu_ema,
+                            best_ema_ser=best_ema_ser,
+                            ema_decay=gpu_ema_decay,
+                            copy_cpu_tensors=(ckpt_executor is not None),
+                            preset=str(getattr(args, "preset", "") or ""),
+                            extra_fields={
                                 "mean_val_ser": float(ema_eval["mean_val_ser"]),
                                 "composite_val_ser": best_ema_ser,
                                 "fullpage_val_ser": ema_eval.get("fullpage_val_ser"),
                                 "fullpage_hw_val_ser": ema_eval.get("fullpage_hw_val_ser"),
-                                "ema_decay": gpu_ema_decay,
-                                "cfg": asdict(cfg),
-                                "config": asdict(cfg),
-                                "vocab": _model_vocab_list(cfg),
-                                "model": _snapshot_ema_state_dict(
-                                    gpu_ema,
-                                    model,
-                                    copy_cpu_tensors=(ckpt_executor is not None),
-                                ),
                             },
-                            cfg,
-                            str(getattr(args, "preset", "") or ""),
+                            guardrail_meta=guardrail_meta,
                         )
                         if ckpt_executor is not None:
                             pending_ckpt_future = ckpt_executor.submit(
@@ -13585,6 +14003,24 @@ def run_train_v2(args: argparse.Namespace) -> Dict[str, Any]:
                             flush=True,
                         )
                 eval_history.append(eval_rec)
+
+            # Gate 3: In-process OMR-only EMA canary at --canary-steps + total_steps (and post-RLVR)
+            if _canary_enabled and step in _canary_steps_set:
+                _c_res = _run_inprocess_canary_step(
+                    step,
+                    baseline=_canary_step0_baseline,
+                    tag="sft",
+                )
+                if _canary_step0_baseline is None and isinstance(_c_res, dict) and _c_res.get("baseline") is not None:
+                    _canary_step0_baseline = _c_res.get("baseline")
+                if step == steps:
+                    _sft_final_canary_result = _c_res
+            elif _run_post_rlvr_canary and rlvr_enabled and step == steps:
+                _run_inprocess_canary_step(
+                    step,
+                    baseline=_post_rlvr_canary_baseline,
+                    tag="post-rlvr",
+                )
     finally:
         primary_exc = sys.exc_info()[0]
         ckpt_err: Optional[Exception] = None
@@ -13646,6 +14082,7 @@ def run_train_v2(args: argparse.Namespace) -> Dict[str, Any]:
                 if g11_visual_group_dro is not None
                 else None
             ),
+            guardrail_meta=guardrail_meta,
         )
         ensure_v2_best_checkpoints(
             out_dir,
@@ -13656,6 +14093,7 @@ def run_train_v2(args: argparse.Namespace) -> Dict[str, Any]:
             gpu_ema=gpu_ema,
             best_ema_ser=best_ema_ser,
             preset=str(getattr(args, "preset", "") or ""),
+            guardrail_meta=guardrail_meta,
         )
         if jepa_head is not None:
             jepa_head.save_checkpoint(out_dir / "jepa_head_latest.pt", optimizer=jepa_opt, step=steps)
@@ -13710,6 +14148,8 @@ def run_train_v2(args: argparse.Namespace) -> Dict[str, Any]:
         if sft_ema_ckpt_path is not None:
             sft_ema_ckpt = str(sft_ema_ckpt_path)
             rlvr_args = build_post_sft_rlvr_args(args, sft_ema_ckpt)
+            rlvr_args._run_post_rlvr_canary = bool(_canary_enabled)
+            rlvr_args._post_sft_rlvr_canary_baseline = _sft_final_canary_result
             print(
                 f"[UniOMRv2 post-SFT RLVR] starting hardcoded automatic RLVR stage "
                 f"(steps={int(rlvr_args.steps)}, ref={sft_ema_ckpt}, out_dir={rlvr_args.out_dir})",
@@ -15122,6 +15562,46 @@ def build_arg_parser() -> argparse.ArgumentParser:
         type=int,
         default=16,
         help="Maximum instrument parts for hw-score-sim synthesis inside AsyncJitRenderPool (default: 16)",
+    )
+    # Meta-Guardrails v17 escape hatches & Gate 3 in-process canary configuration
+    p.add_argument(
+        "--unsafe-skip-prelaunch-gate",
+        action="store_true",
+        help="Escape hatch: skip Tier B startup prelaunch gate & InLoopCircuitBreaker (permanently logged in checkpoint metadata)",
+    )
+    p.add_argument(
+        "--unsafe-skip-canary",
+        action="store_true",
+        help="Escape hatch: skip Gate 3 startup canary verification & in-process canary runs (permanently logged in checkpoint metadata)",
+    )
+    p.add_argument(
+        "--allow-multi-head-bundle",
+        action="store_true",
+        help="Escape hatch: allow >=4k-step warm-start/resume runs enabling >1 new backbone-attached head (permanently logged in checkpoint metadata)",
+    )
+    p.add_argument(
+        "--canary-manifest",
+        type=str,
+        default="tmp-train/mvd/internal_canary12.jsonl",
+        help="Path to the 12-page internal-val OMR-only canary JSONL manifest (default: tmp-train/mvd/internal_canary12.jsonl)",
+    )
+    p.add_argument(
+        "--canary-root",
+        type=str,
+        default=None,
+        help="Root directory for resolving relative canary image paths (default: manifest parent directory)",
+    )
+    p.add_argument(
+        "--canary-cache-dir",
+        type=str,
+        default="tmp-train/mvd/.canary_cache",
+        help="Shared cache directory for step-0 canary baselines (default: tmp-train/mvd/.canary_cache)",
+    )
+    p.add_argument(
+        "--canary-steps",
+        type=str,
+        default="500,1000,5000",
+        help="Comma-separated training steps at which to run the in-process EMA canary (in addition to total_steps; default: 500,1000,5000)",
     )
     return p
 

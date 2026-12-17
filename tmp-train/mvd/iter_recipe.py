@@ -44,6 +44,7 @@ PATH_DENYLIST: Tuple[str, ...] = (
     "cvc-muscima",
     "rism-pdm-hw-intl",
     "stage2_strips",
+    "internal_canary12",
 )
 CHANNELS_LAST = "--channels-last"
 
@@ -122,6 +123,7 @@ class Recipe:
     description: str
     stages: List[StageSpec] = field(default_factory=list)
     gates: str = "iter16a"
+    parent_tag: Optional[str] = None
 
     def stage(self, name: str) -> StageSpec:
         for s in self.stages:
@@ -919,6 +921,7 @@ def recipe_iter36() -> Recipe:
             _make_prose_refresh_stage(preset="v3_rebalanced_140m", steps=2000),
         ],
         gates="iter16b",
+        parent_tag="iter35",
     )
 
 
@@ -949,6 +952,9 @@ def recipe_iter37() -> Recipe:
             "--online-jit-hwsim-jazz-prob": 0.15,
             "--fullpage-manifest": r"D:\tmp\uni_fullpage_v3_140m_v8_unpoisoned.jsonl",
             "--online-jit-render-catalog": r"D:\tmp\symbolic_score_catalog_iter36.jsonl",
+            # Gate 4: iter37 bundles 3 backbone-attached heads over iter35
+            # (learnable_router_blend, use_query_spatial_bias, use_stroke_hog_head).
+            "--allow-multi-head-bundle": True,
         }
     )
     return Recipe(
@@ -965,6 +971,7 @@ def recipe_iter37() -> Recipe:
             _make_prose_refresh_stage(preset="v3_rebalanced_140m", steps=2000),
         ],
         gates="iter16b",
+        parent_tag="iter35",
     )
 
 
@@ -1013,6 +1020,7 @@ def recipe_iter38() -> Recipe:
             _make_prose_refresh_stage(preset="v3_rebalanced_140m", steps=2000),
         ],
         gates="iter16b",
+        parent_tag="iter35",
     )
 
 
@@ -1055,6 +1063,92 @@ def check_input_paths(flags: Mapping[str, Any]) -> List[str]:
             if deny in low:
                 bad.append(f"{fl}={val} matches denylisted {deny!r}")
     return bad
+
+
+_FALLBACK_BACKBONE_ATTACHED_CFG_ATTRS: Tuple[str, ...] = (
+    "use_query_spatial_bias",
+    "learnable_router_blend",
+    "enable_staff_rectifier",
+    "enable_vprofile_struct_head",
+    "staff_geometry_field",
+    "sys_staff_bar_head",
+    "soft_band_cross_attn",
+    "visual_gated_xattn",
+    "use_staff_seg_aux",
+    "use_sys_count_aux",
+    "use_sys_y_aux",
+    "use_text_aux_head",
+    "use_stroke_hog_head",
+    "use_chained_mtp",
+    "g11_enable_style_adv_head",
+    "use_bd3_repair_head",
+)
+
+
+def _flags_to_uni_cfg(flags: Mapping[str, Any]) -> Any:
+    """Resolve ``UniOMRv2Config`` from a recipe stage flag dict via ``train_uni_v2``."""
+    this_dir = str(Path(__file__).resolve().parent)
+    if this_dir not in sys.path:
+        sys.path.insert(0, this_dir)
+    import train_uni_v2  # type: ignore
+
+    parser = train_uni_v2.build_arg_parser()
+    parsed, _unknown = parser.parse_known_args(flags_to_argv(flags))
+    return train_uni_v2._build_cfg_from_args(parsed)
+
+
+def check_recipe_head_bundle(
+    recipe: Recipe,
+    stage: str,
+    flags: Mapping[str, Any],
+) -> Optional[Dict[str, Any]]:
+    """Enforce Meta-Guardrails Gate 4.1 head-bundle guard on ``>= 4k``-step recipes with ``parent_tag``."""
+    if not recipe.parent_tag:
+        return None
+    if bool(flags.get("--train-prose-head-only", False)) or bool(flags.get("--rlvr-grpo", False)):
+        return None
+    steps_val = int(flags.get("--steps", 0) or 0)
+    if steps_val < 4000:
+        return None
+    allow_bundle = bool(flags.get("--allow-multi-head-bundle", False))
+    parent_rec = get_recipe(recipe.parent_tag)
+    try:
+        parent_stage = parent_rec.stage(stage)
+    except KeyError:
+        parent_stage = parent_rec.stages[0]
+    cur_cfg = _flags_to_uni_cfg(flags)
+    parent_cfg = _flags_to_uni_cfg(parent_stage.flags)
+
+    this_dir = str(Path(__file__).resolve().parent)
+    if this_dir not in sys.path:
+        sys.path.insert(0, this_dir)
+    try:
+        import prelaunch_gates  # type: ignore
+
+        return prelaunch_gates.check_head_bundle_guard(
+            cur_cfg,
+            parent_cfg,
+            steps=steps_val,
+            allow_multi_head_bundle=allow_bundle,
+        )
+    except ImportError:
+        added = [
+            attr
+            for attr in _FALLBACK_BACKBONE_ATTACHED_CFG_ATTRS
+            if bool(getattr(cur_cfg, attr, False)) and not bool(getattr(parent_cfg, attr, False))
+        ]
+        if len(added) > 1 and not allow_bundle:
+            raise RuntimeError(
+                f"[Gate 4.1 Head-Bundle Guard] Refusing >=4000-step recipe {recipe.tag!r} "
+                f"(parent={recipe.parent_tag!r}, steps={steps_val}) enabling {len(added)} "
+                f"brand-new backbone-attached heads: {added}. Pass --allow-multi-head-bundle to override."
+            )
+        return {
+            "exempt": False,
+            "reason": "ok",
+            "added_heads": added,
+            "allowed_override": allow_bundle,
+        }
 
 
 def _override_keys(overrides: Sequence[str]) -> set[str]:
@@ -1214,6 +1308,7 @@ def build_train_cmd(
     violations = check_input_paths(flags)
     if violations:
         raise ValueError("training-input denylist violation: " + "; ".join(violations))
+    check_recipe_head_bundle(recipe, stage, flags)
     flags, warns = apply_platform(
         flags,
         platform,
