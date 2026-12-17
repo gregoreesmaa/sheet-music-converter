@@ -1588,6 +1588,113 @@ def test_audit_rare_tokens_floors_and_non_breaking_warnings():
     assert rep["rare_token_audit"]["p0_pass"] is True
 
 
+def test_three_tier_license_allowlist_art4_private_train_and_hard_denylist(tmp_path: Path):
+    """Verify VARIANCE.md §6.1 3-Tier Policy:
+    - Tier 1: Public commercial allowlist (incl. BSD).
+    - Tier 2: Cleared Art. 4 / § 107 private-training-only sources PASS P0 with art4_private_train_rows > 0.
+    - Tier 3: Permanent hard-blocked denylist sources ALWAYS strictly fail P0.
+    """
+    # Tier 1: BSD allowlisted
+    assert ahv.check_license_compliance({"license": "BSD"})[0] is True
+    assert ahv.check_license_compliance({"license": "BSD-3-Clause"})[0] is True
+    assert ahv.check_license_compliance({"license": "BSD-2-Clause"})[0] is True
+
+    # Tier 2: Cleared Art. 4 / § 107 private-training-only sources PASS P0
+    tier2_cases = [
+        ("musicorpus", "CC-BY-NC-SA-4.0", False),
+        ("jazzmus", "CC-BY-NC-4.0", False),
+        ("cvc-muscima", "CC-BY-NC-SA-4.0", False),
+        ("muscima++", "CC-BY-NC-SA-4.0", False),
+        ("openewld", "MIT-US-PD-ART4", False),
+        ("praig-smb", "CC-BY-NC", False),
+        ("openewld", "MIT", True),
+    ]
+    rows = _make_compliant_full_corpus(100)
+    for idx, (slug, lic, flag) in enumerate(tier2_cases):
+        overrides: Dict[str, Any] = {
+            "source": slug,
+            "source_id": f"{slug}_item_{idx:03d}",
+            "license": lic,
+        }
+        if flag:
+            overrides["private_train_art4"] = True
+        rows[idx].update(overrides)
+        ok, reason = ahv.check_license_compliance(rows[idx])
+        assert ok is True, f"Expected Tier-2 PASS for {slug} ({lic}, flag={flag}), got {reason}"
+        assert reason == f"ART4_FAIR_USE_PRIVATE_TRAIN:{slug}"
+
+    rep = ahv.audit_rows(rows, require_v3_schema=True)
+    assert rep["p0_pass"] is True, f"Unexpected P0 blockers: {rep['p0_blockers']}"
+    assert rep["art4_private_train_rows"] == len(tier2_cases)
+    assert rep["art4_private_train_rows"] > 0
+    assert rep["art4_private_train_status"] == "PASS (Private Training Only — Do Not Redistribute)"
+    assert rep["license_compliance"]["pass"] is True
+    assert rep["license_compliance"]["art4_private_train_rows"] == len(tier2_cases)
+    assert set(rep["license_compliance"]["art4_private_train_slugs"].keys()) == {
+        "musicorpus",
+        "jazzmus",
+        "cvc-muscima",
+        "muscima++",
+        "openewld",
+        "praig-smb",
+    }
+
+    # CLI --strict exits 0 and markdown report records Private Training Only PASS status
+    mf = tmp_path / "tier2_ok.jsonl"
+    out_md = tmp_path / "tier2_ok.md"
+    mf.write_text("\n".join(json.dumps(r) for r in rows) + "\n", encoding="utf-8")
+    assert ahv.main([str(mf), "--strict", "--require-v3-schema", "--md-out", str(out_md)]) == 0
+    md_text = out_md.read_text(encoding="utf-8")
+    assert "PASS (Private Training Only — Do Not Redistribute)" in md_text
+
+    # Unlisted NC source MUST still fail P0 even with private_train_art4=True
+    ok_unlisted, reason_unlisted = ahv.check_license_compliance({
+        "source": "random-unlisted-nc-site",
+        "license": "CC-BY-NC-4.0",
+        "private_train_art4": True,
+    })
+    assert ok_unlisted is False
+    assert "blocked_license:" in reason_unlisted
+
+    # Tier 3: Permanent HARD-BLOCKED [P0] denylist sources MUST strictly fail P0
+    # even when tagged with CC0 1.0, CC-BY-NC-4.0, or private_train_art4=True!
+    tier3_cases = [
+        ("debussy-omr", "source", "debussy-omr"),
+        ("bnf-gallica", "archive", "bnf-gallica"),
+        ("collabscore", "source", "collabscore"),
+        ("beethoven-haus", "archive", "beethoven-haus"),
+        ("beethovens-werkstatt", "source", "beethovens-werkstatt"),
+        ("morgan-library", "archive", "morgan-library"),
+        ("doremi", "source", "doremi"),
+        ("musescore-live", "source", "musescore-live"),
+        ("adactio/thesession-data", "source_id", "adactio/thesession-data"),
+        ("rism-pdm-hw-intl", "image", "D:/tmp/rism-pdm-hw-intl/p001.jpg"),
+    ]
+    for label, field, val in tier3_cases:
+        for lic, flag in (("CC0 1.0", False), ("CC-BY-NC-4.0", True)):
+            bad_row = _make_v3_row(900, license=lic, **{field: val})
+            if flag:
+                bad_row["private_train_art4"] = True
+            ok_t3, reason_t3 = ahv.check_license_compliance(bad_row)
+            assert ok_t3 is False, f"Tier-3 {label} MUST fail P0 (lic={lic}, flag={flag})"
+            assert "quarantined_source:" in reason_t3
+            rep_t3 = ahv.audit_rows([bad_row], p_on=0.62)
+            assert rep_t3["p0_pass"] is False
+            assert "license_allowlist" in {b["code"] for b in rep_t3["p0_blockers"]}
+
+    # Eval leakage MUST still fail P0 even on cleared Tier-2 sources
+    leak_row = _make_v3_row(
+        950,
+        source="jazzmus",
+        license="CC-BY-NC-4.0",
+        title="Dichterliebe Op. 48",
+    )
+    rep_leak = ahv.audit_rows([leak_row], p_on=0.62)
+    assert rep_leak["p0_pass"] is False
+    assert "eval_leakage" in {b["code"] for b in rep_leak["p0_blockers"]}
+
+
+
 
 
 

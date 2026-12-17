@@ -239,38 +239,75 @@ V3_REQUIRED_FIELDS: Tuple[str, ...] = (
     "orientation",
 )
 
-# Axis 6 quarantine & allowlist (§6.1)
-QUARANTINED_SUBSTRINGS: Tuple[str, ...] = (
+# Axis 6 3-Tier Commercial Allowlist, Art. 4 / § 107 Private-Training Lane & Hard Denylist (§6.1)
+# Tier 2 — Art. 4 / § 107 Private-Training-Only Lane (lawfully accessed, zero-opt-out, zero-click-wrap,
+# documented in harvests/<slug>/REASONING.md; NEVER redistributed publicly, zero NorthStar v0.3 leakage)
+ART4_PRIVATE_TRAIN_SLUGS: Tuple[str, ...] = (
+    "musicorpus",
+    "jazzmus",
     "cvc-muscima",
-    "corpus10x-nc",
-    "debussy-omr",
-    "real-hw-train-debussy",
-    "hw-debussy-",
-    "gallica",
-    "bnf.fr",
-    "btv1b",
-    "12148_btv1b",
-    "_quarantine",
+    "muscima++",
     "openewld",
-    "doremi",
-    "rism-pdm-hw-intl",
-    "hw-sim-train-v03-clean/stage2_strips",
+    "praig-smb",
 )
-_QUARANTINE_HARD_SUBSTRINGS: Tuple[str, ...] = (
-    "cvc-muscima",
+_ART4_SLUG_ALIASES: Dict[str, str] = {
+    "musicorpus": "musicorpus",
+    "jazzmus": "jazzmus",
+    "cvc-muscima": "cvc-muscima",
+    "cvc_muscima": "cvc-muscima",
+    "muscima++": "muscima++",
+    "muscima_pp": "muscima++",
+    "muscima-pp": "muscima++",
+    "muscimapp": "muscima++",
+    "openewld": "openewld",
+    "praig-smb": "praig-smb",
+    "praig_smb": "praig-smb",
+}
+_ART4_SLUG_RE = re.compile(
+    "|".join(re.escape(k) for k in sorted(_ART4_SLUG_ALIASES, key=len, reverse=True)),
+    re.IGNORECASE,
+)
+ART4_ALLOWED_LICENSE_RE = re.compile(
+    r"^(?:"
+    r"cc[\s\-]*by[\s\-]*nc(?:[\s\-]*sa)?(?:[\s\-]*(?:3\.0|4\.0))?(?:\s*\([^)]*\))?"
+    r"|mit[\s\-]*us[\s\-]*pd[\s\-]*art4(?:\s*\([^)]*\))?"
+    r"|art4[\s_\-]*fair[\s_\-]*use[\s_\-]*private[\s_\-]*train(?:\s*\([^)]*\))?"
+    r")$",
+    re.IGNORECASE,
+)
+ART4_PASS_STATUS = "PASS (Private Training Only — Do Not Redistribute)"
+_REPO_ROOT = Path(__file__).resolve().parents[2]
+_SAFE_SLUG_RE = re.compile(r"^[a-z0-9][a-z0-9._+-]{1,63}$", re.IGNORECASE)
+
+# Tier 3 — Permanent HARD-BLOCKED [P0] Denylist (NEVER allow, even with private_train_art4=True)
+QUARANTINED_SUBSTRINGS: Tuple[str, ...] = (
     "corpus10x-nc",
     "debussy-omr",
     "real-hw-train-debussy",
     "hw-debussy-",
     "gallica",
+    "bnf-gallica",
     "bnf.fr",
     "btv1b",
     "12148_btv1b",
+    "collabscore",
+    "beethoven-haus",
+    "beethoven_haus",
+    "beethovens-werkstatt",
+    "beethovens_werkstatt",
+    "morgan-library",
+    "morgan_library",
+    "themorgan.org",
+    "musescore-live",
+    "musescore_live",
+    "adactio/thesession-data",
+    "thesession-data",
     "_quarantine",
     "doremi",
     "rism-pdm-hw-intl",
     "hw-sim-train-v03-clean/stage2_strips",
 )
+_QUARANTINE_HARD_SUBSTRINGS: Tuple[str, ...] = QUARANTINED_SUBSTRINGS
 _QUARANTINE_HARD_RE = re.compile(
     "|".join(re.escape(s) for s in _QUARANTINE_HARD_SUBSTRINGS),
     re.IGNORECASE,
@@ -312,13 +349,14 @@ ALLOWED_LICENSE_RE = re.compile(
     r"|^eu-popc2-pd-art14$"
     r"|^cc[\s\-]*by(?:[\s\-]*4\.0)?(?:\s*\([^)]*\))?$"
     r"|^mit(?:\s*\([^)]*\))?$"
+    r"|^bsd(?:[\s\-]*[23][\s\-]*clause)?(?:\s*\([^)]*\))?$"
     r"|^apache[\s\-]*2\.0(?:\s*\([^)]*\))?$"
     r")",
     re.IGNORECASE,
 )
 
 MODERN_OPEN_LICENSE_RE = re.compile(
-    r"(?:^(?:cc0|cc[\s\-]*zero|cc[\s\-]*by|mit|apache[\s\-]*2\.0)\b|creativecommons\.org/publicdomain/zero/1\.0)",
+    r"(?:^(?:cc0|cc[\s\-]*zero|cc[\s\-]*by|mit|bsd|apache[\s\-]*2\.0)\b|creativecommons\.org/publicdomain/zero/1\.0)",
     re.IGNORECASE,
 )
 
@@ -1656,8 +1694,54 @@ def _extract_death_year(row: Dict[str, Any]) -> Optional[int]:
     return None
 
 
+def _has_art4_reasoning_doc(slug: str, repo_root: Optional[Path] = None) -> bool:
+    """Return True if `harvests/<slug>/REASONING.md` exists on disk."""
+    s = str(slug or "").strip()
+    if not s or not _SAFE_SLUG_RE.match(s):
+        return False
+    root = repo_root if repo_root is not None else _REPO_ROOT
+    return (root / "harvests" / s / "REASONING.md").is_file()
+
+
+def _detect_art4_slug(
+    blob: str,
+    row: Optional[Dict[str, Any]] = None,
+    repo_root: Optional[Path] = None,
+) -> Optional[str]:
+    """Match a cleared Tier-2 Art. 4 / § 107 private-training-only slug."""
+    m = _ART4_SLUG_RE.search(blob)
+    if m:
+        return _ART4_SLUG_ALIASES[m.group(0).lower()]
+    if isinstance(row, dict):
+        for k in ("slug", "source", "source_id", "archive", "archive_source"):
+            cand = str(row.get(k, "") or "").strip()
+            if cand and _has_art4_reasoning_doc(cand, repo_root=repo_root):
+                return cand.lower()
+    return None
+
+
+def _is_valid_art4_license(lic: str) -> bool:
+    """Return True if `lic` is an allowlisted Tier-2 Art. 4 or Tier-1 license (never All Rights Reserved)."""
+    s = (lic or "").strip()
+    if not s:
+        return False
+    if ART4_ALLOWED_LICENSE_RE.match(s):
+        return True
+    if BLOCKED_LICENSE_RE.search(s):
+        return False
+    return bool(ALLOWED_LICENSE_RE.match(normalize_license(s)))
+
+
 def check_license_compliance(row: Dict[str, Any]) -> Tuple[bool, str]:
-    """Return (is_compliant, reason_or_license) enforcing VARIANCE.md §6.1 4-line rule."""
+    """Return (is_compliant, reason_or_license) enforcing VARIANCE.md §6.1 3-Tier Policy.
+
+    Tier 1: Public Commercial Allowlist (PDM-1.0, CC0-1.0, CC-BY-4.0, MIT, BSD, Apache-2.0).
+    Tier 2: Art. 4 / § 107 Private-Training-Only Lane (`ART4_FAIR_USE_PRIVATE_TRAIN:<slug>`)
+            for cleared zero-opt-out datasets in `ART4_PRIVATE_TRAIN_SLUGS` or with
+            `harvests/<slug>/REASONING.md`, explicitly tagged with an Art. 4 license or
+            `private_train_art4=True`.
+    Tier 3: Permanent HARD-BLOCKED [P0] Denylist (NEVER allowed).
+    """
     quarantine_fields = (
         "image",
         "image_path",
@@ -1677,6 +1761,7 @@ def check_license_compliance(row: Dict[str, Any]) -> Tuple[bool, str]:
         str(row.get(k, "") or "").replace("\\", "/") for k in quarantine_fields
     )
 
+    # --- Tier 3: Permanent HARD-BLOCKED [P0] Denylist (checked FIRST, never overridable) ---
     m_hard = _QUARANTINE_HARD_RE.search(quarantine_blob)
     if m_hard:
         return False, f"quarantined_source:{m_hard.group(0).lower()}"
@@ -1703,17 +1788,8 @@ def check_license_compliance(row: Dict[str, Any]) -> Tuple[bool, str]:
         if val and _DEB_PREFIX_RE.search(val):
             return False, "quarantined_source:deb_prefix"
 
-    # Check openewld (quarantined unless BOTH composer & lyricist death <= 1950)
-    if _OPENEWLD_RE.search(quarantine_blob):
-        c_death = row.get("composer_death_year")
-        l_death = row.get("lyricist_death_year")
-        if not (
-            isinstance(c_death, (int, float))
-            and isinstance(l_death, (int, float))
-            and int(c_death) <= 1950
-            and int(l_death) <= 1950
-        ):
-            return False, "quarantined_source:openewld"
+    art4_slug = _detect_art4_slug(quarantine_blob, row=row)
+    is_art4_flag = row.get("private_train_art4") is True
 
     licenses_found: List[str] = []
     for k in ("license", "manuscript_license", "digital_license"):
@@ -1721,6 +1797,7 @@ def check_license_compliance(row: Dict[str, Any]) -> Tuple[bool, str]:
         if isinstance(v, str) and v.strip():
             licenses_found.append(v.strip())
 
+    strip_art4_slug: Optional[str] = None
     strips = row.get("constituent_strips")
     if isinstance(strips, list):
         for st in strips:
@@ -1736,15 +1813,53 @@ def check_license_compliance(row: Dict[str, Any]) -> Tuple[bool, str]:
                     return False, f"eu_life70_banned_poet_strip:{mp.group(0).lower()}"
                 if _DEB_PREFIX_RE.search(st_blob):
                     return False, "quarantined_strip:deb_prefix"
-                if _OPENEWLD_RE.search(st_blob):
-                    return False, "quarantined_strip:openewld"
                 sl = st.get("license")
-                if isinstance(sl, str) and sl.strip():
-                    licenses_found.append(sl.strip())
+                sl_str = sl.strip() if isinstance(sl, str) and sl.strip() else ""
+                if sl_str:
+                    licenses_found.append(sl_str)
+                st_art4 = _detect_art4_slug(st_blob, row=st)
+                if st_art4:
+                    st_flag = (st.get("private_train_art4") is True) or is_art4_flag
+                    st_has_art4_lic = bool(sl_str and ART4_ALLOWED_LICENSE_RE.match(sl_str))
+                    if st_has_art4_lic or st_flag:
+                        strip_art4_slug = strip_art4_slug or st_art4
+                    else:
+                        return False, f"quarantined_strip:{st_art4}"
 
     if not licenses_found:
+        if art4_slug and is_art4_flag:
+            return True, f"ART4_FAIR_USE_PRIVATE_TRAIN:{art4_slug}"
         return False, "missing_or_unknown_license"
 
+    # --- Tier 2: Art. 4 / § 107 Private-Training-Only Lane ---
+    effective_art4_slug = art4_slug or strip_art4_slug
+    if effective_art4_slug:
+        # Special case: `openewld` with verified EU PD (both composer & lyricist death <= 1950)
+        # and Tier-1 allowlisted license stays in Tier 1 unless explicitly marked Art. 4.
+        has_art4_license = any(bool(ART4_ALLOWED_LICENSE_RE.match(l)) for l in licenses_found)
+        if effective_art4_slug == "openewld" and not has_art4_license and not is_art4_flag:
+            c_death = row.get("composer_death_year")
+            l_death = row.get("lyricist_death_year")
+            if not (
+                isinstance(c_death, (int, float))
+                and isinstance(l_death, (int, float))
+                and int(c_death) <= 1950
+                and int(l_death) <= 1950
+            ):
+                return False, "quarantined_source:openewld"
+            # Fall through to Tier 1 verification below
+        elif has_art4_license or is_art4_flag:
+            for lic in licenses_found:
+                if not _is_valid_art4_license(lic):
+                    if BLOCKED_LICENSE_RE.search(lic):
+                        return False, f"blocked_license:{lic}"
+                    return False, f"non_allowlisted_license:{lic}"
+            return True, f"ART4_FAIR_USE_PRIVATE_TRAIN:{effective_art4_slug}"
+        elif effective_art4_slug in ("cvc-muscima", "muscima++"):
+            # NC-licensed datasets mislabelled as PDM/CC0 without Art. 4 tagging must fail P0
+            return False, f"quarantined_source:{effective_art4_slug}"
+
+    # --- Tier 1: Public Commercial Allowlist ---
     norm_licenses: List[str] = []
     for lic in licenses_found:
         if BLOCKED_LICENSE_RE.search(lic):
@@ -1754,7 +1869,7 @@ def check_license_compliance(row: Dict[str, Any]) -> Tuple[bool, str]:
             return False, f"non_allowlisted_license:{lic}"
         norm_licenses.append(lic_norm)
 
-    # 20c PD gate (§6.1 line 3)
+    # 20c PD gate (§6.1)
     # 1. Check XML/row rights/creator text for copyright markers
     for rk in ("rights", "xml_rights", "xml_creator", "copyright"):
         rv = row.get(rk)
@@ -1762,7 +1877,7 @@ def check_license_compliance(row: Dict[str, Any]) -> Tuple[bool, str]:
             if COPYRIGHT_MARKER_RE.search(rv) and not NO_COPYRIGHT_EXEMPT_RE.search(rv):
                 return False, f"pd_20c_copyright_marker:{rk}"
 
-    # 2. If relying on PD/PDM (not CC0/CC-BY/MIT/Apache-2.0) and death_year > 1950 -> reject
+    # 2. If relying on PD/PDM (not CC0/CC-BY/MIT/BSD/Apache-2.0) and death_year > 1950 -> reject
     all_modern_open = all(bool(MODERN_OPEN_LICENSE_RE.match(l.strip())) for l in norm_licenses)
     if not all_modern_open:
         death_yr = _extract_death_year(row)
@@ -3569,6 +3684,8 @@ def audit_rows(
     # Per-row P0 violation trackers
     license_ok = 0
     license_bad = 0
+    art4_private_train_rows = 0
+    art4_slug_counts: Counter = Counter()
     license_counts: Counter = Counter()
     violation_reasons: Counter = Counter()
     legal_chain_fail_count = 0
@@ -3708,11 +3825,14 @@ def audit_rows(
                     if t_tier == "distinctive":
                         printed_distinctive_text_rows += 1
 
-        # Axis 6: License & quarantine & 20c-PD
+        # Axis 6: License & quarantine & 20c-PD (3-Tier Policy)
         ok, reason = check_license_compliance(row)
         if ok:
             license_ok += 1
             license_counts[reason] += 1
+            if reason.startswith("ART4_FAIR_USE_PRIVATE_TRAIN:"):
+                art4_private_train_rows += 1
+                art4_slug_counts[reason.split(":", 1)[1]] += 1
         else:
             license_bad += 1
             violation_reasons[reason] += 1
@@ -5171,11 +5291,16 @@ def audit_rows(
             "non_full_music_count": non_bekern_full_count,
             "non_full_music_samples": non_bekern_full_samples,
         },
+        "art4_private_train_rows": art4_private_train_rows,
+        "art4_private_train_status": ART4_PASS_STATUS if art4_private_train_rows > 0 else "NONE",
         "license_compliance": {
             "compliant_count": license_ok,
             "non_compliant_count": license_bad,
             "non_compliant_share": _pct(license_bad, total),
             "pass": license_bad == 0,
+            "art4_private_train_rows": art4_private_train_rows,
+            "art4_private_train_status": ART4_PASS_STATUS if art4_private_train_rows > 0 else "NONE",
+            "art4_private_train_slugs": dict(art4_slug_counts.most_common()),
             "violation_reasons": dict(violation_reasons.most_common(20)),
             "license_distribution": _dist_dict(license_counts, total),
         },
@@ -5377,6 +5502,11 @@ def render_markdown(report: Dict[str, Any]) -> str:
             f"- **License & Quarantine (P0):** {'PASS' if lic['pass'] else 'FAIL'} "
             f"({lic['compliant_count']:,} ok, {lic['non_compliant_count']:,} violations)"
         )
+        if sec.get("art4_private_train_rows", 0) > 0:
+            lines.append(
+                f"- **Tier-2 Art. 4 / § 107 Private-Training-Only:** {ART4_PASS_STATUS} "
+                f"({sec['art4_private_train_rows']:,} rows: {lic.get('art4_private_train_slugs', {})})"
+            )
         jc = sec.get("joint_coverage_v4")
         if isinstance(jc, dict) and jc.get("enabled"):
             jc_verdict = "PASS" if jc.get("p0_pass", True) else "FAIL"
@@ -5500,6 +5630,8 @@ def emit_legal_ledger(
             "compliant_count": primary.get("license_compliance", {}).get("compliant_count", 0),
             "non_compliant_count": primary.get("license_compliance", {}).get("non_compliant_count", 0),
             "pass": bool(primary.get("license_compliance", {}).get("pass", True)),
+            "art4_private_train_rows": primary.get("art4_private_train_rows", 0),
+            "art4_private_train_status": primary.get("art4_private_train_status", "NONE"),
         },
         "era_breakdown": primary.get("era_distribution", {}),
         "domain_breakdown": primary.get("domain_distribution", {}),
