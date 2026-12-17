@@ -4934,6 +4934,7 @@ def _compute_unlikelihood_loss(
     staff_id: int = 250,
     pitch_id_max: int = 6,
     window: int = 256,
+    dead_token_ids: Optional[Sequence[int]] = None,
 ) -> torch.Tensor:
     """Vectorized token-level unlikelihood loss ``-log(1 - p(c))`` on:
       1. Repeated 4-gram continuations ``c != target`` within a causal sliding window.
@@ -4993,15 +4994,27 @@ def _compute_unlikelihood_loss(
 
     neg_mask = neg_cnt > 0
     neg_mask.scatter_(-1, safe_tgt.unsqueeze(-1), False)
-    if 0 <= pad_id < vocab_sz:
-        neg_mask[:, :, pad_id] = False
+    dead_id_set = (
+        {int(i) for i in dead_token_ids if 0 <= int(i) < vocab_sz}
+        if dead_token_ids is not None
+        else set(_get_dead_token_ids(vocab_sz, int(pad_id)))
+    )
+    if 0 <= int(pad_id) < vocab_sz:
+        dead_id_set.add(int(pad_id))
+    for did in dead_id_set:
+        neg_mask[:, :, did] = False
     neg_mask = neg_mask & valid_bt.unsqueeze(-1)
 
     n_neg = neg_mask.sum()
     if int(n_neg.item()) <= 0:
         return logits.new_zeros((), dtype=torch.float32)
 
-    probs = F.softmax(logits.float(), dim=-1)
+    logits_f = logits.float().clone()
+    if dead_id_set:
+        dead_col = torch.zeros(vocab_sz, dtype=torch.bool, device=logits_f.device)
+        dead_col[sorted(dead_id_set)] = True
+        logits_f = logits_f.masked_fill(dead_col, -1e30)
+    probs = F.softmax(logits_f, dim=-1)
     ul_terms = -torch.log((1.0 - probs).clamp(min=1e-6)) * neg_mask.to(dtype=probs.dtype)
     return ul_terms.sum() / n_neg.to(dtype=probs.dtype)
 
@@ -6957,7 +6970,13 @@ def forward_and_loss_v2(
 
     # Vectorized token-level unlikelihood loss (--unlikelihood-weight > 0; 0% overhead when 0.0).
     if float(unlikelihood_weight) > 0.0 and "ce_loss" in losses and out.get("logits") is not None:
-        _tok2id_ul = bekern_full.FULL_TOKEN_TO_ID if bool(getattr(model.cfg, "bekern_full", False)) else data.TOKEN_TO_ID
+        _is_bf_ul = bool(getattr(model.cfg, "bekern_full", False))
+        _tok2id_ul = bekern_full.FULL_TOKEN_TO_ID if _is_bf_ul else data.TOKEN_TO_ID
+        _ul_dead_ids = _get_dead_token_ids(
+            int(out["logits"].shape[-1]),
+            pad_tok_eff,
+            is_bekern_full=_is_bf_ul,
+        )
         _ul_loss = _compute_unlikelihood_loss(
             out["logits"],
             tgt_in,
@@ -6965,6 +6984,7 @@ def forward_and_loss_v2(
             pad_id=pad_tok_eff,
             bar_rest_id=int(_tok2id_ul.get("bar-rest", 95)),
             staff_id=int(_tok2id_ul.get("<staff>", 250)),
+            dead_token_ids=_ul_dead_ids,
         ).to(dtype=losses["loss"].dtype)
         losses["unlikelihood_loss"] = _ul_loss
         losses["loss"] = losses["loss"] + float(unlikelihood_weight) * _ul_loss
@@ -10866,6 +10886,7 @@ def _eval_online_hpo_val_losses(
         return (float("nan"), {}, None, None) if return_photo_split else (float("nan"), {})
     was_training = model.training
     pad_id = int(model.cfg.resolved_pad_id())
+    is_bekern_full = bool(getattr(model.cfg, "bekern_full", False))
     bucket_sums: Dict[str, float] = {}
     bucket_counts: Dict[str, int] = {}
     clean_sum = 0.0
@@ -10898,11 +10919,83 @@ def _eval_online_hpo_val_losses(
                 with amp_ctx:
                     out = model(images, tgt_in, return_aux=False, return_mtp=False)
                     logits = out["logits"]
-                    ce = F.cross_entropy(
-                        logits.float().reshape(-1, int(logits.shape[-1])),
-                        tgt_out.reshape(-1),
-                        ignore_index=pad_id,
+                v_sz = int(logits.shape[-1])
+                if v_sz <= 0:
+                    continue
+                dead_ids = _get_dead_token_ids(v_sz, pad_id, is_bekern_full=is_bekern_full)
+                dead_col = torch.zeros(v_sz, dtype=torch.bool, device=logits.device)
+                if dead_ids:
+                    dead_col[list(dead_ids)] = True
+                sup_bv = dead_col.unsqueeze(0)
+                safe_t = tgt_out.clamp(min=0, max=max(0, v_sz - 1))
+
+                use_layer_ce = is_bekern_full or (
+                    item.get("layer_mask") is not None and bekern_full.is_bekern_full_vocab_size(v_sz)
+                )
+                if use_layer_ce:
+                    post_ps_out: Optional[torch.Tensor] = None
+                    eff_close_ps_idx: Optional[torch.Tensor] = None
+                    if tgt_out.shape[1] > 0:
+                        is_ps_close = tgt_out == bekern_full.PREV_STATE_CLOSE_ID
+                        has_ps_close = is_ps_close.any(dim=1)
+                        eff_close_ps_idx = torch.where(
+                            has_ps_close,
+                            is_ps_close.to(torch.long).argmax(dim=1),
+                            torch.full((int(tgt_out.shape[0]),), -1, device=tgt_out.device, dtype=torch.long),
+                        )
+                        pos_out = torch.arange(
+                            int(tgt_out.shape[1]), device=tgt_out.device, dtype=torch.long
+                        ).unsqueeze(0)
+                        post_ps_out = pos_out > eff_close_ps_idx.unsqueeze(1)
+                    if item.get("layer_mask") is not None:
+                        eff_layer_masks = torch.tensor(
+                            [int(item["layer_mask"])], device=tgt_out.device, dtype=torch.long
+                        )
+                    else:
+                        bv = str(item.get("bekern_version", "") or "").strip().lower()
+                        default_bits = bekern_full.SCHEMA_LAYER_BITS.get(
+                            bv, bekern_full.SCHEMA_LAYER_BITS["v2a"]
+                        )
+                        eff_layer_masks = torch.tensor(
+                            [int(default_bits)], device=tgt_out.device, dtype=torch.long
+                        )
+                        if tgt_out.shape[1] > 0:
+                            if eff_close_ps_idx is not None:
+                                schema_pos = (eff_close_ps_idx + 1).clamp(min=0, max=tgt_out.shape[1] - 1)
+                                first_toks = tgt_out.gather(1, schema_pos.unsqueeze(1)).squeeze(1)
+                            else:
+                                first_toks = tgt_out[:, 0]
+                            for s_tok, s_bits in bekern_full.SCHEMA_TOKEN_TO_BITS.items():
+                                s_tid = bekern_full.FULL_TOKEN_TO_ID[s_tok]
+                                eff_layer_masks = torch.where(
+                                    first_toks == s_tid,
+                                    torch.full_like(eff_layer_masks, s_bits),
+                                    eff_layer_masks,
+                                )
+                    valid_bt, l_sup = bekern_full.build_layer_ce_masks(
+                        tgt_out, eff_layer_masks, vocab_size=v_sz
                     )
+                    if post_ps_out is not None:
+                        valid_bt = valid_bt & post_ps_out
+                    sup_bv = sup_bv | l_sup
+                else:
+                    valid_bt = (tgt_out != pad_id) & (tgt_out >= 0) & (tgt_out < v_sz)
+
+                if bool(item.get("mask_expressive_ce", False)):
+                    expr_col = _get_expr_ce_mask_col(v_sz, logits.device)
+                    valid_bt = valid_bt & (~expr_col[safe_t])
+                    sup_bv = sup_bv | expr_col.unsqueeze(0)
+
+                valid_bt = valid_bt & (~dead_col[safe_t])
+                if not bool(valid_bt.any()):
+                    continue
+                masked_logits = logits.float().masked_fill(sup_bv.unsqueeze(1), -1e30)
+                masked_tgt = torch.where(valid_bt, tgt_out, torch.full_like(tgt_out, pad_id))
+                ce = F.cross_entropy(
+                    masked_logits.reshape(-1, v_sz),
+                    masked_tgt.reshape(-1),
+                    ignore_index=pad_id,
+                )
                 ce_val = float(ce.item())
                 if math.isfinite(ce_val):
                     total_loss += ce_val
