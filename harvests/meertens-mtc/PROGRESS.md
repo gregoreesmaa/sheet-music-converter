@@ -1,0 +1,8 @@
+# PROGRESS — `meertens-mtc`
+
+- **2026-12-17:** Live-verified `https://www.liederenbank.nl/robots.txt` (`User-Agent: * / Crawl-Delay: 30 / Disallow:` — completely open, zero AI/TDM opt-out).
+- **2026-12-17:** Live-verified `https://www.liederenbank.nl/mtc/download.php` and post-submit `collections.php` (`Set-Cookie: mimtc=ok`): **ZERO click-wrap NC contract** (voluntary guestbook form redirecting to direct SURFdrive archives).
+- **2026-12-17:** Downloaded `mtc-fs-1.0.tgz` (`258 MB`), `mtc-oglscans-1.0.tgz` (`1.64 GB`), and `mtc-fs-inst-2.0.tgz` (`900 MB`) to `D:\tmp\hw-nc-cleared\meertens-mtc\` (strictly local EU workstation; Crawl-Delay honored).
+- **2026-12-17:** Eyeballed sample recto (`_01.jpg`), verso (`_02.jpg`), and continuation (`_03.jpg`) scans. Confirmed `_02.jpg` carries archival informant/collector PII stamps (strictly excluded — NEVER extracted), ~1.3% of `_01.jpg` are 90°-rotated vertical staves (filtered out), and `_03.jpg` can be either pure typed lyrics continuation or 2nd-page music (filtered via staff-line energy gate).
+- **2026-12-17:** Converted all `3,402` paired candidates on CPU (`convert_meertens_mtc.py`) into **`1,874` verified single-page `real_hw_gold` rows** at `D:\tmp\iter36_meertens_mtc_hw.jsonl` (`1,008` strictly single-sheet `<= 2` scans + `866` verified pure-lyrics-continuation multi-sheet; `872` skipped; `656` conservative eval-leakage `dHash <= 10` drops).
+- **Next action:** Parent adds `"meertens-mtc"` to `ART4_PRIVATE_TRAIN_SLUGS` in `tmp-train/mvd/audit_hw_variance.py`, promotes into local-only `iter36` EU RTX 4080S manifest, and enforces 30-day post-training purge TTL.
