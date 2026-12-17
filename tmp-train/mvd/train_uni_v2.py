@@ -13452,16 +13452,19 @@ def run_train_v2(args: argparse.Namespace) -> Dict[str, Any]:
                 pending_history_gn.append(gn_step_t)
                 pending_history_rlvr.append(step_rlvr_row)
                 if circuit_breaker is not None:
+                    _cb_jepa_w = float(getattr(args, "jepa_loss_weight", 0.0) or 0.0)
+                    if _cb_jepa_w <= 0.0 and float(getattr(args, "jepa_prob", 0.0) or 0.0) > 0.0:
+                        _cb_jepa_w = 1.0
                     _cb_hwl: Dict[str, Optional[torch.Tensor]] = {
-                        "mtp": acc_t[_acc_idx["mtp_loss"]],
-                        "stroke_hog": acc_t[_acc_idx["stroke_hog_loss"]],
-                        "sys_y": acc_t[_acc_idx["sys_y_loss"]],
-                        "sys_count": acc_t[_acc_idx["sys_count_loss"]],
-                        "text_aux": acc_t[_acc_idx["text_aux_loss"]],
-                        "bd3_repair": acc_t[_acc_idx["bd3_repair_loss"]],
-                        "style_adv": acc_t[_acc_idx["style_adv_loss"]],
-                        "tag_insert": acc_t[_acc_idx["tag_insert_loss"]],
-                        "jepa": acc_t[_acc_idx["jepa_loss"]] if jepa_step_ran else None,
+                        "mtp": acc_t[_acc_idx["mtp_loss"]] * float(getattr(args, "mtp_loss_weight", 0.0) or 0.0),
+                        "stroke_hog": acc_t[_acc_idx["stroke_hog_loss"]] * float(getattr(args, "stroke_hog_weight", 0.0) or 0.0),
+                        "sys_y": acc_t[_acc_idx["sys_y_loss"]] * float(getattr(args, "sys_y_loss_weight", 0.0) or 0.0),
+                        "sys_count": acc_t[_acc_idx["sys_count_loss"]] * float(getattr(args, "sys_count_loss_weight", 0.0) or 0.0),
+                        "text_aux": acc_t[_acc_idx["text_aux_loss"]] * float(getattr(args, "text_aux_loss_weight", 0.0) or 0.0),
+                        "bd3_repair": acc_t[_acc_idx["bd3_repair_loss"]] * float(getattr(args, "bd3_repair_weight", 0.0) or 0.0),
+                        "style_adv": acc_t[_acc_idx["style_adv_loss"]] * float(getattr(args, "g11_style_adv_weight", 0.0) or 0.0),
+                        "tag_insert": acc_t[_acc_idx["tag_insert_loss"]] * float(getattr(args, "tag_insert_loss_weight", 0.0) or 0.0),
+                        "jepa": (acc_t[_acc_idx["jepa_loss"]] * _cb_jepa_w) if jepa_step_ran else None,
                     }
                     circuit_breaker.record_step(
                         ce_loss=acc_t[_acc_idx["ce_loss"]],
