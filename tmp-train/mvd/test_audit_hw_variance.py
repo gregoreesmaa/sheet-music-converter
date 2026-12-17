@@ -262,14 +262,26 @@ def test_tiers_orientation_photo_and_caps():
     assert rep["instrumentation_tier_distribution"]["T3"]["count"] == 8
     assert rep["style_distribution"]["jazz_lead_sheet"]["count"] == 8
 
-    # Both composer & work caps are now P0 blockers in v3!
+    # Real-HW-only manifest: composer & work caps are P1/Advisory per Real-HW Scarcity Policy (not P0 blockers!)
     p0_codes = {b["code"] for b in rep["p0_blockers"]}
-    assert "composer_cap_exceeded" in p0_codes
-    assert "work_cap_exceeded" in p0_codes
+    p1_codes = {w["code"] for w in rep["p1_warnings"]}
+    assert rep["real_hw_scarcity_advisory"] is True
+    assert "composer_cap_exceeded" not in p0_codes
+    assert "work_cap_exceeded" not in p0_codes
+    assert "composer_cap_exceeded" in p1_codes
+    assert "work_cap_exceeded" in p1_codes
     gap_cats = {g["category"] for g in rep["gap_report"]}
     assert "composer_cap" in gap_cats
     assert "work_cap" in gap_cats
     assert "license_allowlist" not in gap_cats
+
+    # Printed/mixed manifest: composer & work caps remain strict P0 blockers!
+    printed_rows = [dict(r, domain="printed", generator="musescore@4.4") for r in rows]
+    rep_p = ahv.audit_rows(printed_rows, name="unit_test_printed")
+    assert rep_p["real_hw_scarcity_advisory"] is False
+    p0_codes_p = {b["code"] for b in rep_p["p0_blockers"]}
+    assert "composer_cap_exceeded" in p0_codes_p
+    assert "work_cap_exceeded" in p0_codes_p
 
 
 def test_cli_end_to_end_and_strict_mode(tmp_path: Path):
@@ -386,23 +398,72 @@ def test_axis2_pre_engraved_mislabel_and_invalid_dims():
 
 
 def test_axis3_era_floors_and_caps_real_and_synth_hw():
-    # Real HW violations: <=18c > 45%, 19c < 20%, 20c_21c < 35%, unknown > 5%
+    # Real HW era concentration is P1 / Advisory per Real-HW Scarcity Policy (never fails P0!)
     real_bad = [_make_v3_row(i, domain="real_hw_gold", era="<=18c") for i in range(15)]
     real_bad += [_make_v3_row(i, domain="real_hw_gold", era="19c") for i in range(15, 17)]
     real_bad += [_make_v3_row(i, domain="real_hw_gold", era="20c_21c") for i in range(17, 20)]
     real_bad += [_make_v3_row(i, domain="real_hw_gold", era="unknown", composer="Anon") for i in range(20, 23)]
     rep_r = ahv.audit_rows(real_bad)
-    codes_r = {b["code"] for b in rep_r["p0_blockers"]}
-    assert "real_hw_era_18c_cap" in codes_r
-    assert "real_hw_era_19c_floor" in codes_r
-    assert "real_hw_era_20c_21c_floor" in codes_r
-    assert "real_hw_era_unknown_cap" in codes_r
+    p0_codes_r = {b["code"] for b in rep_r["p0_blockers"]}
+    p1_codes_r = {w["code"] for w in rep_r["p1_warnings"]}
+    for code in ("real_hw_era_18c_cap", "real_hw_era_19c_floor", "real_hw_era_20c_21c_floor", "real_hw_era_unknown_cap"):
+        assert code not in p0_codes_r
+        assert code in p1_codes_r
 
-    # Synth HW violations: 20c_21c > 65% (too high) and < 50% (too low)
+    # Synth HW violations remain strict P0: 20c_21c > 65% (too high) and < 50% (too low)
     synth_hi = [_make_v3_row(i, domain="hw_sim", era="20c_21c") for i in range(20)]
     assert "synth_hw_era_20c_21c_band" in {b["code"] for b in ahv.audit_rows(synth_hi)["p0_blockers"]}
     synth_lo = [_make_v3_row(i, domain="hw_sim", era="19c") for i in range(20)]
     assert "synth_hw_era_20c_21c_band" in {b["code"] for b in ahv.audit_rows(synth_lo)["p0_blockers"]}
+
+
+def test_real_hw_scarcity_policy_passes_p0_and_reports_p1_advisory():
+    # 100% single composer (Bach), 100% single work, 100% <=18c, clean commercial license, valid p_eff
+    rows = []
+    for i in range(20):
+        is_photo = i < 13  # 65% photo -> p_eff=0.65 in [0.55, 0.68]
+        rows.append(
+            _make_v3_row(
+                i,
+                domain="real_hw_gold",
+                era="<=18c",
+                composer="Bach, Johann Sebastian",
+                work_id="bwv_9999_verified",
+                capture="photo" if is_photo else "clean",
+                image=f"D:/tmp/real_hw_{i}_photo.jpg" if is_photo else f"D:/tmp/real_hw_{i}.jpg",
+                license="PDM 1.0",
+            )
+        )
+    rep = ahv.audit_rows(rows, name="real_hw_scarcity_test", p_on=0.0)
+    assert rep["p0_pass"] is True, f"Unexpected P0 blockers: {rep['p0_blockers']}"
+    assert rep["p0_blocker_count"] == 0
+    assert rep["real_hw_scarcity_advisory"] is True
+    assert rep["composer_cap_flagged"] is True
+    assert rep["work_cap_flagged"] is True
+
+    p1_by_code = {w["code"]: w["message"] for w in rep["p1_warnings"]}
+    for code in (
+        "real_hw_era_18c_cap",
+        "real_hw_era_19c_floor",
+        "real_hw_era_20c_21c_floor",
+        "composer_cap_exceeded",
+        "work_cap_exceeded",
+    ):
+        assert code in p1_by_code
+        assert "Real-HW Scarcity Policy" in p1_by_code[code]
+
+    # Commercial allowlist & eval-leakage MUST remain strict P0 even on real-HW manifests!
+    rows_bad_lic = list(rows)
+    rows_bad_lic[0] = dict(rows_bad_lic[0], license="CC-BY-NC 4.0")
+    rep_lic = ahv.audit_rows(rows_bad_lic, name="real_hw_bad_lic", p_on=0.0)
+    assert rep_lic["p0_pass"] is False
+    assert "license_allowlist" in {b["code"] for b in rep_lic["p0_blockers"]}
+
+    rows_bad_eval = list(rows)
+    rows_bad_eval[0] = dict(rows_bad_eval[0], title="Dichterliebe Op. 48")
+    rep_eval = ahv.audit_rows(rows_bad_eval, name="real_hw_bad_eval", p_on=0.0)
+    assert rep_eval["p0_pass"] is False
+    assert "eval_leakage" in {b["code"] for b in rep_eval["p0_blockers"]}
 
 
 def test_axis4_resolution_capture_p_eff_and_double_deg():

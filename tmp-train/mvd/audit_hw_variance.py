@@ -145,6 +145,9 @@ REAL_HW_ERA_20C_21C_FLOOR = 0.35
 ERA_UNKNOWN_CAP = 0.05
 SYNTH_HW_ERA_20C_21C_MIN = 0.50
 SYNTH_HW_ERA_20C_21C_MAX = 0.65
+REAL_HW_SCARCITY_ADVISORY_TAG = (
+    "[P1 / Advisory — Real-HW Scarcity Policy: keep all verified real HW; balance via sampler + synth-HW]"
+)
 
 # Legacy aliases kept for backward compatibility
 ERA_19_21_FLOOR = 0.35
@@ -457,10 +460,6 @@ CORPUS_RATIO_P0_CODES = frozenset({
     "neg_control_hard_cap",
     "neg_control_band",
     "harm_page_rate",
-    "real_hw_era_unknown_cap",
-    "real_hw_era_18c_cap",
-    "real_hw_era_19c_floor",
-    "real_hw_era_20c_21c_floor",
     "synth_hw_era_unknown_cap",
     "synth_hw_era_20c_21c_band",
     "global_p_eff_band",
@@ -2164,24 +2163,46 @@ def build_gap_report(summary: Dict[str, Any]) -> List[Dict[str, Any]]:
 
     if summary["composer_cap_flagged"]:
         top_c = summary["top_composers"][0] if summary["top_composers"] else {}
-        gaps.append({
-            "priority": "CRITICAL",
-            "category": "composer_cap",
-            "message": (
-                f"Top composer '{top_c.get('name')}' accounts for {top_c.get('share', 0)*100:.1f}% "
-                "(exceeds <=15% P0 cap)."
-            ),
-        })
+        if summary.get("real_hw_scarcity_advisory"):
+            gaps.append({
+                "priority": "MEDIUM",
+                "category": "composer_cap",
+                "message": (
+                    f"{REAL_HW_SCARCITY_ADVISORY_TAG} "
+                    f"Top composer '{top_c.get('name')}' accounts for {top_c.get('share', 0)*100:.1f}% "
+                    "(exceeds <=15% advisory cap)."
+                ),
+            })
+        else:
+            gaps.append({
+                "priority": "CRITICAL",
+                "category": "composer_cap",
+                "message": (
+                    f"Top composer '{top_c.get('name')}' accounts for {top_c.get('share', 0)*100:.1f}% "
+                    "(exceeds <=15% P0 cap)."
+                ),
+            })
     if summary["work_cap_flagged"]:
         top_w = summary["top_works"][0] if summary["top_works"] else {}
-        gaps.append({
-            "priority": "CRITICAL",
-            "category": "work_cap",
-            "message": (
-                f"Top work '{top_w.get('work_id')}' accounts for {top_w.get('share', 0)*100:.1f}% "
-                "(exceeds <=5% P0 cap)."
-            ),
-        })
+        if summary.get("real_hw_scarcity_advisory"):
+            gaps.append({
+                "priority": "MEDIUM",
+                "category": "work_cap",
+                "message": (
+                    f"{REAL_HW_SCARCITY_ADVISORY_TAG} "
+                    f"Top work '{top_w.get('work_id')}' accounts for {top_w.get('share', 0)*100:.1f}% "
+                    "(exceeds <=5% advisory cap)."
+                ),
+            })
+        else:
+            gaps.append({
+                "priority": "CRITICAL",
+                "category": "work_cap",
+                "message": (
+                    f"Top work '{top_w.get('work_id')}' accounts for {top_w.get('share', 0)*100:.1f}% "
+                    "(exceeds <=5% P0 cap)."
+                ),
+            })
 
     seen_codes = {"license_allowlist", "composer_cap_exceeded", "work_cap_exceeded"}
     for b in summary.get("p0_blockers", []):
@@ -2193,6 +2214,8 @@ def build_gap_report(summary: Dict[str, Any]) -> List[Dict[str, Any]]:
             "message": f"[Axis {b['axis']} P0] {b['message']}",
         })
     for w in summary.get("p1_warnings", []):
+        if w["code"] in seen_codes:
+            continue
         gaps.append({
             "priority": "MEDIUM",
             "category": w["code"],
@@ -4389,23 +4412,40 @@ def audit_rows(
     if invalid_dims_count > 0:
         add_p0(2, "invalid_dims", f"{invalid_dims_count} rows have invalid image dimensions (<= 0).")
 
-    # --- AXIS 3 P0 ---
+    # --- AXIS 3: Real-HW Era (P1 / Advisory — Real-HW Scarcity Policy) & Synth-HW Era (P0) ---
     n_real_hw = sum(real_hw_era_counts.values())
+    is_real_hw_only_manifest = conc_denom > 0 and n_real_hw == conc_denom
     if n_real_hw >= min_distribution_rows:
         unk_real = real_hw_era_counts.get("unknown", 0) / n_real_hw
         if unk_real > ERA_UNKNOWN_CAP:
-            add_p0(3, "real_hw_era_unknown_cap", f"Real-HW `era=unknown` is {unk_real*100:.2f}% (> 5.0% P0 cap).")
+            add_p1(
+                3,
+                "real_hw_era_unknown_cap",
+                f"{REAL_HW_SCARCITY_ADVISORY_TAG} Real-HW `era=unknown` is {unk_real*100:.2f}% (> 5.0% advisory cap).",
+            )
         known_real = n_real_hw - real_hw_era_counts.get("unknown", 0)
         if known_real > 0:
             s18 = real_hw_era_counts.get("<=18c", 0) / known_real
             s19 = real_hw_era_counts.get("19c", 0) / known_real
             s20 = real_hw_era_counts.get("20c_21c", 0) / known_real
             if s18 > REAL_HW_ERA_18C_CAP:
-                add_p0(3, "real_hw_era_18c_cap", f"Real-HW `<=18c` is {s18*100:.2f}% (> 45.0% P0 cap).")
+                add_p1(
+                    3,
+                    "real_hw_era_18c_cap",
+                    f"{REAL_HW_SCARCITY_ADVISORY_TAG} Real-HW `<=18c` is {s18*100:.2f}% (> 45.0% advisory cap).",
+                )
             if s19 < REAL_HW_ERA_19C_FLOOR:
-                add_p0(3, "real_hw_era_19c_floor", f"Real-HW `19c` is {s19*100:.2f}% (< 20.0% P0 floor).")
+                add_p1(
+                    3,
+                    "real_hw_era_19c_floor",
+                    f"{REAL_HW_SCARCITY_ADVISORY_TAG} Real-HW `19c` is {s19*100:.2f}% (< 20.0% advisory floor).",
+                )
             if s20 < REAL_HW_ERA_20C_21C_FLOOR:
-                add_p0(3, "real_hw_era_20c_21c_floor", f"Real-HW `20c_21c` is {s20*100:.2f}% (< 35.0% P0 floor).")
+                add_p1(
+                    3,
+                    "real_hw_era_20c_21c_floor",
+                    f"{REAL_HW_SCARCITY_ADVISORY_TAG} Real-HW `20c_21c` is {s20*100:.2f}% (< 35.0% advisory floor).",
+                )
 
     n_synth_hw = sum(synth_hw_era_counts.values())
     if n_synth_hw >= min_distribution_rows:
@@ -4484,17 +4524,31 @@ def audit_rows(
 
     if conc_denom >= min_distribution_rows:
         if top_composer_share > COMPOSER_CAP:
-            add_p0(
-                5,
-                "composer_cap_exceeded",
-                f"Top composer '{top_composers[0]['name']}' share is {top_composer_share*100:.2f}% (> 15.0% P0 cap).",
-            )
+            if is_real_hw_only_manifest:
+                add_p1(
+                    5,
+                    "composer_cap_exceeded",
+                    f"{REAL_HW_SCARCITY_ADVISORY_TAG} Top real-HW composer '{top_composers[0]['name']}' share is {top_composer_share*100:.2f}% (> 15.0% advisory cap).",
+                )
+            else:
+                add_p0(
+                    5,
+                    "composer_cap_exceeded",
+                    f"Top composer '{top_composers[0]['name']}' share is {top_composer_share*100:.2f}% (> 15.0% P0 cap).",
+                )
         if top_work_share > WORK_CAP:
-            add_p0(
-                5,
-                "work_cap_exceeded",
-                f"Top work '{top_works[0]['work_id']}' share is {top_work_share*100:.2f}% (> 5.0% P0 cap).",
-            )
+            if is_real_hw_only_manifest:
+                add_p1(
+                    5,
+                    "work_cap_exceeded",
+                    f"{REAL_HW_SCARCITY_ADVISORY_TAG} Top real-HW work '{top_works[0]['work_id']}' share is {top_work_share*100:.2f}% (> 5.0% advisory cap).",
+                )
+            else:
+                add_p0(
+                    5,
+                    "work_cap_exceeded",
+                    f"Top work '{top_works[0]['work_id']}' share is {top_work_share*100:.2f}% (> 5.0% P0 cap).",
+                )
 
     if group_leak_keys:
         add_p0(5, "group_split_leak", f"{len(group_leak_keys)} group keys leaked across train/val/eval splits.", group_leak_keys[:10])
@@ -5052,6 +5106,7 @@ def audit_rows(
         "top_work_share": top_work_share,
         "work_cap_flagged": top_work_share > WORK_CAP,
         "top_works": top_works,
+        "real_hw_scarcity_advisory": is_real_hw_only_manifest,
         "domain_distribution": _dist_dict(domain_counts, total),
         "era_distribution": _dist_dict(era_counts, total),
         "real_hw_era_distribution": _dist_dict(real_hw_era_counts, n_real_hw),
@@ -5299,11 +5354,13 @@ def render_markdown(report: Dict[str, Any]) -> str:
         )
         tc = sec["top_composers"][0] if sec["top_composers"] else {"name": "none", "share": 0.0}
         tw = sec["top_works"][0] if sec["top_works"] else {"work_id": "none", "share": 0.0}
+        cap_tier = "P1 Advisory — Real-HW Scarcity Policy" if sec.get("real_hw_scarcity_advisory") else "P0"
+        cap_fail_lbl = "ADVISORY" if sec.get("real_hw_scarcity_advisory") else "FAIL"
         lines.append(
-            f"- **Concentration Caps (P0):** top composer `{tc['name']}` = {tc['share']*100:.1f}% "
-            f"({'FAIL >15%' if sec['composer_cap_flagged'] else 'OK <=15%'}) | "
+            f"- **Concentration Caps ({cap_tier}):** top composer `{tc['name']}` = {tc['share']*100:.1f}% "
+            f"({f'{cap_fail_lbl} >15%' if sec['composer_cap_flagged'] else 'OK <=15%'}) | "
             f"top work `{tw['work_id']}` = {tw['share']*100:.1f}% "
-            f"({'FAIL >5%' if sec['work_cap_flagged'] else 'OK <=5%'})"
+            f"({f'{cap_fail_lbl} >5%' if sec['work_cap_flagged'] else 'OK <=5%'})"
         )
         era_str = ", ".join(
             f"{k}={sec['era_distribution'].get(k, {}).get('share', 0)*100:.1f}%"
