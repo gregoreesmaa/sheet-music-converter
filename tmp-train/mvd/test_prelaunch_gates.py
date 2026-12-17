@@ -1046,3 +1046,325 @@ def test_tier_b_run_prelaunch_gate_and_conftest_options(request: pytest.FixtureR
     assert len(rep["stop_grad"]) == 1
     assert rep["stop_grad"][0]["shared_max_grad"] == 0.0
     assert rep["budget"]["n_microbatches"] == 2
+
+
+# ---------------------------------------------------------------------------
+# Gate 3b: In-Process OMR-Only Canary Runner (run_internal_canary12)
+# ---------------------------------------------------------------------------
+
+
+def _write_tiny_canary_png(path: Path, size: Tuple[int, int] = (32, 32)) -> None:
+    from PIL import Image
+
+    path.parent.mkdir(parents=True, exist_ok=True)
+    Image.new("RGB", size, color=(255, 255, 255)).save(path)
+
+
+class _StubCanaryTokenizer:
+    def __init__(self, id_to_tok: Dict[int, str]) -> None:
+        self._id_to_tok = dict(id_to_tok)
+        self.tok_to_id = {v: k for k, v in id_to_tok.items()}
+
+    def decode(self, ids: Sequence[int], skip_special: bool = True) -> List[str]:
+        out: List[str] = []
+        for raw_i in ids:
+            t = self._id_to_tok.get(int(raw_i))
+            if t is None:
+                continue
+            if skip_special and t in ("<bos>", "<pad>", "<eos>"):
+                if t == "<eos>":
+                    break
+                continue
+            out.append(t)
+        return out
+
+
+class _StubCanaryModel(nn.Module):
+    def __init__(self, outputs: Sequence[Sequence[int]], *, raise_on_idx: Optional[int] = None) -> None:
+        super().__init__()
+        self.cfg = uni_omr_v2.UniOMRv2Config(d_model=32, n_heads=2, n_kv_heads=1, n_dec_layers=1)
+        self.dummy = nn.Parameter(torch.zeros(1))
+        self._outputs = [list(seq) for seq in outputs]
+        self._call_idx = 0
+        self._raise_on_idx = raise_on_idx
+        self.observed_training_flags: List[bool] = []
+        self.observed_inference_mode: List[bool] = []
+
+    def generate(self, images: torch.Tensor, max_len: int = 512, return_text_spans: bool = False) -> torch.Tensor:
+        del images, return_text_spans
+        idx = self._call_idx
+        self._call_idx += 1
+        self.observed_training_flags.append(bool(self.training))
+        self.observed_inference_mode.append(bool(torch.is_inference_mode_enabled()))
+        if self._raise_on_idx is not None and idx == self._raise_on_idx:
+            raise RuntimeError("injected stub decode failure")
+        seq = self._outputs[idx % len(self._outputs)][:max_len]
+        return torch.tensor([seq], dtype=torch.long)
+
+
+def _make_stub_canary_fixture(
+    tmp_path: Path,
+    *,
+    music_bekerns: Sequence[str],
+    n_nc: int = 1,
+) -> Tuple[Path, _StubCanaryTokenizer]:
+    vocab = [
+        "<pad>",
+        "<bos>",
+        "<eos>",
+        "clef-G-2",
+        "key+0",
+        "time-4-4",
+        "C",
+        "4",
+        "quarter",
+        "=",
+        "<no_music>",
+        "D",
+    ]
+    tok = _StubCanaryTokenizer({i: t for i, t in enumerate(vocab)})
+    rows: List[Dict[str, Any]] = []
+    for i, bk in enumerate(music_bekerns):
+        rel = f"imgs/m_{i:02d}.png"
+        _write_tiny_canary_png(tmp_path / rel)
+        rows.append(
+            {
+                "page_id": f"music_{i:02d}",
+                "canary_bucket": "printed",
+                "image": rel,
+                "bekern": bk,
+                "is_neg_control": False,
+            }
+        )
+    for j in range(n_nc):
+        rel = f"imgs/nc_{j:02d}.png"
+        _write_tiny_canary_png(tmp_path / rel)
+        rows.append(
+            {
+                "page_id": f"nc_{j:02d}",
+                "canary_bucket": "neg_control",
+                "image": rel,
+                "bekern": "",
+                "is_neg_control": True,
+            }
+        )
+    mpath = tmp_path / "canary_test.jsonl"
+    mpath.write_text("\n".join(json.dumps(r) for r in rows) + "\n", encoding="utf-8")
+    return mpath, tok
+
+
+def test_run_internal_canary12_pass_metrics_and_out_json(tmp_path: Path) -> None:
+    bk = "clef-G-2 key+0 time-4-4 C 4 quarter ="
+    mpath, tok = _make_stub_canary_fixture(tmp_path, music_bekerns=[bk, bk], n_nc=1)
+    t2i = tok.tok_to_id
+    music_ids = [t2i["<bos>"]] + [t2i[t] for t in bk.split()] + [t2i["<eos>"]]
+    nc_ids = [t2i["<bos>"], t2i["<no_music>"], t2i["<eos>"]]
+
+    model = _StubCanaryModel([music_ids, music_ids, nc_ids]).train()
+    out_json = tmp_path / "canary_result.json"
+    out_jsonl = tmp_path / "canary_results.jsonl"
+
+    res = pg.run_internal_canary12(
+        model,
+        tok,
+        mpath,
+        torch.device("cpu"),
+        max_new_tokens=64,
+        out_json=out_json,
+    )
+    assert model.training is True
+    assert model.observed_training_flags == [False, False, False]
+    assert model.observed_inference_mode == [True, True, True]
+    assert res["passed"] is True
+    assert res["reason"] == "ok"
+    assert res["n_pages"] == 3
+    assert res["n_music_pages"] == 2
+    assert res["n_nc_pages"] == 1
+    assert res["norm_edit_sim"] == pytest.approx(1.0)
+    assert res["token_acc_proxy"] == pytest.approx(1.0)
+    assert res["zero_bar_rate"] == pytest.approx(0.0)
+    assert res["nc_pass_rate"] == pytest.approx(1.0)
+    assert res["repeat_loop_rate"] == pytest.approx(0.0)
+    assert res["mean_len"] > 0.0
+    assert res["elapsed_sec"] >= 0.0
+    assert out_json.is_file()
+    parsed = json.loads(out_json.read_text(encoding="utf-8"))
+    assert parsed["passed"] is True
+
+    # JSONL appends two separate records across calls
+    pg.run_internal_canary12(model, tok, mpath, torch.device("cpu"), max_new_tokens=64, out_json=out_jsonl, step=500)
+    pg.run_internal_canary12(model, tok, mpath, torch.device("cpu"), max_new_tokens=64, out_json=out_jsonl, step=1000)
+    lines = [ln for ln in out_jsonl.read_text(encoding="utf-8").splitlines() if ln.strip()]
+    assert len(lines) == 2
+    assert json.loads(lines[0])["step"] == 500
+    assert json.loads(lines[1])["step"] == 1000
+
+
+def test_run_internal_canary12_red_flag_aborts(tmp_path: Path) -> None:
+    bk = "clef-G-2 key+0 time-4-4 C 4 quarter ="
+    mpath, tok = _make_stub_canary_fixture(tmp_path, music_bekerns=[bk, bk], n_nc=2)
+    t2i = tok.tok_to_id
+    good_music = [t2i["<bos>"]] + [t2i[t] for t in bk.split()] + [t2i["<eos>"]]
+    zero_bar_music = [t2i["<bos>"], t2i["clef-G-2"], t2i["C"], t2i["4"], t2i["quarter"], t2i["<eos>"]]
+    nc_empty = [t2i["<bos>"], t2i["<eos>"]]
+    nc_hallucinated = [t2i["<bos>"], t2i["C"], t2i["4"], t2i["quarter"], t2i["="], t2i["<eos>"]]
+    loop_seq = [t2i["<bos>"]] + [t2i["C"], t2i["4"], t2i["quarter"], t2i["="]] * 5 + [t2i["<eos>"]]
+
+    # 1. zero_bar_rate >= 0.50 (1/2 music pages have 0 barlines)
+    m_zb = _StubCanaryModel([zero_bar_music, good_music, nc_empty, nc_empty]).train()
+    r_zb = pg.run_internal_canary12(m_zb, tok, mpath, torch.device("cpu"))
+    assert r_zb["passed"] is False
+    assert r_zb["zero_bar_rate"] == pytest.approx(0.5)
+    assert "zero_bar_rate" in r_zb["reason"]
+    assert m_zb.training is True
+
+    # 2. nc_pass_rate < 0.50 (0/2 NC pages pass)
+    m_nc = _StubCanaryModel([good_music, good_music, nc_hallucinated, nc_hallucinated]).train()
+    r_nc = pg.run_internal_canary12(m_nc, tok, mpath, torch.device("cpu"))
+    assert r_nc["passed"] is False
+    assert r_nc["nc_pass_rate"] == pytest.approx(0.0)
+    assert "nc_pass_rate" in r_nc["reason"]
+
+    # 3. repeat_loop_rate >= 0.50 (2/4 pages hit loop)
+    m_lp = _StubCanaryModel([loop_seq, loop_seq, nc_empty, nc_empty]).train()
+    r_lp = pg.run_internal_canary12(m_lp, tok, mpath, torch.device("cpu"))
+    assert r_lp["passed"] is False
+    assert r_lp["repeat_loop_rate"] == pytest.approx(0.5)
+    assert "repeat_loop_rate" in r_lp["reason"]
+
+    # 4. model.train() restored even if decode raises
+    m_err = _StubCanaryModel([good_music], raise_on_idx=1).train()
+    with pytest.raises(RuntimeError, match="injected stub decode failure"):
+        pg.run_internal_canary12(m_err, tok, mpath, torch.device("cpu"))
+    assert m_err.training is True
+
+
+def test_run_internal_canary12_tiny_v2_query_spatial_bias(tmp_path: Path) -> None:
+    torch.manual_seed(7)
+    model = _make_tiny_v2(
+        d_model=64,
+        n_heads=4,
+        n_kv_heads=2,
+        n_dec_layers=1,
+        use_query_spatial_bias=True,
+    ).train()
+
+    _write_tiny_canary_png(tmp_path / "m0.png", size=(64, 64))
+    _write_tiny_canary_png(tmp_path / "nc0.png", size=(64, 64))
+    mpath = tmp_path / "tiny_v2_canary.jsonl"
+    mpath.write_text(
+        "\n".join(
+            [
+                json.dumps({"page_id": "m0", "image": "m0.png", "bekern": "clef-G-2 C 4 quarter bar", "is_neg_control": False}),
+                json.dumps({"page_id": "nc0", "image": "nc0.png", "bekern": "", "is_neg_control": True}),
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    qbias_calls = 0
+
+    def _qbias_hook(_m: nn.Module, _inp: Any, _out: Any) -> None:
+        nonlocal qbias_calls
+        qbias_calls += 1
+
+    handles = [
+        mod.register_forward_hook(_qbias_hook)
+        for mod in model.dec_layers.modules()
+        if isinstance(mod, upgear_ribbon_head.QueryBoundedSpatialBias)
+    ]
+    assert handles, "Expected QueryBoundedSpatialBias module on tiny v2 model"
+    try:
+        res = pg.run_internal_canary12(
+            model,
+            bekern_full,
+            mpath,
+            torch.device("cpu"),
+            max_new_tokens=6,
+        )
+    finally:
+        for h in handles:
+            h.remove()
+
+    assert qbias_calls > 0
+    assert model.training is True
+    assert res["n_pages"] == 2
+
+
+def test_train_uni_v2_canary_hook_wiring_and_fallback(tmp_path: Path) -> None:
+    bk = "clef-G-2 key+0 time-4-4 C 4 quarter ="
+    mpath, tok = _make_stub_canary_fixture(tmp_path, music_bekerns=[bk], n_nc=1)
+    t2i = tok.tok_to_id
+    good_music = [t2i["<bos>"]] + [t2i[t] for t in bk.split()] + [t2i["<eos>"]]
+    zero_bar_music = [t2i["<bos>"], t2i["C"], t2i["4"], t2i["quarter"], t2i["<eos>"]]
+    nc_empty = [t2i["<bos>"], t2i["<eos>"]]
+
+    # 1. Missing manifest on stripped CI box -> graceful fallback returning None & restoring model.train()
+    m_missing = _StubCanaryModel([good_music, nc_empty]).train()
+    res_missing = train_uni_v2._run_inprocess_canary_hook(
+        model=m_missing,
+        cfg=m_missing.cfg,
+        manifest_path=tmp_path / "does_not_exist.jsonl",
+        device=torch.device("cpu"),
+        step=500,
+    )
+    assert res_missing is None
+    assert m_missing.training is True
+
+    # 2. Manifest present but images absent on stripped CI box -> graceful fallback returning None
+    mpath_no_img = tmp_path / "no_imgs.jsonl"
+    mpath_no_img.write_text(
+        json.dumps({"page_id": "x", "image": "missing_dir/x.png", "bekern": bk, "is_neg_control": False}) + "\n",
+        encoding="utf-8",
+    )
+    res_no_img = train_uni_v2._run_inprocess_canary_hook(
+        model=m_missing,
+        cfg=m_missing.cfg,
+        manifest_path=mpath_no_img,
+        device=torch.device("cpu"),
+        step=500,
+    )
+    assert res_no_img is None
+    assert m_missing.training is True
+
+    # 3. Wired hook passes via fake pg_mod wrapping pg.run_internal_canary12 with stub tokenizer
+    class _PgProxy:
+        CircuitBreakerTripped = pg.CircuitBreakerTripped
+
+        @staticmethod
+        def run_internal_canary12(model: nn.Module, _tok: Any, canary_path: Path, device: torch.device, **kw: Any) -> Dict[str, Any]:
+            return pg.run_internal_canary12(model, tok, canary_path, device, **kw)
+
+    out_dir = tmp_path / "run_out"
+    m_pass = _StubCanaryModel([good_music, nc_empty]).train()
+    res_pass = train_uni_v2._run_inprocess_canary_hook(
+        model=m_pass,
+        cfg=m_pass.cfg,
+        manifest_path=mpath,
+        device=torch.device("cpu"),
+        step=500,
+        out_dir=out_dir,
+        max_dim=64,
+        max_new_tokens=32,
+        pg_mod=_PgProxy,
+    )
+    assert res_pass is not None and res_pass["passed"] is True
+    assert (out_dir / "canary12_results.jsonl").is_file()
+    assert m_pass.training is True
+
+    # 4. Red-flag abort raises CircuitBreakerTripped and STILL restores model.train(True)
+    m_fail = _StubCanaryModel([zero_bar_music, nc_empty]).train()
+    with pytest.raises(pg.CircuitBreakerTripped, match="ABORT"):
+        train_uni_v2._run_inprocess_canary_hook(
+            model=m_fail,
+            cfg=m_fail.cfg,
+            manifest_path=mpath,
+            device=torch.device("cpu"),
+            step=1000,
+            out_dir=out_dir,
+            max_dim=64,
+            max_new_tokens=32,
+            pg_mod=_PgProxy,
+        )
+    assert m_fail.training is True

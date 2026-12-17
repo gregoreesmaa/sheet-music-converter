@@ -17,6 +17,13 @@ All numbers below are measured on disk, never projected.
 > - **Active Architecture & Plan (`Tasks 1–10`):** Converged in [`docs/superpowers/specs/2026-12-13-practical-edge-omr-library-design.md`](docs/superpowers/specs/2026-12-13-practical-edge-omr-library-design.md) (Final v14) and [`docs/superpowers/plans/2026-12-13-practical-edge-omr-library-plan.md`](docs/superpowers/plans/2026-12-13-practical-edge-omr-library-plan.md) — unifying browser/app inference around **Two-Gear `UniOMR-144M` (`v3_rebalanced_140m`, `~141M` deployed)**, `750+259=1009` fused `bekern-full`, detached 11-class + `orientation_deg` `ProseLayoutHead`, OCR-free `splitAndStitchPacketPages`, gutter-partitioned Mode-A/Mode-B stitching, and surgical `iter29_s2 -> 144M` warm-start + KD.
 > - **December 2026 Compute Rule:** **`0.00` Colab CU burn in Dec 2026** (preserve `301.79 CU` until Jan 2027); execute December GPU/CPU work on **Local RTX 4080 SUPER** (`--no-cudnn`, `7.36–8.65 GiB <= 13.5 GiB` WDDM) and **Kaggle `2×T4`/CPU**.
 
+## 2026-12-17 — `iter38` LIVE on Local RTX 4080 SUPER (`0.00` Dec Colab CU)
+
+- **`iter38` (`experiments/2026-12-17T22-25-iter38-clean-guarded-s2`, `D:\tmp\uniomr-144m-iter38`, `3e1230c`) RUNNING cleanly on Local RTX 4080 SUPER (`$0 / 0.00 CU`, `293.74` Colab CU preserved, `0` active Colab sessions):**
+  - **Startup & Safety Gates:** Tier-B startup gate PASSED (`0.017s`); startup eval leakage check PASSED (`62,718` rows, `0` overlaps vs `OMR-NorthStar v0.3` + `internal_canary12`); cleared step-20 `InLoopCircuitBreaker` cleanly after `3e1230c` weighted-aux fix.
+  - **Step-500 Stream Telemetry:** `g10=PASS | samples=3572 | jit_fallback_rate=0.0000 | p_eff=0.5957 | repeat_cap_violations=0 (max_repeat=1) | dead_knobs=none`.
+  - **Step-590 Telemetry:** `~2.9 s/step`, `loss=0.2962` (`ce=0.0418`, `mtp=0.0481`, `hog=0.0436`, `sys_y=0.0261`, `ti=2.0202`, `jepa=0.0671`), `gn_m=0.29`, `gn_a=0.34`, `GPU util=88%`, `VRAM=13.65 GiB <= 13.8 GiB`, `60°C`.
+
 ## 2026-12-17 — `iter35_16k_ema_ocrv5` (`Tier-W NS = 68.55` ATH), 3-Tier Legal Policy & `7.61×` Real-HW GOLD, Forensic Fixes, and `iter36` LIVE (`0.00` Dec Colab CU)
 
 - **`iter35_16k_ema_ocrv5` (`OMR-NorthStar v0.3`, `261p`, `24/24` NC PASS):**

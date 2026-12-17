@@ -14,10 +14,13 @@ Provides two-tier unbypassable guardrails:
 
 from __future__ import annotations
 
+import contextlib
 import dataclasses
 import hashlib
+import inspect
 import json
 import math
+import os
 import sys
 import time
 from dataclasses import dataclass, field
@@ -1314,4 +1317,376 @@ def run_prelaunch_gate(
         )
 
     report["elapsed_s"] = round(time.perf_counter() - t0, 4)
+    return report
+
+
+# ---------------------------------------------------------------------------
+# Gate 3b: In-Process OMR-Only 12-Page Canary Runner
+# ---------------------------------------------------------------------------
+
+_DEFAULT_WIN_CANARY_IMAGE_DIR = Path(r"D:\tmp\internal_canary12_images")
+_CANARY_STOP_OR_SKIP_STR_TOKENS = frozenset({"<bos>", "<pad>"})
+
+
+def _resolve_canary_image_path(
+    img_rel: Union[str, Path],
+    canary_path: Path,
+    canary_root: Optional[Union[str, Path]] = None,
+) -> Path:
+    """Resolve a canary image path against ``canary_root``, ``canary_path.parent``, or ``D:\\tmp\\internal_canary12_images``."""
+    p = Path(img_rel)
+    if p.is_absolute():
+        if p.is_file():
+            return p
+        raise FileNotFoundError(f"[Gate 3 Canary] Absolute canary image not found: {p}")
+
+    if canary_root is not None:
+        cand = Path(canary_root) / p
+        if cand.is_file():
+            return cand
+        raise FileNotFoundError(f"[Gate 3 Canary] Canary image not found under canary_root={canary_root}: {cand}")
+
+    candidates: List[Path] = [canary_path.parent / p]
+    if _DEFAULT_WIN_CANARY_IMAGE_DIR.is_dir():
+        candidates.append(_DEFAULT_WIN_CANARY_IMAGE_DIR / p)
+    for cand in candidates:
+        if cand.is_file():
+            return cand
+    searched = ", ".join(str(c) for c in candidates)
+    raise FileNotFoundError(f"[Gate 3 Canary] Canary image not found for {img_rel!r} (checked: {searched})")
+
+
+def _strip_special_str_tokens(tokens: Sequence[str]) -> List[str]:
+    """Normalize token string list by skipping ``<bos>``/``<pad>`` and stopping at ``<eos>``."""
+    out: List[str] = []
+    for raw_t in tokens:
+        t = str(raw_t).strip()
+        if not t or t in _CANARY_STOP_OR_SKIP_STR_TOKENS:
+            continue
+        if t == "<eos>":
+            break
+        out.append(t)
+    return out
+
+
+def _decode_canary_ids(
+    pred_ids: Sequence[int],
+    tokenizer: Any,
+    *,
+    vocab_size: int,
+    bekern_full_mod: Any,
+    eval_suite_mod: Any,
+) -> List[str]:
+    """Decode generated token IDs into OMR token strings without any OCR/subprocess dependency."""
+    if tokenizer is not None:
+        if hasattr(tokenizer, "decode_full") and callable(tokenizer.decode_full):
+            return _strip_special_str_tokens(tokenizer.decode_full(pred_ids, skip_special=True))
+        if hasattr(tokenizer, "decode") and callable(tokenizer.decode):
+            dec_fn = tokenizer.decode
+            try:
+                sig = inspect.signature(dec_fn)
+                if "skip_special" in sig.parameters:
+                    res = dec_fn(pred_ids, skip_special=True)
+                elif "skip_special_tokens" in sig.parameters:
+                    res = dec_fn(pred_ids, skip_special_tokens=True)
+                else:
+                    res = dec_fn(pred_ids)
+            except (TypeError, ValueError):
+                res = dec_fn(pred_ids)
+            toks = res.split() if isinstance(res, str) else list(res)
+            return _strip_special_str_tokens(toks)
+        if callable(tokenizer):
+            res = tokenizer(pred_ids)
+            toks = res.split() if isinstance(res, str) else list(res)
+            return _strip_special_str_tokens(toks)
+        if isinstance(tokenizer, Mapping):
+            id_map = tokenizer.get("id_to_token", tokenizer) if "id_to_token" in tokenizer else tokenizer
+            pad_id = tokenizer.get("pad_id")
+            bos_id = tokenizer.get("bos_id")
+            eos_id = tokenizer.get("eos_id")
+            mapped: List[str] = []
+            for raw_i in pred_ids:
+                i = int(raw_i)
+                if eos_id is not None and i == int(eos_id):
+                    break
+                if (pad_id is not None and i == int(pad_id)) or (bos_id is not None and i == int(bos_id)):
+                    continue
+                tok = id_map.get(i) if i in id_map else id_map.get(str(i))
+                if tok is None:
+                    continue
+                if tok == "<eos>":
+                    break
+                if tok not in _CANARY_STOP_OR_SKIP_STR_TOKENS:
+                    mapped.append(str(tok))
+            return mapped
+
+    if bekern_full_mod.is_bekern_full_vocab_size(vocab_size) or vocab_size <= 0:
+        return _strip_special_str_tokens(bekern_full_mod.decode_full(pred_ids, skip_special=True))
+    return _strip_special_str_tokens(
+        eval_suite_mod.decode_uni_compat(pred_ids, vocab_size=vocab_size, skip_special=True)
+    )
+
+
+def _greedy_decode_canary_image(
+    raw_model: nn.Module,
+    img_t: torch.Tensor,
+    max_new_tokens: int,
+) -> List[int]:
+    """Run the model's fast KV-cached greedy decode path (with QueryBoundedSpatialBias when enabled)."""
+    gen_fn = getattr(raw_model, "generate", None)
+    if not callable(gen_fn):
+        raise PrelaunchGateError(
+            f"[Gate 3 Canary] Model {type(raw_model).__name__} does not expose a callable .generate() method."
+        )
+    kwargs: Dict[str, Any] = {}
+    try:
+        params = inspect.signature(gen_fn).parameters
+        if "max_len" in params:
+            kwargs["max_len"] = int(max_new_tokens)
+        elif "max_new_tokens" in params:
+            kwargs["max_new_tokens"] = int(max_new_tokens)
+        if "return_text_spans" in params:
+            kwargs["return_text_spans"] = False
+        if "return_info" in params:
+            kwargs["return_info"] = False
+    except (TypeError, ValueError):
+        kwargs["max_len"] = int(max_new_tokens)
+
+    out = gen_fn(img_t, **kwargs) if kwargs else gen_fn(img_t, int(max_new_tokens))
+    if isinstance(out, (tuple, list)):
+        out = out[0]
+    if not isinstance(out, torch.Tensor):
+        return [int(x) for x in out]
+    if out.ndim >= 2:
+        return [int(x) for x in out[0].detach().cpu().tolist()]
+    return [int(x) for x in out.detach().cpu().tolist()]
+
+
+def _write_canary_result_json(out_json: Union[str, Path], report: Mapping[str, Any]) -> None:
+    """Write ``report`` atomically to ``.json`` or append a line to ``.jsonl``."""
+    out_p = Path(out_json)
+    out_p.parent.mkdir(parents=True, exist_ok=True)
+    if out_p.suffix.lower() == ".jsonl":
+        with out_p.open("a", encoding="utf-8") as f:
+            f.write(json.dumps(dict(report), separators=(",", ":")) + "\n")
+    else:
+        tmp_p = out_p.with_name(out_p.name + ".tmp")
+        tmp_p.write_text(json.dumps(dict(report), indent=2) + "\n", encoding="utf-8")
+        os.replace(tmp_p, out_p)
+
+
+def run_internal_canary12(
+    model: nn.Module,
+    tokenizer: Any,
+    canary_path: Union[str, Path],
+    device: Union[torch.device, str],
+    max_new_tokens: int = 512,
+    out_json: Optional[Union[str, Path]] = None,
+    *,
+    canary_root: Optional[Union[str, Path]] = None,
+    amp_dtype: Optional[torch.dtype] = None,
+    max_dim: Optional[int] = None,
+    step: Optional[int] = None,
+    tag: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Run in-process OMR-only canary evaluation over ``internal_canary12.jsonl``.
+
+    Executes under ``torch.inference_mode()`` and eager stance on the already-swapped
+    EMA model (zero OCR, zero ``mscz-rs`` subprocess), decodes each page via the
+    fast greedy decode path (preserving ``QueryBoundedSpatialBias`` when enabled on
+    ``model``), computes per-page and aggregate health metrics, and checks red-flag
+    abort thresholds:
+      - ``zero_bar_rate >= 0.50`` (on music pages)
+      - ``nc_pass_rate < 0.50`` (on negative-control pages)
+      - ``repeat_loop_rate >= 0.50`` (across all pages)
+    """
+    from PIL import Image
+    import bekern_full
+    import decode_flags
+    import eval_uni_suite31
+    import grammar
+    import uni_omr
+
+    cpath = Path(canary_path)
+    if not cpath.is_file():
+        raise FileNotFoundError(f"[Gate 3 Canary] Canary manifest not found: {cpath}")
+
+    rows: List[Dict[str, Any]] = []
+    for ln_no, line in enumerate(cpath.read_text(encoding="utf-8").splitlines(), start=1):
+        s = line.strip()
+        if not s:
+            continue
+        row = json.loads(s)
+        if not isinstance(row, dict):
+            raise PrelaunchGateError(f"[Gate 3 Canary] Line {ln_no} in {cpath} is not a JSON object.")
+        rows.append(row)
+    if not rows:
+        raise PrelaunchGateError(f"[Gate 3 Canary] Canary manifest is empty: {cpath}")
+
+    raw = _unwrap_model(model)
+    dev = torch.device(device)
+    cfg = getattr(raw, "cfg", None)
+    eff_max_dim = int(max_dim if max_dim is not None else (getattr(cfg, "fullpage_max_dim", 1280) or 1280))
+    vocab_size = int(getattr(cfg, "vocab_size", 0) or 0)
+
+    was_training = bool(model.training)
+    raw_was_training = bool(raw.training)
+
+    _compiler_mod = getattr(torch, "compiler", None)
+    _eager_ctx = (
+        _compiler_mod.set_stance("force_eager")
+        if (_compiler_mod is not None and hasattr(_compiler_mod, "set_stance"))
+        else contextlib.nullcontext()
+    )
+    _amp_ctx = (
+        torch.autocast("cuda", dtype=amp_dtype)
+        if (amp_dtype is not None and dev.type == "cuda")
+        else contextlib.nullcontext()
+    )
+
+    t0 = time.perf_counter()
+    page_results: List[Dict[str, Any]] = []
+    try:
+        model.eval()
+        if raw is not model:
+            raw.eval()
+        with _eager_ctx, torch.inference_mode(), _amp_ctx:
+            for idx, row in enumerate(rows):
+                img_rel = row.get("image") or row.get("image_path")
+                if not img_rel:
+                    raise PrelaunchGateError(f"[Gate 3 Canary] Row {idx} missing 'image' field in {cpath}")
+                img_path = _resolve_canary_image_path(img_rel, cpath, canary_root=canary_root)
+                with Image.open(img_path) as im:
+                    im.load()
+                    rgb = uni_omr._open_rgb_white_bg(im)
+                    pil_im = uni_omr._resize_fullpage_pil(
+                        rgb, fullpage_max_dim=eff_max_dim, min_max_dim=0
+                    )
+                    img_t = uni_omr._pil_to_chw_tensor(pil_im).unsqueeze(0).to(
+                        device=dev, dtype=torch.float32
+                    )
+
+                pred_ids = _greedy_decode_canary_image(raw, img_t, max_new_tokens=int(max_new_tokens))
+                pred_toks = _decode_canary_ids(
+                    pred_ids,
+                    tokenizer,
+                    vocab_size=vocab_size,
+                    bekern_full_mod=bekern_full,
+                    eval_suite_mod=eval_uni_suite31,
+                )
+
+                is_nc = bool(
+                    row.get("is_neg_control", False)
+                    or str(row.get("domain", "")).lower() == "neg_control"
+                    or str(row.get("canary_bucket", "")).lower() == "neg_control"
+                )
+                ref_raw = "" if is_nc else str(row.get("bekern", "") or "")
+                ref_toks = ref_raw.split() if ref_raw else []
+
+                n_bars = sum(
+                    1
+                    for t in pred_toks
+                    if (t in grammar.BAR_LIKES or t in grammar.BAR_LEFT or t.startswith("="))
+                )
+                n_notes = sum(1 for t in pred_toks if t in decode_flags.NOTEHEAD_TOKENS)
+                zero_bar = (not is_nc) and (n_bars == 0)
+                has_no_music_tok = any(t in ("<no_music>", "<empty>") for t in pred_toks)
+                nc_pass: Optional[bool] = (
+                    bool(has_no_music_tok or (n_notes == 0 and n_bars == 0)) if is_nc else None
+                )
+                repeat_loop = bool(eval_uni_suite31.detect_token_loop(pred_toks))
+
+                if is_nc:
+                    edits = 0 if nc_pass else len(pred_toks)
+                    norm_edit_sim = 1.0 if nc_pass else 0.0
+                else:
+                    edits = int(uni_omr.levenshtein_distance(ref_toks, pred_toks))
+                    denom = max(len(ref_toks), len(pred_toks), 1)
+                    norm_edit_sim = (
+                        1.0
+                        if (not ref_toks and not pred_toks)
+                        else max(0.0, 1.0 - float(edits) / float(denom))
+                    )
+
+                page_results.append(
+                    {
+                        "page_id": str(row.get("page_id") or row.get("id") or f"canary_{idx:02d}"),
+                        "canary_bucket": str(row.get("canary_bucket") or ""),
+                        "is_neg_control": is_nc,
+                        "pred_len": len(pred_toks),
+                        "ref_len": len(ref_toks),
+                        "edits": edits,
+                        "norm_edit_sim": round(norm_edit_sim, 6),
+                        "token_acc_proxy": round(norm_edit_sim, 6),
+                        "n_barlines": n_bars,
+                        "zero_bar": zero_bar,
+                        "n_notes": n_notes,
+                        "nc_pass": nc_pass,
+                        "repeat_loop": repeat_loop,
+                    }
+                )
+    finally:
+        model.train(was_training)
+        if raw is not model:
+            raw.train(raw_was_training)
+
+    elapsed_sec = max(0.0, time.perf_counter() - t0)
+    n_pages = len(page_results)
+    music_pages = [p for p in page_results if not p["is_neg_control"]]
+    nc_pages = [p for p in page_results if p["is_neg_control"]]
+    n_music = len(music_pages)
+    n_nc = len(nc_pages)
+
+    n_zero_bar = sum(1 for p in music_pages if p["zero_bar"])
+    n_nc_pass = sum(1 for p in nc_pages if p["nc_pass"])
+    n_repeat_loop = sum(1 for p in page_results if p["repeat_loop"])
+
+    zero_bar_rate = (n_zero_bar / float(n_music)) if n_music > 0 else 0.0
+    nc_pass_rate = (n_nc_pass / float(n_nc)) if n_nc > 0 else 1.0
+    repeat_loop_rate = (n_repeat_loop / float(n_pages)) if n_pages > 0 else 0.0
+    mean_norm_edit_sim = (
+        sum(float(p["norm_edit_sim"]) for p in page_results) / float(n_pages)
+        if n_pages > 0
+        else 0.0
+    )
+    mean_len = (
+        sum(float(p["pred_len"]) for p in page_results) / float(n_pages)
+        if n_pages > 0
+        else 0.0
+    )
+
+    fail_reasons: List[str] = []
+    if n_music > 0 and zero_bar_rate >= 0.50:
+        fail_reasons.append(f"zero_bar_rate={zero_bar_rate:.3f} ({n_zero_bar}/{n_music}) >= 0.50")
+    if n_nc > 0 and nc_pass_rate < 0.50:
+        fail_reasons.append(f"nc_pass_rate={nc_pass_rate:.3f} ({n_nc_pass}/{n_nc}) < 0.50")
+    if n_pages > 0 and repeat_loop_rate >= 0.50:
+        fail_reasons.append(f"repeat_loop_rate={repeat_loop_rate:.3f} ({n_repeat_loop}/{n_pages}) >= 0.50")
+
+    passed = len(fail_reasons) == 0
+    reason = "ok" if passed else "; ".join(fail_reasons)
+
+    report: Dict[str, Any] = {
+        "passed": passed,
+        "reason": reason,
+        "n_pages": n_pages,
+        "n_music_pages": n_music,
+        "n_nc_pages": n_nc,
+        "norm_edit_sim": round(mean_norm_edit_sim, 6),
+        "token_acc_proxy": round(mean_norm_edit_sim, 6),
+        "zero_bar_rate": round(zero_bar_rate, 6),
+        "nc_pass_rate": round(nc_pass_rate, 6),
+        "repeat_loop_rate": round(repeat_loop_rate, 6),
+        "mean_len": round(mean_len, 4),
+        "elapsed_sec": round(elapsed_sec, 4),
+        "max_new_tokens": int(max_new_tokens),
+        "canary_path": str(cpath),
+        "step": int(step) if step is not None else None,
+        "tag": str(tag) if tag is not None else None,
+        "pages": page_results,
+    }
+
+    if out_json is not None:
+        _write_canary_result_json(out_json, report)
+
     return report

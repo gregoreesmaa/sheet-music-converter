@@ -2594,6 +2594,141 @@ def _lazy_import_prelaunch_gates() -> Optional[Any]:
         return None
 
 
+def _run_inprocess_canary_hook(
+    *,
+    model: nn.Module,
+    cfg: Any,
+    manifest_path: Union[str, Path],
+    device: torch.device,
+    step: int,
+    tag: str = "sft",
+    canary_root: Optional[Union[str, Path]] = None,
+    out_dir: Optional[Path] = None,
+    dry_run: bool = False,
+    amp_dtype: Optional[torch.dtype] = None,
+    max_dim: int = 1280,
+    max_new_tokens: int = 512,
+    gpu_ema: Optional[Any] = None,
+    qat_ctrl: Optional[Any] = None,
+    opt: Optional[Any] = None,
+    pg_mod: Optional[Any] = None,
+) -> Optional[Dict[str, Any]]:
+    """Run OMR-only EMA in-process canary via ``prelaunch_gates.run_internal_canary12``."""
+    if opt is not None:
+        opt.zero_grad(set_to_none=True)
+    if device.type == "cuda":
+        torch.cuda.empty_cache()
+        torch.cuda.reset_peak_memory_stats(device)
+
+    was_training = bool(model.training)
+    eff_pg = pg_mod if pg_mod is not None else _lazy_import_prelaunch_gates()
+    _compiler_mod = getattr(torch, "compiler", None)
+    _eager_ctx = (
+        _compiler_mod.set_stance("force_eager")
+        if (_compiler_mod is not None and hasattr(_compiler_mod, "set_stance"))
+        else contextlib.nullcontext()
+    )
+    _ema_ctx = (
+        gpu_ema.swap_into(model, qat_ctrl=qat_ctrl)
+        if gpu_ema is not None
+        else contextlib.nullcontext()
+    )
+
+    try:
+        with _ema_ctx, _eager_ctx, torch.inference_mode():
+            model.eval()
+            manifest_str = str(manifest_path or "").strip()
+            manifest_p = Path(manifest_str) if manifest_str else Path("")
+            if (
+                manifest_str == "tmp-train/mvd/internal_canary12.jsonl"
+                and (not manifest_p.is_file())
+                and (_THIS_DIR / "internal_canary12.jsonl").is_file()
+            ):
+                manifest_p = _THIS_DIR / "internal_canary12.jsonl"
+
+            canary_fn = (
+                getattr(eff_pg, "run_internal_canary12", None)
+                if eff_pg is not None
+                else None
+            )
+            if not manifest_str or (not manifest_p.is_file()):
+                print(
+                    f"[Meta-Guardrails Canary | {tag} @ step {step}] "
+                    f"canary manifest absent ({manifest_str or '<empty>'}); skipping in-process canary.",
+                    flush=True,
+                )
+                return None
+            if canary_fn is None:
+                print(
+                    f"[Meta-Guardrails Canary | {tag} @ step {step}] "
+                    f"in-process canary runner not yet installed; EMA swap + eager/inference_mode verified.",
+                    flush=True,
+                )
+                return None
+
+            use_bf_tok = (
+                bool(getattr(cfg, "bekern_full", False))
+                or bekern_full.is_bekern_full_vocab_size(int(getattr(cfg, "vocab_size", VOCAB_SIZE)))
+            )
+            tok_arg = bekern_full if use_bf_tok else None
+            out_json_path = (
+                (out_dir / "canary12_results.jsonl")
+                if (out_dir is not None and not dry_run)
+                else None
+            )
+            try:
+                res = canary_fn(
+                    model,
+                    tok_arg,
+                    manifest_p,
+                    device,
+                    max_new_tokens=int(max_new_tokens),
+                    out_json=out_json_path,
+                    canary_root=canary_root,
+                    amp_dtype=amp_dtype,
+                    max_dim=int(max_dim),
+                    step=int(step),
+                    tag=str(tag),
+                )
+            except FileNotFoundError as exc:
+                print(
+                    f"[Meta-Guardrails Canary | {tag} @ step {step}] "
+                    f"canary images unavailable on this host ({exc}); skipping in-process canary.",
+                    flush=True,
+                )
+                return None
+
+            passed = bool(res.get("passed", True))
+            print(
+                f"[Meta-Guardrails Canary | {tag} @ step {step}] "
+                f"status={'PASS' if passed else 'FAIL'} | "
+                f"norm_edit_sim={float(res.get('norm_edit_sim', 0.0)):.4f} | "
+                f"zero_bar={float(res.get('zero_bar_rate', 0.0)):.2%} | "
+                f"nc_pass={float(res.get('nc_pass_rate', 1.0)):.2%} | "
+                f"loop={float(res.get('repeat_loop_rate', 0.0)):.2%} | "
+                f"mean_len={float(res.get('mean_len', 0.0)):.1f} | "
+                f"elapsed={float(res.get('elapsed_sec', 0.0)):.2f}s"
+                + (f" | reason={res.get('reason')}" if not passed else ""),
+                flush=True,
+            )
+            if not passed:
+                err_cls = (
+                    getattr(eff_pg, "CircuitBreakerTripped", RuntimeError)
+                    if eff_pg is not None
+                    else RuntimeError
+                )
+                raise err_cls(
+                    f"[Meta-Guardrails Canary | {tag} @ step {step}] ABORT: "
+                    f"{res.get('reason', 'red-flag threshold tripped')}"
+                )
+            return res
+    finally:
+        model.train(was_training)
+        if device.type == "cuda":
+            torch.cuda.empty_cache()
+            torch.cuda.reset_peak_memory_stats(device)
+
+
 def _check_payload_tensors_finite_fallback(obj: Any, prefix: str = "") -> None:
     """Inline fallback finiteness guard when ``prelaunch_gates`` is not yet importable."""
     if isinstance(obj, torch.Tensor):
@@ -12422,12 +12557,7 @@ def run_train_v2(args: argparse.Namespace) -> Dict[str, Any]:
         tag: str = "sft",
     ) -> Optional[Dict[str, Any]]:
         """Run OMR-only EMA in-process canary under force_eager + inference_mode (Gate 3)."""
-        if opt is not None:
-            opt.zero_grad(set_to_none=True)
-        if device.type == "cuda":
-            torch.cuda.empty_cache()
-            torch.cuda.reset_peak_memory_stats(device)
-        was_training = bool(model.training)
+        del baseline  # reserved for future relative-delta checks
         _amp_dt: Optional[torch.dtype] = None
         if use_bf16 and device.type == "cuda":
             try:
@@ -12436,53 +12566,24 @@ def run_train_v2(args: argparse.Namespace) -> Dict[str, Any]:
                 _amp_dt = resolve_cuda_amp_dtype(device)
             except Exception:
                 _amp_dt = torch.bfloat16
-        _compiler_mod = getattr(torch, "compiler", None)
-        _eager_ctx = (
-            _compiler_mod.set_stance("force_eager")
-            if (_compiler_mod is not None and hasattr(_compiler_mod, "set_stance"))
-            else contextlib.nullcontext()
+        return _run_inprocess_canary_hook(
+            model=model,
+            cfg=cfg,
+            manifest_path=_canary_manifest_arg,
+            device=device,
+            step=int(cur_step),
+            tag=tag,
+            canary_root=_canary_root_arg,
+            out_dir=out_dir,
+            dry_run=bool(args.dry_run),
+            amp_dtype=_amp_dt,
+            max_dim=int(getattr(args, "fullpage_max_dim", 1280) or 1280),
+            max_new_tokens=512,
+            gpu_ema=gpu_ema,
+            qat_ctrl=qat_ctrl,
+            opt=opt,
+            pg_mod=_pg_mod,
         )
-        _ema_ctx = (
-            gpu_ema.swap_into(model, qat_ctrl=qat_ctrl)
-            if gpu_ema is not None
-            else contextlib.nullcontext()
-        )
-        try:
-            with _ema_ctx, _eager_ctx, torch.inference_mode():
-                model.eval()
-                _canary_fn = getattr(_pg_mod, "run_inprocess_canary", None) if _pg_mod is not None else None
-                if _canary_fn is None:
-                    try:
-                        import canary_eval  # type: ignore
-
-                        _canary_fn = getattr(canary_eval, "run_inprocess_canary", None)
-                    except ImportError:
-                        _canary_fn = None
-                if _canary_fn is None:
-                    print(
-                        f"[Meta-Guardrails Canary | {tag} @ step {cur_step}] "
-                        f"in-process canary runner not yet installed; EMA swap + eager/inference_mode verified.",
-                        flush=True,
-                    )
-                    return None
-                return _canary_fn(
-                    model=model,
-                    cfg=cfg,
-                    manifest_path=_canary_manifest_arg,
-                    canary_root=_canary_root_arg,
-                    cache_dir=_canary_cache_dir_arg,
-                    step=int(cur_step),
-                    device=device,
-                    amp_dtype=_amp_dt,
-                    baseline=baseline,
-                    is_warm_start=bool(had_resume or bool(args.init_from)),
-                    init_ckpt_path=(getattr(args, "resume", None) or getattr(args, "init_from", None)),
-                )
-        finally:
-            model.train(was_training)
-            if device.type == "cuda":
-                torch.cuda.empty_cache()
-                torch.cuda.reset_peak_memory_stats(device)
     g11_style_adv_weight = float(getattr(args, "g11_style_adv_weight", 0.0) or 0.0)
     g11_dual_view_prob = float(getattr(args, "g11_dual_view_prob", 0.0) or 0.0)
     g11_visual_group_dro: Optional[VisualGroupDRO] = (
