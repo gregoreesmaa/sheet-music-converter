@@ -695,7 +695,7 @@ EXPECTED_ITER36_FLAGS: Dict[str, Any] = {
     ),
     "--online-jit-render-prob": 0.50,
     "--online-jit-render-catalog": r"D:\tmp\symbolic_score_catalog_iter36.jsonl",
-    "--online-jit-deficit-json": r"D:\tmp\iter35_12k_northstar_deficits.json",
+    "--online-jit-deficit-json": r"D:\tmp\iter35_16k_northstar_deficits.json",
     "--post-sft-rlvr-steps": 600,
     "--post-sft-rlvr-lr": 1.5e-5,
     "--prefix-corrupt-prob": 0.20,
@@ -786,7 +786,7 @@ def test_iter36_recipe_resolves_and_all_flags_parse(
         )
         assert parsed.online_jit_render_prob == pytest.approx(0.50)
         assert parsed.online_jit_render_catalog == r"D:\tmp\symbolic_score_catalog_iter36.jsonl"
-        assert parsed.online_jit_deficit_json == r"D:\tmp\iter35_12k_northstar_deficits.json"
+        assert parsed.online_jit_deficit_json == r"D:\tmp\iter35_16k_northstar_deficits.json"
         assert parsed.post_sft_rlvr_steps == 600
         assert parsed.post_sft_rlvr_lr == pytest.approx(1.5e-5)
         assert parsed.eos_token_loss_weight == pytest.approx(2.5)

@@ -639,7 +639,9 @@ def test_real_rapidocr_full_page_det_rec_multistaff_and_header_filtering():
 
 
 def test_hybrid_backend_page_det_escalation_and_fallback():
-    """HybridOCRBackend.detect_and_recognize_page delegates to Tier-1 and escalates low-conf boxes."""
+    """HybridOCRBackend.detect_and_recognize_page runs Tier-1 ONLY (zero unfiltered Tier-2 spam);
+    Tier-2 escalation happens inside refine_bekern_with_ocr for real Layer-3 span ROIs.
+    """
     page = np.full((200, 400, 3), 255, dtype=np.uint8)
     # Paint ink inside the low-conf box [0.50, 0.20, 0.70, 0.30] -> x=200..280, y=40..60
     page[44:56, 210:270, :] = 20
@@ -648,32 +650,56 @@ def test_hybrid_backend_page_det_escalation_and_fallback():
         name = "mock_page_det_t1"
 
         def recognize_crop(self, crop_rgb):
-            return ("", 0.0)
+            return ("Cma7", 0.50)
 
         def recognize_batch(self, crops_rgb):
-            return [("", 0.0) for _ in crops_rgb]
+            return [("Cma7", 0.50) for _ in crops_rgb]
 
         def detect_and_recognize_page(self, image_rgb):
             return [
                 {"bbox": [0.10, 0.20, 0.30, 0.30], "text": "Allegro", "conf": 0.95},
                 {"bbox": [0.50, 0.20, 0.70, 0.30], "text": "Cma7", "conf": 0.50},
+                # Unfiltered noise box not corresponding to any Layer-3 span:
+                {"bbox": [0.75, 0.75, 0.90, 0.85], "text": "??", "conf": 0.20},
             ]
 
     t2 = MockOCRBackend([("Cmaj7", 0.92)], name="mock_t2")
     hybrid = ob.HybridOCRBackend(tier1=_MockPageDetTier1(), tier2=t2, escalate_thresh=0.70)
-    dets = hybrid.detect_and_recognize_page(page, is_handwritten=False)
-    assert len(dets) == 2
+    dets = hybrid.detect_and_recognize_page(page, is_handwritten=True)
+    assert len(dets) == 3
     assert dets[0]["text"] == "Allegro" and dets[0]["conf"] == pytest.approx(0.95)
-    assert dets[1]["text"] == "Cmaj7" and dets[1]["conf"] == pytest.approx(0.92)
+    assert dets[1]["text"] == "Cma7" and dets[1]["conf"] == pytest.approx(0.50)
+    # Zero Tier-2 escalations on raw unfiltered full-page DBNet boxes!
+    assert t2.calls == 0
+    assert hybrid.tier2_escalations == 0
+
+    # Escalation happens inside refine_bekern_with_ocr ONLY for real span ROIs
+    tokens = [
+        "<sys>", "clef-G2",
+        "<tempo>", "@0", "Alegro", "</text_span>",
+        "<harm>", "@1", "Cma", "</text_span>",
+        "4c", "bar",
+    ]
+    regions = [
+        {"span_idx": 0, "cls": "tempo_prose", "bbox": [0.10, 0.20, 0.30, 0.30]},
+        {"span_idx": 1, "cls": "chord_symbol", "bbox": [0.50, 0.20, 0.70, 0.30]},
+    ]
+    refined, stats = ob.refine_bekern_with_ocr(
+        tokens, page, regions, hybrid, conf_thresh=0.65, is_handwritten=False
+    )
     assert t2.calls == 1
     assert hybrid.tier2_escalations == 1
+    assert "<harm>" in refined and "Cmaj7" in refined
+    assert stats["ocr_spans_replaced"] == 2
 
-    # Graceful fallback when Tier-2 fails
+    # Graceful fallback when Tier-2 fails on span ROI
     t2_fail = FailingOCRBackend()
     hybrid_fb = ob.HybridOCRBackend(tier1=_MockPageDetTier1(), tier2=t2_fail, escalate_thresh=0.70)
-    dets_fb = hybrid_fb.detect_and_recognize_page(page, is_handwritten=False)
-    assert dets_fb[1]["text"] == "Cma7"
+    refined_fb, _ = ob.refine_bekern_with_ocr(
+        tokens, page, regions, hybrid_fb, conf_thresh=0.65, is_handwritten=False
+    )
     assert hybrid_fb.tier2_fallbacks == 1
+    assert "Cma" in refined_fb
 
 
 # ---------------------------------------------------------------------------
@@ -1821,5 +1847,220 @@ def test_hybrid_paddleocr_vl_escalates_dir_tempo_harm_and_lyric_corridor():
     assert hw_txt == "Andante" and hw_conf == pytest.approx(0.96)
     assert vl_hw.calls == 1
     assert hybrid_hw.tier2_escalations == 1
+
+
+# ---------------------------------------------------------------------------
+# Scout 4/6 Speedup & Circuit Breaker Tests
+# ---------------------------------------------------------------------------
+
+
+def test_paddleocr_vl_no_online_retry_on_import_error(monkeypatch):
+    """_get_or_create_paddleocr_vl re-raises immediately on ImportError or missing-package error
+    without retrying HF Hub online.
+    """
+    import types
+
+    call_count = {"n": 0}
+
+    class _FakeAutoProcessor:
+        @staticmethod
+        def from_pretrained(model_id, **kwargs):
+            call_count["n"] += 1
+            raise ImportError(
+                "This modeling file requires the following packages that were not found in your environment: einops"
+            )
+
+    class _FakeModelCls:
+        @staticmethod
+        def from_pretrained(model_id, **kwargs):
+            raise AssertionError("Should not reach model load after ImportError")
+
+    fake_transformers = types.SimpleNamespace(
+        AutoProcessor=_FakeAutoProcessor,
+        AutoModelForImageTextToText=_FakeModelCls,
+        AutoModelForCausalLM=_FakeModelCls,
+    )
+    monkeypatch.setitem(sys.modules, "transformers", fake_transformers)
+    monkeypatch.setattr(ob, "_has_local_hf_cache", lambda _mid: True)
+    ob._PADDLEOCR_VL_MODELS.clear()
+
+    with pytest.raises(ImportError, match="requires the following packages"):
+        ob._get_or_create_paddleocr_vl(
+            "fake-org/paddleocr-vl-missing-dep",
+            "cpu",
+            local_files_only=False,
+        )
+    # Must NOT retry online!
+    assert call_count["n"] == 1
+
+
+def test_hybrid_circuit_breaker_import_error_and_consecutive_failures(caplog):
+    """HybridOCRBackend disables Tier-2 immediately on ImportError/missing-dep or after >=3
+    consecutive failures with 0 successes, logging a warning once and costing 0 calls thereafter.
+    """
+    import logging
+
+    inked = _render_text_crop("Allegro", font_size=28, pad=10)
+
+    # 1. Immediate trip on ImportError
+    class _ImportErrTier2:
+        name = "import_err_t2"
+
+        def __init__(self) -> None:
+            self.calls = 0
+
+        def recognize_crop(self, crop_rgb):
+            self.calls += 1
+            raise ImportError("No module named 'einops'")
+
+        def recognize_batch(self, crops_rgb):
+            return [self.recognize_crop(c) for c in crops_rgb]
+
+    t1 = MockOCRBackend([("Alegro", 0.40)], name="t1")
+    t2_imp = _ImportErrTier2()
+    hybrid_imp = ob.HybridOCRBackend(tier1=t1, tier2=t2_imp, escalate_thresh=0.70)
+    with caplog.at_level(logging.WARNING, logger="ocr_bridge"):
+        for _ in range(5):
+            txt, conf = hybrid_imp.recognize_crop(inked, is_handwritten=False)
+            assert txt == "Alegro" and conf == pytest.approx(0.40)
+
+    assert hybrid_imp._tier2_disabled is True
+    assert t2_imp.calls == 1
+    assert hybrid_imp.tier2_escalations == 1
+    assert hybrid_imp.tier2_fallbacks == 1
+    warn_msgs = [r.message for r in caplog.records if "Disabling Tier-2 OCR backend" in r.message]
+    assert len(warn_msgs) == 1
+
+    # 2. Trip after >= 3 consecutive generic failures with 0 successes
+    caplog.clear()
+    t2_fail = FailingOCRBackend()
+    hybrid_fail = ob.HybridOCRBackend(tier1=t1, tier2=t2_fail, escalate_thresh=0.70)
+    with caplog.at_level(logging.WARNING, logger="ocr_bridge"):
+        for _ in range(6):
+            hybrid_fail.recognize_crop(inked, is_handwritten=False)
+
+    assert hybrid_fail._tier2_disabled is True
+    assert hybrid_fail._tier2_consec_failures == 3
+    assert hybrid_fail._tier2_successes == 0
+    assert t2_fail.calls == 3
+    assert hybrid_fail.tier2_escalations == 3
+    assert hybrid_fail.tier2_fallbacks == 3
+    warn_msgs2 = [r.message for r in caplog.records if "Disabling Tier-2 OCR backend" in r.message]
+    assert len(warn_msgs2) == 1
+
+
+def test_refine_max_tier2_crops_cap_and_skip_1char_dir_sticking():
+    """refine_bekern_with_ocr caps Tier-2 escalations at max_tier2_crops_per_page and skips
+    degenerate 1-char <dir> sticking tokens (L/R/a/F) so percussion pages don't spam Tier-2.
+    """
+    H, W = 400, 800
+    page = np.full((H, W, 3), 255, dtype=np.uint8)
+    # Paint ink-on-white strokes across the middle band so every crop passes _has_ink
+    page[80:360:4, 40:760, :] = 20
+
+    class _EmptyPageDetTier1:
+        name = "mock_empty_t1"
+
+        def detect_and_recognize_page(self, _img):
+            return []
+
+        def recognize_crop(self, _crop):
+            return ("", 0.0)
+
+        def recognize_batch(self, crops):
+            return [("", 0.0) for _ in crops]
+
+    t2 = MockOCRBackend([("dolce", 0.93)], name="mock_t2")
+    hybrid = ob.HybridOCRBackend(tier1=_EmptyPageDetTier1(), tier2=t2, escalate_thresh=0.70)
+
+    # Build 4 degenerate 1-char <dir> sticking tokens + 5 real multi-char <dir> tokens
+    tokens: List[str] = ["<sys>", "clef-G2"]
+    regions: List[Dict[str, object]] = []
+    span_idx = 0
+    for ch in ("L", "R", "a", "F"):
+        tokens.extend(["<dir>", f"@{span_idx}", ch, "</text_span>"])
+        regions.append(
+            {
+                "span_idx": span_idx,
+                "cls": "verbal_directive_comment",
+                "bbox": [0.10 + 0.05 * span_idx, 0.25, 0.14 + 0.05 * span_idx, 0.32],
+            }
+        )
+        span_idx += 1
+
+    for k in range(5):
+        tokens.extend(["<dir>", f"@{span_idx}", f"espr{k}", "</text_span>"])
+        regions.append(
+            {
+                "span_idx": span_idx,
+                "cls": "verbal_directive_comment",
+                "bbox": [0.10 + 0.12 * k, 0.45, 0.20 + 0.12 * k, 0.55],
+            }
+        )
+        span_idx += 1
+    tokens.extend(["4c", "bar"])
+
+    refined, stats = ob.refine_bekern_with_ocr(
+        tokens,
+        page,
+        regions,
+        hybrid,
+        conf_thresh=0.65,
+        is_handwritten=False,
+        max_tier2_crops_per_page=3,
+    )
+    # 4 sticking 1-char <dir> spans skipped completely; 5 multi-char <dir> spans capped at 3!
+    assert t2.calls == 3
+    assert hybrid.tier2_escalations == 3
+    assert stats["ocr_spans_replaced"] == 3
+    # Sticking tokens preserved untouched
+    for ch in ("L", "R", "a", "F"):
+        assert ch in refined
+
+
+def test_paddleocr_vl_generate_uses_kv_cache_and_compact_default_max_new_tokens(monkeypatch):
+    """PaddleOCRVLBackend defaults to max_new_tokens=24 and passes use_cache=True to model.generate."""
+    import torch
+
+    vl = ob.PaddleOCRVLBackend(device="cpu")
+    assert vl.max_new_tokens == 24
+
+    captured_kwargs: Dict[str, object] = {}
+
+    class _DummyProcessor:
+        def __call__(self, text, images, return_tensors="pt"):
+            return {"input_ids": torch.tensor([[1, 2]])}
+
+        def batch_decode(self, ids, skip_special_tokens=True):
+            return ["Allegro"]
+
+    class _DummyModel:
+        def generate(self, **kwargs):
+            captured_kwargs.update(kwargs)
+            return type(
+                "_Out",
+                (),
+                {
+                    "sequences": torch.tensor([[1, 2, 3, 4]]),
+                    "scores": (torch.tensor([[0.0, 5.0]]),),
+                },
+            )()
+
+    monkeypatch.setattr(
+        ob,
+        "_get_or_create_paddleocr_vl",
+        lambda *a, **kw: (_DummyProcessor(), _DummyModel()),
+    )
+
+    inked = _render_text_crop("Allegro", font_size=28, pad=10)
+    txt, conf = vl.recognize_crop(inked)
+    assert txt == "Allegro" and conf > 0.9
+    assert captured_kwargs.get("use_cache") is True
+    assert captured_kwargs.get("max_new_tokens") == 24
+
+    # Explicit override (e.g. 32 for <sys_lyr>)
+    vl.recognize_crop(inked, max_new_tokens=32)
+    assert captured_kwargs.get("max_new_tokens") == 32
+
 
 

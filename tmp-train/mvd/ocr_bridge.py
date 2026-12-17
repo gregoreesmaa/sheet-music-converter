@@ -888,6 +888,8 @@ def _get_or_create_paddleocr_vl(
                 local_files_only=load_local_only,
             )
         except Exception as exc:
+            if isinstance(exc, ImportError) or "requires the following packages" in str(exc):
+                raise
             if load_local_only and not local_files_only:
                 # Local cache incomplete (e.g. missing weights/processor files): retry online once.
                 try:
@@ -901,6 +903,8 @@ def _get_or_create_paddleocr_vl(
                         torch_dtype=resolved_dtype,
                     )
                 except Exception as remote_exc:
+                    if isinstance(remote_exc, ImportError) or "requires the following packages" in str(remote_exc):
+                        raise
                     raise RuntimeError(
                         f"Failed to load PaddleOCR-VL model {model_id!r}: {remote_exc}"
                     ) from remote_exc
@@ -939,7 +943,7 @@ class PaddleOCRVLBackend:
         *,
         model_id: str = "PaddlePaddle/PaddleOCR-VL",
         device: str = "cpu",
-        max_new_tokens: int = 64,
+        max_new_tokens: int = 24,
         prompt: str = "OCR:",
         torch_dtype: Any = None,
         repetition_penalty: float = 1.15,
@@ -976,7 +980,12 @@ class PaddleOCRVLBackend:
             except Exception:
                 pass
 
-    def recognize_crop(self, crop_rgb: np.ndarray) -> Tuple[str, float]:
+    def recognize_crop(
+        self,
+        crop_rgb: np.ndarray,
+        *,
+        max_new_tokens: Optional[int] = None,
+    ) -> Tuple[str, float]:
         arr = _prepare_rgb_crop(crop_rgb)
         if arr is None or not _has_ink(arr):
             return "", 0.0
@@ -1011,10 +1020,12 @@ class PaddleOCRVLBackend:
         if self.device and self.device != "cpu":
             inputs = {k: v.to(self.device) if hasattr(v, "to") else v for k, v in inputs.items()}
 
+        eff_max_new_tokens = int(self.max_new_tokens if max_new_tokens is None else max_new_tokens)
         with torch.no_grad():
             outputs = model.generate(
                 **inputs,
-                max_new_tokens=self.max_new_tokens,
+                max_new_tokens=eff_max_new_tokens,
+                use_cache=True,
                 repetition_penalty=self.repetition_penalty,
                 return_dict_in_generate=True,
                 output_scores=True,
@@ -1090,6 +1101,60 @@ class HybridOCRBackend:
             self.name = "hybrid:rapidocr+trocr"
         self.tier2_escalations: int = 0
         self.tier2_fallbacks: int = 0
+        self._tier2_disabled: bool = False
+        self._tier2_consec_failures: int = 0
+        self._tier2_successes: int = 0
+        self._tier2_accepts_max_new_tokens: bool = False
+        if self.tier2 is not None:
+            try:
+                self._tier2_accepts_max_new_tokens = (
+                    "max_new_tokens" in inspect.signature(self.tier2.recognize_crop).parameters
+                )
+            except (TypeError, ValueError):
+                self._tier2_accepts_max_new_tokens = False
+
+    def _tier2_available(self) -> bool:
+        return bool(self.enable_tier2 and self.tier2 is not None and not self._tier2_disabled)
+
+    def _invoke_tier2_crop(
+        self,
+        crop_rgb: np.ndarray,
+        *,
+        max_new_tokens: Optional[int] = None,
+    ) -> Tuple[str, float]:
+        assert self.tier2 is not None
+        if max_new_tokens is not None and self._tier2_accepts_max_new_tokens:
+            return self.tier2.recognize_crop(crop_rgb, max_new_tokens=max_new_tokens)  # type: ignore[call-arg]
+        return self.tier2.recognize_crop(crop_rgb)
+
+    def _record_tier2_success(self) -> None:
+        self._tier2_successes += 1
+        self._tier2_consec_failures = 0
+
+    def _record_tier2_failure(self, exc: Exception) -> None:
+        self.tier2_fallbacks += 1
+        self._tier2_consec_failures += 1
+        msg = str(exc)
+        is_missing_dep = (
+            isinstance(exc, ImportError)
+            or isinstance(getattr(exc, "__cause__", None), ImportError)
+            or "requires the following packages" in msg
+            or "No module named" in msg
+        )
+        if not self._tier2_disabled and (
+            is_missing_dep or (self._tier2_consec_failures >= 3 and self._tier2_successes == 0)
+        ):
+            self._tier2_disabled = True
+            logger.warning(
+                "Disabling Tier-2 OCR backend (%s) after %s: %s",
+                getattr(self.tier2, "name", type(self.tier2).__name__),
+                (
+                    "missing dependency/ImportError"
+                    if is_missing_dep
+                    else f"{self._tier2_consec_failures} consecutive failures with 0 successes"
+                ),
+                exc,
+            )
 
     def recognize_crop(
         self,
@@ -1097,6 +1162,7 @@ class HybridOCRBackend:
         *,
         is_handwritten: Optional[bool] = None,
         multiline: bool = False,
+        max_new_tokens: Optional[int] = None,
     ) -> Tuple[str, float]:
         if isinstance(self.tier1, RapidOCRBackend):
             t1_text, t1_conf = self.tier1.recognize_crop(crop_rgb, multiline=multiline)
@@ -1105,8 +1171,7 @@ class HybridOCRBackend:
 
         hw_flag = self.is_handwritten if is_handwritten is None else bool(is_handwritten)
         need_tier2 = (
-            self.enable_tier2
-            and self.tier2 is not None
+            self._tier2_available()
             and (hw_flag or t1_conf < self.escalate_thresh or not t1_text.strip())
             and _has_ink(crop_rgb)
         )
@@ -1115,12 +1180,13 @@ class HybridOCRBackend:
 
         self.tier2_escalations += 1
         try:
-            t2_text, t2_conf = self.tier2.recognize_crop(crop_rgb)
+            t2_text, t2_conf = self._invoke_tier2_crop(crop_rgb, max_new_tokens=max_new_tokens)
+            self._record_tier2_success()
             if t2_text.strip() and (t2_conf >= t1_conf or not t1_text.strip()):
                 return t2_text, t2_conf
             return t1_text, t1_conf
         except Exception as exc:
-            self.tier2_fallbacks += 1
+            self._record_tier2_failure(exc)
             logger.debug("Tier-2 HTR unavailable, falling back to Tier-1 RapidOCR: %s", exc)
             return t1_text, t1_conf
 
@@ -1141,6 +1207,7 @@ class HybridOCRBackend:
         crop_rgb: np.ndarray,
         *,
         is_handwritten: Optional[bool] = None,
+        max_new_tokens: Optional[int] = None,
     ) -> Tuple[str, float, List[Tuple[str, float]]]:
         """Delegate direct CTC frame-x extraction to Tier-1, escalating to Tier-2 on HW/low-conf."""
         t1_fn = getattr(self.tier1, "recognize_crop_with_char_x", None)
@@ -1152,8 +1219,7 @@ class HybridOCRBackend:
 
         hw_flag = self.is_handwritten if is_handwritten is None else bool(is_handwritten)
         need_tier2 = (
-            self.enable_tier2
-            and self.tier2 is not None
+            self._tier2_available()
             and (hw_flag or t1_conf < self.escalate_thresh or not t1_text.strip())
             and _has_ink(crop_rgb)
         )
@@ -1162,12 +1228,13 @@ class HybridOCRBackend:
 
         self.tier2_escalations += 1
         try:
-            t2_text, t2_conf = self.tier2.recognize_crop(crop_rgb)
+            t2_text, t2_conf = self._invoke_tier2_crop(crop_rgb, max_new_tokens=max_new_tokens)
+            self._record_tier2_success()
             if t2_text.strip() and (t2_conf >= t1_conf or not t1_text.strip()):
                 return t2_text, t2_conf, []
             return t1_text, t1_conf, t1_chars
         except Exception as exc:
-            self.tier2_fallbacks += 1
+            self._record_tier2_failure(exc)
             logger.debug("Tier-2 HTR unavailable in recognize_crop_with_char_x, falling back to Tier-1: %s", exc)
             return t1_text, t1_conf, t1_chars
 
@@ -1177,54 +1244,20 @@ class HybridOCRBackend:
         *,
         is_handwritten: Optional[bool] = None,
     ) -> List[Dict[str, Any]]:
-        """Run full-page ``det+rec`` via Tier-1, escalating low-conf/HW boxes to Tier-2."""
+        """Run full-page ``det+rec`` via Tier-1 ONLY.
+
+        Tier-2 escalation is intentionally skipped on raw unfiltered full-page
+        DBNet detections; ``refine_bekern_with_ocr()`` escalates strictly on
+        real non-dummy Layer-3 span ROIs (missed or low-confidence).
+        """
+        del is_handwritten
         tier1_fn = getattr(self.tier1, "detect_and_recognize_page", None)
         if not callable(tier1_fn):
             raise NotImplementedError(
                 f"Tier-1 backend {getattr(self.tier1, 'name', type(self.tier1).__name__)} "
                 "does not support detect_and_recognize_page"
             )
-        dets: List[Dict[str, Any]] = list(tier1_fn(image_rgb))
-        hw_flag = self.is_handwritten if is_handwritten is None else bool(is_handwritten)
-        if not (self.enable_tier2 and self.tier2 is not None) or not dets:
-            return dets
-
-        arr = _prepare_rgb_crop(image_rgb, min_side=1)
-        if arr is None:
-            return dets
-        h_img, w_img = arr.shape[:2]
-        out: List[Dict[str, Any]] = []
-        for det in dets:
-            t1_text = str(det.get("text", ""))
-            t1_conf = _clamp01(float(det.get("conf", 0.0)))
-            bbox = det.get("bbox", [0.0, 0.0, 0.0, 0.0])
-            need_tier2 = hw_flag or t1_conf < self.escalate_thresh or not t1_text.strip()
-            if not need_tier2:
-                out.append({"bbox": list(bbox), "text": t1_text, "conf": t1_conf})
-                continue
-
-            px0 = max(0, int(round(float(bbox[0]) * w_img)) - 2)
-            py0 = max(0, int(round(float(bbox[1]) * h_img)) - 2)
-            px1 = min(w_img, max(px0 + 1, int(round(float(bbox[2]) * w_img)) + 2))
-            py1 = min(h_img, max(py0 + 1, int(round(float(bbox[3]) * h_img)) + 2))
-            tight_crop = arr[py0:py1, px0:px1]
-            if not _has_ink(tight_crop):
-                out.append({"bbox": list(bbox), "text": t1_text, "conf": t1_conf})
-                continue
-
-            self.tier2_escalations += 1
-            try:
-                t2_text, t2_conf = self.tier2.recognize_crop(tight_crop)
-                t2_clean = _sanitize_ocr_text(t2_text)
-                if t2_clean and (t2_conf >= t1_conf or not t1_text.strip()):
-                    out.append({"bbox": list(bbox), "text": t2_clean, "conf": _clamp01(t2_conf)})
-                else:
-                    out.append({"bbox": list(bbox), "text": t1_text, "conf": t1_conf})
-            except Exception as exc:
-                self.tier2_fallbacks += 1
-                logger.debug("Tier-2 HTR unavailable on page detection, falling back to Tier-1: %s", exc)
-                out.append({"bbox": list(bbox), "text": t1_text, "conf": t1_conf})
-        return out
+        return list(tier1_fn(image_rgb))
 
 
 # ---------------------------------------------------------------------------
@@ -2507,6 +2540,23 @@ def _extract_page_det_lyric_x_norms(
 # ---------------------------------------------------------------------------
 
 
+def _is_degenerate_1char_dir_span(canon_tag: str, body_tokens: Sequence[str]) -> bool:
+    """Return True for 1-character ``<dir>`` sticking/fingering tokens (e.g. ``"L"``, ``"R"``, ``"a"``, ``"F"``).
+
+    Percussion and guitar/harp scores can emit hundreds of 1-char ``<dir>`` spans per page;
+    escalating each to Tier-2 VLM wastes minutes without notation gain.
+    """
+    if canon_tag != "<dir>":
+        return False
+    payload = [
+        (tok[4:] if tok.startswith("txt_") else tok).strip()
+        for tok in body_tokens
+        if not (_ANCHOR_RE.match(tok) or _VERSE_RE.match(tok))
+    ]
+    joined = "".join(p for p in payload if p)
+    return len(joined) == 1
+
+
 def refine_bekern_with_ocr(
     tokens: Sequence[str],
     image_rgb: np.ndarray,
@@ -2517,6 +2567,7 @@ def refine_bekern_with_ocr(
     is_handwritten: bool = False,
     extract_crop_fn: Optional[Callable[..., np.ndarray]] = None,
     use_page_det: bool = True,
+    max_tier2_crops_per_page: int = 24,
 ) -> Tuple[List[str], Dict[str, Any]]:
     """Refine Layer-3 ``bekern`` text spans in-place using an ``OCRBackend``.
 
@@ -2596,6 +2647,8 @@ def refine_bekern_with_ocr(
     seen_non_header = False
     measure = 1
     span_idx = 0
+    tier2_crops_used = 0
+    tier2_crop_cap = max(0, int(max_tier2_crops_per_page))
     part_ordinal_by_sys: Dict[int, int] = {}
     i = 0
     n = len(tokens)
@@ -2677,10 +2730,10 @@ def refine_bekern_with_ocr(
                             )
                             if isinstance(backend, HybridOCRBackend):
                                 _rec_fn = lambda c: backend.recognize_crop(
-                                    c, is_handwritten=is_handwritten
+                                    c, is_handwritten=is_handwritten, max_new_tokens=32
                                 )
                                 _char_x_fn = lambda c: backend.recognize_crop_with_char_x(
-                                    c, is_handwritten=is_handwritten
+                                    c, is_handwritten=is_handwritten, max_new_tokens=32
                                 )
                             else:
                                 _rec_fn = backend.recognize_crop
@@ -2770,17 +2823,24 @@ def refine_bekern_with_ocr(
                             )
                             if det_match is not None:
                                 clean_text, ocr_conf, claimed_dets = det_match
-                            elif (
+                            need_span_tier2 = (
                                 isinstance(backend, HybridOCRBackend)
-                                and backend.enable_tier2
-                                and backend.tier2 is not None
+                                and backend._tier2_available()
+                                and tier2_crops_used < tier2_crop_cap
+                                and not _is_degenerate_1char_dir_span(canon_tag, body)
                                 and not _is_in_page_top_header_zone(
                                     reg["bbox"], open_tok, reg, sys_idx
                                 )
-                            ):
-                                # Empty Tier-1 page_det miss on a real non-dummy span ROI
-                                # (e.g. faint/handwritten <dir>, <tempo>, <harm>, or lyric):
-                                # crop and escalate via HybridOCRBackend.recognize_crop.
+                                and (
+                                    det_match is None
+                                    or is_handwritten
+                                    or float(ocr_conf) < float(backend.escalate_thresh)
+                                )
+                            )
+                            if need_span_tier2:
+                                # Escalate ONLY real non-dummy Layer-3 span ROIs (missed by Tier-1
+                                # page_det, or low-conf / handwritten matched span ROIs), capped at
+                                # max_tier2_crops_per_page and skipping 1-char <dir> sticking spam.
                                 raw_crop = cropper(image_rgb, reg)
                                 crop_arr = (
                                     np.asarray(raw_crop.image)
@@ -2788,20 +2848,30 @@ def refine_bekern_with_ocr(
                                     else np.asarray(raw_crop)
                                 )
                                 if _has_ink(crop_arr):
+                                    tier2_crops_used += 1
                                     try:
-                                        ocr_text, ocr_conf = backend.recognize_crop(
+                                        esc_text, esc_conf = backend.recognize_crop(
                                             crop_arr,
                                             is_handwritten=is_handwritten,
+                                            max_new_tokens=32 if is_lyric else None,
                                         )
-                                        clean_text = _sanitize_ocr_text(ocr_text)
+                                        esc_clean = _sanitize_ocr_text(esc_text)
+                                        if esc_clean and (
+                                            det_match is None
+                                            or float(esc_conf) >= float(ocr_conf)
+                                            or not clean_text
+                                        ):
+                                            clean_text = esc_clean
+                                            ocr_conf = float(esc_conf)
                                     except Exception as exc:
                                         logger.debug(
                                             "Hybrid Tier-2 crop escalation error for %s: %s",
                                             open_tok,
                                             exc,
                                         )
-                                        clean_text = ""
-                                        ocr_conf = 0.0
+                                        if det_match is None:
+                                            clean_text = ""
+                                            ocr_conf = 0.0
                         else:
                             raw_crop = cropper(image_rgb, reg)
                             crop_arr = (

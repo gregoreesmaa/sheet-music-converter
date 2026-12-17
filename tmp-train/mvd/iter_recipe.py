@@ -886,7 +886,7 @@ def recipe_iter36() -> Recipe:
             ),
             "--online-jit-render-prob": 0.50,
             "--online-jit-render-catalog": r"D:\tmp\symbolic_score_catalog_iter36.jsonl",
-            "--online-jit-deficit-json": r"D:\tmp\iter35_12k_northstar_deficits.json",
+            "--online-jit-deficit-json": r"D:\tmp\iter35_16k_northstar_deficits.json",
             "--post-sft-rlvr-steps": 600,
             "--post-sft-rlvr-lr": 1.5e-5,
             "--prefix-corrupt-prob": 0.20,
