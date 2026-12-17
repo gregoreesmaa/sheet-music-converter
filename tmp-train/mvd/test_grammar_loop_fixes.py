@@ -462,6 +462,64 @@ class GrammarLoopFixesTest(unittest.TestCase):
         self.assertLessEqual(max_bar_toks + 64, grammar.MAX_TOKENS_PER_BAR)
         self.assertLessEqual(max_xml_bars_per_sys + 8, grammar.MAX_BARS_PER_SYSTEM)
 
+    def test_guard0b_single_voice_unpitched_drum_bar_loop_blocking(self):
+        """Guard 0b blocks 1-voice unpitched percussion loops after 4 consec bars at prefix m>=6."""
+        import bekern_full as bf
+
+        # Use bekern_full vocab so `unpitched` and `clef-p-2` are valid tokens.
+        st = grammar.PrefixState(
+            strict=False,
+            allow_percussion_tab=True,
+            vocab_map=bf.FULL_TOKEN_TO_ID,
+        )
+        for t in ["clef-p-2", "time-4-4"]:
+            st.step(t)
+
+        # Single-voice unpitched percussion bar (17 non-cosmetic tokens + `bar`):
+        drum_bar = [
+            "voice-1",
+            "unpitched", "eighth", "C", "4",
+            "unpitched", "eighth", "E", "4",
+            "unpitched", "eighth", "C", "4",
+            "unpitched", "eighth", "E", "4",
+            "bar",
+        ]
+        # Repeat 4 times (with cosmetic dyn-* perturbations so verbatim n-gram guard cannot match).
+        cosmetics = [["dyn-p"], ["dyn-mf"], ["dyn-f"], ["dyn-mp"]]
+        for rep in range(4):
+            for t in cosmetics[rep] + drum_bar:
+                st.step(t)
+            # At bar boundary right after bar 1..4, cur_bar_tokens is empty -> no block yet.
+            self.assertIsNone(st.cycle_forbidden(), f"Blocked too early at bar boundary {rep + 1}")
+        self.assertEqual(st.sv_bar_consec, 4)
+        self.assertEqual(st.mv_bar_consec, 0)
+
+        # Verify copy() preserves single-voice loop tracking state.
+        st_copy = st.copy()
+        self.assertEqual(st_copy.sv_bar_consec, 4)
+        self.assertEqual(st_copy.last_sv_bar_canon, st.last_sv_bar_canon)
+
+        # Starting the 5th bar: tokens 0..5 (first 6 non-cosmetic tokens) are allowed
+        # so a legitimately different bar starting with `voice-1 unpitched eighth C 4 ...` works.
+        for idx in range(5):
+            st.step(drum_bar[idx])
+            self.assertIsNone(st.cycle_forbidden(), f"Blocked too early at prefix len {idx + 1}")
+
+        # Once m == 6 non-cosmetic tokens match the repeated bar, Guard 0b MUST forbid
+        # `last_sv_bar_canon[6]` ("eighth") rather than only blocking `canon[0]`!
+        st.step(drum_bar[5])  # 6th token: "unpitched"
+        self.assertEqual(st.cycle_forbidden(), drum_bar[6])
+
+        # Diverging at token 6 (e.g. "quarter" instead of "eighth") clears the prefix match!
+        st_div = st.copy()
+        st_div.step("quarter")
+        self.assertIsNone(st_div.cycle_forbidden())
+
+        # reset_system() clears single-voice bar loop state.
+        st.reset_system()
+        self.assertEqual(st.sv_bar_consec, 0)
+        self.assertIsNone(st.last_sv_bar_canon)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

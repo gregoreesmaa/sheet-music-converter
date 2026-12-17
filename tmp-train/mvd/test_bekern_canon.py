@@ -219,3 +219,66 @@ def test_bekern_canon_expanded_transposing_part_names_preserved():
         )
         canon = canonicalize_bekern_full(src)
         assert "<transpose>" not in canon, f"Failed to strip <transpose> for {pname!r}: {canon}"
+
+
+def test_bekern_canon_abbreviated_transposing_names_and_chromatic_retention():
+    """Abbreviated orchestral names, <NO_PART_NAME> pages, and multi-staff scores keep chromatic <transpose>."""
+    abbreviated_names = [
+        "Cl. 1",
+        "Hn. 1 2",
+        "Tpt. 1",
+        "Trp. 2",
+        "Cor. 1",
+        "Corno 1",
+        "Sax. 1",
+        "Picc.",
+        "Glk.",
+        "Cbs.",
+        "Cb.",
+        "D.B.",
+        "B. Cl.",
+        "Eng. Hn.",
+        "Oboe d'amore",
+        "Bajo eléctrico",
+        "Guitar",
+    ]
+    for pname in abbreviated_names:
+        src = (
+            f"<schema:full> <part> <part_name> {pname} </text_span> "
+            "<staff-def> lines-5 clef-G-2 key0 time-4-4 <transpose> -1 -2 "
+            "quarter C 4 bar"
+        )
+        canon = canonicalize_bekern_full(src)
+        assert "<transpose> -1 -2" in canon, f"Lost <transpose> for abbreviated part {pname!r}: {canon}"
+
+    # <NO_PART_NAME> continuation page: chromatic transposition (-1 -2) MUST be retained
+    no_name_chromatic = (
+        "<schema:full> <part> <staff-def> lines-5 clef-G-2 key+0 time-4-4 "
+        "<transpose> -1 -2 quarter C 4 bar"
+    )
+    canon_no_name = canonicalize_bekern_full(no_name_chromatic)
+    assert "<transpose> -1 -2" in canon_no_name
+
+    # <NO_PART_NAME> continuation page: octave-only / identity noise (0 0, 0 -12) IS stripped
+    for tr_pair in ("0 0", "0 -12", "-7 -12"):
+        no_name_oct = (
+            f"<schema:full> <part> <staff-def> lines-5 clef-G-2 key+0 time-4-4 "
+            f"<transpose> {tr_pair} quarter C 4 bar"
+        )
+        canon_oct = canonicalize_bekern_full(no_name_oct)
+        assert "<transpose>" not in canon_oct, f"Expected octave/identity {tr_pair} stripped: {canon_oct}"
+
+    # Multi-staff conductor score with identical keys: chromatic <transpose> (-1 -2) is retained,
+    # while octave-only / continuo noise (0 -12, 0 0) on Piano/Continuo is stripped.
+    multistaff_src = (
+        "<schema:full> "
+        "<part> <part_name> Clarinet </text_span> "
+        "<staff-def> lines-5 clef-G-2 key+0 time-4-4 <transpose> -1 -2 "
+        "<part> <part_name> Basso Continuo </text_span> "
+        "<staff-def> lines-5 clef-F-4 key+0 time-4-4 <transpose> 0 -12 "
+        "quarter C 4 <staff> quarter C 3 bar"
+    )
+    canon_ms = canonicalize_bekern_full(multistaff_src)
+    assert "<transpose> -1 -2" in canon_ms
+    assert "<transpose> 0 -12" not in canon_ms
+    assert canonicalize_bekern_full(canon_ms) == canon_ms

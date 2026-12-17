@@ -2208,6 +2208,7 @@ def _run_replay_ocr_from(
                         ocr_backend,
                         conf_thresh=ocr_conf_thresh,
                         is_handwritten=False,
+                        sys_y_norms=_row_sys_y,
                     )
                     pf["ocr_bridge"] = _ocr_bridge_stats
                 elif ocr_backend is None:
@@ -2750,6 +2751,8 @@ def main() -> int:
                     toks_clean = pass1_cand["toks"]
                     pf = dict(pass1_cand["pf"])
                     active_pil = None if two_gear_flag else pil_im
+                    selected_work_rgb = page_work_rgb
+                    selected_use_pre_dewarp = False
                     if pre_dewarp_rgb is not None:
                         _p_sys = pass1_cand.get("sys_count_pred")
                         if _p_sys is None:
@@ -2789,6 +2792,8 @@ def main() -> int:
                                 toks_clean = _retry_cand["toks"]
                                 pf = dict(_retry_cand["pf"])
                                 active_pil = _retry_pil
+                                selected_work_rgb = pre_dewarp_rgb
+                                selected_use_pre_dewarp = True
                     if use_eos_retry:
                         if should_trigger_eos_retry(
                             selected_cand,
@@ -2869,6 +2874,7 @@ def main() -> int:
                             if "area_budget_max_edge" in _mbr_params:
                                 _mbr_kwargs["area_budget_max_edge"] = area_budget_max_edge_cfg
                             extra_views = struct_mbr.generate_mbr_views(work_rgb, **_mbr_kwargs)
+                            mbr_view_images = {str(view["name"]): view["image"] for view in extra_views}
                             candidates = [pass1_cand]
                             for view in extra_views:
                                 candidates.append(
@@ -2890,6 +2896,13 @@ def main() -> int:
                             selected_cand = winner
                             toks_clean = winner["toks"]
                             pf = dict(winner["pf"])
+                            _winner_view = str(winner.get("view", "orig"))
+                            if _winner_view in mbr_view_images:
+                                selected_work_rgb = mbr_view_images[_winner_view]
+                                selected_use_pre_dewarp = False
+                            elif winner is pass1_cand:
+                                selected_work_rgb = page_work_rgb
+                                selected_use_pre_dewarp = False
                             pf["mbr_triggered"] = True
                             pf["mbr_swapped"] = bool(winner["mbr_swapped"])
                             pf["mbr_selected_view"] = str(winner.get("view", "orig"))
@@ -2925,7 +2938,7 @@ def main() -> int:
                                 or 0
                             )
                             _page_sys_y = _estimate_sys_y_norms_from_image(
-                                page_work_rgb, n_systems=_n_sys_hint
+                                selected_work_rgb, n_systems=_n_sys_hint
                             )
                         _extracted_regions = extract_page_ocr_regions(
                             selected_cand,
@@ -2969,6 +2982,8 @@ def main() -> int:
                                 "pf": dict(pf),
                                 "page_regions": _page_regions,
                                 "bridge_regions": list(_bridge_regions or []),
+                                "sys_y_norms": _page_sys_y,
+                                "use_pre_dewarp": bool(selected_use_pre_dewarp),
                             }
                         )
                         tag_disp = "deferred-ocr"
@@ -2978,11 +2993,12 @@ def main() -> int:
                             # HybridOCRBackend escalates strictly on Tier-1 confidence/image signals.
                             toks_clean, _ocr_bridge_stats = ocr_bridge.refine_bekern_with_ocr(
                                 toks_clean,
-                                np.asarray(page_work_rgb.convert("RGB")),
+                                np.asarray(selected_work_rgb.convert("RGB")),
                                 _bridge_regions or [],
                                 ocr_backend,
                                 conf_thresh=ocr_conf_thresh,
                                 is_handwritten=False,
+                                sys_y_norms=_page_sys_y,
                             )
                             pf["ocr_bridge"] = _ocr_bridge_stats
 
@@ -3064,7 +3080,11 @@ def main() -> int:
                     d_pf = item["pf"]
                     if ocr_backend is not None and not is_empty_abstention(d_toks):
                         d_pre = _preprocess_page_image(item["image_path"], **_pre_kwargs_ocr)
-                        d_work_rgb = d_pre["page_work_rgb"]
+                        d_work_rgb = (
+                            d_pre["pre_dewarp_rgb"]
+                            if item.get("use_pre_dewarp") and d_pre.get("pre_dewarp_rgb") is not None
+                            else d_pre["page_work_rgb"]
+                        )
                         d_toks, _ocr_bridge_stats = ocr_bridge.refine_bekern_with_ocr(
                             d_toks,
                             np.asarray(d_work_rgb.convert("RGB")),
@@ -3072,6 +3092,7 @@ def main() -> int:
                             ocr_backend,
                             conf_thresh=ocr_conf_thresh,
                             is_handwritten=False,
+                            sys_y_norms=item.get("sys_y_norms"),
                         )
                         d_pf["ocr_bridge"] = _ocr_bridge_stats
                     if ocr_export_pool is not None:

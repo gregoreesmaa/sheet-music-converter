@@ -926,11 +926,11 @@ def _select_hwsim_page_geometry(
 
     For ``n_parts <= 16``, preserves the exact standard 4-bucket A4 portrait/landscape
     geometry (30% landscape). For ``n_parts > 16`` (17..24-staff orchestral scores),
-    automatically prefers larger A3/B4 landscape (60%) or tall A3/B4 portrait (40%)
+    automatically prefers tall A3/B4 portrait (65%) or larger A3/B4 landscape (35%)
     canvases so vertical ``staff_space_px`` remains legible without OOM.
     """
     is_orch_large = int(n_parts) > 16
-    is_land = rng.random() < (0.60 if is_orch_large else 0.30)
+    is_land = rng.random() < (0.35 if is_orch_large else 0.30)
     dpi_idx = rng.randrange(len(VARIANCE_V5_DPI_BUCKETS))
     dpi_bucket = VARIANCE_V5_DPI_BUCKETS[dpi_idx]
     if is_orch_large:
@@ -1069,11 +1069,18 @@ def render_hw_sim_page(
         if not nonblank:
             return None
 
-        sp_vals = [
-            float(s.get("staff_space_px", 0.0) or 0.0)
-            for s in nonblank
-            if s.get("staff_space_px")
-        ]
+        sp_vals: List[float] = []
+        for s in nonblank:
+            staves = s.get("staves") or []
+            sys_sp = [
+                float(st.get("staff_space_px", 0.0) or 0.0)
+                for st in staves
+                if isinstance(st, dict) and st.get("staff_space_px")
+            ]
+            if sys_sp:
+                sp_vals.extend(sys_sp)
+            elif s.get("staff_space_px"):
+                sp_vals.append(float(s.get("staff_space_px", 0.0) or 0.0))
         min_sp_floor = 5.5 if n_parts > 16 else 6.5
         if sp_vals and min(sp_vals) < min_sp_floor:
             return None

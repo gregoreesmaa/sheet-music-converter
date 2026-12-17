@@ -254,6 +254,7 @@ BAR_HASH_CONSEC_LIMIT = 5
 BAR_HASH_WINDOW_SIZE = 12
 BAR_HASH_WINDOW_LIMIT = 8
 MULTI_VOICE_BAR_HASH_CONSEC_LIMIT = 3
+SINGLE_VOICE_BAR_HASH_CONSEC_LIMIT = 4
 STAFF_BAR_HIST_CAP = 12
 MAX_HEADER_STAVES_DEFAULT = 24
 SINGLE_STAFF_HEADER_REPEAT_LIMIT = 2
@@ -342,6 +343,7 @@ class PrefixState:
                  'last_completed_system_hash',
                  'cur_bar_tokens', 'sys_bar_hashes', 'bar_repeat_forbidden_tok',
                  'last_mv_bar_canon', 'mv_bar_consec',
+                 'last_sv_bar_canon', 'sv_bar_consec',
                  'cur_staff_bar_notes', 'staff_bar_history',
                  'last_was_time', 'header_clefs', 'header_keys', 'header_times',
                  'first_sys_staves', 'cur_hdr_tuple', 'completed_hdr_tuples',
@@ -443,6 +445,8 @@ class PrefixState:
         self.bar_repeat_forbidden_tok = None
         self.last_mv_bar_canon = None
         self.mv_bar_consec = 0
+        self.last_sv_bar_canon = None
+        self.sv_bar_consec = 0
         self.cur_staff_bar_notes = []
         self.staff_bar_history = {}
         self.last_was_time = False
@@ -563,6 +567,8 @@ class PrefixState:
         c.bar_repeat_forbidden_tok = self.bar_repeat_forbidden_tok
         c.last_mv_bar_canon = list(self.last_mv_bar_canon) if self.last_mv_bar_canon is not None else None
         c.mv_bar_consec = self.mv_bar_consec
+        c.last_sv_bar_canon = list(self.last_sv_bar_canon) if self.last_sv_bar_canon is not None else None
+        c.sv_bar_consec = self.sv_bar_consec
         c.cur_staff_bar_notes = list(self.cur_staff_bar_notes)
         c.staff_bar_history = {k: list(v) for k, v in self.staff_bar_history.items()}
         c.last_was_time = self.last_was_time
@@ -694,7 +700,7 @@ class PrefixState:
 
     @staticmethod
     def _is_pure_rest_bar(bar_toks):
-        return not any(t in STEPS for t in bar_toks)
+        return not any(t in STEPS or t == 'unpitched' for t in bar_toks)
 
     def _commit_staff_bar_notes(self):
         """Record current staff's canonical (dur, step, oct) bar signature across <sys>."""
@@ -714,6 +720,8 @@ class PrefixState:
             self.bar_repeat_forbidden_tok = None
             self.last_mv_bar_canon = None
             self.mv_bar_consec = 0
+            self.last_sv_bar_canon = None
+            self.sv_bar_consec = 0
             return
         canon = [t for t in self.cur_bar_tokens if t not in _COSMETIC_BAR_TOKENS]
         if not canon:
@@ -721,6 +729,8 @@ class PrefixState:
             self.bar_repeat_forbidden_tok = None
             self.last_mv_bar_canon = None
             self.mv_bar_consec = 0
+            self.last_sv_bar_canon = None
+            self.sv_bar_consec = 0
             return
         bh = self._hash_tokens(canon)
         self.sys_bar_hashes.append(bh)
@@ -737,7 +747,8 @@ class PrefixState:
         else:
             self.bar_repeat_forbidden_tok = None
 
-        # Multi-voice bar consecutive repetition tracker (>=2 distinct voices, pitched).
+        # Multi-voice (>=2 distinct voices) & single-voice (incl. unpitched/percussion)
+        # consecutive bar repetition tracker for Guard 0b prefix-match blocking.
         distinct_voices = {t for t in canon if t in VOICES}
         if len(distinct_voices) >= 2:
             mv_canon = canonicalize_measure_voices(canon)
@@ -746,9 +757,16 @@ class PrefixState:
             else:
                 self.last_mv_bar_canon = mv_canon
                 self.mv_bar_consec = 1
+            self.last_sv_bar_canon = None
+            self.sv_bar_consec = 0
         else:
             self.last_mv_bar_canon = None
             self.mv_bar_consec = 0
+            if canon == self.last_sv_bar_canon:
+                self.sv_bar_consec += 1
+            else:
+                self.last_sv_bar_canon = list(canon)
+                self.sv_bar_consec = 1
 
     def can_emit_sys(self):
         """Return True iff the current system has >=1 musical event, no open tuplet/text span,
@@ -928,6 +946,8 @@ class PrefixState:
         self.bar_repeat_forbidden_tok = None
         self.last_mv_bar_canon = None
         self.mv_bar_consec = 0
+        self.last_sv_bar_canon = None
+        self.sv_bar_consec = 0
         self.cur_staff_bar_notes = []
         # NOTE: self.staff_bar_history deliberately persists across <sys>!
         self.last_was_time = False
@@ -2346,24 +2366,35 @@ class PrefixState:
             and all(tok in _COSMETIC_BAR_TOKENS for tok in self.cur_bar_tokens)
         ):
             return self.bar_repeat_forbidden_tok
-        # 0b. Multi-voice consecutive bar-hash repetition guard (>=3 identical normalized
-        # multi-voice bars): once the next bar matches >=6 non-cosmetic tokens verbatim
-        # (or len-1 for shorter bars), forbid the next matching token to force divergence
-        # without ever blocking a legitimately different bar starting with `voice-1`.
+        # 0b. Consecutive bar-hash prefix-match repetition guard:
+        #   - Multi-voice bars (>=2 distinct voices): >=3 identical normalized bars
+        #   - Single-voice bars (incl. 1-voice unpitched/percussion): >=4 identical bars
+        # Once the next bar matches >=6 non-cosmetic tokens verbatim (or len-1 for 6-tok
+        # bars), forbid `bar_canon[m]` to force divergence without ever blocking a
+        # legitimately different bar starting with `voice-1` or `unpitched`.
+        _guard0b_canon = None
         if (
             self.mv_bar_consec >= MULTI_VOICE_BAR_HASH_CONSEC_LIMIT
             and self.last_mv_bar_canon
             and len(self.last_mv_bar_canon) >= 6
         ):
+            _guard0b_canon = self.last_mv_bar_canon
+        elif (
+            self.sv_bar_consec >= SINGLE_VOICE_BAR_HASH_CONSEC_LIMIT
+            and self.last_sv_bar_canon
+            and len(self.last_sv_bar_canon) >= 6
+        ):
+            _guard0b_canon = self.last_sv_bar_canon
+        if _guard0b_canon is not None:
             cur_non_cos = [tok for tok in self.cur_bar_tokens if tok not in _COSMETIC_BAR_TOKENS]
             m = len(cur_non_cos)
-            min_prefix = min(6, len(self.last_mv_bar_canon) - 1)
+            min_prefix = min(6, len(_guard0b_canon) - 1)
             if (
                 m >= min_prefix
-                and m < len(self.last_mv_bar_canon)
-                and cur_non_cos == self.last_mv_bar_canon[:m]
+                and m < len(_guard0b_canon)
+                and cur_non_cos == _guard0b_canon[:m]
             ):
-                return self.last_mv_bar_canon[m]
+                return _guard0b_canon[m]
         # 0c. Per-staff multi-measure (n in {2, 3, 4}) loop breaker across <sys>.
         # Tracks per-staff canonical (dur, step, oct) bar signatures across the
         # whole page (NOT reset on <sys>). When a staff has emitted the same

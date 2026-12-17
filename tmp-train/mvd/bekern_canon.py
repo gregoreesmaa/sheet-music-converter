@@ -548,6 +548,8 @@ _TRANSPOSING_PART_NAME_RE = re.compile(
     r"|\b(?:sax(?:ophone)?|saxofone|saxof[oó]n)\s+(?:alto|t[eé]nor|tenor|baryton|baritone|soprano|contralto|baixo)\b"
     r"|\b(?:bass|electric|acoustic)\s+bass\b"
     r"|\bbass\s+guitar\b"
+    r"|\bbajo\s+el[eé]ctrico\b"
+    r"|\bguitar(?:ra)?\b"
     r"|\bcontrabass(?:es)?\b"
     r"|\bcontrabas\b"
     r"|\bcontrabaixo\b"
@@ -558,6 +560,12 @@ _TRANSPOSING_PART_NAME_RE = re.compile(
     r"|\bpiccolo\b"
     r"|ピッコロ"
     r"|\bviolone\b"
+    r"|\boboe\s+d['\u2019]amore\b"
+    r"|\bcorn[oi]\b"
+    r"|\b(?:Cl|Hn|Tpt|Trp|Cor|Sax|Picc|Glk|Cbs|Cb)\.(?=\s|$|[,;.)\]\d])"
+    r"|\bD\.\s*B\.(?=\s|$|[,;.)\]\d])"
+    r"|\bB\.\s*Cl\.?(?=\s|$|[,;.)\]\d])"
+    r"|\bEng\.\s*Hn\.?(?=\s|$|[,;.)\]\d])"
     r")",
     re.IGNORECASE,
 )
@@ -703,6 +711,7 @@ def strip_unobservable_transpose_tokens(tokens: Sequence[str]) -> list[str]:
         _flush_chunk()
 
         has_diff_sibling_keys = len(distinct_keys) >= 2
+        is_multistaff_score = len(staff_chunks) >= 2
         cur_sys_part_names: list[str] = []
 
         for blk_idx, (chunk, p_name) in enumerate(staff_chunks):
@@ -719,6 +728,14 @@ def strip_unobservable_transpose_tokens(tokens: Sequence[str]) -> list[str]:
                 while j < nc:
                     tlen = _transpose_unit_len(chunk, j)
                     if tlen > 0:
+                        dia = int(chunk[j + 1])
+                        chm = int(chunk[j + 2])
+                        # Never strip chromatic transpositions (chm % 12 != 0) on
+                        # multi-staff conductor scores or <NO_PART_NAME> continuation
+                        # pages; only strip octave-only / identity / continuo noise
+                        # (dia == 0 or chm % 12 == 0) there.
+                        if (chm % 12 != 0) and (is_multistaff_score or not eff_name):
+                            out.extend(chunk[j : j + tlen])
                         j += tlen
                         continue
                     out.append(chunk[j])

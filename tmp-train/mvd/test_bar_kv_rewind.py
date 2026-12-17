@@ -1440,6 +1440,116 @@ def test_consecutive_text_span_loop_cap_breaks_sys_lyr_loop():
     assert stats["rewind_telemetry"]["trigger_reasons"]["text_span_loop"] >= 1
 
 
+def test_bar_kv_rewind_forwards_scale_id_and_y_range_norm():
+    """generate_with_bar_kv_rewind must forward optional scale_id and y_range_norm to model.encode_image."""
+    import types
+
+    vs = bekern_full.FULL_VOCAB_SIZE
+    seen_enc_kwargs = []
+
+    class _ScaleCaptureModel:
+        def __init__(self):
+            self.cfg = types.SimpleNamespace(
+                vocab_size=vs,
+                bekern_full=True,
+                mode_gate_conf_thresh=0.5,
+                resolved_bos_id=lambda: bekern_full.BOS_ID,
+                resolved_eos_id=lambda: bekern_full.EOS_ID,
+            )
+            self.mtp_heads = None
+            self.tok_emb_text = None
+            self.lm_head_text = None
+            self.text_mode_gate = None
+
+        def encode_image(self, images, **kwargs):
+            seen_enc_kwargs.append(kwargs)
+            return torch.zeros((1, 4, 8)), {}, {}
+
+        def precompute_cross_kv(self, mem, coord_feat=None):
+            return []
+
+        def _slice_music_prefix_kvs(self, past_kvs, start, end):
+            return list(past_kvs[start:end])
+
+        def _decode_tokens_impl(
+            self, tok_ids, memory=None, return_mtp=False, return_aux=False,
+            past_kvs=None, use_cache=True, apply_tok_dropout=False, out_extra=None,
+        ):
+            logits = torch.full((1, tok_ids.shape[1], vs), -20.0)
+            logits[0, :, bekern_full.EOS_ID] = 10.0
+            return logits, None, None, None, list(past_kvs or []) + tok_ids[0].tolist()
+
+    img = torch.zeros((1, 3, 32, 32), dtype=torch.float32)
+    cfg = bar_kv_rewind.BarRewindConfig(enabled=True)
+    bar_kv_rewind.generate_with_bar_kv_rewind(
+        _ScaleCaptureModel(),
+        img,
+        max_len=8,
+        cfg=cfg,
+        use_grammar=False,
+        use_mtp_spec=False,
+        scale_id=[2],
+        y_range_norm=[[0.15, 0.85]],
+    )
+    assert len(seen_enc_kwargs) == 1
+    assert torch.equal(seen_enc_kwargs[0]["scale_id"], torch.tensor([2], dtype=torch.long))
+    assert torch.allclose(seen_enc_kwargs[0]["y_range_norm"], torch.tensor([[0.15, 0.85]], dtype=torch.float32))
+
+
+def test_load_uni_checkpoint_autodetects_heads_and_warns_unexpected(tmp_path, capsys):
+    """load_uni_checkpoint must auto-detect optional head/router flags from state_dict and warn on unexpected_keys."""
+    import eval_uni_suite31 as E
+    import uni_omr_v2
+
+    full_cfg = uni_omr_v2.UniOMRv2Config(
+        d_model=64,
+        n_heads=4,
+        n_kv_heads=2,
+        n_axial_layers=1,
+        n_global_layers=1,
+        n_dec_layers=1,
+        backbone_channels=(16, 32, 48, 64),
+        vocab_size=64,
+        max_mem_tokens=64,
+        use_query_spatial_bias=True,
+        use_upgear_head=True,
+        use_system_ribbon_head=True,
+        use_tag_insert_editor=True,
+        learnable_router_blend=True,
+    )
+    model_src = uni_omr_v2.UniOMRv2Net(full_cfg)
+    sd = dict(model_src.state_dict())
+    # Inject a stray unexpected key to trigger the warning
+    sd["stray_unexpected_module.weight"] = torch.zeros(1)
+
+    # Save checkpoint with a legacy/stripped cfg omitting the 5 boolean flags
+    stripped_cfg = {
+        "d_model": 64,
+        "n_heads": 4,
+        "n_kv_heads": 2,
+        "n_axial_layers": 1,
+        "n_global_layers": 1,
+        "n_dec_layers": 1,
+        "backbone_channels": (16, 32, 48, 64),
+        "vocab_size": 64,
+        "max_mem_tokens": 64,
+    }
+    ckpt_path = tmp_path / "autodetect_test.pt"
+    torch.save({"arch": "uni_omr_v2", "cfg": stripped_cfg, "model": sd, "step": 1}, ckpt_path)
+
+    _, loaded_cfg, meta = E.load_uni_checkpoint(ckpt_path, torch.device("cpu"))
+    assert loaded_cfg.use_query_spatial_bias is True
+    assert loaded_cfg.use_upgear_head is True
+    assert loaded_cfg.use_system_ribbon_head is True
+    assert loaded_cfg.use_tag_insert_editor is True
+    assert loaded_cfg.learnable_router_blend is True
+    assert meta["unexpected_keys"] == ["stray_unexpected_module.weight"]
+    captured = capsys.readouterr()
+    assert "WARNING: 1 unexpected keys" in captured.out
+    assert "stray_unexpected_module.weight" in captured.out
+
+
+
 
 
 

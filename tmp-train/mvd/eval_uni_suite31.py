@@ -3627,6 +3627,28 @@ def load_uni_checkpoint(
             isinstance(k, str) and k.startswith("encoder.scale_id_emb.") for k in sd
         ):
             filtered_cfg["use_scale_id_emb"] = True
+        if not filtered_cfg.get("use_query_spatial_bias") and any(
+            isinstance(k, str) and ".query_spatial_bias." in k for k in sd
+        ):
+            filtered_cfg["use_query_spatial_bias"] = True
+        if not filtered_cfg.get("use_upgear_head") and any(
+            isinstance(k, str) and k.startswith("upgear_head.") for k in sd
+        ):
+            filtered_cfg["use_upgear_head"] = True
+        if not filtered_cfg.get("use_system_ribbon_head") and any(
+            isinstance(k, str) and k.startswith("system_ribbon_head.") for k in sd
+        ):
+            filtered_cfg["use_system_ribbon_head"] = True
+        if not filtered_cfg.get("use_tag_insert_editor") and any(
+            isinstance(k, str) and k.startswith("tag_insert_editor.") for k in sd
+        ):
+            filtered_cfg["use_tag_insert_editor"] = True
+        if not filtered_cfg.get("learnable_router_blend") and any(
+            isinstance(k, str)
+            and (k.endswith(".vrfm_band_alpha_logit") or k.endswith(".ink_max_weight_logit"))
+            for k in sd
+        ):
+            filtered_cfg["learnable_router_blend"] = True
         cfg: Any = uni_omr_v2.UniOMRv2Config(**filtered_cfg)
         model: Any = uni_omr_v2.UniOMRv2Net(cfg)
         arch_name = "uni_omr_v2"
@@ -3658,6 +3680,12 @@ def load_uni_checkpoint(
         arch_name = "uni_omr_v1"
 
     inc = model.load_state_dict(sd, strict=False)
+    if inc.unexpected_keys:
+        print(
+            f"[load_uni_checkpoint] WARNING: {len(inc.unexpected_keys)} unexpected keys "
+            f"when loading {ckpt_path} ({arch_name}): {list(inc.unexpected_keys)[:10]}",
+            flush=True,
+        )
     aux_key_prefixes = (
         "uv_head.",
         "sys_y_head.",
@@ -4194,6 +4222,8 @@ def _decode_single_view(
                     decode_guard_cfg=decode_guard_cfg,
                     disable_cycle_guard=bool(getattr(args, "disable_text_cycle_guard", False)),
                     mem_blank=mem_blank,
+                    scale_id=scale_id,
+                    y_range_norm=y_range_norm,
                 )
                 if isinstance(_rw_st, dict):
                     router_info_out = _rw_st.get("router_info")

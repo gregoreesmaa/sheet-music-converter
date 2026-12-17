@@ -1700,6 +1700,8 @@ def generate_with_bar_kv_rewind(
     disable_cycle_guard: bool = False,
     mem_blank: Optional[Tuple[torch.Tensor, Optional[torch.Tensor]]] = None,
     use_mtp_spec: bool = True,
+    scale_id: Optional[Any] = None,
+    y_range_norm: Optional[Any] = None,
 ) -> Tuple[torch.Tensor, Dict[str, Any]]:
     """KV-cached greedy decoding with bar-level verifier-triggered ``past_kvs`` rewind.
 
@@ -1725,7 +1727,25 @@ def generate_with_bar_kv_rewind(
     bos_id = model.cfg.resolved_bos_id()
     eos_id = model.cfg.resolved_eos_id()
 
-    mem, aux_enc, router_info = model.encode_image(images, return_aux=True)
+    enc_kwargs: Dict[str, Any] = {"return_aux": True}
+    blank_enc_kwargs: Dict[str, Any] = {"return_aux": False}
+    if scale_id is not None:
+        _scale_id_t = (
+            scale_id.to(device=images.device, dtype=torch.long)
+            if isinstance(scale_id, torch.Tensor)
+            else torch.as_tensor(scale_id, device=images.device, dtype=torch.long)
+        )
+        enc_kwargs["scale_id"] = _scale_id_t
+        blank_enc_kwargs["scale_id"] = _scale_id_t
+    if y_range_norm is not None:
+        _y_range_t = (
+            y_range_norm.to(device=images.device, dtype=torch.float32)
+            if isinstance(y_range_norm, torch.Tensor)
+            else torch.as_tensor(y_range_norm, device=images.device, dtype=torch.float32)
+        )
+        enc_kwargs["y_range_norm"] = _y_range_t
+        blank_enc_kwargs["y_range_norm"] = _y_range_t
+    mem, aux_enc, router_info = model.encode_image(images, **enc_kwargs)
     coord_feat = router_info.get("coord_feat")
     past_kvs: Any = model.precompute_cross_kv(mem, coord_feat=coord_feat)
     base_out_extra = _init_rewind_out_extra(model, router_info, device, aux_enc=aux_enc)
@@ -1829,7 +1849,7 @@ def generate_with_bar_kv_rewind(
         nonlocal cached_mem_blank, cached_coord_blank, cached_blank_out_extra, past_ref, ref_synced_len
         if cached_mem_blank is None:
             blank_img = torch.ones_like(images)
-            cached_mem_blank, _, b_rinfo = model.encode_image(blank_img, return_aux=False)
+            cached_mem_blank, _, b_rinfo = model.encode_image(blank_img, **blank_enc_kwargs)
             cached_coord_blank = b_rinfo.get("coord_feat")
             cached_blank_out_extra = _init_rewind_out_extra(model, b_rinfo, device)
         if past_ref is None:
@@ -2208,7 +2228,7 @@ def generate_with_bar_kv_rewind(
                         visual_kl_checks += 1
                         if cached_mem_blank is None:
                             blank_img = torch.ones_like(images)
-                            cached_mem_blank, _, b_rinfo = model.encode_image(blank_img, return_aux=False)
+                            cached_mem_blank, _, b_rinfo = model.encode_image(blank_img, **blank_enc_kwargs)
                             cached_coord_blank = b_rinfo.get("coord_feat")
                             cached_blank_out_extra = _init_rewind_out_extra(model, b_rinfo, device)
                         mean_kl, past_ref, ref_synced_len = _compute_bar_visual_kl(

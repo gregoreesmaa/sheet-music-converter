@@ -1749,7 +1749,7 @@ def test_hwsim_max_parts_default_16_and_iter38_24_upgrade(tmp_path: Path) -> Non
     finally:
         pool_24.close()
 
-    # 3. Geometry helper: <=16 uses standard bases; 17..24 uses larger A3/B4 bases & prefers landscape
+    # 3. Geometry helper: <=16 uses standard bases; 17..24 uses larger A3/B4 bases & prefers portrait (65/35)
     rng_std = random.Random(123)
     std_land = 0
     for _ in range(200):
@@ -1766,7 +1766,7 @@ def test_hwsim_max_parts_default_16_and_iter38_24_upgrade(tmp_path: Path) -> Non
         assert h >= 1800  # tall enough for 17..24 staves to stay legible
         assert max(w, h) <= 3200  # bounded to avoid OOM
         orch_land += int(is_land)
-    assert orch_land > 95  # ~60% landscape preference
+    assert 40 < orch_land < 100  # ~35% landscape / ~65% portrait preference
 
     # 4. render_hw_sim_page behavior for default 16 vs hwsim_max_parts=24
     fake_score = tmp_path / "orch20.musicxml"
@@ -1942,4 +1942,66 @@ def test_hwsim_max_parts_default_16_and_iter38_24_upgrade(tmp_path: Path) -> Non
             hwsim_max_parts=24,
         )
     assert res_huge is None
+
+    # 4g. Reads staff_space_px from nested s["staves"] (real hw-score-sim layout)
+    def _make_nested_staves_renderer(staff_space_px: float) -> Any:
+        def _fake_render(**kwargs: Any) -> Dict[str, Any]:
+            out_p = Path(kwargs["out_png"])
+            rng_img = np.random.default_rng(int(kwargs.get("seed", 0)))
+            arr = rng_img.integers(220, 250, size=(400, 320, 3), dtype=np.uint8)
+            Image.fromarray(arr, mode="RGB").save(out_p)
+            strip_dir = Path(kwargs["export_train_dir"])
+            strip_dir.mkdir(parents=True, exist_ok=True)
+            sys_xml = strip_dir / "sys_0.musicxml"
+            sys_xml.write_text("<score-partwise/>", encoding="utf-8")
+            return {
+                "systems": [
+                    {
+                        "system_index": 0,
+                        "measure_start": 0,
+                        "measure_end": 4,
+                        "staves": [{"staff_space_px": staff_space_px}],
+                        "is_blank_prerule": False,
+                    }
+                ],
+                "train_exports": [{"system_index": 0, "musicxml": str(sys_xml)}],
+                "handoff_meta": {"era": "20c_21c"},
+            }
+
+        return _fake_render
+
+    with (
+        mock.patch.object(hw_mc, "parse_score", return_value=_FakeParsed(20, 8)),
+        mock.patch.object(hw_ren, "render_score_handwritten", side_effect=_make_nested_staves_renderer(4.8)),
+        mock.patch("hw_score_sim.styles.get_style", return_value={}),
+        mock.patch.object(ajr, "_emit_system_bekern_full", return_value=fake_bekern),
+    ):
+        res_nested_reject = ajr.render_hw_sim_page(
+            score_entry={"path": str(fake_score), "work_id": "orch20_nested_bad", "source": "test"},
+            out_png=tmp_path / "out_nested_bad.png",
+            seed=207,
+            draw_idx=1,
+            era_styles=era_styles,
+            modern_preset_names=(),
+            hwsim_max_parts=24,
+        )
+    assert res_nested_reject is None
+
+    with (
+        mock.patch.object(hw_mc, "parse_score", return_value=_FakeParsed(20, 8)),
+        mock.patch.object(hw_ren, "render_score_handwritten", side_effect=_make_nested_staves_renderer(5.9)),
+        mock.patch("hw_score_sim.styles.get_style", return_value={}),
+        mock.patch.object(ajr, "_emit_system_bekern_full", return_value=fake_bekern),
+    ):
+        res_nested_ok = ajr.render_hw_sim_page(
+            score_entry={"path": str(fake_score), "work_id": "orch20_nested_ok", "source": "test"},
+            out_png=tmp_path / "out_nested_ok.png",
+            seed=208,
+            draw_idx=1,
+            era_styles=era_styles,
+            modern_preset_names=(),
+            hwsim_max_parts=24,
+        )
+    assert res_nested_ok is not None
+
 
