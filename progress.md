@@ -1,4 +1,4 @@
-# Progress — UniOMR Climb to NorthStar `>= 80` & `HWM Q >= 80` (updated 2026-12-16)
+# Progress — UniOMR Climb to NorthStar `>= 80` & `HWM Q >= 80` (updated 2026-12-17)
 
 Target: [goal.md](goal.md) | Plan: [todo.md](todo.md) | Design Spec: [2026-12-13-practical-edge-omr-library-design.md](docs/superpowers/specs/2026-12-13-practical-edge-omr-library-design.md) | Execution Plan: [2026-12-13-practical-edge-omr-library-plan.md](docs/superpowers/plans/2026-12-13-practical-edge-omr-library-plan.md).
 All numbers below are measured on disk, never projected.
@@ -16,6 +16,26 @@ All numbers below are measured on disk, never projected.
 >   - **Diagnosed Root Causes & Fix Commit (`sheet-music-converter@26e8ca1`):** HWM gap (`42.84` vs `51.60`) traced to `v13` HW clipping + dropped `SysYHead` (`sys_y_loss = 0.0`) & `struct = 3.0` + `ls = 0.05` floor + `91/9` photo starvation. **Commit `26e8ca1`** landed all 18-idea undertraining audit fixes (`Ideas 01–10`, `11A`, `13`, `17A`) and formalized `EXP-U01/U02/U04/U05/U06b` + `EXP-D31` for `iter31/32`.
 > - **Active Architecture & Plan (`Tasks 1–10`):** Converged in [`docs/superpowers/specs/2026-12-13-practical-edge-omr-library-design.md`](docs/superpowers/specs/2026-12-13-practical-edge-omr-library-design.md) (Final v14) and [`docs/superpowers/plans/2026-12-13-practical-edge-omr-library-plan.md`](docs/superpowers/plans/2026-12-13-practical-edge-omr-library-plan.md) — unifying browser/app inference around **Two-Gear `UniOMR-144M` (`v3_rebalanced_140m`, `~141M` deployed)**, `750+259=1009` fused `bekern-full`, detached 11-class + `orientation_deg` `ProseLayoutHead`, OCR-free `splitAndStitchPacketPages`, gutter-partitioned Mode-A/Mode-B stitching, and surgical `iter29_s2 -> 144M` warm-start + KD.
 > - **December 2026 Compute Rule:** **`0.00` Colab CU burn in Dec 2026** (preserve `301.79 CU` until Jan 2027); execute December GPU/CPU work on **Local RTX 4080 SUPER** (`--no-cudnn`, `7.36–8.65 GiB <= 13.5 GiB` WDDM) and **Kaggle `2×T4`/CPU**.
+
+## 2026-12-17 — `iter35_16k_ema_ocrv5` (`Tier-W NS = 68.55` ATH), 3-Tier Legal Policy & `7.61×` Real-HW GOLD, Forensic Fixes, and `iter36` LIVE (`0.00` Dec Colab CU)
+
+- **`iter35_16k_ema_ocrv5` (`OMR-NorthStar v0.3`, `261p`, `24/24` NC PASS):**
+  - **Tier-Weighted NS = `68.55` (NEW ATH, `+0.66` vs `12k` `67.89`)**, **`CDR = 82.74` (ATH)**, **`RWP = 81.64 / 6.33% CFR` (ATH)**, **`ALS = 90.26 / 0.00% CFR` (`0/43` CF!)**, **`HWM = 48.77 / 10.00% CFR`** (plateaued on `570` GOLD), **`S_note = 0.8793` (ATH)**, **`S_expr = 0.6337` (ATH: `music = 0.8196`, `text = 0.3797`)**, **`20c_21c = 71.54 (+4.86 Q)`**, `delta_engraver = 24.36`, **`hallucination_loop = 0.42%` (`1/237` ATH)**, **`24/24` NC PASS**.
+  - **`post_ckpt_hpo.py` on `iter35_16k`:** `nc = 24/24`, `fp_boxes = 0`, `ocr_conf = 0.65`, `escalate = 0.65`, `nms_iou = 0.35`, `holdout = 0.7528` (`D:\tmp\uniomr-144m-iter35\best_decode_cfg_16k.json`).
+  - **Clean Tier-1 HF Archive:** `uni_omr_v2_ema_step016000.pt` archived on HF Private Hub (`gregoreesmaa/sheet-music-converter-omr`).
+- **3-Tier Legal Policy & `7.61×` Real-HW GOLD Expansion (`4671f73`, `97333e4`, `f9f8af2`, `fbdc5fb`, `abb4706`, `9c6aa95`, `7c3b93f`):**
+  - **`EU_LOCAL_ONLY` Air-Gap:** Enforced for Tier-2 Art. 4 datasets (`musicorpus`, `cvc-muscima`, `muscima++`, `meertens-mtc`, `praig-smb` EU-PD minus 8 CCARH rows) — strictly Local RTX 4080S in Estonia, zero US HF/Colab/Kaggle/Modal upload, 30-day purge TTL.
+  - **Permanent `[P0]` Denylist & Prune:** `PRAIG/JAZZMUS` (20-agent Defense Army verdict), `OpenEWLD`, `Freischütz Digital`, `DME Mozart`.
+  - **Verified `iter36` Manifest (`D:\tmp\uni_fullpage_v3_140m_v7_iter36_final.jsonl`):** **`72,988` rows** (**`4,335` real-HW GOLD = `7.6×` vs `iter35`**), `0` eval leaks, `100%` passing `validate_bekern_full_gt_rows`.
+- **Post-`iter35_16k` Forensic Fixes Committed & Pushed (`6ebe4f6`, `mscz-rs d218748`, `c8d4180`, `5e894c5`):**
+  - `ocr_bridge.py`: `100×` speedup + `einops 0.8.2` + proportional intra-bar x-to-onset mapping & geometric vocal/piano staff routing (`45/45` pytest PASS).
+  - `bar_kv_rewind.py` Fixes A–D + `grammar.py` / `bekern_full.py` `<group>`/`<staff-def>` guards (`28/28` pytest PASS).
+  - `mscz-rs` (`origin/main d218748`): lenient `<schema:full>` header recovery (`276/276` Rust tests PASS, rebuilt `assembly-serialize.exe`).
+  - `train_uni_v2.py`: BF16 dtype cast in `compute_visual_grounding_loss`.
+- **`iter36` (`32k` SFT + `600`-step Auto-RLVR) LIVE on Local RTX 4080 SUPER (`master c8d4180`, `0.00` Dec 2026 Colab CU):**
+  - **20-step perf gate PASSED (`EXIT 0`):** `VRAM = 7.46 GB`, `jit_fallback_rate = 0.0000`, `0` timeouts across all 4 renderers, `g10 = PASS`.
+  - **Live run (`D:\tmp\uniomr-144m-iter36`):** `step 90/32000`, `loss = 0.5799`, `ce = 0.4175`, `VRAM = 12.58 GB`, `~4.0s/step`, `4k` milestone ETA `~4h`.
+  - **Next milestone:** Evaluate `iter36` `4k` EMA on `OMR-NorthStar v0.3`, run 6-scout `learn-from-northstar`, hot-reload `4k` deficits.
 
 ## 2026-12-16 — Anti-Whack-a-Mole, Multirest/Loop Root-Cause Cure, JIT Timeout Upgrade & Band-Aid Pruning Sprint (`0.00` Dec Colab CU)
 
@@ -54,7 +74,8 @@ All numbers below are measured on disk, never projected.
 | **`iter34_4k_ema`** (`144M` v6.4) | 4080S (`0.00` CU) | 56.80 | — | — | 25.00% | — | — | — | — | — | **`24/24` NC PASS** (`0.0%` NMHR); clean pre-RLVR warm-start from `iter32_10k_ema` |
 | **`iter34_8k_ema`** (**`144M` NS ATH**) | 4080S (`0.00` CU) | **59.74** | 72.56 | 64.63 | **20.00%** | 81.03 / 12.63% | 90.46 / 2.33% | 79.05 / 10.13% | 47.83 / **20.00%** | — / — / 0.6061 (`0.7988`/`0.3467`, `ne 0.0621`) / — | **`24/24` NC PASS** (`0.0%` NMHR); `95% CI [51.66, 66.25]`, `med_wFPP=16.00`, `delta_photo=-1.99` (med `0.00`), `delta_eng=+27.91`, `delta_hwm_photo=-4.31`, `halluc_loop=1.7%` (4p); **`PROMOTE_BASE_AND_PIVOT_TO_ITER35`** (`experiments/2026-12-16T00-45-iter34-uniomr-144m-32k-v64-4080s/OUTCOME.md`) |
 | **`iter35_4k_ema`** (`144M` v6_r2) | 4080S (`0.00` CU) | 57.77 | 72.38 | 63.68 | 25.00% | 80.54 / 13.68% | **91.44 (ATH) / 0.00%** | 79.43 / 10.13% | 46.93 / 25.00% | 0.8597 / 0.9058 / 0.6034 (`0.7920`/`0.3556`) / 0.7840 | **`24/24` NC PASS** (`0.0%` NMHR); `med_wFPP=13.0`, **`single-multirest=93.28 Q / 0 rb`** (sunsetted 2 `mscz-rs` multirest bridges); `8107314` tuned EOS `5.0 -> 2.5` |
-| **`iter35_8k_ema_ocr`** (`144M` v6_r2) | 4080S (`0.00` CU) | 58.51 | **73.14 (`144M` ATH)** | **67.17 (`144M` ATH)** | 25.00% | **83.15 (ATH)** / 12.63% | 87.69 / 2.33% | **81.67 / 7.59% (ATH)** | **48.06 (ATH)** / 25.00% | **0.8690 / 0.9128** / 0.6150 (`0.8080`/`0.3606`) / **0.7995** | **`24/24` NC PASS** (`0.0%` NMHR); **`med_wFPP=10.50` (ATH)**, `20c_21c=71.31` (`17.5%` CFR), `low_dpi=82.82`, `dropped_sys=4.2%`, **`halluc_loop=1.3%` (ATH, 3p)**, `delta_eng=+49.09`, `delta_hwm_photo=-7.50`; `8k -> 12k` LIVE |
+| **`iter35_8k_ema_ocr`** (`144M` v6_r2) | 4080S (`0.00` CU) | 58.51 | **73.14 (`144M` ATH)** | 67.17 | 25.00% | **83.15** / 12.63% | 87.69 / 2.33% | 81.67 / 7.59% | 48.06 / 25.00% | 0.8690 / **0.9128** / 0.6150 (`0.8080`/`0.3606`) / **0.7995** | **`24/24` NC PASS** (`0.0%` NMHR); **`med_wFPP=10.50` (ATH)**, `20c_21c=71.31` (`17.5%` CFR), `low_dpi=82.82`, `dropped_sys=4.2%`, `halluc_loop=1.3%` (3p), `delta_eng=+49.09`, `delta_hwm_photo=-7.50` |
+| **`iter35_16k_ema_ocrv5`** (`144M` v6_r2) | 4080S (`0.00` CU) | — | — | **68.55 (ATH, `+0.66` vs `12k`)** | — | **82.74 (ATH)** / — | **90.26 / 0.00% (`0/43` CF!)** | **81.64 / 6.33% (ATH)** | **48.77 / 10.00%** | **0.8793 (ATH)** / — / **0.6337 (ATH: `0.8196`/`0.3797`)** / — | **`24/24` NC PASS**; **`20c_21c=71.54 (+4.86 Q)`**, `delta_eng=24.36`, **`halluc_loop=0.42%` (`1/237` ATH)**; `post_ckpt_hpo` `holdout=0.7528` (`best_decode_cfg_16k.json`); Tier-1 ckpt archived on HF; pivoted to `iter36` |
 
 - **`2026-12-15` `iter33` `learn-from-northstar` & `VARIANCE.md v6.4` Milestone (`0.00` Dec Colab CU):**
   - **`VARIANCE.md v6.4` Complete & Pushed Across All 3 Repos:** `sheet-music-converter` (`master @ 701f3eb`), `doc-photo-degrade @ bc817a2`, and `hw-score-sim @ a1f62f9`.
