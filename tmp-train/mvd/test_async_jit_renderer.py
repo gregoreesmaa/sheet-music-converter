@@ -1694,3 +1694,252 @@ def test_tail_buckets_never_diluted_by_generic_jit_pop(tmp_path: Path) -> None:
     ]
     s_orch = ds[0]
     assert s_orch["sample_id"] == "jit_verovio_orch_jit_10st"
+
+
+def test_hwsim_max_parts_default_16_and_iter38_24_upgrade(tmp_path: Path) -> None:
+    """iter38: configurable hwsim_max_parts (default 16, iter38=24) with A3/B4 geometry & telemetry."""
+    cat_path = tmp_path / "cat_max_parts.jsonl"
+    cat_path.write_text("", encoding="utf-8")
+
+    # 1. Default AsyncJitRenderer / AsyncJitRenderPool preserves hwsim_max_parts=16 in attr & stats
+    pool_default = ajr.AsyncJitRenderer(
+        catalog_path=cat_path,
+        n_workers=0,
+        max_queue_size=8,
+        seed=42,
+        temp_dir=tmp_path / "pool_def",
+    )
+    try:
+        assert pool_default.hwsim_max_parts == 16
+        assert pool_default.stats()["hwsim_max_parts"] == 16
+    finally:
+        pool_default.close()
+
+    # 2. hwsim_max_parts=24 is stored, logged in stats(), and forwarded to spawned workers
+    captured_kwargs: List[Dict[str, Any]] = []
+
+    class _DummyProc:
+        def __init__(self, *args: Any, **kwargs: Any) -> None:
+            captured_kwargs.append(dict(kwargs.get("kwargs") or {}))
+
+        def start(self) -> None:
+            return None
+
+        def is_alive(self) -> bool:
+            return False
+
+        def join(self, timeout: float = 0.0) -> None:
+            return None
+
+    pool_24 = ajr.AsyncJitRenderer(
+        catalog_path=cat_path,
+        n_workers=2,
+        max_queue_size=8,
+        seed=42,
+        hwsim_max_parts=24,
+        temp_dir=tmp_path / "pool_24",
+    )
+    try:
+        assert pool_24.hwsim_max_parts == 24
+        assert pool_24.stats()["hwsim_max_parts"] == 24
+        with mock.patch.object(pool_24._ctx, "Process", side_effect=_DummyProc):
+            pool_24.start()
+        assert len(captured_kwargs) == 2
+        assert all(kw["hwsim_max_parts"] == 24 for kw in captured_kwargs)
+    finally:
+        pool_24.close()
+
+    # 3. Geometry helper: <=16 uses standard bases; 17..24 uses larger A3/B4 bases & prefers landscape
+    rng_std = random.Random(123)
+    std_land = 0
+    for _ in range(200):
+        w, h, is_land, _ = ajr._select_hwsim_page_geometry(12, rng_std)
+        assert (w, h) in (ajr.HWSIM_LANDSCAPE_BASES if is_land else ajr.HWSIM_PORTRAIT_BASES)
+        std_land += int(is_land)
+    assert 30 < std_land < 95  # ~30% landscape
+
+    rng_orch = random.Random(123)
+    orch_land = 0
+    for _ in range(200):
+        w, h, is_land, _ = ajr._select_hwsim_page_geometry(20, rng_orch)
+        assert (w, h) in (ajr.HWSIM_ORCH_LANDSCAPE_BASES if is_land else ajr.HWSIM_ORCH_PORTRAIT_BASES)
+        assert h >= 1800  # tall enough for 17..24 staves to stay legible
+        assert max(w, h) <= 3200  # bounded to avoid OOM
+        orch_land += int(is_land)
+    assert orch_land > 95  # ~60% landscape preference
+
+    # 4. render_hw_sim_page behavior for default 16 vs hwsim_max_parts=24
+    fake_score = tmp_path / "orch20.musicxml"
+    fake_score.write_text("<score-partwise/>", encoding="utf-8")
+
+    class _FakeParsed:
+        def __init__(self, n_parts: int, n_measures: int = 8) -> None:
+            self.parts = [object() for _ in range(n_parts)]
+            self.num_measures = n_measures
+
+    seen_calls: List[Dict[str, Any]] = []
+    fake_bekern = "<schema:full> " + " ".join(
+        ["<staff> clef-G-2 key+0 time-4-4 quarter C 4 quarter D 4 quarter E 4 quarter F 4 bar"] * 4
+    )
+
+    def _make_fake_renderer(staff_space_px: float = 5.8) -> Any:
+        def _fake_render(**kwargs: Any) -> Dict[str, Any]:
+            seen_calls.append(
+                {
+                    "max_parts": int(kwargs["max_parts"]),
+                    "page_w": int(kwargs["page_w"]),
+                    "page_h": int(kwargs["page_h"]),
+                }
+            )
+            out_p = Path(kwargs["out_png"])
+            rng_img = np.random.default_rng(int(kwargs.get("seed", 0)))
+            arr = rng_img.integers(220, 250, size=(400, 320, 3), dtype=np.uint8)
+            Image.fromarray(arr, mode="RGB").save(out_p)
+            strip_dir = Path(kwargs["export_train_dir"])
+            strip_dir.mkdir(parents=True, exist_ok=True)
+            sys_xml = strip_dir / "sys_0.musicxml"
+            sys_xml.write_text("<score-partwise/>", encoding="utf-8")
+            return {
+                "systems": [
+                    {
+                        "system_index": 0,
+                        "measure_start": 0,
+                        "measure_end": 4,
+                        "staff_space_px": staff_space_px,
+                        "is_blank_prerule": False,
+                    }
+                ],
+                "train_exports": [{"system_index": 0, "musicxml": str(sys_xml)}],
+                "handoff_meta": {"era": "20c_21c"},
+            }
+
+        return _fake_render
+
+    import hw_score_sim.musescore_compat as hw_mc  # type: ignore
+    import hw_score_sim.renderer as hw_ren  # type: ignore
+
+    era_styles = {"18c": ["s18"], "19c": ["s19"], "20c_21c": ["s20"]}
+
+    # 4a. Default hwsim_max_parts=16 rejects n_parts=20
+    seen_calls.clear()
+    with (
+        mock.patch.object(hw_mc, "parse_score", return_value=_FakeParsed(20, 8)),
+        mock.patch.object(hw_ren, "render_score_handwritten", side_effect=_make_fake_renderer(6.8)),
+        mock.patch("hw_score_sim.styles.get_style", return_value={}),
+    ):
+        res_def_20 = ajr.render_hw_sim_page(
+            score_entry={"path": str(fake_score), "work_id": "orch20", "source": "test"},
+            out_png=tmp_path / "out_def_20.png",
+            seed=201,
+            draw_idx=1,
+            era_styles=era_styles,
+            modern_preset_names=(),
+        )
+    assert res_def_20 is None
+    assert seen_calls == []
+
+    # 4b. hwsim_max_parts=24 accepts n_parts=20 with legible sp=5.8 and A3/B4 page geometry
+    seen_calls.clear()
+    with (
+        mock.patch.object(hw_mc, "parse_score", return_value=_FakeParsed(20, 8)),
+        mock.patch.object(hw_ren, "render_score_handwritten", side_effect=_make_fake_renderer(5.8)),
+        mock.patch("hw_score_sim.styles.get_style", return_value={}),
+        mock.patch.object(ajr, "_emit_system_bekern_full", return_value=fake_bekern),
+    ):
+        res_24_20 = ajr.render_hw_sim_page(
+            score_entry={"path": str(fake_score), "work_id": "orch20", "source": "test"},
+            out_png=tmp_path / "out_24_20.png",
+            seed=202,
+            draw_idx=1,
+            era_styles=era_styles,
+            modern_preset_names=(),
+            hwsim_max_parts=24,
+        )
+    assert res_24_20 is not None
+    assert len(seen_calls) == 1
+    assert seen_calls[0]["max_parts"] == 20
+    assert (seen_calls[0]["page_w"], seen_calls[0]["page_h"]) in (
+        ajr.HWSIM_ORCH_LANDSCAPE_BASES + ajr.HWSIM_ORCH_PORTRAIT_BASES
+    )
+    assert res_24_20["meta"]["n_parts"] == 20
+    assert res_24_20["meta"]["hwsim_max_parts"] == 24
+    assert res_24_20["meta"]["orch_large_page"] is True
+
+    # 4c. hwsim_max_parts=24 accepts n_parts=24 at boundary
+    seen_calls.clear()
+    with (
+        mock.patch.object(hw_mc, "parse_score", return_value=_FakeParsed(24, 8)),
+        mock.patch.object(hw_ren, "render_score_handwritten", side_effect=_make_fake_renderer(5.6)),
+        mock.patch("hw_score_sim.styles.get_style", return_value={}),
+        mock.patch.object(ajr, "_emit_system_bekern_full", return_value=fake_bekern),
+    ):
+        res_24_24 = ajr.render_hw_sim_page(
+            score_entry={"path": str(fake_score), "work_id": "orch24", "source": "test"},
+            out_png=tmp_path / "out_24_24.png",
+            seed=203,
+            draw_idx=1,
+            era_styles=era_styles,
+            modern_preset_names=(),
+            hwsim_max_parts=24,
+        )
+    assert res_24_24 is not None
+    assert seen_calls[0]["max_parts"] == 24
+    assert res_24_24["meta"]["n_parts"] == 24
+
+    # 4d. Still rejects unreadable micro-staves (sp < 5.5) even with hwsim_max_parts=24
+    seen_calls.clear()
+    with (
+        mock.patch.object(hw_mc, "parse_score", return_value=_FakeParsed(20, 8)),
+        mock.patch.object(hw_ren, "render_score_handwritten", side_effect=_make_fake_renderer(4.9)),
+        mock.patch("hw_score_sim.styles.get_style", return_value={}),
+        mock.patch.object(ajr, "_emit_system_bekern_full", return_value=fake_bekern),
+    ):
+        res_micro = ajr.render_hw_sim_page(
+            score_entry={"path": str(fake_score), "work_id": "orch20_micro", "source": "test"},
+            out_png=tmp_path / "out_24_micro.png",
+            seed=204,
+            draw_idx=1,
+            era_styles=era_styles,
+            modern_preset_names=(),
+            hwsim_max_parts=24,
+        )
+    assert res_micro is None
+
+    # 4e. Still rejects n_parts > 24 when hwsim_max_parts=24
+    seen_calls.clear()
+    with (
+        mock.patch.object(hw_mc, "parse_score", return_value=_FakeParsed(25, 8)),
+        mock.patch.object(hw_ren, "render_score_handwritten", side_effect=_make_fake_renderer(6.0)),
+        mock.patch("hw_score_sim.styles.get_style", return_value={}),
+    ):
+        res_25 = ajr.render_hw_sim_page(
+            score_entry={"path": str(fake_score), "work_id": "orch25", "source": "test"},
+            out_png=tmp_path / "out_24_25.png",
+            seed=205,
+            draw_idx=1,
+            era_styles=era_styles,
+            modern_preset_names=(),
+            hwsim_max_parts=24,
+        )
+    assert res_25 is None
+    assert seen_calls == []
+
+    # 4f. Still enforces n_tokens <= 3900 guard on 17..24-part pages
+    huge_bekern = "<schema:full> " + " ".join(["quarter C 4"] * 1400)
+    with (
+        mock.patch.object(hw_mc, "parse_score", return_value=_FakeParsed(20, 8)),
+        mock.patch.object(hw_ren, "render_score_handwritten", side_effect=_make_fake_renderer(6.0)),
+        mock.patch("hw_score_sim.styles.get_style", return_value={}),
+        mock.patch.object(ajr, "_emit_system_bekern_full", return_value=huge_bekern),
+    ):
+        res_huge = ajr.render_hw_sim_page(
+            score_entry={"path": str(fake_score), "work_id": "orch20_huge", "source": "test"},
+            out_png=tmp_path / "out_24_huge.png",
+            seed=206,
+            draw_idx=1,
+            era_styles=era_styles,
+            modern_preset_names=(),
+            hwsim_max_parts=24,
+        )
+    assert res_huge is None
+

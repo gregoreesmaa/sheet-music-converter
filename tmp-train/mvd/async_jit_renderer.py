@@ -113,6 +113,21 @@ HWSIM_LANDSCAPE_BASES: Tuple[Tuple[int, int], ...] = (
     (2048, 1448),
     (2260, 1600),
 )
+# Larger A3 / B4 conductor-score bases for 17..24-staff orchestral hw_sim pages
+# (keeps vertical staff_space_px legible >= 5.5-6.0 px while avoiding OOM)
+HWSIM_ORCH_PORTRAIT_BASES: Tuple[Tuple[int, int], ...] = (
+    (1800, 2546),  # B4 / tall A4 portrait (~175-200 DPI)
+    (1960, 2772),  # B4 portrait (~200-225 DPI)
+    (2100, 2970),  # A3 portrait (~180 DPI)
+    (2240, 3168),  # A3 portrait (~200 DPI, bounded to avoid OOM)
+)
+HWSIM_ORCH_LANDSCAPE_BASES: Tuple[Tuple[int, int], ...] = (
+    (2546, 1800),  # B4 / A3 landscape
+    (2772, 1960),  # B4 / A3 landscape
+    (2970, 2100),  # A3 landscape
+    (3168, 2240),  # A3 landscape (bounded to avoid OOM)
+)
+DEFAULT_HWSIM_MAX_PARTS: int = 16
 
 # 40-slot era cycle: 23 x 20c_21c (57.5%), 10 x 19c (25.0%), 7 x 18c (17.5%)
 _ERA_CYCLE_40: Tuple[str, ...] = (
@@ -903,6 +918,28 @@ def _sample_hwsim_era_and_style(
     return target_era, rng.choice(era_styles["18c"]), False
 
 
+def _select_hwsim_page_geometry(
+    n_parts: int,
+    rng: random.Random,
+) -> Tuple[int, int, bool, int]:
+    """Select (page_w, page_h, is_landscape, dpi_bucket) for hw_sim rendering.
+
+    For ``n_parts <= 16``, preserves the exact standard 4-bucket A4 portrait/landscape
+    geometry (30% landscape). For ``n_parts > 16`` (17..24-staff orchestral scores),
+    automatically prefers larger A3/B4 landscape (60%) or tall A3/B4 portrait (40%)
+    canvases so vertical ``staff_space_px`` remains legible without OOM.
+    """
+    is_orch_large = int(n_parts) > 16
+    is_land = rng.random() < (0.60 if is_orch_large else 0.30)
+    dpi_idx = rng.randrange(len(VARIANCE_V5_DPI_BUCKETS))
+    dpi_bucket = VARIANCE_V5_DPI_BUCKETS[dpi_idx]
+    if is_orch_large:
+        page_w, page_h = (HWSIM_ORCH_LANDSCAPE_BASES if is_land else HWSIM_ORCH_PORTRAIT_BASES)[dpi_idx]
+    else:
+        page_w, page_h = (HWSIM_LANDSCAPE_BASES if is_land else HWSIM_PORTRAIT_BASES)[dpi_idx]
+    return page_w, page_h, is_land, dpi_bucket
+
+
 def render_hw_sim_page(
     score_entry: Dict[str, Any],
     out_png: Path,
@@ -917,6 +954,7 @@ def render_hw_sim_page(
     scorestroke_prob: float = 0.0,
     scorestroke_blend: float = 0.35,
     jazz_leadsheet_prob: float = 0.0,
+    hwsim_max_parts: int = DEFAULT_HWSIM_MAX_PARTS,
 ) -> Optional[Dict[str, Any]]:
     """Render one randomized hw-score-sim clean_for_degrade page + exact canonical bekern + handoff_meta."""
     import bekern_canon as bc  # type: ignore
@@ -955,13 +993,11 @@ def render_hw_sim_page(
         del parsed
     except Exception:
         return None
-    if n_parts == 0 or n_parts > 16 or n_measures < 2:
+    eff_max_parts = max(1, int(hwsim_max_parts))
+    if n_parts == 0 or n_parts > eff_max_parts or n_measures < 2:
         return None
 
-    is_land = rng.random() < 0.30
-    dpi_idx = rng.randrange(len(VARIANCE_V5_DPI_BUCKETS))
-    dpi_bucket = VARIANCE_V5_DPI_BUCKETS[dpi_idx]
-    page_w, page_h = (HWSIM_LANDSCAPE_BASES if is_land else HWSIM_PORTRAIT_BASES)[dpi_idx]
+    page_w, page_h, is_land, dpi_bucket = _select_hwsim_page_geometry(n_parts, rng)
 
     eff_style_name = style_name
     if is_modern_preset:
@@ -976,25 +1012,27 @@ def render_hw_sim_page(
     else:
         style_obj = get_style(style_name)
 
-    is_tablet_style = bool(style_obj.get("is_tablet_stylus", False)) or (
+    style_dict = style_obj if isinstance(style_obj, dict) else {}
+    is_tablet_style = bool(style_dict.get("is_tablet_stylus", False)) or (
         eff_style_name == "modern_tablet_stylus"
     )
     is_jazz_leadsheet = (
         (eff_style_name == "jazz_leadsheet")
-        or (style_obj.get("modern_preset") == "jazz_leadsheet")
-        or (style_obj.get("name") == "jazz_leadsheet")
+        or (style_dict.get("modern_preset") == "jazz_leadsheet")
+        or (style_dict.get("name") == "jazz_leadsheet")
     )
-    is_exact_archetype = bool(style_obj.get("exact_archetype", False))
-    is_dense_archival = bool(style_obj.get("dense_archival", False))
-    is_hairline_ink = bool(style_obj.get("hairline_ink_mode"))
+    is_exact_archetype = bool(style_dict.get("exact_archetype", False))
+    is_dense_archival = bool(style_dict.get("dense_archival", False))
+    is_hairline_ink = bool(style_dict.get("hairline_ink_mode"))
     ss_prob = float(max(0.0, min(1.0, scorestroke_prob)))
     ss_blend_cfg = float(max(0.0, min(1.0, scorestroke_blend)))
-    use_scorestroke = bool(style_obj.get("use_scorestroke_vectors", False))
+    use_scorestroke = bool(style_dict.get("use_scorestroke_vectors", False))
     eff_scorestroke_blend = (
-        float(style_obj.get("scorestroke_blend", 0.0) or 0.0) if use_scorestroke else 0.0
+        float(style_dict.get("scorestroke_blend", 0.0) or 0.0) if use_scorestroke else 0.0
     )
     if (
         ss_prob > 0.0
+        and isinstance(style_obj, dict)
         and not is_tablet_style
         and not is_jazz_leadsheet
         and not is_exact_archetype
@@ -1019,7 +1057,7 @@ def render_hw_sim_page(
             page_h=page_h,
             export_train_dir=td_p / "strips",
             substrate_mode="clean_for_degrade",
-            max_parts=min(16, n_parts),
+            max_parts=min(eff_max_parts, n_parts),
             omit_continuation_clefs_keys=(rng.random() < 0.25),
             allow_decorative_overlays=False,
         )
@@ -1036,7 +1074,8 @@ def render_hw_sim_page(
             for s in nonblank
             if s.get("staff_space_px")
         ]
-        if sp_vals and min(sp_vals) < 6.5:
+        min_sp_floor = 5.5 if n_parts > 16 else 6.5
+        if sp_vals and min(sp_vals) < min_sp_floor:
             return None
 
         exports = {int(e["system_index"]): e for e in gt.get("train_exports", [])}
@@ -1132,6 +1171,9 @@ def render_hw_sim_page(
             "use_scorestroke_vectors": bool(use_scorestroke),
             "scorestroke_blend": float(eff_scorestroke_blend),
             "jazz_leadsheet": bool(is_jazz_leadsheet),
+            "n_parts": int(n_parts),
+            "hwsim_max_parts": int(eff_max_parts),
+            "orch_large_page": bool(n_parts > 16),
         },
     })
 
@@ -1824,6 +1866,7 @@ def _worker_loop(
     hwsim_scorestroke_prob: float = 0.0,
     hwsim_scorestroke_blend: float = 0.35,
     hwsim_jazz_leadsheet_prob: float = 0.0,
+    hwsim_max_parts: int = DEFAULT_HWSIM_MAX_PARTS,
 ) -> None:
     os.environ["CUDA_VISIBLE_DEVICES"] = ""
     _lower_process_priority()
@@ -1979,6 +2022,7 @@ def _worker_loop(
                             scorestroke_prob=hwsim_scorestroke_prob,
                             scorestroke_blend=hwsim_scorestroke_blend,
                             jazz_leadsheet_prob=hwsim_jazz_leadsheet_prob,
+                            hwsim_max_parts=hwsim_max_parts,
                         )
                     except (TimeoutError, subprocess.TimeoutExpired):
                         timeout_events.append("hw_sim")
@@ -2180,6 +2224,7 @@ class AsyncJitRenderPool:
         hwsim_scorestroke_prob: float = 0.0,
         hwsim_scorestroke_blend: float = 0.35,
         hwsim_jazz_leadsheet_prob: float = 0.0,
+        hwsim_max_parts: int = DEFAULT_HWSIM_MAX_PARTS,
     ) -> None:
         self.catalog_path = Path(catalog_path)
         self.n_workers = max(0, int(n_workers))
@@ -2200,6 +2245,7 @@ class AsyncJitRenderPool:
         self.hwsim_scorestroke_prob = float(max(0.0, min(1.0, hwsim_scorestroke_prob)))
         self.hwsim_scorestroke_blend = float(max(0.0, min(1.0, hwsim_scorestroke_blend)))
         self.hwsim_jazz_leadsheet_prob = float(max(0.0, min(1.0, hwsim_jazz_leadsheet_prob)))
+        self.hwsim_max_parts = max(1, int(hwsim_max_parts))
         self.pinned_lilypond_workers = (
             min(max(0, int(pinned_lilypond_workers)), max(0, self.n_workers - 1))
             if (self.n_workers >= 4 and "lilypond" in self.renderers)
@@ -2326,6 +2372,7 @@ class AsyncJitRenderPool:
                     "hwsim_scorestroke_prob": self.hwsim_scorestroke_prob,
                     "hwsim_scorestroke_blend": self.hwsim_scorestroke_blend,
                     "hwsim_jazz_leadsheet_prob": self.hwsim_jazz_leadsheet_prob,
+                    "hwsim_max_parts": self.hwsim_max_parts,
                 },
                 daemon=True,
                 name=f"AsyncJitRenderWorker-{wid}",
@@ -2491,6 +2538,7 @@ class AsyncJitRenderPool:
                 "hw_sim": int(self._hwsim_timeout_cnt.value),
             },
             "timeout_sec": float(self.timeout_sec),
+            "hwsim_max_parts": int(self.hwsim_max_parts),
         }
 
     def close(self) -> None:
