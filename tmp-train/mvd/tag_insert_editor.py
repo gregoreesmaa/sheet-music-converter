@@ -704,20 +704,30 @@ def compute_tag_insert_loss(
             valid_mask_eff = valid_mask_eff.unsqueeze(0)
         op_targets = torch.where(valid_mask_eff, op_targets, torch.full_like(op_targets, -100))
 
-    tok_embeds = tok_emb(hyp_ids)
+    # Strictly detach shared encoder memory, token embeddings, and lm_head weights
+    # so TagInsertEditorHead never backpropagates into the shared backbone or vocab tables.
+    tok_embeds = tok_emb(hyp_ids).detach()
     preds = editor_head(
         tok_embeds,
-        mem_final,
+        mem_final.detach(),
         valid_mask=valid_mask_eff,
         protected_flags=protected_flags,
         mem_valid_mask=mem_valid_mask,
-        lm_head=lm_head,
+        lm_head=None,
     )
 
     op_logits = preds["op_logits"]
-    sub_logits = preds["sub_logits"]
-    ins1_logits = preds["ins1_logits"]
-    ins2_logits = preds["ins2_logits"]
+    if hasattr(lm_head, "weight") and isinstance(lm_head.weight, torch.Tensor):
+        lm_w = lm_head.weight.detach()
+        lm_b_raw = getattr(lm_head, "bias", None)
+        lm_b = lm_b_raw.detach() if isinstance(lm_b_raw, torch.Tensor) else None
+        sub_logits = F.linear(preds["sub_hidden"], lm_w, lm_b)
+        ins1_logits = F.linear(preds["ins1_hidden"], lm_w, lm_b)
+        ins2_logits = F.linear(preds["ins2_hidden"], lm_w, lm_b)
+    else:
+        sub_logits = lm_head(preds["sub_hidden"])
+        ins1_logits = lm_head(preds["ins1_hidden"])
+        ins2_logits = lm_head(preds["ins2_hidden"])
     vocab_size = int(sub_logits.shape[-1])
 
     weight_t = torch.tensor(
@@ -745,7 +755,7 @@ def compute_tag_insert_loss(
     ins1_loss = _masked_tok_ce(ins1_logits, ins1_targets)
     ins2_loss = _masked_tok_ce(ins2_logits, ins2_targets)
 
-    total_loss = op_loss + sub_loss + ins1_loss + ins2_loss
+    total_loss = op_loss + 0.25 * (sub_loss + ins1_loss + ins2_loss)
     return {
         "loss": total_loss,
         "op_loss": op_loss,

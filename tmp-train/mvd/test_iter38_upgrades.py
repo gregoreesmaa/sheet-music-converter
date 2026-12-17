@@ -374,6 +374,7 @@ def test_recipe_iter38_builds_valid_cli_for_local_and_colab_h100(tmp_path: Path)
         assert parsed.use_system_ribbon_head is True
         assert parsed.query_spatial_bias is True
         assert parsed.use_tag_insert_editor is True
+        assert parsed.tag_insert_loss_weight == pytest.approx(0.05)
         assert parsed.jepa_prob == pytest.approx(0.125)
         assert parsed.online_jit_hwsim_scorestroke_prob == pytest.approx(0.35)
         assert parsed.online_jit_hwsim_jazz_prob == pytest.approx(0.15)

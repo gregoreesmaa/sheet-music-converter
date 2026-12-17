@@ -271,7 +271,7 @@ def test_recipe_iter37_cli_and_denylist() -> None:
         "--use-system-ribbon-head": True,
         "--query-spatial-bias": True,
         "--use-tag-insert-editor": True,
-        "--tag-insert-loss-weight": 0.20,
+        "--tag-insert-loss-weight": 0.05,
         "--stroke-hog-weight": 0.05,
         "--jepa-prob": 0.125,
         "--jepa-vis-anchor-weight": 0.15,
@@ -301,7 +301,7 @@ def test_recipe_iter37_cli_and_denylist() -> None:
     assert parsed.use_system_ribbon_head is True
     assert parsed.query_spatial_bias is True
     assert parsed.use_tag_insert_editor is True
-    assert parsed.tag_insert_loss_weight == pytest.approx(0.20)
+    assert parsed.tag_insert_loss_weight == pytest.approx(0.05)
     assert parsed.stroke_hog_weight == pytest.approx(0.05)
     assert parsed.jepa_prob == pytest.approx(0.125)
     assert parsed.jepa_vis_anchor_weight == pytest.approx(0.15)

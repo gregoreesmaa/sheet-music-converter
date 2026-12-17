@@ -6689,7 +6689,7 @@ def forward_and_loss_v2(
         ti_w > 0.0
         and _ti_head is not None
         and out.get("mem_final") is not None
-        and int(tgt_out_for_loss.shape[1]) > 0
+        and int(orig_tgt_out_raw.shape[1]) > 0
     ):
         from tag_insert_editor import (  # type: ignore
             build_levenshtein_edit_targets,
@@ -6698,8 +6698,8 @@ def forward_and_loss_v2(
         )
 
         canvas_len_ti = int(getattr(_ti_head, "canvas_len", 48))
-        mem_ti = out["mem_final"]
-        bsz_ti = int(tgt_out_for_loss.shape[0])
+        mem_ti = out["mem_final"].detach()
+        bsz_ti = int(orig_tgt_out_raw.shape[0])
         v_ti = int(_raw_m_ti.cfg.vocab_size)
         prot_ids_ti: set[int] = {
             int(pad_tok_eff),
@@ -6714,15 +6714,23 @@ def forward_and_loss_v2(
             prot_ids_ti.add(int(bekern_full.PREV_STATE_CLOSE_ID))
         prot_tuple_ti = tuple(sorted(prot_ids_ti))
 
-        tgt_cpu_rows = tgt_out_for_loss.detach().cpu().tolist()
+        tgt_cpu_rows = orig_tgt_out_raw.detach().cpu().tolist()
         cps_cpu_ti = eff_close_ps_idx.detach().cpu().tolist() if eff_close_ps_idx is not None else [-1] * bsz_ti
+        page_valid_cpu_ti = (
+            page_valid_sw.detach().cpu().tolist()
+            if page_valid_sw is not None
+            else [True] * bsz_ti
+        )
         hyp_rows_ti: List[List[int]] = []
         valid_rows_ti: List[List[bool]] = []
         tgt_dicts_ti: List[Dict[str, torch.Tensor]] = []
         for bi_ti in range(bsz_ti):
-            row_ids = [int(x) for x in tgt_cpu_rows[bi_ti]]
-            start_ti = max(0, int(cps_cpu_ti[bi_ti]) + 1) if cps_cpu_ti[bi_ti] >= 0 else 0
-            clean_ids = [x for x in row_ids[start_ti:] if x != pad_tok_eff and 0 <= x < v_ti]
+            if not page_valid_cpu_ti[bi_ti]:
+                clean_ids = []
+            else:
+                row_ids = [int(x) for x in tgt_cpu_rows[bi_ti]]
+                start_ti = max(0, int(cps_cpu_ti[bi_ti]) + 1) if cps_cpu_ti[bi_ti] >= 0 else 0
+                clean_ids = [x for x in row_ids[start_ti:] if x != pad_tok_eff and 0 <= x < v_ti]
             if len(clean_ids) > canvas_len_ti:
                 off_ti = random.randint(0, len(clean_ids) - canvas_len_ti)
                 win_gt = clean_ids[off_ti : off_ti + canvas_len_ti]

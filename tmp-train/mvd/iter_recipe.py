@@ -928,7 +928,7 @@ def recipe_iter37() -> Recipe:
     s2 = copy.deepcopy(base.stage("s2_full"))
     s2.notes = (
         "Iter 37 Two-Gear UniOMR-144M (v3_rebalanced_140m): inherits iter36 and enables "
-        "UpgearHead, SystemRibbonHead, QueryBoundedSpatialBias, TagInsertEditorHead (--tag-insert-loss-weight 0.20), "
+        "UpgearHead, SystemRibbonHead, QueryBoundedSpatialBias, TagInsertEditorHead (--tag-insert-loss-weight 0.05), "
         "Joint-SFT EMA-anchored HW JEPA SSL (--jepa-prob 0.125, VICReg + stroke_hog 0.05), "
         "and hw-score-sim scorestroke (0.35) + jazz leadsheet (0.15) JIT rendering."
     )
@@ -938,7 +938,7 @@ def recipe_iter37() -> Recipe:
             "--use-system-ribbon-head": True,
             "--query-spatial-bias": True,
             "--use-tag-insert-editor": True,
-            "--tag-insert-loss-weight": 0.20,
+            "--tag-insert-loss-weight": 0.05,
             "--stroke-hog-weight": 0.05,
             "--jepa-prob": 0.125,
             "--jepa-vis-anchor-weight": 0.15,
@@ -987,6 +987,7 @@ def recipe_iter38() -> Recipe:
             ),
             "--g11-directed-realhw-style-prob": 0.35,
             "--online-jit-hwsim-max-parts": 24,
+            "--tag-insert-loss-weight": 0.05,
         }
     )
     return Recipe(

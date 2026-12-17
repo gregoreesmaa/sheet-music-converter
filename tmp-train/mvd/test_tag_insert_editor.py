@@ -370,6 +370,92 @@ def test_loss_finiteness_and_nonzero_gradients_all_params() -> None:
         assert float(p.grad.abs().sum().item()) > 0.0, f"Zero grad for {name}"
 
 
+def test_compute_tag_insert_loss_detaches_backbone_and_normalizes_loss() -> None:
+    torch.manual_seed(321)
+    vocab_size = 96
+    d_model = 64
+    canvas_len = 48
+
+    editor = TagInsertEditorHead(
+        d_model=d_model,
+        d_ed=32,
+        n_heads=4,
+        d_ff=96,
+        n_layers=3,
+        canvas_len=canvas_len,
+    )
+    # Perturb zero-init heads so all editor parameters receive non-zero grads on step 0.
+    with torch.no_grad():
+        editor.op_head.weight.normal_(0.0, 0.05)
+        editor.sub_proj.weight.normal_(0.0, 0.05)
+        editor.ins1_proj.weight.normal_(0.0, 0.05)
+        editor.ins2_proj.weight.normal_(0.0, 0.05)
+
+    tok_emb = nn.Embedding(vocab_size, d_model)
+    lm_head = nn.Linear(d_model, vocab_size, bias=True)
+
+    gt = [2, 10, 11, 12, 13, 14, 15, 16, 17, 3]
+    hyp = [2, 10, 80, 12, 90, 13, 16, 17, 18, 3]  # SUB, DEL, INS_2, KEEP
+    gt_2 = [2, 20, 21, 22, 3]
+    hyp_2 = [2, 20, 22, 3]  # INS_1
+
+    tgt1 = build_levenshtein_edit_targets(hyp, gt, protected_ids=(2, 3), canvas_len=canvas_len)
+    tgt2 = build_levenshtein_edit_targets(hyp_2, gt_2, protected_ids=(2, 3), canvas_len=canvas_len)
+
+    hyp_batch = torch.tensor(
+        [hyp + [0] * (canvas_len - len(hyp)), hyp_2 + [0] * (canvas_len - len(hyp_2))],
+        dtype=torch.long,
+    )
+    targets_batch = {
+        k: torch.stack([tgt1[k], tgt2[k]], dim=0)
+        for k in ("op_targets", "sub_targets", "ins1_targets", "ins2_targets", "protected_flags")
+    }
+    valid_mask = torch.zeros(2, canvas_len, dtype=torch.bool)
+    valid_mask[0, : len(hyp)] = True
+    valid_mask[1, : len(hyp_2)] = True
+    enc_mem = torch.randn(2, 20, d_model, requires_grad=True)
+    mem_valid_mask = torch.ones(2, 20, dtype=torch.bool)
+
+    editor.zero_grad(set_to_none=True)
+    tok_emb.zero_grad(set_to_none=True)
+    lm_head.zero_grad(set_to_none=True)
+
+    loss_dict = compute_tag_insert_loss(
+        editor,
+        tok_emb,
+        lm_head,
+        enc_mem,
+        hyp_batch,
+        targets_batch,
+        valid_mask=valid_mask,
+        mem_valid_mask=mem_valid_mask,
+    )
+    expected_total = loss_dict["op_loss"] + 0.25 * (
+        loss_dict["sub_loss"] + loss_dict["ins1_loss"] + loss_dict["ins2_loss"]
+    )
+    assert torch.allclose(loss_dict["loss"], expected_total, atol=1e-6)
+
+    loss_dict["loss"].backward()
+
+    # Shared Vision Encoder memory, tok_emb, and lm_head MUST receive ZERO gradient.
+    assert enc_mem.grad is None, f"Expected enc_mem.grad to be None, got norm={enc_mem.grad.abs().sum().item()}"
+    assert tok_emb.weight.grad is None, (
+        f"Expected tok_emb.weight.grad to be None, got norm={tok_emb.weight.grad.abs().sum().item()}"
+    )
+    assert lm_head.weight.grad is None, (
+        f"Expected lm_head.weight.grad to be None, got norm={lm_head.weight.grad.abs().sum().item()}"
+    )
+    assert lm_head.bias is not None and lm_head.bias.grad is None, (
+        f"Expected lm_head.bias.grad to be None, got norm={lm_head.bias.grad.abs().sum().item()}"
+    )
+
+    # TagInsertEditorHead parameters MUST receive finite non-zero gradients.
+    for name, p in editor.named_parameters():
+        assert p.grad is not None, f"Missing grad for {name}"
+        assert torch.isfinite(p.grad).all(), f"Non-finite grad for {name}"
+        assert float(p.grad.abs().sum().item()) > 0.0, f"Zero grad for {name}"
+
+
 @pytest.mark.parametrize("opset", [17, 19])
 def test_static_onnx_export_hygiene_and_ort_parity(tmp_path: Path, opset: int) -> None:
     torch.manual_seed(404)
