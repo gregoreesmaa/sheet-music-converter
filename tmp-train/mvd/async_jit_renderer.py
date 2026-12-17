@@ -856,6 +856,7 @@ def _sample_hwsim_era_and_style(
     era_styles: Dict[str, List[str]],
     modern_preset_names: Tuple[str, ...],
     var10_weights: Optional[Dict[str, float]] = None,
+    jazz_leadsheet_prob: float = 0.0,
 ) -> Tuple[str, str, bool]:
     """VARIANCE.md v5 era mix: 57.5% 20c_21c (tablet_dark <= 3%), 25% 19c, 17.5% 18c (optionally biased by var10_weights)."""
     target_era = _ERA_CYCLE_40[draw_idx % len(_ERA_CYCLE_40)]
@@ -886,11 +887,16 @@ def _sample_hwsim_era_and_style(
                         target_era = e
                         break
     if target_era == "20c_21c":
+        j_prob = float(max(0.0, min(1.0, jazz_leadsheet_prob)))
         if rng.random() < 0.60 and modern_preset_names:
             non_tablet = [m for m in modern_preset_names if m != "modern_tablet_stylus"]
             if "modern_tablet_stylus" in modern_preset_names and rng.random() < 0.06:
                 return target_era, "modern_tablet_stylus", True
+            if j_prob > 0.0 and rng.random() < j_prob:
+                return target_era, "jazz_leadsheet", True
             return target_era, rng.choice(non_tablet or list(modern_preset_names)), True
+        if j_prob > 0.0 and rng.random() < j_prob:
+            return target_era, "jazz_leadsheet", True
         return target_era, rng.choice(era_styles["20c_21c"]), False
     if target_era == "19c":
         return target_era, rng.choice(era_styles["19c"]), False
@@ -908,6 +914,9 @@ def render_hw_sim_page(
     timeout_sec: float = DEFAULT_HWSIM_TIMEOUT_SEC,
     raise_on_timeout: bool = False,
     var10_weights: Optional[Dict[str, float]] = None,
+    scorestroke_prob: float = 0.0,
+    scorestroke_blend: float = 0.35,
+    jazz_leadsheet_prob: float = 0.0,
 ) -> Optional[Dict[str, Any]]:
     """Render one randomized hw-score-sim clean_for_degrade page + exact canonical bekern + handoff_meta."""
     import bekern_canon as bc  # type: ignore
@@ -931,7 +940,12 @@ def render_hw_sim_page(
 
     rng = random.Random(int(seed))
     target_era, style_name, is_modern_preset = _sample_hwsim_era_and_style(
-        draw_idx, rng, era_styles, modern_preset_names, var10_weights=var10_weights
+        draw_idx,
+        rng,
+        era_styles,
+        modern_preset_names,
+        var10_weights=var10_weights,
+        jazz_leadsheet_prob=jazz_leadsheet_prob,
     )
 
     try:
@@ -949,10 +963,49 @@ def render_hw_sim_page(
     dpi_bucket = VARIANCE_V5_DPI_BUCKETS[dpi_idx]
     page_w, page_h = (HWSIM_LANDSCAPE_BASES if is_land else HWSIM_PORTRAIT_BASES)[dpi_idx]
 
+    eff_style_name = style_name
     if is_modern_preset:
-        style_obj = get_modern_preset(style_name, seed=int(seed), jitter=True)
+        try:
+            style_obj = get_modern_preset(style_name, seed=int(seed), jitter=True)
+        except KeyError:
+            if style_name == "jazz_leadsheet":
+                eff_style_name = "modern_fineliner_jazz"
+                style_obj = get_modern_preset(eff_style_name, seed=int(seed), jitter=True)
+            else:
+                raise
     else:
         style_obj = get_style(style_name)
+
+    is_tablet_style = bool(style_obj.get("is_tablet_stylus", False)) or (
+        eff_style_name == "modern_tablet_stylus"
+    )
+    is_jazz_leadsheet = (
+        (eff_style_name == "jazz_leadsheet")
+        or (style_obj.get("modern_preset") == "jazz_leadsheet")
+        or (style_obj.get("name") == "jazz_leadsheet")
+    )
+    is_exact_archetype = bool(style_obj.get("exact_archetype", False))
+    is_dense_archival = bool(style_obj.get("dense_archival", False))
+    is_hairline_ink = bool(style_obj.get("hairline_ink_mode"))
+    ss_prob = float(max(0.0, min(1.0, scorestroke_prob)))
+    ss_blend_cfg = float(max(0.0, min(1.0, scorestroke_blend)))
+    use_scorestroke = bool(style_obj.get("use_scorestroke_vectors", False))
+    eff_scorestroke_blend = (
+        float(style_obj.get("scorestroke_blend", 0.0) or 0.0) if use_scorestroke else 0.0
+    )
+    if (
+        ss_prob > 0.0
+        and not is_tablet_style
+        and not is_jazz_leadsheet
+        and not is_exact_archetype
+        and not is_dense_archival
+        and not is_hairline_ink
+    ):
+        if rng.random() < ss_prob:
+            style_obj["use_scorestroke_vectors"] = True
+            style_obj["scorestroke_blend"] = ss_blend_cfg
+            use_scorestroke = True
+            eff_scorestroke_blend = ss_blend_cfg
 
     with tempfile.TemporaryDirectory(prefix="hwsim_jit_") as td:
         td_p = Path(td)
@@ -1067,7 +1120,7 @@ def render_hw_sim_page(
             "substrate_mode": "clean_for_degrade",
             "capture": "clean",
             "capture_mode": "clean",
-            "style_name": style_name,
+            "style_name": eff_style_name,
             "is_modern_preset": is_modern_preset,
             "target_era": target_era,
             "is_landscape": is_land,
@@ -1076,6 +1129,9 @@ def render_hw_sim_page(
             "height_px": h_out,
             "handoff_meta": handoff_meta,
             "seed": int(seed),
+            "use_scorestroke_vectors": bool(use_scorestroke),
+            "scorestroke_blend": float(eff_scorestroke_blend),
+            "jazz_leadsheet": bool(is_jazz_leadsheet),
         },
     })
 
@@ -1765,6 +1821,9 @@ def _worker_loop(
     printed_orch_8plus_q: Any = None,
     printed_perc_tab_q: Any = None,
     hw_sim_8plus_q: Any = None,
+    hwsim_scorestroke_prob: float = 0.0,
+    hwsim_scorestroke_blend: float = 0.35,
+    hwsim_jazz_leadsheet_prob: float = 0.0,
 ) -> None:
     os.environ["CUDA_VISIBLE_DEVICES"] = ""
     _lower_process_priority()
@@ -1917,6 +1976,9 @@ def _worker_loop(
                             timeout_sec=max(DEFAULT_HWSIM_TIMEOUT_SEC, float(timeout_sec)),
                             raise_on_timeout=True,
                             var10_weights=var10_weights,
+                            scorestroke_prob=hwsim_scorestroke_prob,
+                            scorestroke_blend=hwsim_scorestroke_blend,
+                            jazz_leadsheet_prob=hwsim_jazz_leadsheet_prob,
                         )
                     except (TimeoutError, subprocess.TimeoutExpired):
                         timeout_events.append("hw_sim")
@@ -2115,6 +2177,9 @@ class AsyncJitRenderPool:
         var10_weights: Optional[Dict[str, float]] = None,
         renderer_weights: Optional[Dict[str, float]] = None,
         pinned_lilypond_workers: int = 1,
+        hwsim_scorestroke_prob: float = 0.0,
+        hwsim_scorestroke_blend: float = 0.35,
+        hwsim_jazz_leadsheet_prob: float = 0.0,
     ) -> None:
         self.catalog_path = Path(catalog_path)
         self.n_workers = max(0, int(n_workers))
@@ -2132,6 +2197,9 @@ class AsyncJitRenderPool:
         self.micro_v6_weights = dict(micro_v6_weights) if micro_v6_weights is not None else None
         self.var10_weights = dict(var10_weights) if var10_weights is not None else None
         self.renderer_weights = dict(renderer_weights) if renderer_weights is not None else None
+        self.hwsim_scorestroke_prob = float(max(0.0, min(1.0, hwsim_scorestroke_prob)))
+        self.hwsim_scorestroke_blend = float(max(0.0, min(1.0, hwsim_scorestroke_blend)))
+        self.hwsim_jazz_leadsheet_prob = float(max(0.0, min(1.0, hwsim_jazz_leadsheet_prob)))
         self.pinned_lilypond_workers = (
             min(max(0, int(pinned_lilypond_workers)), max(0, self.n_workers - 1))
             if (self.n_workers >= 4 and "lilypond" in self.renderers)
@@ -2255,6 +2323,9 @@ class AsyncJitRenderPool:
                     "printed_orch_8plus_q": self._printed_orch_8plus_q,
                     "printed_perc_tab_q": self._printed_perc_tab_q,
                     "hw_sim_8plus_q": self._hw_sim_8plus_q,
+                    "hwsim_scorestroke_prob": self.hwsim_scorestroke_prob,
+                    "hwsim_scorestroke_blend": self.hwsim_scorestroke_blend,
+                    "hwsim_jazz_leadsheet_prob": self.hwsim_jazz_leadsheet_prob,
                 },
                 daemon=True,
                 name=f"AsyncJitRenderWorker-{wid}",
