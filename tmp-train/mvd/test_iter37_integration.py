@@ -277,10 +277,10 @@ def test_recipe_iter37_cli_and_denylist() -> None:
         "--jepa-vis-anchor-weight": 0.15,
         "--jepa-vicreg-var-weight": 0.10,
         "--jepa-vicreg-cov-weight": 0.004,
-        "--jepa-unlabeled-manifest": r"D:\tmp\iter36_europeana_cc0_pdm_hw.jsonl",
+        "--jepa-unlabeled-manifest": r"D:\tmp\iter37_unlabeled_real_hw_jepa_clean.jsonl",
         "--online-jit-hwsim-scorestroke-prob": 0.35,
         "--online-jit-hwsim-jazz-prob": 0.15,
-        "--fullpage-manifest": r"D:\tmp\uni_fullpage_v3_140m_v7_iter36_final.jsonl",
+        "--fullpage-manifest": r"D:\tmp\uni_fullpage_v3_140m_v8_unpoisoned.jsonl",
         "--online-jit-render-catalog": r"D:\tmp\symbolic_score_catalog_iter36.jsonl",
     }
     for k, v in expected_flags.items():
@@ -307,7 +307,8 @@ def test_recipe_iter37_cli_and_denylist() -> None:
     assert parsed.jepa_vis_anchor_weight == pytest.approx(0.15)
     assert parsed.jepa_vicreg_var_weight == pytest.approx(0.10)
     assert parsed.jepa_vicreg_cov_weight == pytest.approx(0.004)
-    assert parsed.jepa_unlabeled_manifest == r"D:\tmp\iter36_europeana_cc0_pdm_hw.jsonl"
+    assert parsed.jepa_unlabeled_manifest == r"D:\tmp\iter37_unlabeled_real_hw_jepa_clean.jsonl"
+    assert parsed.fullpage_manifest == r"D:\tmp\uni_fullpage_v3_140m_v8_unpoisoned.jsonl"
     assert parsed.online_jit_hwsim_scorestroke_prob == pytest.approx(0.35)
     assert parsed.online_jit_hwsim_jazz_prob == pytest.approx(0.15)
 

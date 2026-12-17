@@ -161,3 +161,61 @@ def test_bekern_canon_legacy_v1_v2a_backward_compatible():
     out = canonicalize_bekern_text(legacy)
     assert out == "clef-G-2 key-1 time-4-4 quarter C 4 chord quarter G 4 bar"
     assert canonicalize_bekern_text(out) == out
+
+
+def test_bekern_canon_expanded_transposing_part_names_preserved():
+    """Key-prefix, multilingual en/em/in, and octave-transposing names keep observable <transpose>."""
+    transposing_names = [
+        "Bb Trumpet",
+        "B♭ Trumpet 1",
+        "D Trumpet",
+        "Eb Clarinet",
+        "B♭ Clarinet",
+        "Bass Clarinet",
+        "BaccidentalFlat Trumpet",
+        "B Trompete",
+        "Cornet",
+        "Cornet en Sib",
+        "Mellophone",
+        "Saxophone Alto",
+        "Saxophone Ténor",
+        "Saxophone Baryton",
+        "Saxofone Alto",
+        "Saxofón contralto",
+        "Alt-saxofoon",
+        "Clarinette en Sib",
+        "Trompette en Si♭",
+        "Trompa en Fa",
+        "Trompa em F",
+        "Clarinetto in Sib",
+        "Bass Guitar",
+        "Electric Bass",
+        "Acoustic Bass",
+        "Contrabass",
+        "Contrabasses",
+        "Contrabas",
+        "Contrabaixo",
+        "Glockenspiel",
+        "Xylophone",
+        "Piccolo",
+        "ピッコロ",
+        "Violone",
+    ]
+    for pname in transposing_names:
+        src = (
+            f"<schema:full> <part> <part_name> {pname} </text_span> "
+            "<staff-def> lines-5 clef-G-2 key0 time-4-4 <transpose> -1 -2 "
+            "quarter C 4 bar"
+        )
+        canon = canonicalize_bekern_full(src)
+        assert "<transpose> -1 -2" in canon, f"Lost <transpose> for transposing part {pname!r}: {canon}"
+
+    # Concert-pitch & ambiguous names without differing sibling keys STILL strip <transpose>
+    for pname in ("Piano", "Violin I", "Clarinet", "Basso Continuo"):
+        src = (
+            f"<schema:full> <part> <part_name> {pname} </text_span> "
+            "<staff-def> lines-5 clef-G-2 key0 time-4-4 <transpose> 0 0 "
+            "quarter C 4 bar"
+        )
+        canon = canonicalize_bekern_full(src)
+        assert "<transpose>" not in canon, f"Failed to strip <transpose> for {pname!r}: {canon}"

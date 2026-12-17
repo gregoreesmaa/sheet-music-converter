@@ -880,6 +880,7 @@ def recipe_iter36() -> Recipe:
     )
     s2.flags.update(
         {
+            "--fullpage-manifest": r"D:\tmp\uni_fullpage_v3_140m_v8_unpoisoned.jsonl",
             "--stratified-preset": "v14_iter30",
             "--max-run-epochs-per-bucket": (
                 "real_hw_archival:12,pre_engraved:12,orchestral_8plus:10,"
@@ -943,10 +944,10 @@ def recipe_iter37() -> Recipe:
             "--jepa-vis-anchor-weight": 0.15,
             "--jepa-vicreg-var-weight": 0.10,
             "--jepa-vicreg-cov-weight": 0.004,
-            "--jepa-unlabeled-manifest": r"D:\tmp\iter36_europeana_cc0_pdm_hw.jsonl",
+            "--jepa-unlabeled-manifest": r"D:\tmp\iter37_unlabeled_real_hw_jepa_clean.jsonl",
             "--online-jit-hwsim-scorestroke-prob": 0.35,
             "--online-jit-hwsim-jazz-prob": 0.15,
-            "--fullpage-manifest": r"D:\tmp\uni_fullpage_v3_140m_v7_iter36_final.jsonl",
+            "--fullpage-manifest": r"D:\tmp\uni_fullpage_v3_140m_v8_unpoisoned.jsonl",
             "--online-jit-render-catalog": r"D:\tmp\symbolic_score_catalog_iter36.jsonl",
         }
     )

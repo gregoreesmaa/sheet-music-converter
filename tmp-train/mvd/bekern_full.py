@@ -38,6 +38,7 @@ backward compatibility** with Iter 15's frozen ``data.py`` (``len(VOCAB)=261``,
 
 from __future__ import annotations
 
+import html
 import re
 import sys
 import unicodedata
@@ -50,7 +51,7 @@ if str(_THIS_DIR) not in sys.path:
 
 import data  # noqa: E402
 import grammar  # noqa: E402
-from bekern_canon import strip_sys_lyr_span_body  # noqa: E402
+from bekern_canon import strip_sys_lyr_span_body, strip_unobservable_transpose_tokens  # noqa: E402
 
 __all__ = [
     # Special & boundary IDs
@@ -863,12 +864,20 @@ _CONTROL_TOKENS_IN_TEXT_RE = re.compile(
 
 
 _BLOCKED_TEXT_CHARS_TABLE = str.maketrans("", "", "\u26a0\ufffd")
+_INLINE_HTML_FORMAT_TAG_RE = re.compile(r"</?(?:font|b|i|u|span)\b[^>]*>", re.IGNORECASE)
+_AT_ANCHOR_RE = re.compile(r"^@\d+$")
 
 
 def normalize_text_span(text: str) -> str:
-    """Apply NFC Unicode normalization, canonical punctuation normalization, and strip U+26A0/U+FFFD."""
-    cleaned = unicodedata.normalize("NFC", text).translate(_TEXT_SPAN_PUNCT_TABLE).translate(_BLOCKED_TEXT_CHARS_TABLE)
-    return unicodedata.normalize("NFC", cleaned)
+    """Strip inline HTML formatting tags, unescape HTML entities, apply NFC + canonical punctuation, and strip U+26A0/U+FFFD."""
+    stripped = _INLINE_HTML_FORMAT_TAG_RE.sub("", text)
+    unescaped = html.unescape(stripped)
+    cleaned = (
+        unicodedata.normalize("NFC", unescaped)
+        .translate(_TEXT_SPAN_PUNCT_TABLE)
+        .translate(_BLOCKED_TEXT_CHARS_TABLE)
+    )
+    return unicodedata.normalize("NFC", " ".join(cleaned.split()))
 
 
 def sanitize_decoded_text_span(text: str) -> str:
@@ -965,6 +974,8 @@ def encode_bekern_full_sequence(
     """
     norm = _SYS_LYR_ATTR_RE.sub(r"<sys_lyr> \1", unicodedata.normalize("NFC", text))
     raw_toks = norm.split()
+    if "<transpose>" in raw_toks:
+        raw_toks = strip_unobservable_transpose_tokens(raw_toks)
 
     music_ids: List[int] = [BOS_ID] if add_bos_eos else []
     text_spans: List[List[int]] = []
@@ -975,25 +986,33 @@ def encode_bekern_full_sequence(
     cur_open_idx = -1
     cur_payload: List[str] = []
 
+    def _emit_or_drop_span() -> None:
+        is_sys_lyr = (
+            cur_tag == "<sys_lyr>"
+            or (cur_tag is not None and cur_tag.startswith("<sys_lyr:") and cur_tag.endswith(">"))
+        )
+        payload_toks = strip_sys_lyr_span_body(cur_payload) if is_sys_lyr else cur_payload
+        payload_str = normalize_text_span(" ".join(payload_toks))
+        if not is_sys_lyr:
+            non_anchor_toks = [t for t in payload_str.split() if not _AT_ANCHOR_RE.match(t)]
+            if not non_anchor_toks:
+                del music_ids[cur_open_idx:]
+                return
+        byte_ids = encode_text_span_utf8(payload_str, add_bos_eos=True)
+        text_spans.append(byte_ids)
+        text_span_meta.append(
+            {
+                "tag": cur_tag,
+                "music_open_idx": cur_open_idx,
+                "text": payload_str,
+            }
+        )
+        music_ids.append(TEXT_SPAN_CLOSE_TOKEN_ID)
+
     for tok in raw_toks:
         if in_span:
             if tok == TEXT_SPAN_CLOSE_TOKEN:
-                payload_toks = (
-                    strip_sys_lyr_span_body(cur_payload)
-                    if (cur_tag == "<sys_lyr>" or (cur_tag is not None and cur_tag.startswith("<sys_lyr:") and cur_tag.endswith(">")))
-                    else cur_payload
-                )
-                payload_str = normalize_text_span(" ".join(payload_toks))
-                byte_ids = encode_text_span_utf8(payload_str, add_bos_eos=True)
-                text_spans.append(byte_ids)
-                text_span_meta.append(
-                    {
-                        "tag": cur_tag,
-                        "music_open_idx": cur_open_idx,
-                        "text": payload_str,
-                    }
-                )
-                music_ids.append(TEXT_SPAN_CLOSE_TOKEN_ID)
+                _emit_or_drop_span()
                 in_span = False
                 cur_tag = None
                 cur_payload = []
@@ -1032,22 +1051,7 @@ def encode_bekern_full_sequence(
         music_ids.append(tid)
 
     if in_span:
-        payload_toks = (
-            strip_sys_lyr_span_body(cur_payload)
-            if (cur_tag == "<sys_lyr>" or (cur_tag is not None and cur_tag.startswith("<sys_lyr:") and cur_tag.endswith(">")))
-            else cur_payload
-        )
-        payload_str = normalize_text_span(" ".join(payload_toks))
-        byte_ids = encode_text_span_utf8(payload_str, add_bos_eos=True)
-        text_spans.append(byte_ids)
-        text_span_meta.append(
-            {
-                "tag": cur_tag,
-                "music_open_idx": cur_open_idx,
-                "text": payload_str,
-            }
-        )
-        music_ids.append(TEXT_SPAN_CLOSE_TOKEN_ID)
+        _emit_or_drop_span()
 
     if add_bos_eos:
         music_ids.append(EOS_ID)

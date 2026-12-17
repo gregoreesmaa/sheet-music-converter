@@ -106,3 +106,42 @@ def test_bekern_full_sequence_roundtrip_all_span_tags_and_scripts(tag: str) -> N
     dec_str = bf.decode_bekern_full_sequence(enc["music_ids"], [nfd_payload])
     assert unicodedata.is_normalized("NFC", dec_str)
     assert f"{tag} {expected_nfc_payload} </text_span>" in dec_str
+
+
+def test_normalize_text_span_html_unescape_and_inline_tag_stripping() -> None:
+    """normalize_text_span strips inline formatting tags (<b>, <i>, <u>, <font>, <span>) and unescapes HTML entities."""
+    assert bf.normalize_text_span("Tom &amp; Jerry") == "Tom & Jerry"
+    assert bf.normalize_text_span("&quot;Allegro&quot; &lt;con fuoco&gt;") == '"Allegro" <con fuoco>'
+    assert bf.normalize_text_span('<font face="Times New Roman"><b>Andante</b> <i>cantabile</i></font>') == "Andante cantabile"
+    assert bf.normalize_text_span('<span style="x"><u>molto</u></span> <font size="20"/>') == "molto"
+    assert bf.normalize_text_span("<b> </b>") == ""
+
+
+def test_encode_bekern_full_drops_empty_non_lyr_spans_and_strips_unobservable_transpose() -> None:
+    """encode_bekern_full_sequence strips unobservable <transpose> and drops empty/anchor-only non-sys_lyr spans."""
+    seq = (
+        "<schema:full> <part> <part_name> \u26a0 </text_span> "
+        "<staff-def> lines-5 clef-G-2 key+0 time-4-4 <transpose> 0 0 "
+        "quarter C 4 bar "
+        "<dir> @0 \u26a0 </text_span> "
+        '<tempo> <font face="Times New Roman"> Allegro &amp; vivo </font> </text_span> '
+        "<harm> </text_span> "
+        "<reh> @2 <b></b> </text_span> "
+        "<sys_lyr> v=1 @0 Hello </text_span>"
+    )
+    enc = bf.encode_bekern_full_sequence(seq, add_bos_eos=True)
+    dec = bf.decode_bekern_full_sequence(enc["music_ids"], enc["text_spans"])
+
+    # Unobservable <transpose> 0 0 stripped (part_name had no transposing key and became empty -> dropped)
+    assert "<transpose>" not in dec
+    # Empty / anchor-only non-sys_lyr spans dropped from BOTH music_ids and text_spans
+    assert "<part_name>" not in dec
+    assert "<dir>" not in dec
+    assert "<harm>" not in dec
+    assert "<reh>" not in dec
+    # Valid non-empty <tempo> preserved with HTML unescaped + font tag stripped
+    assert "<tempo> Allegro & vivo </text_span>" in dec
+    # <sys_lyr> structural anchor preserved (Lyrics-Free OMR strips only word 'Hello')
+    assert "<sys_lyr> v=1 @0 </text_span>" in dec
+    assert [m["tag"] for m in enc["text_span_meta"]] == ["<tempo>", "<sys_lyr>"]
+    assert len(enc["text_spans"]) == 2
