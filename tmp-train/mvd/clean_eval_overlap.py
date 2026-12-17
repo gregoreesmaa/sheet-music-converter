@@ -1854,9 +1854,10 @@ class EvalOverlapCleaner:
         if extra_blocklists:
             for ep in extra_blocklists:
                 p = Path(ep)
-                if p.is_file():
-                    builder.ingest_file(p)
-                    loaded.append(str(p))
+                if not p.is_file():
+                    raise FileNotFoundError(f"Extra blocklist not found: {p}")
+                builder.ingest_file(p)
+                loaded.append(str(p))
 
         return cls(
             builder.entries,

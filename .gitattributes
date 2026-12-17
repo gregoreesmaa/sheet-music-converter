@@ -1,0 +1,2 @@
+# Ensure JSONL manifests and canary files use LF line endings across Windows and Linux/Colab
+*.jsonl text eol=lf

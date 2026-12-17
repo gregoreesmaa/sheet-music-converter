@@ -107,6 +107,54 @@ def shard_pages(
     return [p for idx, p in enumerate(pages) if (idx % n_shards) == s_idx]
 
 
+def parse_page_ids_arg(raw: Optional[str]) -> Optional[set[str]]:
+    """Parse ``--page-ids`` (comma-separated IDs or path to a file of page IDs)."""
+    if raw is None:
+        return None
+    text = str(raw).strip()
+    if not text:
+        return set()
+    p = Path(text)
+    if p.is_file():
+        ids: set[str] = set()
+        for line in p.read_text(encoding="utf-8").splitlines():
+            line = line.strip()
+            if not line or line.startswith("#"):
+                continue
+            for part in line.split(","):
+                tok = part.strip()
+                if tok:
+                    ids.add(tok)
+        return ids
+    return {tok.strip() for tok in text.split(",") if tok.strip()}
+
+
+def filter_pages_by_ids(
+    pages: Sequence[Any],
+    *,
+    page_ids_arg: Optional[str],
+    debug_subset: bool,
+) -> list[Any]:
+    """Filter manifest ``pages`` by ``--page-ids`` (requiring ``--debug-subset``)."""
+    out = list(pages)
+    if page_ids_arg is None:
+        return out
+    if not debug_subset:
+        raise ValueError(
+            "--page-ids requires --debug-subset to prevent partial runs from "
+            "masquerading as full OMR-NorthStar evaluations."
+        )
+    wanted = parse_page_ids_arg(page_ids_arg)
+    if not wanted:
+        raise ValueError("--page-ids produced an empty page-id set.")
+    filtered = [rec for rec in out if str(rec["page_id"]) in wanted]
+    if not filtered:
+        raise ValueError(
+            f"--page-ids matched 0 pages in manifest (requested {len(wanted)} IDs)."
+        )
+    return filtered
+
+
 def flags_json_path(pred_dir: Path, shard_idx: int = 0, num_shards: int = 1) -> Path:
     """Return the per-run or per-shard ``ns_infer_flags`` JSON path inside ``pred_dir``."""
     if int(num_shards) <= 1:
@@ -1195,6 +1243,18 @@ def build_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
     )
     ap.add_argument("--limit-pages", type=int, default=0)
     ap.add_argument(
+        "--page-ids",
+        type=str,
+        default=None,
+        help="Ad-hoc forensic subset filter: comma-separated page IDs or path to a file of page IDs (requires --debug-subset).",
+    )
+    ap.add_argument(
+        "--debug-subset",
+        action="store_true",
+        default=False,
+        help="Acknowledge partial forensic subset inference (required when --page-ids is passed).",
+    )
+    ap.add_argument(
         "--shard-idx",
         type=int,
         default=0,
@@ -1544,6 +1604,8 @@ def build_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
         help="Flush ns_infer_flags.json & ocr_regions_summary.json every N newly exported pages and at completion (default: 10; 1 = every page).",
     )
     parsed = ap.parse_args(argv)
+    if getattr(parsed, "page_ids", None) is not None and not bool(getattr(parsed, "debug_subset", False)):
+        ap.error("--page-ids requires --debug-subset.")
     if getattr(parsed, "decode_cfg", None):
         raw_argv = list(argv) if argv is not None else list(sys.argv[1:])
         apply_decode_cfg(parsed, parsed.decode_cfg, explicit_cli_argv=raw_argv)
@@ -1988,6 +2050,11 @@ def _run_replay_ocr_from(
     manifest = json.loads(Path(args.manifest).read_text(encoding="utf-8"))
     manifest_pages = list(manifest["pages"])
     pages = [rec for rec in manifest_pages if rec["page_id"] in bekern_rows]
+    pages = filter_pages_by_ids(
+        pages,
+        page_ids_arg=getattr(args, "page_ids", None),
+        debug_subset=bool(getattr(args, "debug_subset", False)),
+    )
     if int(args.limit_pages) > 0:
         pages = pages[: int(args.limit_pages)]
     pages = shard_pages(pages, shard_idx, num_shards)
@@ -2443,6 +2510,11 @@ def main() -> int:
     _, _, eos_id, _, _, _ = E._vocab_spec(int(cfg.vocab_size))
     manifest = json.loads(Path(args.manifest).read_text(encoding="utf-8"))
     pages = manifest["pages"]
+    pages = filter_pages_by_ids(
+        pages,
+        page_ids_arg=getattr(args, "page_ids", None),
+        debug_subset=bool(getattr(args, "debug_subset", False)),
+    )
     if int(args.limit_pages) > 0:
         pages = pages[: int(args.limit_pages)]
     pages = shard_pages(pages, shard_idx, num_shards)

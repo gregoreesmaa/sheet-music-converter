@@ -411,6 +411,30 @@ def _resolve_scoring_workers(workers: int, n_pages: int) -> int:
     return max(1, min(req, n_pages))
 
 
+def parse_page_ids_arg(raw: str | Sequence[str] | None) -> set[str] | None:
+    """Parse ``--page-ids`` (comma-separated IDs, sequence, or path to a file of page IDs)."""
+    if raw is None:
+        return None
+    if not isinstance(raw, str):
+        return {str(tok).strip() for tok in raw if str(tok).strip()}
+    text = raw.strip()
+    if not text:
+        return set()
+    p = pathlib.Path(text)
+    if p.is_file():
+        ids: set[str] = set()
+        for line in p.read_text(encoding="utf-8").splitlines():
+            line = line.strip()
+            if not line or line.startswith("#"):
+                continue
+            for part in line.split(","):
+                tok = part.strip()
+                if tok:
+                    ids.add(tok)
+        return ids
+    return {tok.strip() for tok in text.split(",") if tok.strip()}
+
+
 def evaluate_manifest(
     *,
     manifest_path: pathlib.Path,
@@ -423,8 +447,15 @@ def evaluate_manifest(
     n_boot: int = 1000,
     bootstrap_seed: int = 42,
     workers: int = 0,
+    page_ids: str | Sequence[str] | None = None,
+    debug_subset: bool = False,
 ) -> tuple[dict[str, Any], list[dict[str, Any]], str]:
     """Run full OMR-NorthStar evaluation and return `(report, per_page_rows, scorecard_text)`."""
+    if page_ids is not None and not debug_subset:
+        raise ValueError(
+            "--page-ids requires --debug-subset to prevent partial runs from "
+            "masquerading as official OMR-NorthStar scores."
+        )
     cer, cli, scoring, stress, validate = _import_northstar(northstar_root)
 
     manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
@@ -451,6 +482,15 @@ def evaluate_manifest(
                     telemetry[tk] = tdata[tk]
 
     pages_spec: Sequence[Mapping[str, Any]] = manifest["pages"]
+    if page_ids is not None:
+        wanted_ids = parse_page_ids_arg(page_ids)
+        if not wanted_ids:
+            raise ValueError("--page-ids produced an empty page-id set.")
+        pages_spec = [rec for rec in pages_spec if str(rec["page_id"]) in wanted_ids]
+        if not pages_spec:
+            raise ValueError(
+                f"--page-ids matched 0 pages in manifest (requested {len(wanted_ids)} IDs)."
+            )
     page_metrics_list = []
     per_page_rows: list[dict[str, Any]] = []
     neg_results: list[dict[str, Any]] = []
@@ -531,7 +571,11 @@ def evaluate_manifest(
     if metadata_slices["by_era"] or metadata_slices["by_capture_artifact"]:
         report["layer4_forensic_pack"]["metadata_slices"] = metadata_slices
 
-    if strict_validate:
+    if debug_subset:
+        report["official_benchmark"] = False
+        report["subset_debug_only"] = True
+
+    if strict_validate and not debug_subset:
         r_errs = validate.validate_report(report)
         if r_errs:
             raise ValueError(
@@ -561,7 +605,22 @@ def main(argv: Sequence[str] | None = None) -> int:
         default=0,
         help="Parallel CPU worker processes for page CER scoring (0=auto, 1=sequential).",
     )
+    parser.add_argument(
+        "--page-ids",
+        type=str,
+        default=None,
+        help="Ad-hoc forensic subset filter: comma-separated page IDs or path to a file of page IDs (requires --debug-subset).",
+    )
+    parser.add_argument(
+        "--debug-subset",
+        action="store_true",
+        default=False,
+        help="Acknowledge partial forensic subset evaluation (required with --page-ids; skips validate_report and stamps report official_benchmark=false, subset_debug_only=true).",
+    )
     args = parser.parse_args(argv)
+
+    if args.page_ids is not None and not args.debug_subset:
+        parser.error("--page-ids requires --debug-subset.")
 
     if not args.oracle and args.pred_dir is None:
         parser.error("Either --pred-dir or --oracle must be provided.")
@@ -577,6 +636,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         n_boot=args.n_boot,
         bootstrap_seed=args.bootstrap_seed,
         workers=args.workers,
+        page_ids=args.page_ids,
+        debug_subset=bool(args.debug_subset),
     )
 
     _atomic_write_json(args.out, report)

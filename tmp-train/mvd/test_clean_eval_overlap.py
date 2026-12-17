@@ -523,3 +523,30 @@ def test_layer5_clean_jsonl_atomic_roundtrip_and_cli(
     assert rc_ok == 0
     in_place_lines = [json.loads(ln) for ln in in_jsonl.read_text(encoding="utf-8").splitlines() if ln.strip()]
     assert [r["work_id"] for r in in_place_lines] == ["clean_1", "clean_2"]
+
+
+def test_missing_extra_blocklist_raises_file_not_found(tmp_path: Path, rich_manifest_path: Path) -> None:
+    missing_bl = tmp_path / "does_not_exist_blocklist.json"
+    assert not missing_bl.exists()
+
+    with pytest.raises(FileNotFoundError, match="Extra blocklist not found"):
+        ceo.EvalOverlapCleaner.from_manifest(
+            rich_manifest_path,
+            extra_blocklists=[missing_bl],
+        )
+
+    in_jsonl = tmp_path / "dummy.jsonl"
+    in_jsonl.write_text(json.dumps({"work_id": "clean_1", "title": "Clean"}) + "\n", encoding="utf-8")
+    with pytest.raises(FileNotFoundError, match="Extra blocklist not found"):
+        ceo.main(
+            [
+                "-i",
+                str(in_jsonl),
+                "-m",
+                str(rich_manifest_path),
+                "--extra-blocklist",
+                str(missing_bl),
+                "--dry-run",
+                "-q",
+            ]
+        )

@@ -2513,6 +2513,220 @@ def test_northstar_ocr_passes_sys_y_norms_and_selected_candidate_rgb(tmp_path, m
     assert captured_calls[0]["mean_rgb"][0] > 150 and captured_calls[0]["mean_rgb"][2] < 50
 
 
+def test_page_ids_requires_debug_subset_and_filters_before_sharding(tmp_path, monkeypatch):
+    # 1. CLI build_args must refuse --page-ids unless --debug-subset is passed
+    with pytest.raises(SystemExit):
+        nsi.build_args(
+            [
+                "--ckpt", "dummy.pt",
+                "--manifest", str(tmp_path / "m.json"),
+                "--pred-dir", str(tmp_path / "p"),
+                "--page-ids", "p1,p2",
+            ]
+        )
+
+    # 2. Direct helper enforces --debug-subset and fails fast on empty match
+    pages = [{"page_id": "p1"}, {"page_id": "p2"}, {"page_id": "p3"}, {"page_id": "p4"}]
+    with pytest.raises(ValueError, match="--debug-subset"):
+        nsi.filter_pages_by_ids(pages, page_ids_arg="p1,p3", debug_subset=False)
+    with pytest.raises(ValueError, match="matched 0 pages"):
+        nsi.filter_pages_by_ids(pages, page_ids_arg="does_not_exist", debug_subset=True)
+
+    # 3. Supports both comma-separated IDs and file paths
+    filtered_csv = nsi.filter_pages_by_ids(pages, page_ids_arg="p2, p4", debug_subset=True)
+    assert [p["page_id"] for p in filtered_csv] == ["p2", "p4"]
+
+    ids_file = tmp_path / "subset_ids.txt"
+    ids_file.write_text("# comment\np1\np3, p4\n", encoding="utf-8")
+    filtered_file = nsi.filter_pages_by_ids(pages, page_ids_arg=str(ids_file), debug_subset=True)
+    assert [p["page_id"] for p in filtered_file] == ["p1", "p3", "p4"]
+
+    # 4. Replay path filters pages BEFORE shard_pages
+    from PIL import Image
+
+    imgs = {}
+    for pid in ("p1", "p2", "p3"):
+        p_img = tmp_path / f"{pid}.png"
+        Image.new("RGB", (64, 64), (255, 255, 255)).save(p_img)
+        imgs[pid] = str(p_img)
+    manifest_path = tmp_path / "manifest.json"
+    manifest_path.write_text(
+        json.dumps(
+            {
+                "pages": [
+                    {"page_id": pid, "domain": "CDR", "image_path": imgs[pid]}
+                    for pid in ("p1", "p2", "p3")
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+    replay_jsonl = tmp_path / "decoded_bekern.jsonl"
+    replay_jsonl.write_text(
+        "\n".join(
+            json.dumps({"page_id": pid, "toks": ["<sys>", "clef-G-2", "4c", "bar"], "sys_y_norms": [0.5]})
+            for pid in ("p1", "p2", "p3")
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    fake_rust = tmp_path / "fake_rust.exe"
+    fake_rust.write_text("", encoding="utf-8")
+    monkeypatch.setattr(nsi, "find_assembly_serialize_bin", lambda: fake_rust)
+    monkeypatch.setattr(
+        nsi,
+        "bekern_to_musicxml",
+        lambda toks, **kw: '<score-partwise version="3.1"><part id="P1"><measure number="1"/></part></score-partwise>',
+    )
+
+    pred_replay = tmp_path / "pred_replay"
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "eval_uni_northstar_infer.py",
+            "--replay-ocr-from", str(replay_jsonl),
+            "--manifest", str(manifest_path),
+            "--pred-dir", str(pred_replay),
+            "--page-ids", "p2,p3",
+            "--debug-subset",
+            "--shard-idx", "1",
+            "--num-shards", "2",
+            "--export-workers", "0",
+        ],
+    )
+    assert nsi.main() == 0
+    # After filtering to [p2, p3], shard 1 of 2 selects ONLY p3 (whereas sharding first would have selected p2).
+    assert sorted(p.stem for p in pred_replay.glob("*.musicxml")) == ["p3"]
+
+
+def test_eval_northstar_runner_debug_subset_and_stamps(tmp_path, monkeypatch):
+    import eval_northstar_runner as runner
+
+    manifest_path = tmp_path / "manifest.json"
+    manifest_path.write_text(
+        json.dumps(
+            {
+                "split": "dev-v1",
+                "benchmark_version": "0.3.0",
+                "pages": [
+                    {"page_id": "p1", "domain": "CDR", "image_path": "a.png", "gt_path": "a.xml"},
+                    {"page_id": "p2", "domain": "HWM", "image_path": "b.png", "gt_path": "b.xml"},
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    # 1. CLI refuses --page-ids without --debug-subset
+    with pytest.raises(SystemExit):
+        runner.main(
+            [
+                "--manifest", str(manifest_path),
+                "--oracle",
+                "--system-name", "test-sys",
+                "--out", str(tmp_path / "out.json"),
+                "--page-ids", "p2",
+            ]
+        )
+
+    # 2. Direct evaluate_manifest refuses page_ids without debug_subset
+    with pytest.raises(ValueError, match="--debug-subset"):
+        runner.evaluate_manifest(
+            manifest_path=manifest_path,
+            pred_dir=None,
+            oracle=True,
+            system_name="test-sys",
+            page_ids="p2",
+            debug_subset=False,
+        )
+
+    # 3. With --debug-subset, filters pages_spec after backfill, skips validate_report, and stamps report JSON
+    validate_report_called = {"count": 0}
+    scored_ids: list[str] = []
+
+    class _FakeValidate:
+        @staticmethod
+        def validate_manifest(_m):
+            return []
+
+        @staticmethod
+        def validate_report(_r):
+            validate_report_called["count"] += 1
+            return ["should-not-be-called"]
+
+    class _FakeScoring:
+        @staticmethod
+        def build_report(page_metrics_list, **kw):
+            return {
+                "system_name": kw["system_name"],
+                "n_pages": len(page_metrics_list),
+                "layer4_forensic_pack": {},
+            }
+
+    class _FakeCLI:
+        @staticmethod
+        def format_scorecard(report):
+            return f"scorecard({report['n_pages']})"
+
+    monkeypatch.setattr(
+        runner,
+        "_import_northstar",
+        lambda _root: (object(), _FakeCLI(), _FakeScoring(), object(), _FakeValidate()),
+    )
+
+    def _fake_score_single(rec, pred_dir, oracle, latency_s, cer, scoring, stress):
+        scored_ids.append(str(rec["page_id"]))
+        return (
+            {"page_id": rec["page_id"]},
+            {
+                "page_id": rec["page_id"],
+                "era": rec.get("era", "unknown"),
+                "q_score": 90.0,
+                "s_note": 92.0,
+                "s_struct": 95.0,
+                "s_expr": 85.0,
+                "catastrophic_failure": False,
+            },
+            None,
+            False,
+        )
+
+    monkeypatch.setattr(runner, "_score_single_page", _fake_score_single)
+
+    out_json = tmp_path / "subset_report.json"
+    rc = runner.main(
+        [
+            "--manifest", str(manifest_path),
+            "--oracle",
+            "--system-name", "test-sys",
+            "--out", str(out_json),
+            "--page-ids", "p2",
+            "--debug-subset",
+            "--workers", "1",
+        ]
+    )
+    assert rc == 0
+    assert scored_ids == ["p2"]
+    assert validate_report_called["count"] == 0
+    emitted = json.loads(out_json.read_text(encoding="utf-8"))
+    assert emitted["n_pages"] == 1
+    assert emitted["official_benchmark"] is False
+    assert emitted["subset_debug_only"] is True
+
+    # 4. Empty match fails fast
+    with pytest.raises(ValueError, match="matched 0 pages"):
+        runner.evaluate_manifest(
+            manifest_path=manifest_path,
+            pred_dir=None,
+            oracle=True,
+            system_name="test-sys",
+            page_ids="nonexistent",
+            debug_subset=True,
+            workers=1,
+        )
+
+
 
 
 
