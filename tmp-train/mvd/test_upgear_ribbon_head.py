@@ -276,6 +276,7 @@ def test_losses_and_nonzero_backward_grads_across_all_params():
     total.backward()
 
     assert p3.grad is None, "Both detached heads must not backprop into backbone p3"
+    assert mem_final.grad is None, "UpgearHead(detach_mem=True) must not backprop into global encoder mem_final"
     assert bias_mod.spatial_bias_alpha.grad is not None
     assert (bias_mod.spatial_bias_alpha.grad.abs() > 0).all()
     assert ribbon_head.head_mlp[2].weight.grad.abs().sum() > 0
@@ -329,6 +330,29 @@ def test_losses_and_nonzero_backward_grads_across_all_params():
     )
     assert torch.isfinite(loss_u_nc)
     assert torch.isfinite(loss_r_nc)
+
+
+def test_upgear_head_detach_mem_toggle():
+    torch.manual_seed(42)
+    p3_summary = torch.randn(2, 128)
+    # Default detach_mem=True blocks gradients into mem_final even after non-zero head weights
+    head_detached = UpgearHead(p3_ch=320, d_model=768, hidden_ch=128)
+    with torch.no_grad():
+        head_detached.head_mlp[2].weight.fill_(0.1)
+    assert head_detached.detach_mem is True
+    mem_a = torch.randn(2, 16, 768, requires_grad=True)
+    out_a = head_detached.forward_from_summary(p3_summary, mem_a)
+    out_a.sum().backward()
+    assert mem_a.grad is None
+
+    # detach_mem=False allows gradients into mem_final
+    head_attached = UpgearHead(p3_ch=320, d_model=768, hidden_ch=128, detach_mem=False)
+    with torch.no_grad():
+        head_attached.head_mlp[2].weight.fill_(0.1)
+    mem_b = torch.randn(2, 16, 768, requires_grad=True)
+    out_b = head_attached.forward_from_summary(p3_summary, mem_b)
+    out_b.sum().backward()
+    assert mem_b.grad is not None and mem_b.grad.abs().sum().item() > 0.0
 
 
 def test_opset17_onnx_export_and_ort_parity():

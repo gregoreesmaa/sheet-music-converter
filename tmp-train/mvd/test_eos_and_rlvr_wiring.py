@@ -792,31 +792,43 @@ def test_gear2_cotrain_crop_and_forward_scale_id(tmp_path: Path) -> None:
 
 
 def test_visual_grounding_loss_and_lr_coupled_ema() -> None:
-    """Visual grounding loss (<=128 anchors) backprops cleanly when >0, skips when 0; --lr-coupled-ema scales (1-d_t)."""
-    # 1) LR-coupled EMA scaling
+    """Visual grounding loss (<=128 anchors) backprops cleanly when >0, skips when 0; --lr-coupled-ema scales (1-d_t) during warmup only."""
+    # 1) LR-coupled EMA scaling during warmup (step < warmup_steps)
     d_base = tv2.compute_ema_decay_for_step(
-        step=500, total_steps=2000, warmup_steps=100, base_decay=0.998,
+        step=50, total_steps=2000, warmup_steps=100, base_decay=0.998,
         cooldown_decay=0.0, schedule="wsd", wsd_decay_frac=0.2, lr_coupled=False,
     )
     assert math.isclose(d_base, 0.998, abs_tol=1e-9)
     d_full = tv2.compute_ema_decay_for_step(
-        step=500, total_steps=2000, warmup_steps=100, base_decay=0.998,
+        step=50, total_steps=2000, warmup_steps=100, base_decay=0.998,
         cooldown_decay=0.0, schedule="wsd", wsd_decay_frac=0.2,
         lr_coupled=True, cur_lr=1.0e-4, max_lr=1.0e-4,
     )
     assert math.isclose(d_full, 0.998, abs_tol=1e-9)
     d_half = tv2.compute_ema_decay_for_step(
-        step=500, total_steps=2000, warmup_steps=100, base_decay=0.998,
+        step=50, total_steps=2000, warmup_steps=100, base_decay=0.998,
         cooldown_decay=0.0, schedule="wsd", wsd_decay_frac=0.2,
         lr_coupled=True, cur_lr=0.5e-4, max_lr=1.0e-4,
     )
     assert math.isclose(1.0 - d_half, 0.5 * (1.0 - 0.998), abs_tol=1e-9)
     d_tenth = tv2.compute_ema_decay_for_step(
-        step=500, total_steps=2000, warmup_steps=100, base_decay=0.998,
+        step=50, total_steps=2000, warmup_steps=100, base_decay=0.998,
         cooldown_decay=0.0, schedule="wsd", wsd_decay_frac=0.2,
         lr_coupled=True, cur_lr=0.1e-4, max_lr=1.0e-4,
     )
     assert math.isclose(1.0 - d_tenth, 0.1 * (1.0 - 0.998), abs_tol=1e-9)
+    # Post-warmup / WSD cooldown: lr_coupled does NOT reverse cooldown annealing
+    d_cd_ref = tv2.compute_ema_decay_for_step(
+        step=1900, total_steps=2000, warmup_steps=100, base_decay=0.998,
+        cooldown_decay=0.990, schedule="wsd", wsd_decay_frac=0.2,
+        lr_coupled=False, cur_lr=0.1e-4, max_lr=1.0e-4,
+    )
+    d_cd_coupled = tv2.compute_ema_decay_for_step(
+        step=1900, total_steps=2000, warmup_steps=100, base_decay=0.998,
+        cooldown_decay=0.990, schedule="wsd", wsd_decay_frac=0.2,
+        lr_coupled=True, cur_lr=0.1e-4, max_lr=1.0e-4,
+    )
+    assert math.isclose(d_cd_coupled, d_cd_ref, abs_tol=1e-12)
 
     # 2) Training-only anchor 2D visual grounding & coverage loss
     torch.manual_seed(7)

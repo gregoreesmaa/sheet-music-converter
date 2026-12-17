@@ -2888,7 +2888,8 @@ def compute_ema_decay_for_step(
     """Return EMA decay at ``step``, linearly annealing ``base_decay -> cooldown_decay`` during WSD cooldown.
 
     When ``lr_coupled=True`` and ``cur_lr``/``max_lr`` are provided, scales ``1 - d_t``
-    proportionally to ``cur_lr / max_lr`` so EMA half-life tracks actual LR.
+    proportionally to ``cur_lr / max_lr`` ONLY during warmup (``step < warmup_steps``),
+    so WSD cooldown EMA annealing (``base_decay -> cooldown_decay``) is never reversed/frozen.
     """
     base_d = float(max(0.0, min(0.99999, base_decay)))
     cd_d = float(cooldown_decay)
@@ -2901,7 +2902,13 @@ def compute_ema_decay_for_step(
         else:
             d_prog = min(1.0, max(0.0, float(step - decay_start) / float(max(1, decay_steps))))
             d_out = base_d + d_prog * (cd_d - base_d)
-    if lr_coupled and cur_lr is not None and max_lr is not None and float(max_lr) > 0.0:
+    if (
+        lr_coupled
+        and int(step) < int(warmup_steps)
+        and cur_lr is not None
+        and max_lr is not None
+        and float(max_lr) > 0.0
+    ):
         lr_ratio = max(0.0, float(cur_lr) / float(max_lr))
         d_out = 1.0 - (1.0 - d_out) * lr_ratio
         d_out = float(max(0.0, min(0.99999, d_out)))
@@ -3999,11 +4006,22 @@ def extract_g11_neg_control_and_polarity(
     has_content: torch.Tensor,
     batch_size: int,
     device: torch.device,
-) -> Tuple[torch.Tensor, torch.Tensor]:
-    """Extract ``(is_neg_control[B], offline_polarity[B])`` tensors for G11 BatchFDA & OnlinePolarityAug."""
+    *,
+    has_content_cpu: Optional[Sequence[bool]] = None,
+    return_nc_list: bool = False,
+) -> Any:
+    """Extract ``(is_neg_control[B], offline_polarity[B])`` tensors for G11 BatchFDA & OnlinePolarityAug.
+
+    When ``has_content_cpu`` is provided, avoids any GPU->CPU sync on ``has_content``.
+    When ``return_nc_list=True``, returns ``(nc_tensor, pol_tensor, nc_list)`` so callers
+    like ``DirectedRealHWStyleTransfer`` can reuse ``nc_list`` on CPU with zero syncs.
+    """
     nc_list: List[bool] = []
     pol_list: List[int] = []
-    hc_cpu = has_content.detach().cpu().tolist()
+    if has_content_cpu is not None and len(has_content_cpu) >= int(batch_size):
+        hc_cpu = [1.0 if bool(x) else 0.0 for x in has_content_cpu]
+    else:
+        hc_cpu = has_content.detach().cpu().tolist()
     for i in range(int(batch_size)):
         meta_i = (
             batch_stream_telemetry[i]
@@ -4029,10 +4047,11 @@ def extract_g11_neg_control_and_polarity(
         except Exception:
             pol_i = 1
         pol_list.append(-1 if pol_i == -1 else 1)
-    return (
-        torch.tensor(nc_list, device=device, dtype=torch.bool),
-        torch.tensor(pol_list, device=device, dtype=torch.long),
-    )
+    nc_t = torch.tensor(nc_list, device=device, dtype=torch.bool)
+    pol_t = torch.tensor(pol_list, device=device, dtype=torch.long)
+    if return_nc_list:
+        return nc_t, pol_t, nc_list
+    return nc_t, pol_t
 
 
 def generate_gpu_photometric_view(images: torch.Tensor) -> torch.Tensor:
@@ -4170,7 +4189,7 @@ class DirectedRealHWStyleTransfer:
             return True
         var10 = m.get("var10") if isinstance(m.get("var10"), Mapping) else {}
         tier = str(m.get("tier") or var10.get("tier") or "").strip().lower()
-        if tier in ("t3", "t4", "t5", "t6") or tier.startswith(("t3_", "t4_", "t5_", "t6_")):
+        if tier in ("t4", "t5", "t6") or tier.startswith(("t4_", "t5_", "t6_")):
             return True
         if tier in ("t1", "t2") or tier.startswith(("t1_", "t2_")):
             return False
@@ -4191,6 +4210,9 @@ class DirectedRealHWStyleTransfer:
     def _infer_staves_from_seq_row(seq_row: torch.Tensor, staff_def_id: int) -> int:
         if staff_def_id < 0 or seq_row.ndim != 1 or seq_row.numel() == 0:
             return 0
+        # Guard against hidden GPU->CPU syncs: on CUDA, callers must pass CPU staves_per_sample.
+        if seq_row.device.type != "cpu":
+            return 0
         head = seq_row[:64]
         return int((head == staff_def_id).sum().item())
 
@@ -4204,10 +4226,12 @@ class DirectedRealHWStyleTransfer:
             return None
         with torch.no_grad():
             with torch.amp.autocast(device_type=img_chw.device.type, enabled=False):
-                xf = img_chw.detach().to(torch.float32)
-                if not bool(torch.isfinite(xf).all().item()):
-                    return None
-                xf = xf.clamp(0.0, 1.0)
+                xf = torch.nan_to_num(
+                    img_chw.detach().to(torch.float32),
+                    nan=0.0,
+                    posinf=1.0,
+                    neginf=0.0,
+                ).clamp(0.0, 1.0)
                 fft_x = torch.fft.rfft2(xf, dim=(-2, -1), norm="forward")
                 amp = torch.abs(fft_x)
                 w_rfft = int(amp.shape[-1])
@@ -4235,23 +4259,40 @@ class DirectedRealHWStyleTransfer:
                     b_stds.cpu().contiguous(),
                 )
 
+    @staticmethod
+    def _resolve_nc_flags(
+        batch_size: int,
+        nc_list: Optional[Sequence[bool]],
+        is_neg_control: Optional[Union[torch.Tensor, Sequence[bool]]],
+    ) -> List[bool]:
+        if nc_list is not None and len(nc_list) == batch_size:
+            return [bool(x) for x in nc_list]
+        if is_neg_control is not None:
+            if isinstance(is_neg_control, torch.Tensor):
+                if is_neg_control.numel() == batch_size:
+                    return (
+                        [bool(x) for x in is_neg_control.detach().tolist()]
+                        if is_neg_control.device.type == "cpu"
+                        else [bool(x) for x in is_neg_control.detach().cpu().tolist()]
+                    )
+            elif len(is_neg_control) == batch_size:
+                return [bool(x) for x in is_neg_control]
+        return [False] * batch_size
+
     def observe_batch(
         self,
         images: torch.Tensor,
         *,
         domains: Optional[Sequence[str]] = None,
         batch_stream_telemetry: Optional[Sequence[Optional[Mapping[str, Any]]]] = None,
-        is_neg_control: Optional[torch.Tensor] = None,
+        is_neg_control: Optional[Union[torch.Tensor, Sequence[bool]]] = None,
+        nc_list: Optional[Sequence[bool]] = None,
     ) -> int:
         """Extract compact CPU descriptors from any real-HW archival/pseudo images in the batch."""
         if images.ndim != 4:
             return 0
         B = int(images.shape[0])
-        nc_list = (
-            is_neg_control.detach().cpu().tolist()
-            if (is_neg_control is not None and is_neg_control.numel() == B)
-            else [False] * B
-        )
+        nc_flags = self._resolve_nc_flags(B, nc_list, is_neg_control)
         added = 0
         for i in range(B):
             dom_i = str(domains[i]) if (domains is not None and i < len(domains)) else ""
@@ -4260,7 +4301,7 @@ class DirectedRealHWStyleTransfer:
                 if (batch_stream_telemetry is not None and i < len(batch_stream_telemetry))
                 else None
             )
-            if self.is_real_hw_donor(dom_i, meta_i, is_neg_control=bool(nc_list[i])):
+            if self.is_real_hw_donor(dom_i, meta_i, is_neg_control=bool(nc_flags[i])):
                 desc = self._extract_descriptor(images[i])
                 if desc is not None:
                     self._buffer.append(desc)
@@ -4304,9 +4345,12 @@ class DirectedRealHWStyleTransfer:
 
         with torch.no_grad():
             with torch.amp.autocast(device_type=device.type, enabled=False):
-                xf = img_chw.detach().to(torch.float32)
-                if not bool(torch.isfinite(xf).all().item()):
-                    return img_chw
+                xf = torch.nan_to_num(
+                    img_chw.detach().to(torch.float32),
+                    nan=0.0,
+                    posinf=1.0,
+                    neginf=0.0,
+                )
                 fft_t = torch.fft.rfft2(xf, dim=(-2, -1), norm="forward")
                 amp_t = torch.abs(fft_t)
                 pha_t = torch.angle(fft_t)
@@ -4354,8 +4398,8 @@ class DirectedRealHWStyleTransfer:
                         out_chunks.append((ch - mu_c) * (sd_mix / sd_c) + mu_mix)
                     rec = torch.cat(out_chunks, dim=1)
 
-                if not bool(torch.isfinite(rec).all().item()):
-                    return img_chw
+                # Device-side finite guard (zero GPU->CPU .item() sync stall)
+                rec = torch.where(torch.isfinite(rec), rec, xf)
                 return rec.clamp(0.0, 1.0).to(dtype=orig_dtype)
 
     def apply_batch(
@@ -4364,7 +4408,8 @@ class DirectedRealHWStyleTransfer:
         *,
         domains: Optional[Sequence[str]] = None,
         batch_stream_telemetry: Optional[Sequence[Optional[Mapping[str, Any]]]] = None,
-        is_neg_control: Optional[torch.Tensor] = None,
+        is_neg_control: Optional[Union[torch.Tensor, Sequence[bool]]] = None,
+        nc_list: Optional[Sequence[bool]] = None,
         staves_per_sample: Optional[Sequence[int]] = None,
         seq: Optional[torch.Tensor] = None,
         staff_def_id: int = -1,
@@ -4378,11 +4423,7 @@ class DirectedRealHWStyleTransfer:
         ):
             return images
         B = int(images.shape[0])
-        nc_list = (
-            is_neg_control.detach().cpu().tolist()
-            if (is_neg_control is not None and is_neg_control.numel() == B)
-            else [False] * B
-        )
+        nc_flags = self._resolve_nc_flags(B, nc_list, is_neg_control)
         out: Optional[torch.Tensor] = None
         for i in range(B):
             dom_i = str(domains[i]) if (domains is not None and i < len(domains)) else ""
@@ -4395,7 +4436,7 @@ class DirectedRealHWStyleTransfer:
             if st_i <= 0 and seq is not None and i < int(seq.shape[0]) and staff_def_id >= 0:
                 st_i = self._infer_staves_from_seq_row(seq[i], staff_def_id)
             if not self.is_multistaff_hw_sim_target(
-                dom_i, meta_i, is_neg_control=bool(nc_list[i]), n_staves=st_i
+                dom_i, meta_i, is_neg_control=bool(nc_flags[i]), n_staves=st_i
             ):
                 continue
             if self.p < 1.0 and self._rng.random() >= self.p:
@@ -5383,36 +5424,50 @@ def forward_and_loss_v2(
         model.style_adv_head.set_lambda(_grl_lam)
     g11_is_neg_control: Optional[torch.Tensor] = None
     g11_offline_polarity: Optional[torch.Tensor] = None
+    g11_nc_list: Optional[List[bool]] = None
     _g11_has_dir_realhw = (
         model.training
         and (g11_directed_realhw_style is not None)
         and (float(getattr(g11_directed_realhw_style, "p", 0.0)) > 0.0)
     )
     if _g11_has_fda or _g11_has_pol or _g11_has_adv or _g11_has_dir_realhw:
-        g11_is_neg_control, g11_offline_polarity = extract_g11_neg_control_and_polarity(
+        _hc_cpu = (
+            l3_packed.get("has_content_cpu")
+            if isinstance(l3_packed, Mapping)
+            else None
+        )
+        g11_is_neg_control, g11_offline_polarity, g11_nc_list = extract_g11_neg_control_and_polarity(
             batch_stream_telemetry=batch_stream_telemetry,
             domains=domains,
             has_content=has_content,
             batch_size=int(images.shape[0]),
             device=images.device,
+            has_content_cpu=_hc_cpu,
+            return_nc_list=True,
         )
     if _g11_has_dir_realhw and g11_directed_realhw_style is not None:
         _is_bf_dir = bool(getattr(model.cfg, "bekern_full", False))
         _sd_tok_id = int(
             (bekern_full.FULL_TOKEN_TO_ID if _is_bf_dir else data.TOKEN_TO_ID).get("<staff-def>", -1)
         )
+        _staves_cpu = (
+            l3_packed.get("staves_per_sample")
+            if isinstance(l3_packed, Mapping)
+            else None
+        )
         g11_directed_realhw_style.observe_batch(
             images,
             domains=domains,
             batch_stream_telemetry=batch_stream_telemetry,
-            is_neg_control=g11_is_neg_control,
+            nc_list=g11_nc_list,
         )
         images = g11_directed_realhw_style.apply_batch(
             images,
             domains=domains,
             batch_stream_telemetry=batch_stream_telemetry,
-            is_neg_control=g11_is_neg_control,
-            seq=seq,
+            nc_list=g11_nc_list,
+            staves_per_sample=_staves_cpu,
+            seq=(seq if _staves_cpu is None else None),
             staff_def_id=_sd_tok_id,
         )
 
@@ -8402,8 +8457,8 @@ def classify_fullpage_bucket_v2(
             if (
                 "3plus" in dom
                 or "3plus" in p_str
-                or tier_lo in ("t3", "t4", "t5", "t6")
-                or tier_lo.startswith(("t3_", "t4_", "t5_", "t6_"))
+                or tier_lo in ("t4", "t5", "t6")
+                or tier_lo.startswith(("t4_", "t5_", "t6_"))
                 or _eff_rhw_staves >= 3
             ):
                 return "real_hw_3plus"
@@ -11581,6 +11636,38 @@ def run_train_v2(args: argparse.Namespace) -> Dict[str, Any]:
                 if l3_packed is None:
                     l3_packed = {}
                 l3_packed["y_range_norm"] = yrn.to(device, non_blocking=nb)
+            # Precompute tiny per-sample CPU metadata from CPU seq before GPU transfer (zero GPU->CPU syncs)
+            seq_cpu = batch_dict.get("seq")
+            if isinstance(seq_cpu, torch.Tensor) and seq_cpu.device.type == "cpu" and seq_cpu.ndim == 2:
+                _is_bf_ext = bool(getattr(model.cfg, "bekern_full", False))
+                _sd_id = int(
+                    (bekern_full.FULL_TOKEN_TO_ID if _is_bf_ext else data.TOKEN_TO_ID).get("<staff-def>", -1)
+                )
+                if l3_packed is None:
+                    l3_packed = {}
+                if _sd_id >= 0:
+                    l3_packed["staves_per_sample"] = [int(x) for x in (seq_cpu[:, :64] == _sd_id).sum(dim=1).tolist()]
+                if seq_cpu.shape[1] > 1:
+                    _tgt_cpu = seq_cpu[:, 1:]
+                    _non_c = (_tgt_cpu == PAD_ID) | (_tgt_cpu == EOS_ID)
+                    if _is_bf_ext:
+                        if isinstance(cps, torch.Tensor) and cps.device.type == "cpu" and cps.numel() == int(seq_cpu.shape[0]):
+                            _pos_cpu = torch.arange(int(_tgt_cpu.shape[1]), dtype=torch.long).unsqueeze(0)
+                            _non_c = _non_c | (_pos_cpu <= cps.view(-1, 1))
+                        else:
+                            _is_psc = _tgt_cpu == bekern_full.PREV_STATE_CLOSE_ID
+                            _has_psc = _is_psc.any(dim=1)
+                            if bool(_has_psc.any()):
+                                _cps_inf = torch.where(
+                                    _has_psc,
+                                    _is_psc.to(torch.long).argmax(dim=1),
+                                    torch.full((int(seq_cpu.shape[0]),), -1, dtype=torch.long),
+                                )
+                                _pos_cpu = torch.arange(int(_tgt_cpu.shape[1]), dtype=torch.long).unsqueeze(0)
+                                _non_c = _non_c | (_pos_cpu <= _cps_inf.view(-1, 1))
+                        for _sid in bekern_full.SCHEMA_TOKEN_IDS:
+                            _non_c = _non_c | (_tgt_cpu == int(_sid))
+                    l3_packed["has_content_cpu"] = [bool(x) for x in (~_non_c).any(dim=1).tolist()]
             return (
                 lm.to(device, non_blocking=nb) if isinstance(lm, torch.Tensor) else None,
                 tbi.to(device, non_blocking=nb) if isinstance(tbi, torch.Tensor) else None,
@@ -13107,9 +13194,10 @@ def run_train_v2(args: argparse.Namespace) -> Dict[str, Any]:
                     hpo_photo_val_loss = None
                 _hpo_win = history[-max(1, min(len(history), online_hpo_every)) :] if history else []
                 _hpo_losses = [
-                    float(r["loss"])
+                    float(r.get("ce_loss", r.get("loss", float("nan"))))
                     for r in _hpo_win
-                    if "loss" in r and math.isfinite(float(r["loss"]))
+                    if ("ce_loss" in r or "loss" in r)
+                    and math.isfinite(float(r.get("ce_loss", r.get("loss", float("nan")))))
                 ]
                 if _hpo_losses:
                     hpo_train_loss: Optional[float] = float(sum(_hpo_losses) / len(_hpo_losses))
@@ -13121,7 +13209,7 @@ def run_train_v2(args: argparse.Namespace) -> Dict[str, Any]:
                     else:
                         hpo_loss_std = 0.0
                 else:
-                    hpo_train_loss = float(acc_t[0].item())
+                    hpo_train_loss = float(acc_t[1].item())
                     hpo_loss_std = 0.0
                 _hpo_gns = [
                     float(r.get("grad_norm_muon", 0.0)) + float(r.get("grad_norm_adamw", 0.0))

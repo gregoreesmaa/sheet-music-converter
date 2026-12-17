@@ -279,6 +279,7 @@ class UpgearHead(nn.Module):
         d_model: int = 768,
         hidden_ch: int = 128,
         detach_p3: bool = True,
+        detach_mem: bool = True,
     ) -> None:
         super().__init__()
         self.p3_ch = int(p3_ch)
@@ -286,6 +287,7 @@ class UpgearHead(nn.Module):
         self.hidden_ch = int(hidden_ch)
         self.p3_branch_ch = max(1, self.hidden_ch // 2)
         self.detach_p3 = bool(detach_p3)
+        self.detach_mem = bool(detach_mem)
 
         self.p3_proj = nn.Sequential(
             nn.Conv2d(self.p3_ch, self.p3_branch_ch, kernel_size=1, bias=False),
@@ -329,6 +331,7 @@ class UpgearHead(nn.Module):
         enc_valid_mask: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
         """Predict ``(sp_px_pred, gear_logit, tilt_rad, music_conf)`` from ``p3_summary`` + ``mem_final``."""
+        mem_final = mem_final.detach() if self.detach_mem else mem_final
         dtype = mem_final.dtype
         if enc_valid_mask is None:
             mem_mean = mem_final.mean(dim=1)

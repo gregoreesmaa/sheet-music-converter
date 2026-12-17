@@ -969,15 +969,21 @@ def recipe_iter37() -> Recipe:
 
 
 def recipe_iter38() -> Recipe:
-    """Iter 38: inherits iter37 + staff-stratified real_hw (v15_iter38), directed real_hw->multi-staff hw_sim G11 style transfer, and 24-part hw_sim JIT cap."""
+    """Iter 38: inherits iter37 + staff-stratified real_hw (v15_iter38), directed real_hw->multi-staff hw_sim G11 style transfer, 24-part hw_sim JIT cap, and audit fixes."""
     base = recipe_iter37()
     s2 = copy.deepcopy(base.stage("s2_full"))
     s2.notes = (
-        "Iter 38 Two-Gear UniOMR-144M (v3_rebalanced_140m): inherits iter37 and enables "
+        "Iter 38 Two-Gear UniOMR-144M (v3_rebalanced_140m): inherits iter37 core upgrades and enables "
         "--stratified-preset v15_iter38 (staff-stratified real_hw_3plus 6% / real_hw_1_2 4% so 1-staff folk tunes "
         "never drown out multi-staff real HW), --g11-directed-realhw-style-prob 0.35 (directed real_hw -> multi-staff "
-        "hw_sim staff-notched FDA + local-band style transfer), and --online-jit-hwsim-max-parts 24."
+        "hw_sim staff-notched FDA + local-band style transfer), --online-jit-hwsim-max-parts 24, "
+        "--jepa-loss-weight 0.15 (preventing 1.0 default from dominating SFT), and disables dead/harmful flags "
+        "(--use-upgear-head, --use-system-ribbon-head, --learnable-task-weights, --part-name-drop-prob 0.0)."
     )
+    # Disable dead untrained heads and harmful/no-op flags inherited from iter36/iter37
+    s2.flags.pop("--use-upgear-head", None)
+    s2.flags.pop("--use-system-ribbon-head", None)
+    s2.flags.pop("--learnable-task-weights", None)
     s2.flags.update(
         {
             "--stratified-preset": "v15_iter38",
@@ -988,15 +994,18 @@ def recipe_iter38() -> Recipe:
             "--g11-directed-realhw-style-prob": 0.35,
             "--online-jit-hwsim-max-parts": 24,
             "--tag-insert-loss-weight": 0.05,
+            "--jepa-loss-weight": 0.15,
+            "--part-name-drop-prob": 0.0,
         }
     )
     return Recipe(
         tag="iter38",
         preset="v3_rebalanced_140m",
         description=(
-            "Iter 38 Two-Gear UniOMR-144M (v3_rebalanced_140m): inherits iter37 and adds "
+            "Iter 38 Two-Gear UniOMR-144M (v3_rebalanced_140m): inherits iter37 core upgrades and adds "
             "v15_iter38 staff-stratified real_hw_3plus/real_hw_1_2, directed real_hw -> multi-staff hw_sim "
-            "G11 style transfer (--g11-directed-realhw-style-prob 0.35), and --online-jit-hwsim-max-parts 24."
+            "G11 style transfer (--g11-directed-realhw-style-prob 0.35), --online-jit-hwsim-max-parts 24, "
+            "--jepa-loss-weight 0.15, and disables dead heads/learnable-task-weights/part-name-drop."
         ),
         stages=[
             s2,

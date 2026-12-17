@@ -113,7 +113,7 @@ def test_v15_iter38_splits_real_hw_1_2_vs_3plus() -> None:
         )
         == "real_hw_3plus"
     )
-    # Tier-based routing (T1/T2 vs T3-T6)
+    # Tier-based routing (T1/T2/T3_keyboard -> real_hw_1_2 vs T4-T6 -> real_hw_3plus)
     assert (
         train_uni_v2.classify_fullpage_bucket_v2(
             "real_hw/folk_01.png",
@@ -124,6 +124,29 @@ def test_v15_iter38_splits_real_hw_1_2_vs_3plus() -> None:
             tier="T1",
         )
         == "real_hw_1_2"
+    )
+    assert (
+        train_uni_v2.classify_fullpage_bucket_v2(
+            "real_hw/piano_t3_01.png",
+            "real_hw",
+            split_archival_hw=True,
+            support_v3_buckets=True,
+            split_real_hw_staves=True,
+            tier="T3_keyboard",
+        )
+        == "real_hw_1_2"
+    )
+    assert (
+        train_uni_v2.classify_fullpage_bucket_v2(
+            "real_hw/organ_t3_3s.png",
+            "real_hw",
+            split_archival_hw=True,
+            support_v3_buckets=True,
+            split_real_hw_staves=True,
+            tier="T3_keyboard",
+            n_staves=3,
+        )
+        == "real_hw_3plus"
     )
     assert (
         train_uni_v2.classify_fullpage_bucket_v2(
@@ -295,6 +318,70 @@ def test_directed_realhw_style_transfer_ring_buffer_and_application() -> None:
     assert not torch.equal(out_bf16[0], imgs_bf16[0])
     assert torch.equal(out_bf16[1], imgs_bf16[1])
 
+    # T3_keyboard (2-staff piano) is excluded from multi-staff hw_sim target unless n_staves >= 3
+    assert xfer.is_multistaff_hw_sim_target("hw_sim", {"tier": "T3_keyboard"}) is False
+    assert xfer.is_multistaff_hw_sim_target("hw_sim", {"tier": "T3_keyboard", "n_staves": 2}) is False
+    assert xfer.is_multistaff_hw_sim_target("hw_sim", {"tier": "T3_keyboard", "n_staves": 3}) is True
+    assert xfer.is_multistaff_hw_sim_target("hw_sim", {"tier": "T4_chamber"}) is True
+
+    # Zero-sync CPU nc_list + staves_per_sample fast path & NaN/Inf device-side safety
+    imgs_nan = imgs_tgt[:2].clone()
+    imgs_nan[0, 0, 0, 0] = float("nan")
+    imgs_nan[0, 1, 2, 3] = float("inf")
+    out_nan = xfer.apply_batch(
+        imgs_nan,
+        domains=["hw_sim", "hw_sim"],
+        nc_list=[False, True],
+        staves_per_sample=[4, 4],
+    )
+    assert torch.isfinite(out_nan[0]).all()
+    assert torch.equal(out_nan[1], imgs_nan[1])
+
+
+def test_lr_coupled_ema_warmup_only_preserves_wsd_cooldown() -> None:
+    # During warmup (step < warmup_steps), lr_coupled scales (1 - d_t) by cur_lr / max_lr
+    d_warm = train_uni_v2.compute_ema_decay_for_step(
+        step=50,
+        total_steps=2000,
+        warmup_steps=100,
+        base_decay=0.998,
+        cooldown_decay=0.990,
+        schedule="wsd",
+        wsd_decay_frac=0.25,
+        lr_coupled=True,
+        cur_lr=0.5e-4,
+        max_lr=1.0e-4,
+    )
+    assert d_warm == pytest.approx(1.0 - 0.5 * (1.0 - 0.998), abs=1e-9)
+
+    # During WSD cooldown (step >= warmup_steps), lr_coupled MUST NOT reverse cooldown annealing
+    d_cd_off = train_uni_v2.compute_ema_decay_for_step(
+        step=1900,
+        total_steps=2000,
+        warmup_steps=100,
+        base_decay=0.998,
+        cooldown_decay=0.990,
+        schedule="wsd",
+        wsd_decay_frac=0.25,
+        lr_coupled=False,
+        cur_lr=0.05e-4,
+        max_lr=1.0e-4,
+    )
+    d_cd_on = train_uni_v2.compute_ema_decay_for_step(
+        step=1900,
+        total_steps=2000,
+        warmup_steps=100,
+        base_decay=0.998,
+        cooldown_decay=0.990,
+        schedule="wsd",
+        wsd_decay_frac=0.25,
+        lr_coupled=True,
+        cur_lr=0.05e-4,
+        max_lr=1.0e-4,
+    )
+    assert d_cd_on == pytest.approx(d_cd_off, abs=1e-12)
+    assert d_cd_on < 0.995  # annealing toward 0.990, NOT frozen at 0.9995
+
 
 def test_directed_realhw_style_transfer_forward_and_loss_v2_cpu() -> None:
     torch.manual_seed(7)
@@ -369,9 +456,13 @@ def test_recipe_iter38_builds_valid_cli_for_local_and_colab_h100(tmp_path: Path)
         assert parsed.stratified_preset == "v15_iter38"
         assert parsed.g11_directed_realhw_style_prob == pytest.approx(0.35)
         assert parsed.online_jit_hwsim_max_parts == 24
-        # Inherits iter37 upgrades
-        assert parsed.use_upgear_head is True
-        assert parsed.use_system_ribbon_head is True
+        # Audit fixes: bounded JEPA weight, disabled dead heads/learnable-task-weights/part-name-drop
+        assert parsed.jepa_loss_weight == pytest.approx(0.15)
+        assert parsed.use_upgear_head is False
+        assert parsed.use_system_ribbon_head is False
+        assert parsed.learnable_task_weights is False
+        assert parsed.part_name_drop_prob == pytest.approx(0.0)
+        # Inherits active iter37 upgrades
         assert parsed.query_spatial_bias is True
         assert parsed.use_tag_insert_editor is True
         assert parsed.tag_insert_loss_weight == pytest.approx(0.05)
