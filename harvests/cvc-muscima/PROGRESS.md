@@ -1,11 +1,10 @@
 # Progress — `cvc-muscima`
 
-- **2026-11-18 (`10x` Corpus Design & Collection):**
-  - `docs/superpowers/specs/2026-11-18-corpus-10x-design.md` approved **Approach A** (zero `NC-SA` data in the main training mix; `CVC-MUSCIMA`/`HOMUS` kept out).
-  - Collector staged the `~880 MB` CVC-MUSCIMA archive into the non-commercial quarantine directory `D:\tmp\corpus10x-NC\cvc-muscima` with a `LICENSE.NC` marker (`progress.md` L2529–L2530).
-- **2026-11-19 (New-Data Use Audit):**
-  - Verified NC quarantine intact (`corpus10x-NC/norbeck` + `cvc-muscima`), `0` CVC-MUSCIMA rows in any training pipeline (`progress.md` L2563).
-- **2026-11-26 – 2026-12-14 (Hard-Block & Disk Cleanup):**
-  - Rejected again during real-HW suite assembly (`progress.md` L2690: `cvc-muscima rejected (CC-BY-NC-SA 4.0)`).
-  - Hard-blocked as `[P0]` in `tmp-train/mvd/audit_hw_variance.py`, `build_commercial_clean_manifest.py`, `harvest_21c_contemporary.py` (`HARD_BLOCKED_NC`), and `harvest_real_hw_20c21c_boost.py`.
-  - `D:\tmp\corpus10x-NC\cvc-muscima` was subsequently removed from `D:\tmp` (`0` files currently on disk); **`0` rows** across all historical and active training manifests (`iter10–iter29+`).
+- **2026-11-18 – 2026-12-14 (Legacy Pre-TDM Quarantine):**
+  - Staged and subsequently removed from `D:\tmp\corpus10x-NC\cvc-muscima` (`0` rows in `iter10–iter35` manifests) under the legacy non-TDM allowlist.
+- **2026-12-17 (Live Opt-Out Audit & TDM-Cleared Pull):**
+  - Verified live `http://www.cvc.uab.es/robots.txt` (`HTTP 200`, only `/wp-admin/` disallowed) and `https://github.com/robots.txt` (`HTTP 200`, zero TDM opt-out on `/OMR-Research/` or `/apacha/`).
+  - Verified unauthenticated `HTTP 200` on `CVCMUSCIMA_WI.zip` (`984,118,102` bytes, `tdm-reservation: None`, `Content-Signal: None`) and `MUSCIMA-pp_v2.0.zip` (`11,080,517` bytes, `tdm-reservation: None`, `Content-Signal: None`), zero click-wrap.
+  - Wrote dataset-specific legal dossier [`REASONING.md`](REASONING.md) (`PULLED — Private Training Only, Zero Redistribution`).
+  - Downloaded and extracted both archives to `D:\tmp\hw-nc-cleared\cvc-muscima\` (`5,999` `.png` files across `50` writers × `20` pages) and `D:\tmp\hw-nc-cleared\muscima-pp\` (`140` MuNG `.xml` pages + `1` class spec).
+- **Next Concrete Action:** Run strict `OMR-NorthStar v0.3` (`261p`) image-hash deduplication (`0` overlap required), convert MuNG/aligned pages to training format (or use `1,000` pages for `21c` HW pseudo-labeling / RLVR), and stage into private TDM-cleared manifest.

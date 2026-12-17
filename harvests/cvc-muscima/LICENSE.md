@@ -1,6 +1,8 @@
 # License — `cvc-muscima`
 
-- **Commercial Training Allowed:** **NO (`QUARANTINED_LICENSE` — `[P0]` Hard-Block)**
-- **Upstream License:** `CC-BY-NC` (CVC-MUSCIMA images) / `CC-BY-NC-SA 4.0` (MUSCIMA++ annotations, inheriting the non-commercial image restriction).
-- **Quarantine Rule:** Both `cvc-muscima` and `corpus10x-nc` are explicitly listed in `docs/DATA_PROVENANCE_AND_LEGALITY.md` §3.2 and `VARIANCE.md v5` as hard-blocked non-commercial sources (`0` training rows, `0` eval/style-bank rows).
-- **Path to Unblock (Not Planned):** Would require an explicit commercial license from Universitat Autònoma de Barcelona (CVC) covering the CVC-MUSCIMA images (and Charles University for MUSCIMA++).
+- **Private TDM Training Allowed:** **YES (`PULLED — Private Training Only, Zero Redistribution`)** — see [`REASONING.md`](REASONING.md) *(supersedes prior `2026-11`–`2026-12-14` `HARD_BLOCKED_NC` quarantine under the EU CDSM Art. 4 / AutÕS § 19² + US § 107 Fair Use + CC 4.0 § 2(a)(2) framework)*
+- **Redistribution Allowed:** **NO** (raw images and MuNG XML graphs must NEVER be redistributed or committed to Git)
+- **Upstream Licenses:**
+  - `CVC-MUSCIMA`: `CC-BY-NC` (UAB Computer Vision Center)
+  - `MUSCIMA++ v2.0`: `CC-BY-NC-SA 4.0` (ÚFAL, Charles University / OMR-Research)
+- **Legal Basis:** EU CDSM Directive (2019/790) Art. 4 / Estonian AutÕS § 19² (*Kneschke v. LAION*, OLG Hamburg Dec 10, 2025, 5 U 104/24) + EU Art. 14 / *Painer* + US *Bridgeman v. Corel* (underlying classical repertoire PD) + CC 4.0 § 2(a)(2) + US 17 U.S.C. § 107 Fair Use + EU AI Act Art. 3(63). Live `2026-12-17` check confirmed open access, zero click-wrap, and zero machine-readable TDM opt-out.

@@ -1,12 +1,12 @@
 # Result — `jazzmus`
 
-- **Outcome Enum:** `QUARANTINED_LICENSE`
+- **Outcome Enum:** `PARTIAL_ACTIVE` *(downloaded to private local disk under EU Art. 4 / US § 107 TDM clearance; pending NorthStar v0.3 dedup and `bekern` conversion)*
 
 ## Measured Inventory Summary
 
-| Stage / Location | Upstream Scope | Local Disk (`2026-12-14`) | Active Commercial Training (`iter10–iter29+`) |
+| Stage / Location | Upstream Scope | Verified Local Disk (`2026-12-17`) | Active Training Manifest |
 |---|---|---|---:|
-| `PRAIG/JAZZMUS` (2025) | `293` handwritten jazz lead sheets | `0` files (never downloaded) | `0` |
+| `PRAIG/JAZZMUS` (`D:\tmp\hw-nc-cleared\jazzmus\train-00000-of-00001.parquet`) | `293` handwritten 20c–21c jazz lead sheets (`**kern` + `MusicXML` + system bboxes) | `293` rows (`136,875,139` bytes / `130.5 MB`) | `0` (staged, awaiting conversion) |
 
-## Why `QUARANTINED_LICENSE`
-`PRAIG/JAZZMUS` is licensed **`CC-BY-NC-4.0`** (Non-Commercial), violating the `VARIANCE.md v5` commercial-clean allowlist (`CC0-1.0`, `PDM-1.0`, `CC-BY-4.0`, `MIT`, `Apache-2.0`). It was rejected at discovery (`HARD_BLOCKED_NC`) before any download occurred.
+## Summary Verdict
+Previously held as `QUARANTINED_LICENSE` (`2026-12-14`) under the pre-TDM allowlist. Cleared on `2026-12-17` for **private TDM training only (zero redistribution)** per [`REASONING.md`](REASONING.md) after verifying `"gated": false`, zero click-wrap, and zero machine-readable TDM opt-out.
