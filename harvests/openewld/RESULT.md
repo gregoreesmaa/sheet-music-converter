@@ -1,16 +1,12 @@
 # Result — `openewld`
 
-- **Outcome Enum:** `PARTIAL_ACTIVE` *(already staged & rendered on private local disk; cleared on `2026-12-17` for private TDM training only under EU Art. 4 / US § 107, excluding SecondHandSongs metadata and stripping lyrics)*
+- **Outcome Enum:** `QUARANTINED_PRUNED` (`QUARANTINED / PRUNED — DO NOT TRAIN`)
 
-## Measured Inventory Summary
+## Inventory & Disposition
 
-| Artifact (`D:\tmp\_QUARANTINE_DO_NOT_TRAIN\openewld\`) | Verified Local Disk (`2026-12-17`) | Format / Notes | Active Training Manifest |
-|---|---:|---|---:|
-| Raw archive (`OpenEWLD.zip`) | `1` | Zenodo `10.5281/zenodo.4332855` (`MIT`) | `0` |
-| Source lead sheets (`scores/`) | `502` | `.mxl` compressed MusicXML | `0` |
-| Extracted MusicXML (`musicxml/`) | `502` | `.musicxml` | `0` |
-| Rendered pages (`renders/*.png`) | `671` | `musescore-batch` verified real engraving (`502/502` works) | `0` (awaiting lyrics-free `bekern` promotion) |
-| Total files in folder | `3,353` | Includes `.svg`, `.json`, `.musicxml`, `manifest.json` | — |
+| Artifact | Status (`2026-12-17`) | Active Training Manifest |
+|---|---|---:|
+| `OpenEWLD v0.1` (`502` `.mxl` / `671` renders) | Permanently quarantined / pruned — excluded from `iter36+` and Tier-3 hard-blocked in `audit_hw_variance.py` | `0` |
 
 ## Summary Verdict
-Previously quarantined under `LegalAudit-08` due to EU `life+70` territorial copyright on post-1950 composers. Cleared on `2026-12-17` for **private TDM training only (zero redistribution)** per [`REASONING.md`](REASONING.md) under EU CDSM Art. 4 / Estonian AutÕS § 19² + US § 107 Fair Use (strictly excluding SecondHandSongs NC metadata and stripping all lyrics).
+**QUARANTINED / PRUNED — DO NOT TRAIN.** Permanently removed from `ART4_PRIVATE_TRAIN_SLUGS` and added back to Tier-3 `_QUARANTINE_HARD_SUBSTRINGS` due to the `OpenEWLDcreation.py` co-author SQL bug (leaking Morricone 1994, Rodgers d. 1979, Fain d. 1989, Paul Simon alive), **Dir. 2011/77/EU Art. 1(7)** unified composer+lyricist term, and **Wikifonia unlawful-access taint**. See [`REASONING.md`](REASONING.md).

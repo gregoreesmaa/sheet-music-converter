@@ -180,19 +180,17 @@ def test_license_allowlist_and_quarantine():
     assert ahv.check_license_compliance({"license": "CC0 1.0", "image": r"D:\tmp\hw-sim-train-v03-clean\stage2_strips\s1.png"})[0] is False
     assert ahv.check_license_compliance({"title": "No license field"}) == (False, "missing_or_unknown_license")
 
-    # openewld exception: both composer & lyricist death <= 1950 allowed
+    # openewld is permanently Tier-3 hard-blocked (Wikifonia unlawful-access taint + co-author SQL bug)
     assert ahv.check_license_compliance({
         "license": "PDM 1.0",
         "source": "openewld",
         "composer_death_year": 1937,
         "lyricist_death_year": 1945,
-    })[0] is True
-    # openewld with lyricist > 1950 rejected
+    })[0] is False
     assert ahv.check_license_compliance({
-        "license": "PDM 1.0",
+        "license": "MIT-US-PD-ART4",
         "source": "openewld",
-        "composer_death_year": 1937,
-        "lyricist_death_year": 1983,
+        "private_train_art4": True,
     })[0] is False
 
     # 20c PD gate: PD/PDM with death > 1950 rejected, CC-BY 4.0 allowed
@@ -1602,12 +1600,10 @@ def test_three_tier_license_allowlist_art4_private_train_and_hard_denylist(tmp_p
     # Tier 2: Cleared Art. 4 / § 107 private-training-only sources PASS P0
     tier2_cases = [
         ("musicorpus", "CC-BY-NC-SA-4.0", False),
-        ("jazzmus", "CC-BY-NC-4.0", False),
         ("cvc-muscima", "CC-BY-NC-SA-4.0", False),
         ("muscima++", "CC-BY-NC-SA-4.0", False),
-        ("openewld", "MIT-US-PD-ART4", False),
-        ("praig-smb", "CC-BY-NC", False),
-        ("openewld", "MIT", True),
+        ("meertens-mtc", "CC-BY-NC-SA-4.0", False),
+        ("praig-smb", "CC-BY-NC-4.0", True),
     ]
     rows = _make_compliant_full_corpus(100)
     for idx, (slug, lic, flag) in enumerate(tier2_cases):
@@ -1632,10 +1628,9 @@ def test_three_tier_license_allowlist_art4_private_train_and_hard_denylist(tmp_p
     assert rep["license_compliance"]["art4_private_train_rows"] == len(tier2_cases)
     assert set(rep["license_compliance"]["art4_private_train_slugs"].keys()) == {
         "musicorpus",
-        "jazzmus",
         "cvc-muscima",
         "muscima++",
-        "openewld",
+        "meertens-mtc",
         "praig-smb",
     }
 
@@ -1666,6 +1661,8 @@ def test_three_tier_license_allowlist_art4_private_train_and_hard_denylist(tmp_p
         ("beethovens-werkstatt", "source", "beethovens-werkstatt"),
         ("morgan-library", "archive", "morgan-library"),
         ("doremi", "source", "doremi"),
+        ("openewld", "source", "openewld"),
+        ("jazzmus", "source", "jazzmus"),
         ("musescore-live", "source", "musescore-live"),
         ("adactio/thesession-data", "source_id", "adactio/thesession-data"),
         ("rism-pdm-hw-intl", "image", "D:/tmp/rism-pdm-hw-intl/p001.jpg"),

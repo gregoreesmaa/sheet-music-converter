@@ -1,12 +1,12 @@
 # Result — `jazzmus`
 
-- **Outcome Enum:** `PARTIAL_ACTIVE` *(downloaded to private local disk under EU Art. 4 / US § 107 TDM clearance; pending NorthStar v0.3 dedup and `bekern` conversion)*
+- **Outcome Enum:** `QUARANTINED_LICENSE` (`QUARANTINED_LICENSE / PRUNED — DO NOT TRAIN`)
 
-## Measured Inventory Summary
+## Inventory & Disposition
 
-| Stage / Location | Upstream Scope | Verified Local Disk (`2026-12-17`) | Active Training Manifest |
-|---|---|---|---:|
-| `PRAIG/JAZZMUS` (`D:\tmp\hw-nc-cleared\jazzmus\train-00000-of-00001.parquet`) | `293` handwritten 20c–21c jazz lead sheets (`**kern` + `MusicXML` + system bboxes) | `293` rows (`136,875,139` bytes / `130.5 MB`) | `0` (staged, awaiting conversion) |
+| Stage / Location | Status (`2026-12-17`) | Active Training Manifest |
+|---|---|---:|
+| `PRAIG/JAZZMUS` (`293` rows) | Permanently quarantined / pruned per 20/20 Defense Army verdict — Tier-3 hard-blocked in `audit_hw_variance.py` | `0` |
 
 ## Summary Verdict
-Previously held as `QUARANTINED_LICENSE` (`2026-12-14`) under the pre-TDM allowlist. Cleared on `2026-12-17` for **private TDM training only (zero redistribution)** per [`REASONING.md`](REASONING.md) after verifying `"gated": false`, zero click-wrap, and zero machine-readable TDM opt-out.
+**QUARANTINED_LICENSE / PRUNED — DO NOT TRAIN.** Unanimous 20/20 Defense Army audit confirmed `268/293` rows are `All Rights Reserved` (only `8/293` = `2.73%` EU-PD), Wikifonia's `Musi©opy` license expired Dec 25, 2013, Spanish TRLPI Art. 32.5 excludes musical scores, and every legal workaround failed on upstream lawful access. Permanently moved to Tier-3 `_QUARANTINE_HARD_SUBSTRINGS` and replaced `22×` by clean-room `hw-score-sim` + `Petaluma`/`MuseJazz`/`GoldenAge`/`ScoreStroke`. See [`REASONING.md`](REASONING.md).

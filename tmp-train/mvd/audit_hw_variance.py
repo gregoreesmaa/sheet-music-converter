@@ -244,16 +244,13 @@ V3_REQUIRED_FIELDS: Tuple[str, ...] = (
 # documented in harvests/<slug>/REASONING.md; NEVER redistributed publicly, zero NorthStar v0.3 leakage)
 ART4_PRIVATE_TRAIN_SLUGS: Tuple[str, ...] = (
     "musicorpus",
-    "jazzmus",
     "cvc-muscima",
     "muscima++",
     "meertens-mtc",
-    "openewld",
     "praig-smb",
 )
 _ART4_SLUG_ALIASES: Dict[str, str] = {
     "musicorpus": "musicorpus",
-    "jazzmus": "jazzmus",
     "cvc-muscima": "cvc-muscima",
     "cvc_muscima": "cvc-muscima",
     "muscima++": "muscima++",
@@ -262,7 +259,6 @@ _ART4_SLUG_ALIASES: Dict[str, str] = {
     "muscimapp": "muscima++",
     "meertens-mtc": "meertens-mtc",
     "meertens_mtc": "meertens-mtc",
-    "openewld": "openewld",
     "praig-smb": "praig-smb",
     "praig_smb": "praig-smb",
 }
@@ -314,6 +310,8 @@ QUARANTINED_SUBSTRINGS: Tuple[str, ...] = (
     "thesession-data",
     "_quarantine",
     "doremi",
+    "openewld",
+    "jazzmus",
     "rism-pdm-hw-intl",
     "hw-sim-train-v03-clean/stage2_strips",
 )
@@ -1860,21 +1858,8 @@ def check_license_compliance(row: Dict[str, Any]) -> Tuple[bool, str]:
     # --- Tier 2: Art. 4 / § 107 Private-Training-Only Lane ---
     effective_art4_slug = art4_slug or strip_art4_slug
     if effective_art4_slug:
-        # Special case: `openewld` with verified EU PD (both composer & lyricist death <= 1950)
-        # and Tier-1 allowlisted license stays in Tier 1 unless explicitly marked Art. 4.
         has_art4_license = any(bool(ART4_ALLOWED_LICENSE_RE.match(l)) for l in licenses_found)
-        if effective_art4_slug == "openewld" and not has_art4_license and not is_art4_flag:
-            c_death = row.get("composer_death_year")
-            l_death = row.get("lyricist_death_year")
-            if not (
-                isinstance(c_death, (int, float))
-                and isinstance(l_death, (int, float))
-                and int(c_death) <= 1950
-                and int(l_death) <= 1950
-            ):
-                return False, "quarantined_source:openewld"
-            # Fall through to Tier 1 verification below
-        elif has_art4_license or is_art4_flag:
+        if has_art4_license or is_art4_flag:
             for lic in licenses_found:
                 if not _is_valid_art4_license(lic):
                     if BLOCKED_LICENSE_RE.search(lic):

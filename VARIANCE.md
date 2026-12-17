@@ -359,16 +359,18 @@ To guarantee that every newly added or historically under-represented `bekern-fu
 
 ### 6.1 Commercial & Leakage Hygiene (`[P0]` — 3-Tier Allowlist / Art. 4 Lane / Hard Denylist + Eval Hygiene)
 1. **Tier 1 — Public Commercial Allowlist (Unrestricted training & private/public asset use):** `PDM-1.0`, `CC0-1.0`, `CC-BY-4.0`, `MIT`, `BSD`, `Apache-2.0` (plus `EU-POPC2-PD-Art14` / verified `PD (pre-YYYY_ms|author_death<=1950)`); reject unknown licenses by default.
-   - **20c PD gate:** Tier-1 PD/PDM works require composer death `<= 1950` (and for `openewld` Tier-1 PD, both composer & lyricist death `<= 1950`) or verified `Traditional/Folk/Hymn` with XML `<creator>`/`<rights>` clean of `©`/`Copyright`/`All Rights Reserved`.
+   - **20c PD gate:** Tier-1 PD/PDM works require composer death `<= 1950` or verified `Traditional/Folk/Hymn` with XML `<creator>`/`<rights>` clean of `©`/`Copyright`/`All Rights Reserved`.
 2. **Tier 2 — Art. 4 / § 107 Private-Training-Only Lane (`ART4_FAIR_USE_PRIVATE_TRAIN`):**
-   - Strictly for **lawfully accessed, zero-opt-out, zero-click-wrap** academic/open datasets with a written `harvests/<slug>/REASONING.md` (cleared slugs in `ART4_PRIVATE_TRAIN_SLUGS`: **`musicorpus`**, **`jazzmus`**, **`cvc-muscima`**, **`muscima++`**, **`openewld`**, **`praig-smb`**), grounded in **EU CDSM Directive (2019/790) Art. 4 / Estonian AutÕS § 19² + US 17 U.S.C. § 107 Fair Use + CC 4.0 § 2(a)(2)**.
-   - **Mandatory guardrails:** **(a)** private training storage ONLY — NEVER redistributed publicly; **(b)** documented `harvests/<slug>/REASONING.md` (or membership in `ART4_PRIVATE_TRAIN_SLUGS`) + explicit Art. 4 license tag (`CC-BY-NC-4.0`, `CC-BY-NC-SA-4.0`, `CC-BY-NC`, `MIT-US-PD-ART4`, or `private_train_art4=True`); **(c)** zero `OMR-NorthStar v0.3` / `Vault-60` eval leakage.
+   - Strictly for **lawfully accessed, zero-opt-out, zero-click-wrap** academic/open datasets with a written `harvests/<slug>/REASONING.md` (cleared slugs in `ART4_PRIVATE_TRAIN_SLUGS`: **`musicorpus`**, **`cvc-muscima`**, **`muscima++`**, **`meertens-mtc`**, **`praig-smb`** [`EU_LOCAL_ONLY`, `8` CCARH ARR rows dropped, `30`-day post-training local purge TTL]), grounded in **EU CDSM Directive (2019/790) Art. 4 / Estonian AutÕS § 19² + § 75⁴/§ 75⁶ + CC 4.0 § 2(a)(2)** (and US § 107 where applicable; `praig-smb` is strictly `EU_LOCAL_ONLY`).
+   - **Mandatory guardrails:** **(a)** private training storage ONLY — NEVER redistributed publicly; **(b)** documented `harvests/<slug>/REASONING.md` (or membership in `ART4_PRIVATE_TRAIN_SLUGS`) + explicit Art. 4 license tag (`CC-BY-NC-4.0`, `CC-BY-NC-SA-4.0`, `CC-BY-NC`, `ART4_FAIR_USE_PRIVATE_TRAIN`, or `private_train_art4=True`); **(c)** zero `OMR-NorthStar v0.3` / `Vault-60` eval leakage.
    - Logged in `audit_hw_variance.py` under `summary["art4_private_train_rows"]` as **`PASS (Private Training Only — Do Not Redistribute)`** (never `[P0]`-failing when guardrails hold).
 3. **Tier 3 — Permanent HARD-BLOCKED `[P0]` Denylist (NEVER Allow, even with `private_train_art4=True`):**
    - **`bnf-gallica` / `debussy-omr` / `collabscore`** (paid BnF commercial AI/TDM license + 403 WAF; incl. `gallica`, `bnf.fr`, `btv1b`, `deb_*`)
    - **`beethoven-haus` / `beethovens-werkstatt`** (`robots.txt` *"reine Trainings-Opt-outs"* + AGPL-3.0)
    - **`morgan-library`** (`Content-Signal: ai-train=no` + Cloudflare 403)
    - **`doremi`** (unlicensed/unspecified Steinberg Dorico dataset)
+   - **`openewld`** (pruned: `OpenEWLDcreation.py` co-author SQL bug leaking live in-copyright works + Dir. 2011/77/EU Art. 1(7) unified term + Wikifonia unlawful-access taint)
+   - **`jazzmus`** (pruned per 20/20 Defense Army audit: `268/293` `All Rights Reserved`, only `8/293` EU-PD, Wikifonia `Musi©opy` 2013 expiration, Spanish TRLPI Art. 32.5 exclusion)
    - **`musescore-live`** (explicit ToS AI/ML ban)
    - **`adactio/thesession-data`** (`"Prohibition on LLM Use"`)
    - **`rism-pdm-hw-intl`** (incipits-only data hygiene) & corrupted `hw-sim-train-v03-clean/stage2_strips` / `_quarantine` / `corpus10x-nc`
