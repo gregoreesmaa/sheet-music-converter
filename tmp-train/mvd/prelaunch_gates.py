@@ -1075,6 +1075,11 @@ class InLoopCircuitBreaker:
 # ---------------------------------------------------------------------------
 
 
+PINNED_CANARY12_LF_SHA256: str = (
+    "37309ca39fa849c426ba93b60d2490b07a3aba17fb573f161a48d15c5f5e763d"
+)
+
+
 def verify_canary_manifest_at_startup(
     manifest_path: Union[str, Path],
     canary_root: Optional[Union[str, Path]] = None,
@@ -1091,14 +1096,27 @@ def verify_canary_manifest_at_startup(
             f"[Gate 3 Canary Startup] Canary manifest not found: {mpath}"
         )
 
+    eff_expected_sha256 = expected_sha256
+    canonical_canary = (Path(__file__).resolve().parent / "internal_canary12.jsonl").resolve()
+    try:
+        if eff_expected_sha256 is None and mpath.resolve() == canonical_canary:
+            eff_expected_sha256 = PINNED_CANARY12_LF_SHA256
+    except Exception:
+        pass
+
     actual_sha256 = compute_lf_sha256(mpath)
-    if expected_sha256 is not None and actual_sha256 != str(expected_sha256).strip().lower():
+    if eff_expected_sha256 is not None and actual_sha256 != str(eff_expected_sha256).strip().lower():
         raise PrelaunchGateError(
             f"[Gate 3 Canary Startup] Canary manifest LF SHA-256 mismatch: "
-            f"got {actual_sha256}, expected {expected_sha256}."
+            f"got {actual_sha256}, expected {eff_expected_sha256}."
         )
 
-    root = Path(canary_root) if canary_root is not None else mpath.parent
+    if canary_root is not None:
+        root = Path(canary_root)
+    elif sys.platform == "win32" and mpath.name == "internal_canary12.jsonl" and Path(r"D:\tmp\internal_canary12_images").is_dir():
+        root = Path(r"D:\tmp\internal_canary12_images")
+    else:
+        root = mpath.parent
     raw_lines = mpath.read_text(encoding="utf-8").splitlines()
     rows: List[Dict[str, Any]] = []
     for ln_no, line in enumerate(raw_lines, start=1):
