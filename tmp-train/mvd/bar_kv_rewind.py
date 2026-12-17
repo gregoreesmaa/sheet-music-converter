@@ -96,6 +96,78 @@ class BarRewindConfig:
     zero_bar_eos_enabled: bool = True
     vcd_alpha: float = 0.0
     vcd_beta: float = 0.1
+    max_consec_identical_text_spans: int = 8
+    max_consec_same_tag_text_spans: int = 16
+    max_consec_total_text_spans: int = 24
+
+
+def _init_rewind_out_extra(
+    model: Any,
+    router_info: Optional[Dict[str, Any]],
+    device: torch.device,
+    *,
+    aux_enc: Optional[Dict[str, Any]] = None,
+) -> Optional[Dict[str, Any]]:
+    """Build base ``out_extra`` dict for ``band_bias_alpha`` / ``eos_progress_gate`` / ``enc_valid_mask`` / ``use_query_spatial_bias``."""
+    rinfo = router_info if isinstance(router_info, dict) else {}
+    enc_vm = rinfo.get("enc_valid_mask")
+    has_enc_vm = enc_vm is not None and not bool(enc_vm.all().item())
+    use_qsb = bool(getattr(getattr(model, "cfg", None), "use_query_spatial_bias", False))
+    if (
+        getattr(model, "band_bias_alpha", None) is None
+        and getattr(model, "eos_progress_gate", None) is None
+        and not has_enc_vm
+        and not use_qsb
+    ):
+        return None
+    extra: Dict[str, Any] = {
+        "sys_emitted_offset": torch.zeros(1, dtype=torch.float32, device=device),
+        "staves_emitted_offset": torch.zeros(1, dtype=torch.float32, device=device),
+    }
+    if (
+        rinfo.get("vprofile_sys_pred") is not None
+        and rinfo.get("vprofile_staves_pred") is not None
+    ):
+        vp_sys = rinfo["vprofile_sys_pred"]
+        vp_st = rinfo["vprofile_staves_pred"]
+        extra["vprofile_struct"] = (vp_sys, vp_st)
+        extra["band_n_sys_est"] = vp_sys.detach()
+    else:
+        sc = rinfo.get("sys_count_pred")
+        if sc is None and isinstance(aux_enc, dict):
+            sc = aux_enc.get("sys_count_pred")
+        if sc is not None:
+            if isinstance(sc, torch.Tensor):
+                extra["band_n_sys_est"] = sc.detach()
+            else:
+                vals = sc if isinstance(sc, (list, tuple)) else [sc]
+                extra["band_n_sys_est"] = torch.tensor(
+                    [float(vals[0])], dtype=torch.float32, device=device
+                )
+    if rinfo.get("mem_y_norm") is not None:
+        extra["mem_y_norm"] = rinfo["mem_y_norm"]
+    if has_enc_vm and enc_vm is not None:
+        extra["enc_valid_mask"] = enc_vm
+    return extra
+
+
+def _step_out_extra(
+    base_extra: Optional[Dict[str, Any]],
+    *,
+    sys_count: int = 0,
+    staff_def_count: int = 0,
+    device: Optional[torch.device] = None,
+) -> Optional[Dict[str, Any]]:
+    """Return a fresh shallow copy of ``base_extra`` with updated system/staff offsets."""
+    if base_extra is None:
+        return None
+    out = dict(base_extra)
+    dev = device if device is not None else out["sys_emitted_offset"].device
+    out["sys_emitted_offset"] = torch.tensor([float(sys_count)], dtype=torch.float32, device=dev)
+    out["staves_emitted_offset"] = torch.tensor(
+        [float(staff_def_count)], dtype=torch.float32, device=dev
+    )
+    return out
 
 
 _REWIND_KNOB_OVERRIDES: contextvars.ContextVar[Optional[Dict[str, float]]] = contextvars.ContextVar(
@@ -301,6 +373,10 @@ class BarAnchor:
     header_tok_count: int = 0
     tab_staves: Set[int] = field(default_factory=set)
     in_leading_bar_header: bool = False
+    consec_text_spans_by_tag: Dict[int, int] = field(default_factory=dict)
+    consec_text_spans_total: int = 0
+    consec_identical_span_count: int = 0
+    last_text_span_sig: Optional[Tuple[int, bytes]] = None
 
 
 def _extract_staff_vcurs_tsig(gs: Any) -> Tuple[List[float], Optional[float]]:
@@ -389,6 +465,10 @@ class BarAnchorMonitor:
         self.last_sys_loop_flagged: bool = False
         self.last_sys_loop_dice: float = 0.0
         self.tab_staves: Set[int] = set()
+        self.consec_text_spans_by_tag: Dict[int, int] = {}
+        self.consec_text_spans_total: int = 0
+        self.consec_identical_span_count: int = 0
+        self.last_text_span_sig: Optional[Tuple[int, bytes]] = None
 
         # Leading Layer-0 bar header tracking (set True at <bos>/<sys>, cleared permanently on any non-header token)
         self.in_leading_bar_header: bool = True
@@ -477,6 +557,10 @@ class BarAnchorMonitor:
             header_tok_count=int(self.header_tok_count),
             tab_staves=set(self.tab_staves),
             in_leading_bar_header=bool(self.in_leading_bar_header),
+            consec_text_spans_by_tag=dict(self.consec_text_spans_by_tag),
+            consec_text_spans_total=int(self.consec_text_spans_total),
+            consec_identical_span_count=int(self.consec_identical_span_count),
+            last_text_span_sig=self.last_text_span_sig,
         )
 
     def restore_anchor(self, anchor: BarAnchor) -> Optional[Any]:
@@ -493,8 +577,57 @@ class BarAnchorMonitor:
         self.header_tok_count = int(anchor.header_tok_count)
         self.tab_staves = set(anchor.tab_staves)
         self.in_leading_bar_header = bool(anchor.in_leading_bar_header)
+        self.consec_text_spans_by_tag = dict(anchor.consec_text_spans_by_tag)
+        self.consec_text_spans_total = int(anchor.consec_text_spans_total)
+        self.consec_identical_span_count = int(anchor.consec_identical_span_count)
+        self.last_text_span_sig = anchor.last_text_span_sig
         self.reset_bar_buffers()
         return copy.deepcopy(anchor.guard_state) if anchor.guard_state is not None else None
+
+    def reset_consec_text_spans(self) -> None:
+        self.consec_text_spans_by_tag.clear()
+        self.consec_text_spans_total = 0
+        self.consec_identical_span_count = 0
+        self.last_text_span_sig = None
+
+    def record_text_span_open(self, open_tid: int, payload: bytes = b"") -> None:
+        tid = int(open_tid)
+        self.consec_text_spans_by_tag[tid] = self.consec_text_spans_by_tag.get(tid, 0) + 1
+        self.consec_text_spans_total += 1
+        sig = (tid, bytes(payload))
+        if self.last_text_span_sig == sig:
+            self.consec_identical_span_count += 1
+        else:
+            self.last_text_span_sig = sig
+            self.consec_identical_span_count = 1
+
+    def suppressed_text_span_open_ids(self) -> Set[int]:
+        """Return text-span open token IDs to suppress due to consecutive no-music text-span loops."""
+        if not self.is_full:
+            return set()
+        max_total = int(self.cfg.max_consec_total_text_spans)
+        if max_total > 0 and self.consec_text_spans_total >= max_total:
+            return {
+                int(t)
+                for t in bekern_full.TEXT_SPAN_OPEN_TOKEN_IDS
+                if 0 <= int(t) < self.vocab_size
+            }
+        out: Set[int] = set()
+        max_same = int(self.cfg.max_consec_same_tag_text_spans)
+        if max_same > 0:
+            for tid, cnt in self.consec_text_spans_by_tag.items():
+                if cnt >= max_same and 0 <= int(tid) < self.vocab_size:
+                    out.add(int(tid))
+        max_ident = int(self.cfg.max_consec_identical_text_spans)
+        if (
+            max_ident > 0
+            and self.last_text_span_sig is not None
+            and self.consec_identical_span_count >= max_ident
+        ):
+            tid = int(self.last_text_span_sig[0])
+            if 0 <= tid < self.vocab_size:
+                out.add(tid)
+        return out
 
     def compute_bar_errors(
         self,
@@ -798,6 +931,15 @@ class BarAnchorMonitor:
 
         # Track bar-level metadata before stepping
         if not in_txt:
+            if (
+                tok in _BAR_CLOSE_TOKENS
+                or tok == "<sys>"
+                or tok in _STEP_TO_SEMITONE
+                or tok in ("unpitched", "rest", "bar-rest", "whole-rest", "half-rest", "quarter-rest", "<multirest>")
+                or tok.startswith("nh-")
+                or tok.startswith("multirest-")
+            ):
+                self.reset_consec_text_spans()
             if _is_musical_header_tok(tok):
                 self.header_tok_count += 1
             if tok == "<pickup>":
@@ -1099,6 +1241,7 @@ def _compute_bar_visual_kl(
     note_rel_positions: List[int],
     bar_step_logits: List[torch.Tensor],
     device: torch.device,
+    out_extra: Optional[Dict[str, Any]] = None,
 ) -> Tuple[float, Any, int]:
     """Lazily catch up ``past_ref`` on blank memory and return mean note-token ``D_KL(p_img || p_blank)``."""
     if past_ref is None:
@@ -1122,7 +1265,7 @@ def _compute_bar_visual_kl(
         past_kvs=past_ref,
         use_cache=True,
         apply_tok_dropout=False,
-        out_extra=None,
+        out_extra=(dict(out_extra) if out_extra is not None else None),
     )
     old_sync = ref_synced_len
     ref_synced_len = target_end_in_pos
@@ -1169,6 +1312,8 @@ def _beam_redecode_bar(
     vcd_alpha: float = 0.0,
     trig_reason: Optional[str] = None,
     failed_errs: Optional[Dict[str, float]] = None,
+    out_extra: Optional[Dict[str, Any]] = None,
+    blank_out_extra: Optional[Dict[str, Any]] = None,
 ) -> Optional[Tuple[List[int], float, Dict[str, float]]]:
     """Run a ``k <= beam_k`` remaining-beat-constrained beam from ``anchor`` for a single bar.
 
@@ -1222,7 +1367,7 @@ def _beam_redecode_bar(
         past_kvs=past_kvs_anchor,
         use_cache=True,
         apply_tok_dropout=False,
-        out_extra=None,
+        out_extra=(dict(out_extra) if out_extra is not None else None),
     )
     step_lg0 = logits0[0, -1, :].float()
     use_vcd = float(vcd_alpha) > 0.0 and past_ref_anchor is not None
@@ -1236,7 +1381,7 @@ def _beam_redecode_bar(
             past_kvs=past_ref_anchor,
             use_cache=True,
             apply_tok_dropout=False,
-            out_extra=None,
+            out_extra=(dict(blank_out_extra) if blank_out_extra is not None else None),
         )
         step_lg0 = apply_selective_vcd_logits(
             step_lg0,
@@ -1383,7 +1528,7 @@ def _beam_redecode_bar(
                 past_kvs=b["kv"],
                 use_cache=True,
                 apply_tok_dropout=False,
-                out_extra=None,
+                out_extra=(dict(out_extra) if out_extra is not None else None),
             )
             step_lg = lg_b[0, -1, :].float()
             kv_ref_b: Any = None
@@ -1396,7 +1541,7 @@ def _beam_redecode_bar(
                     past_kvs=b["kv_ref"],
                     use_cache=True,
                     apply_tok_dropout=False,
-                    out_extra=None,
+                    out_extra=(dict(blank_out_extra) if blank_out_extra is not None else None),
                 )
                 step_lg = apply_selective_vcd_logits(
                     step_lg,
@@ -1525,6 +1670,13 @@ def _beam_redecode_bar(
         )
         if not ignore_lp_drop and win_lp < failed_raw_lp - eff_max_drop:
             continue
+        # On zero_bar_eos, never accept a content-free bar (e.g., `<staff> bar` or
+        # `voice-1 bar-rest bar` after a trailing `</text_span>`), which would kick
+        # the decoder out of `<eos>` into hallucinating trailing empty bars.
+        if trig_reason == "zero_bar_eos" and not _has_note_content(
+            [monitor.tok_str(t) for t in win_ids]
+        ):
+            continue
         # Candidate must resolve Trigger A cleanly
         if (
             win_errs["meter_err"] <= 1e-3
@@ -1576,6 +1728,7 @@ def generate_with_bar_kv_rewind(
     mem, aux_enc, router_info = model.encode_image(images, return_aux=True)
     coord_feat = router_info.get("coord_feat")
     past_kvs: Any = model.precompute_cross_kv(mem, coord_feat=coord_feat)
+    base_out_extra = _init_rewind_out_extra(model, router_info, device, aux_enc=aux_enc)
 
     monitor = BarAnchorMonitor(
         vocab_size=vocab_size,
@@ -1609,6 +1762,7 @@ def generate_with_bar_kv_rewind(
     )
     _guard_sys_id = _tok_to_id.get("<sys>")
     _guard_staff_id = _tok_to_id.get("<staff>")
+    _staff_def_id = _tok_to_id.get("<staff-def>")
 
     can_decode_text = (
         bool(getattr(model.cfg, "bekern_full", False))
@@ -1644,15 +1798,40 @@ def generate_with_bar_kv_rewind(
     # Lazy blank-memory state for Trigger B and Selective VCD re-decode
     cached_mem_blank: Optional[torch.Tensor] = mem_blank[0] if mem_blank is not None else None
     cached_coord_blank: Optional[torch.Tensor] = mem_blank[1] if mem_blank is not None else None
+    cached_blank_out_extra: Optional[Dict[str, Any]] = None
+    if mem_blank is not None and len(mem_blank) >= 3 and isinstance(mem_blank[2], dict):
+        cached_blank_out_extra = _init_rewind_out_extra(model, mem_blank[2], device)
+    elif (
+        cached_mem_blank is not None
+        and base_out_extra is not None
+        and base_out_extra.get("mem_y_norm") is not None
+        and isinstance(cached_mem_blank, torch.Tensor)
+        and cached_mem_blank.ndim >= 2
+        and int(base_out_extra["mem_y_norm"].shape[1]) == int(cached_mem_blank.shape[1])
+    ):
+        cached_blank_out_extra = {
+            "sys_emitted_offset": torch.zeros(1, dtype=torch.float32, device=device),
+            "staves_emitted_offset": torch.zeros(1, dtype=torch.float32, device=device),
+            "mem_y_norm": base_out_extra["mem_y_norm"],
+        }
     past_ref: Any = None
     ref_synced_len: int = 0
 
+    def _make_extra_at(base_ex: Optional[Dict[str, Any]], prefix_len: int) -> Optional[Dict[str, Any]]:
+        if base_ex is None:
+            return None
+        pref = out_ids[:prefix_len]
+        s_cnt = sum(1 for t in pref if _guard_sys_id is not None and t == _guard_sys_id)
+        sd_cnt = sum(1 for t in pref if _staff_def_id is not None and t == _staff_def_id)
+        return _step_out_extra(base_ex, sys_count=s_cnt, staff_def_count=sd_cnt, device=device)
+
     def _prepare_past_ref_anchor(anchor_kv_len: int) -> Any:
-        nonlocal cached_mem_blank, cached_coord_blank, past_ref, ref_synced_len
+        nonlocal cached_mem_blank, cached_coord_blank, cached_blank_out_extra, past_ref, ref_synced_len
         if cached_mem_blank is None:
             blank_img = torch.ones_like(images)
             cached_mem_blank, _, b_rinfo = model.encode_image(blank_img, return_aux=False)
             cached_coord_blank = b_rinfo.get("coord_feat")
+            cached_blank_out_extra = _init_rewind_out_extra(model, b_rinfo, device)
         if past_ref is None:
             past_ref = model.precompute_cross_kv(cached_mem_blank, coord_feat=cached_coord_blank)
             ref_synced_len = 0
@@ -1668,7 +1847,7 @@ def generate_with_bar_kv_rewind(
                 past_kvs=past_ref,
                 use_cache=True,
                 apply_tok_dropout=False,
-                out_extra=None,
+                out_extra=_make_extra_at(cached_blank_out_extra, ref_synced_len),
             )
             ref_synced_len = anchor_kv_len
         if ref_synced_len > anchor_kv_len:
@@ -1694,6 +1873,7 @@ def generate_with_bar_kv_rewind(
         "loop_4bar": 0,
         "cross_sys_loop": 0,
         "zero_bar_eos": 0,
+        "text_span_loop": 0,
     }
     flagged_measures: List[Dict[str, Any]] = []
     rewind_ms = 0.0
@@ -1735,7 +1915,7 @@ def generate_with_bar_kv_rewind(
             past_kvs=past_kvs,
             use_cache=True,
             apply_tok_dropout=False,
-            out_extra=None,
+            out_extra=_make_extra_at(base_out_extra, past_len),
         )
         verify_passes += 1
         draft_proposed += m
@@ -1791,6 +1971,19 @@ def generate_with_bar_kv_rewind(
                         for _pid, _pen in _pens.items():
                             if 0 <= _pid < vocab_size:
                                 step_logits[_pid] = step_logits[_pid] - float(_pen)
+                if rw_cfg.enabled and monitor.is_full and not monitor.in_text_span():
+                    _supp_txt = monitor.suppressed_text_span_open_ids()
+                    if _supp_txt:
+                        _pre_top = int(step_logits.argmax(dim=-1).item())
+                        _cand_txt = step_logits.clone()
+                        for _stid in _supp_txt:
+                            _cand_txt[_stid] = float("-inf")
+                        if torch.isfinite(_cand_txt).any():
+                            step_logits = _cand_txt
+                            if _pre_top in _supp_txt:
+                                trigger_reasons["text_span_loop"] = (
+                                    trigger_reasons.get("text_span_loop", 0) + 1
+                                )
                 log_probs = F.log_softmax(step_logits, dim=-1)
                 next_id = int(step_logits.argmax(dim=-1).item())
                 tok_lp = float(log_probs[next_id].item())
@@ -1807,6 +2000,7 @@ def generate_with_bar_kv_rewind(
             # Dual-head UTF-8 text span decoding
             opened_text_span = False
             kv_for_text: Any = None
+            _span_payload_bytes = b""
             if can_decode_text and next_id in bekern_full.TEXT_SPAN_OPEN_TOKEN_IDS:
                 kv_for_text = (
                     model._slice_music_prefix_kvs(new_past_kvs, 0, step_kv_len)
@@ -1824,8 +2018,11 @@ def generate_with_bar_kv_rewind(
                     disable_cycle_guard=disable_cycle_guard,
                 )
                 text_spans.append(span_bytes)
+                _span_payload_bytes = bytes(span_bytes)
                 pending_close = True
                 opened_text_span = True
+            if monitor.is_full and next_id in bekern_full.TEXT_SPAN_OPEN_TOKEN_IDS:
+                monitor.record_text_span_open(next_id, _span_payload_bytes)
 
             if next_id == eos_id:
                 _reserved_csl_eos = (
@@ -1872,6 +2069,8 @@ def generate_with_bar_kv_rewind(
                         past_ref_anchor=eos_past_ref,
                         vcd_alpha=eos_vcd_alpha,
                         trig_reason="zero_bar_eos",
+                        out_extra=_make_extra_at(base_out_extra, eos_anchor.kv_len),
+                        blank_out_extra=_make_extra_at(cached_blank_out_extra, eos_anchor.kv_len),
                     )
                     if win is not None:
                         win_ids, _win_lp, _win_errs = win
@@ -1900,7 +2099,7 @@ def generate_with_bar_kv_rewind(
                                 past_kvs=past_kvs,
                                 use_cache=True,
                                 apply_tok_dropout=False,
-                                out_extra=None,
+                                out_extra=_make_extra_at(base_out_extra, kv_len),
                             )
                             kv_len += len(replay_in)
                         out_ids.extend(win_ids)
@@ -2011,6 +2210,7 @@ def generate_with_bar_kv_rewind(
                             blank_img = torch.ones_like(images)
                             cached_mem_blank, _, b_rinfo = model.encode_image(blank_img, return_aux=False)
                             cached_coord_blank = b_rinfo.get("coord_feat")
+                            cached_blank_out_extra = _init_rewind_out_extra(model, b_rinfo, device)
                         mean_kl, past_ref, ref_synced_len = _compute_bar_visual_kl(
                             model=model,
                             mem_blank=cached_mem_blank,
@@ -2022,6 +2222,7 @@ def generate_with_bar_kv_rewind(
                             note_rel_positions=monitor.cur_bar_note_positions,
                             bar_step_logits=monitor.cur_bar_step_logits,
                             device=device,
+                            out_extra=_make_extra_at(cached_blank_out_extra, ref_synced_len),
                         )
                         if mean_kl < float(rw_cfg.visual_kl_thr):
                             trig_reason = "visual_kl"
@@ -2057,6 +2258,8 @@ def generate_with_bar_kv_rewind(
                         vcd_alpha=bar_vcd_alpha,
                         trig_reason=trig_reason,
                         failed_errs=failed_errs,
+                        out_extra=_make_extra_at(base_out_extra, anchor.kv_len),
+                        blank_out_extra=_make_extra_at(cached_blank_out_extra, anchor.kv_len),
                     )
                     if win is not None:
                         win_ids, _win_lp, _win_errs = win
@@ -2089,7 +2292,7 @@ def generate_with_bar_kv_rewind(
                                 past_kvs=past_kvs,
                                 use_cache=True,
                                 apply_tok_dropout=False,
-                                out_extra=None,
+                                out_extra=_make_extra_at(base_out_extra, kv_len),
                             )
                             kv_len += len(replay_in)
 

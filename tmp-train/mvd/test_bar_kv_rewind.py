@@ -1195,6 +1195,252 @@ def test_fix_d_header_barline_ignored_and_cross_sys_loop_slot_reserved():
     assert tel["n_triggered"] == 2
 
 
+def test_init_decode_out_extra_populates_for_query_spatial_bias():
+    """_init_decode_out_extra must return populated dict with mem_y_norm when use_query_spatial_bias=True."""
+    import types
+    import eval_uni_suite31 as E
+
+    mem_y = torch.linspace(0.0, 1.0, 8, dtype=torch.float32).unsqueeze(0)
+    router_info = {"mem_y_norm": mem_y}
+
+    model_off = types.SimpleNamespace(
+        cfg=types.SimpleNamespace(use_query_spatial_bias=False),
+        band_bias_alpha=None,
+        eos_progress_gate=None,
+    )
+    assert E._init_decode_out_extra(model_off, router_info, 1, torch.device("cpu")) is None
+
+    model_on = types.SimpleNamespace(
+        cfg=types.SimpleNamespace(use_query_spatial_bias=True),
+        band_bias_alpha=None,
+        eos_progress_gate=None,
+    )
+    extra = E._init_decode_out_extra(model_on, router_info, 1, torch.device("cpu"))
+    assert extra is not None
+    assert "mem_y_norm" in extra
+    assert torch.equal(extra["mem_y_norm"], mem_y)
+
+
+def test_bar_kv_rewind_threads_out_extra_with_query_spatial_bias():
+    """bar_kv_rewind must thread out_extra (with mem_y_norm) into _decode_tokens_impl across main loop & rewind."""
+    import types
+
+    t2i = bekern_full.FULL_TOKEN_TO_ID
+    vs = bekern_full.FULL_VOCAB_SIZE
+    mem_y = torch.linspace(0.0, 1.0, 4, dtype=torch.float32).unsqueeze(0)
+    seen_out_extras = []
+
+    class _QsbCaptureModel:
+        def __init__(self):
+            self.cfg = types.SimpleNamespace(
+                vocab_size=vs,
+                bekern_full=True,
+                mode_gate_conf_thresh=0.5,
+                use_query_spatial_bias=True,
+                resolved_bos_id=lambda: bekern_full.BOS_ID,
+                resolved_eos_id=lambda: bekern_full.EOS_ID,
+            )
+            self.band_bias_alpha = None
+            self.eos_progress_gate = None
+            self.mtp_heads = None
+            self.tok_emb_text = None
+            self.lm_head_text = None
+            self.text_mode_gate = None
+            # Header + underfilled bar 1 (triggers meter rewind) + EOS
+            self.header = [t2i["<schema:full>"], t2i["clef-G-2"], t2i["key+0"], t2i["time-4-4"]]
+            self.bar0 = [t2i["whole"], t2i["C"], t2i["4"], t2i["bar"]]
+            self.bad_bar1 = [t2i["half"], t2i["D"], t2i["4"], t2i["bar"]]
+            self.good_bar1 = [t2i["whole"], t2i["D"], t2i["4"], t2i["bar"]]
+
+        def encode_image(self, images, return_aux=True):
+            return torch.zeros((1, 4, 8)), {}, {"mem_y_norm": mem_y}
+
+        def precompute_cross_kv(self, mem, coord_feat=None):
+            return []
+
+        def _slice_music_prefix_kvs(self, past_kvs, start, end):
+            return list(past_kvs[start:end])
+
+        def _decode_tokens_impl(
+            self,
+            tok_ids,
+            memory=None,
+            return_mtp=False,
+            return_aux=False,
+            past_kvs=None,
+            use_cache=True,
+            apply_tok_dropout=False,
+            out_extra=None,
+        ):
+            seen_out_extras.append(out_extra)
+            hist = list(past_kvs or [])
+            seq = tok_ids[0].tolist()
+            logits = torch.full((1, len(seq), vs), -20.0)
+            prefix_end = len(self.header) + len(self.bar0)
+            for i, tid in enumerate(seq):
+                hist.append(tid)
+                n_emitted = len(hist) - 1
+                if n_emitted < len(self.header):
+                    logits[0, i, self.header[n_emitted]] = 10.0
+                elif n_emitted < prefix_end:
+                    logits[0, i, self.bar0[n_emitted - len(self.header)]] = 10.0
+                elif n_emitted == prefix_end:
+                    # Prefer bad `half` first, runner-up `whole` for rewind
+                    logits[0, i, t2i["half"]] = 10.0
+                    logits[0, i, t2i["whole"]] = 9.0
+                elif n_emitted < prefix_end + len(self.bad_bar1):
+                    idx = n_emitted - prefix_end
+                    chosen_start = hist[1 + prefix_end] if len(hist) > 1 + prefix_end else t2i["half"]
+                    bar_seq = self.good_bar1 if chosen_start == t2i["whole"] else self.bad_bar1
+                    logits[0, i, bar_seq[idx]] = 10.0
+                else:
+                    logits[0, i, bekern_full.EOS_ID] = 10.0
+            return logits, None, None, None, hist
+
+    img = torch.zeros((1, 3, 32, 32), dtype=torch.float32)
+    cfg = bar_kv_rewind.BarRewindConfig(enabled=True, beam_k=4, max_rewinds_per_page=2)
+    _seq, stats = bar_kv_rewind.generate_with_bar_kv_rewind(
+        _QsbCaptureModel(), img, max_len=32, cfg=cfg, use_grammar=False, use_mtp_spec=False
+    )
+    assert stats["rewind_telemetry"]["n_triggered"] >= 1
+    assert stats["rewind_telemetry"]["n_accepted"] == 1
+    assert len(seen_out_extras) > 5
+    for idx, ex in enumerate(seen_out_extras):
+        assert ex is not None, f"call #{idx} received out_extra=None"
+        assert "mem_y_norm" in ex, f"call #{idx} missing mem_y_norm"
+        assert torch.equal(ex["mem_y_norm"], mem_y)
+
+
+def test_zero_bar_eos_rejects_content_free_bar_rest_or_staff_bar():
+    """zero_bar_eos must reject degenerate content-free bars (e.g. `bar-rest bar`) so it does not explode empty measures."""
+    import types
+
+    t2i = bekern_full.FULL_TOKEN_TO_ID
+    vs = bekern_full.FULL_VOCAB_SIZE
+
+    class _EmptyBarOnlyCollapseModel:
+        def __init__(self):
+            self.cfg = types.SimpleNamespace(
+                vocab_size=vs,
+                bekern_full=True,
+                mode_gate_conf_thresh=0.5,
+                resolved_bos_id=lambda: bekern_full.BOS_ID,
+                resolved_eos_id=lambda: bekern_full.EOS_ID,
+            )
+            self.mtp_heads = None
+            self.tok_emb_text = None
+            self.lm_head_text = None
+            self.text_mode_gate = None
+            self.header = [t2i["<schema:full>"], t2i["clef-G-2"], t2i["key+0"], t2i["time-4-4"]]
+
+        def encode_image(self, images, return_aux=True):
+            return torch.zeros((1, 4, 8)), {}, {}
+
+        def precompute_cross_kv(self, mem, coord_feat=None):
+            return []
+
+        def _slice_music_prefix_kvs(self, past_kvs, start, end):
+            return list(past_kvs[start:end])
+
+        def _decode_tokens_impl(
+            self, tok_ids, memory=None, return_mtp=False, return_aux=False,
+            past_kvs=None, use_cache=True, apply_tok_dropout=False, out_extra=None,
+        ):
+            hist = list(past_kvs or [])
+            seq = tok_ids[0].tolist()
+            logits = torch.full((1, len(seq), vs), -20.0)
+            for i, tid in enumerate(seq):
+                hist.append(tid)
+                n_emitted = len(hist) - 1
+                if n_emitted < len(self.header):
+                    logits[0, i, self.header[n_emitted]] = 10.0
+                elif n_emitted == len(self.header):
+                    # Greedily terminate with <eos>; runner-up is content-free `bar-rest`
+                    logits[0, i, bekern_full.EOS_ID] = 10.0
+                    logits[0, i, t2i["bar-rest"]] = 8.0
+                elif n_emitted == len(self.header) + 1:
+                    logits[0, i, t2i["bar"]] = 10.0
+                else:
+                    logits[0, i, bekern_full.EOS_ID] = 10.0
+            return logits, None, None, None, hist
+
+    img = torch.zeros((1, 3, 32, 32), dtype=torch.float32)
+    cfg = bar_kv_rewind.BarRewindConfig(enabled=True, beam_k=4, max_rewinds_per_page=2)
+    seq, stats = bar_kv_rewind.generate_with_bar_kv_rewind(
+        _EmptyBarOnlyCollapseModel(), img, max_len=24, cfg=cfg, use_grammar=False, use_mtp_spec=False
+    )
+    toks = [bekern_full.FULL_ID_TO_TOKEN[int(i)] for i in seq[0].tolist()]
+    assert "bar-rest" not in toks and "bar" not in toks, f"Expected content-free zero_bar_eos candidate rejected, got {toks}"
+    assert stats["rewind_telemetry"]["trigger_reasons"]["zero_bar_eos"] == 1
+    assert stats["rewind_telemetry"]["n_accepted"] == 0
+
+
+def test_consecutive_text_span_loop_cap_breaks_sys_lyr_loop():
+    """Consecutive <sys_lyr> spans with zero intervening bar/note tokens must be capped and suppressed."""
+    import types
+
+    t2i = bekern_full.FULL_TOKEN_TO_ID
+    vs = bekern_full.FULL_VOCAB_SIZE
+    sys_lyr_id = t2i["<sys_lyr>"]
+    close_id = int(bekern_full.TEXT_SPAN_CLOSE_TOKEN_ID)
+
+    class _SysLyrLoopModel:
+        def __init__(self):
+            self.cfg = types.SimpleNamespace(
+                vocab_size=vs,
+                bekern_full=True,
+                mode_gate_conf_thresh=0.5,
+                resolved_bos_id=lambda: bekern_full.BOS_ID,
+                resolved_eos_id=lambda: bekern_full.EOS_ID,
+            )
+            self.mtp_heads = None
+            self.tok_emb_text = None
+            self.lm_head_text = None
+            self.text_mode_gate = None
+
+        def encode_image(self, images, return_aux=True):
+            return torch.zeros((1, 4, 8)), {}, {}
+
+        def precompute_cross_kv(self, mem, coord_feat=None):
+            return []
+
+        def _slice_music_prefix_kvs(self, past_kvs, start, end):
+            return list(past_kvs[start:end])
+
+        def _decode_tokens_impl(
+            self, tok_ids, memory=None, return_mtp=False, return_aux=False,
+            past_kvs=None, use_cache=True, apply_tok_dropout=False, out_extra=None,
+        ):
+            hist = list(past_kvs or [])
+            seq = tok_ids[0].tolist()
+            logits = torch.full((1, len(seq), vs), -20.0)
+            for i, tid in enumerate(seq):
+                hist.append(tid)
+                if tid == sys_lyr_id:
+                    logits[0, i, close_id] = 10.0
+                else:
+                    # Keep proposing <sys_lyr> forever unless suppressed, with <eos> as runner-up
+                    logits[0, i, sys_lyr_id] = 10.0
+                    logits[0, i, bekern_full.EOS_ID] = 5.0
+            return logits, None, None, None, hist
+
+    img = torch.zeros((1, 3, 32, 32), dtype=torch.float32)
+    cfg = bar_kv_rewind.BarRewindConfig(
+        enabled=True,
+        max_consec_identical_text_spans=8,
+        max_consec_same_tag_text_spans=16,
+    )
+    seq, stats = bar_kv_rewind.generate_with_bar_kv_rewind(
+        _SysLyrLoopModel(), img, max_len=100, cfg=cfg, use_grammar=False, use_mtp_spec=False
+    )
+    ids = seq[0].tolist()
+    n_sys_lyr = sum(1 for t in ids if t == sys_lyr_id)
+    assert n_sys_lyr == 8, f"Expected loop capped at 8 <sys_lyr> spans, got {n_sys_lyr}"
+    assert ids[-1] == bekern_full.EOS_ID
+    assert stats["rewind_telemetry"]["trigger_reasons"]["text_span_loop"] >= 1
+
+
+
 
 
 

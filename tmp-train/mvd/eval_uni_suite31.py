@@ -1285,13 +1285,15 @@ def _init_decode_out_extra(
     *,
     batch_idx: Optional[int] = None,
 ) -> Optional[Dict[str, Any]]:
-    """Build ``out_extra`` dict for ``band_bias_alpha`` / ``eos_progress_gate`` / ``enc_valid_mask``."""
+    """Build ``out_extra`` dict for ``band_bias_alpha`` / ``eos_progress_gate`` / ``enc_valid_mask`` / ``use_query_spatial_bias``."""
     enc_vm = router_info.get("enc_valid_mask")
     has_enc_vm = enc_vm is not None and not bool(enc_vm.all().item())
+    use_qsb = bool(getattr(getattr(model, "cfg", None), "use_query_spatial_bias", False))
     if (
         getattr(model, "band_bias_alpha", None) is None
         and getattr(model, "eos_progress_gate", None) is None
         and not has_enc_vm
+        and not use_qsb
     ):
         return None
     extra: Dict[str, Any] = {
@@ -1738,8 +1740,11 @@ def generate_conf_gated_ilms(
         router_info["sys_count_pred"] = sys_preds[0]
     mem_blank_val: Optional[Any] = mem_blank
     blank_coord_feat: Optional[torch.Tensor] = None
-    if isinstance(mem_blank, tuple) and len(mem_blank) == 2:
-        mem_blank_val, blank_coord_feat = mem_blank
+    blank_rinfo: Optional[Dict[str, Any]] = None
+    if isinstance(mem_blank, tuple) and len(mem_blank) >= 2:
+        mem_blank_val, blank_coord_feat = mem_blank[0], mem_blank[1]
+        if len(mem_blank) >= 3 and isinstance(mem_blank[2], dict):
+            blank_rinfo = mem_blank[2]
 
     device = images.device
     vocab_size = int(model.cfg.vocab_size)
@@ -1822,6 +1827,23 @@ def generate_conf_gated_ilms(
     _mode_gate_conf_thresh = float(getattr(model.cfg, "mode_gate_conf_thresh", 0.75))
     text_spans: List[List[int]] = []
     pending_close = False
+    staff_def_id: Optional[int] = tok_to_id.get("<staff-def>")
+    orig_extra = _init_decode_out_extra(model, router_info, 1, device)
+    blank_extra: Optional[Dict[str, Any]] = None
+    if blank_rinfo is not None:
+        blank_extra = _init_decode_out_extra(model, blank_rinfo, 1, device)
+    elif (
+        orig_extra is not None
+        and orig_extra.get("mem_y_norm") is not None
+        and isinstance(mem_blank_val, torch.Tensor)
+        and mem_blank_val.ndim >= 2
+        and int(orig_extra["mem_y_norm"].shape[1]) == int(mem_blank_val.shape[1])
+    ):
+        blank_extra = {
+            "sys_emitted_offset": torch.zeros(1, dtype=torch.float32, device=device),
+            "staves_emitted_offset": torch.zeros(1, dtype=torch.float32, device=device),
+            "mem_y_norm": orig_extra["mem_y_norm"],
+        }
 
     for _ in range(int(max_len)):
         cur_t = torch.tensor([[cur_id]], dtype=torch.long, device=device)
@@ -1833,7 +1855,14 @@ def generate_conf_gated_ilms(
         )
         if past_orig is None and coord_feat is not None:
             orig_kwargs["coord_feat"] = coord_feat
-        logits_o, _, past_orig = model.decode_tokens(cur_t, **orig_kwargs)
+        logits_o, _, past_orig = _decode_tokens_step(
+            model, cur_t, out_extra=orig_extra, **orig_kwargs
+        )
+        if orig_extra is not None:
+            if cur_id == sys_id:
+                orig_extra["sys_emitted_offset"] = orig_extra["sys_emitted_offset"] + 1.0
+            if staff_def_id is not None and cur_id == int(staff_def_id):
+                orig_extra["staves_emitted_offset"] = orig_extra["staves_emitted_offset"] + 1.0
         gate_probs = getattr(model, "_last_text_gate_prob", None) if _text_open_ids_list else None
         if can_decode_text and pending_close:
             tok_id = bekern_full.TEXT_SPAN_CLOSE_TOKEN_ID
@@ -1898,7 +1927,21 @@ def generate_conf_gated_ilms(
                     )
                     if past_ref is None and blank_coord_feat is not None:
                         ref_kwargs["coord_feat"] = blank_coord_feat
-                    logits_r, _, past_ref = model.decode_tokens(chunk_t, **ref_kwargs)
+                    logits_r, _, past_ref = _decode_tokens_step(
+                        model, chunk_t, out_extra=blank_extra, **ref_kwargs
+                    )
+                    if blank_extra is not None:
+                        n_sys_chunk = sum(1 for tid in chunk_ids if tid == sys_id)
+                        if n_sys_chunk:
+                            blank_extra["sys_emitted_offset"] = (
+                                blank_extra["sys_emitted_offset"] + float(n_sys_chunk)
+                            )
+                        if staff_def_id is not None:
+                            n_sd_chunk = sum(1 for tid in chunk_ids if tid == int(staff_def_id))
+                            if n_sd_chunk:
+                                blank_extra["staves_emitted_offset"] = (
+                                    blank_extra["staves_emitted_offset"] + float(n_sd_chunk)
+                                )
                     ref_synced_len = len(out_ids)
                     n_ref_calls += 1
 
