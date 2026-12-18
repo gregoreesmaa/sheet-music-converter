@@ -2685,6 +2685,116 @@ def test_multiverse_sys_lyr_respects_used_det_indices_without_duplicate_line():
     assert span_v1[2:] != span_v2[2:]
 
 
+def test_sys_lyr_page_det_excludes_measure_numbers_fretboard_glyphs_and_left_margin_labels():
+    """<sys_lyr> page_det candidate selection (primary cands and expanded exp_cands) must
+    exclude bare measure numbers ('22'), guitar-fretboard open/muted markers ('oo0', 'x0'),
+    and left-margin part labels ('E.Pno', x0 < 0.08 and x1 < 0.16), while preserving normal
+    vocal syllables (including single-letter words like 'I' or 'O').
+    """
+    reg_primary = {
+        "cls": "lyric_block",
+        "bbox": [0.02, 0.40, 0.90, 0.48],
+        "musical_anchor": {"system_index": 0, "verse": 1},
+    }
+    primary_page_dets = [
+        {"bbox": [0.01, 0.42, 0.07, 0.45], "text": "E.Pno", "conf": 0.98},
+        {"bbox": [0.16, 0.42, 0.19, 0.45], "text": "I", "conf": 0.96},
+        {"bbox": [0.22, 0.42, 0.26, 0.45], "text": "22", "conf": 0.99},
+        {"bbox": [0.30, 0.42, 0.40, 0.45], "text": "sing", "conf": 0.95},
+        {"bbox": [0.44, 0.42, 0.50, 0.45], "text": "oo0", "conf": 0.97},
+        {"bbox": [0.54, 0.42, 0.60, 0.45], "text": "x0", "conf": 0.97},
+        {"bbox": [0.64, 0.42, 0.72, 0.45], "text": "O", "conf": 0.94},
+        {"bbox": [0.76, 0.42, 0.86, 0.45], "text": "love", "conf": 0.95},
+    ]
+
+    m_primary = ob._match_page_det_for_span(
+        "<sys_lyr>",
+        reg_primary,
+        primary_page_dets,
+        sys_idx=0,
+        conf_thresh=0.65,
+        used_det_indices=set(),
+    )
+    assert m_primary is not None
+    assert m_primary[0] == "I sing O love"
+    assert m_primary[2] == [1, 3, 6, 7]
+
+    # Expanded sys_y_band fallback (exp_cands): primary corridor empty, artifacts + lyrics in band
+    reg_exp = {
+        "cls": "lyric_block",
+        "bbox": [0.02, 0.44, 0.90, 0.48],
+        "musical_anchor": {"system_index": 1, "verse": 1},
+    }
+    exp_page_dets = [
+        {"bbox": [0.01, 0.34, 0.07, 0.37], "text": "E.Pno", "conf": 0.98},
+        {"bbox": [0.18, 0.34, 0.22, 0.37], "text": "22", "conf": 0.99},
+        {"bbox": [0.28, 0.34, 0.34, 0.37], "text": "oo0", "conf": 0.97},
+        {"bbox": [0.38, 0.34, 0.44, 0.37], "text": "x0", "conf": 0.97},
+        {"bbox": [0.50, 0.34, 0.62, 0.37], "text": "mel-o", "conf": 0.95},
+        {"bbox": [0.68, 0.34, 0.78, 0.37], "text": "dy", "conf": 0.95},
+    ]
+    m_exp = ob._match_page_det_for_span(
+        "<sys_lyr>",
+        reg_exp,
+        exp_page_dets,
+        sys_idx=1,
+        conf_thresh=0.65,
+        used_det_indices=set(),
+        sys_y_band=(0.30, 0.50),
+    )
+    assert m_exp is not None
+    assert m_exp[0] == "mel-o dy"
+    assert m_exp[2] == [4, 5]
+
+    # End-to-end refine_bekern_with_ocr with only artifact detections -> cleanly omits text
+    img = np.full((300, 600, 3), 255, dtype=np.uint8)
+    tokens = [
+        "<schema:full>",
+        "<sys>",
+        "clef-G-2", "quarter", "C", "4", "quarter", "D", "4", "bar",
+        "<sys_lyr>", "v=1", "@0", "@1", "</text_span>",
+    ]
+    regions = [
+        {
+            "span_idx": 0,
+            "cls": "lyric_block",
+            "bbox": [0.02, 0.40, 0.90, 0.48],
+            "musical_anchor": {"system_index": 0, "verse": 1},
+        }
+    ]
+
+    class _ArtifactOnlyPageDetBackend:
+        name = "mock_artifact_only_pagedet"
+
+        def detect_and_recognize_page(self, _img):
+            return [
+                {"bbox": [0.01, 0.42, 0.07, 0.45], "text": "E.Pno", "conf": 0.98},
+                {"bbox": [0.22, 0.42, 0.26, 0.45], "text": "22", "conf": 0.99},
+                {"bbox": [0.44, 0.42, 0.50, 0.45], "text": "oo0", "conf": 0.97},
+                {"bbox": [0.54, 0.42, 0.60, 0.45], "text": "x0", "conf": 0.97},
+            ]
+
+        def recognize_crop(self, _crop):
+            return "", 0.0
+
+        def recognize_batch(self, crops):
+            return [("", 0.0) for _ in crops]
+
+    refined, stats = ob.refine_bekern_with_ocr(
+        tokens, img, regions, _ArtifactOnlyPageDetBackend(), conf_thresh=0.65, use_page_det=True
+    )
+    assert stats["ocr_mode"] == "page_det"
+    assert stats["ocr_spans_replaced"] == 0
+    assert stats["ocr_lyric_spans_omitted"] == 1
+    assert refined == [
+        "<schema:full>",
+        "<sys>",
+        "clef-G-2", "quarter", "C", "4", "quarter", "D", "4", "bar",
+        "<sys_lyr>", "v=1", "@0", "@1", "</text_span>",
+    ]
+
+
+
 
 
 

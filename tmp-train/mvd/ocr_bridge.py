@@ -2328,6 +2328,29 @@ def _is_in_page_top_header_zone(
     return True
 
 
+_SYS_LYR_PURE_NUMERIC_RE = re.compile(r"\d{1,3}")
+_SYS_LYR_FRETBOARD_GLYPH_RE = re.compile(r"[o0xX\s]{1,6}")
+
+
+def _is_sys_lyr_page_det_artifact(txt: str, det_bbox: Sequence[float]) -> bool:
+    """Return True if a ``page_det`` box is a non-lyric layout artifact for ``<sys_lyr>``.
+
+    Excludes left-margin part-label boxes (``x0 < 0.08 and x1 < 0.16``), bare measure
+    numbers (``\\d{1,3}``), and bare guitar-fretboard open/muted string markers
+    (``[o0xX\\s]{1,6}``).
+    """
+    if float(det_bbox[0]) < 0.08 and float(det_bbox[2]) < 0.16:
+        return True
+    clean_txt = _sanitize_ocr_text(txt)
+    if not clean_txt:
+        return True
+    if _SYS_LYR_PURE_NUMERIC_RE.fullmatch(clean_txt):
+        return True
+    if _SYS_LYR_FRETBOARD_GLYPH_RE.fullmatch(clean_txt):
+        return True
+    return False
+
+
 def _match_page_det_for_span(
     open_tok: str,
     reg: Mapping[str, Any],
@@ -2427,6 +2450,8 @@ def _match_page_det_for_span(
             if not validate_ocr_text_for_tag(canon_tag, txt):
                 continue
             db = det["bbox"]
+            if _is_sys_lyr_page_det_artifact(txt, db):
+                continue
             bx0, bx1 = float(db[0]), float(db[2])
             dcx = 0.5 * (bx0 + bx1)
             dcy = 0.5 * (float(db[1]) + float(db[3]))
@@ -2494,8 +2519,7 @@ def _match_page_det_for_span(
                 db = det["bbox"]
                 if _is_in_page_top_header_zone(db, open_tok, reg, sys_idx):
                     continue
-                # Exclude left part-name margin boxes
-                if float(db[0]) < 0.08 and float(db[2]) < 0.16:
+                if _is_sys_lyr_page_det_artifact(txt, db):
                     continue
                 bx0, bx1 = float(db[0]), float(db[2])
                 dcx = 0.5 * (bx0 + bx1)

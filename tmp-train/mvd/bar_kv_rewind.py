@@ -92,6 +92,9 @@ class BarRewindConfig:
     loop_dice_thr: float = 0.90
     loop_min_toks: int = 8
     cross_sys_loop_enabled: bool = True
+    sys_prefix_loop_dice_thr: float = 0.78
+    sys_prefix_loop_min_toks: int = 128
+    sys_prefix_loop_min_bars: int = 2
     sys_visual_cos_thr: float = 0.85
     zero_bar_eos_enabled: bool = True
     vcd_alpha: float = 0.0
@@ -460,6 +463,64 @@ def _normalize_sys_bar_note_toks(toks: Sequence[str]) -> List[str]:
     return out
 
 
+def _normalize_bar_note_rhythm_toks(toks: Sequence[str]) -> List[str]:
+    """Normalize a single bar's tokens to its musical/rhythm body (stripping headers & text spans)."""
+    out: List[str] = []
+    skip_n = 0
+    after_staff_def = False
+    in_txt = False
+    for tok in toks:
+        if in_txt:
+            if tok == bekern_full.TEXT_SPAN_CLOSE_TOKEN:
+                in_txt = False
+            continue
+        if tok in bekern_full.TEXT_SPAN_OPEN_TOKENS:
+            in_txt = True
+            after_staff_def = False
+            continue
+        if skip_n > 0:
+            skip_n -= 1
+            continue
+        if tok == "<transpose>":
+            skip_n = 2
+            after_staff_def = False
+            continue
+        if tok == "<staff-def>":
+            after_staff_def = True
+            continue
+        if after_staff_def and (tok.startswith("lines-") or tok in ("tuning-guitar-std", "tuning-lute-ren")):
+            after_staff_def = False
+            continue
+        after_staff_def = False
+        if (
+            tok in _SYS_NORM_STRIP_EXACT
+            or tok.startswith("<schema:")
+            or tok.startswith("clef-")
+            or tok.startswith("key")
+            or tok.startswith("time-")
+            or tok.startswith("lines-")
+        ):
+            continue
+        if tok in _BAR_CLOSE_TOKENS:
+            out.append("bar")
+        else:
+            out.append(tok)
+    return out
+
+
+def _first_n_bars_prefix(norm_toks: Sequence[str], n_bars: int = 2) -> Optional[List[str]]:
+    """Return normalized prefix ending at the ``n_bars``-th ``bar`` token, or None if fewer bars."""
+    if n_bars <= 0:
+        return None
+    bars_seen = 0
+    for idx, tok in enumerate(norm_toks):
+        if tok == "bar":
+            bars_seen += 1
+            if bars_seen >= n_bars:
+                return list(norm_toks[: idx + 1])
+    return None
+
+
 def _trim_excess_text_span_anchors(
     span_bytes: List[int],
     max_anchors: int,
@@ -536,6 +597,10 @@ class BarAnchor:
     active_text_tag: Optional[str] = None
     active_text_payload_toks: List[str] = field(default_factory=list)
     active_dual_text_payload: Optional[bytes] = None
+    header_staff_defs: int = 0
+    header_clefs: int = 0
+    cur_sys_has_final_bar: bool = False
+    post_final_bars_toks: List[List[str]] = field(default_factory=list)
 
 
 def _extract_staff_vcurs_tsig(gs: Any) -> Tuple[List[float], Optional[float]]:
@@ -643,6 +708,10 @@ class BarAnchorMonitor:
 
         # Leading Layer-0 bar header tracking (set True at <bos>/<sys>, cleared permanently on any non-header token)
         self.in_leading_bar_header: bool = True
+        self.header_staff_defs: int = 0
+        self.header_clefs: int = 0
+        self.cur_sys_has_final_bar: bool = False
+        self.post_final_bars_toks: List[List[str]] = []
         self.anchor: Optional[BarAnchor] = None
         self._pending_transpose_args: int = 0
         self._in_part_name_span: bool = False
@@ -748,6 +817,10 @@ class BarAnchorMonitor:
             active_text_tag=self._active_text_tag,
             active_text_payload_toks=list(self._active_text_payload_toks),
             active_dual_text_payload=self._active_dual_text_payload,
+            header_staff_defs=int(self.header_staff_defs),
+            header_clefs=int(self.header_clefs),
+            cur_sys_has_final_bar=bool(self.cur_sys_has_final_bar),
+            post_final_bars_toks=[list(b) for b in self.post_final_bars_toks],
         )
 
     def restore_anchor(self, anchor: BarAnchor) -> Optional[Any]:
@@ -781,6 +854,10 @@ class BarAnchorMonitor:
         self._active_text_tag = anchor.active_text_tag
         self._active_text_payload_toks = list(anchor.active_text_payload_toks)
         self._active_dual_text_payload = anchor.active_dual_text_payload
+        self.header_staff_defs = int(anchor.header_staff_defs)
+        self.header_clefs = int(anchor.header_clefs)
+        self.cur_sys_has_final_bar = bool(anchor.cur_sys_has_final_bar)
+        self.post_final_bars_toks = [list(b) for b in anchor.post_final_bars_toks]
         self.reset_bar_buffers()
         return copy.deepcopy(anchor.guard_state) if anchor.guard_state is not None else None
 
@@ -981,6 +1058,10 @@ class BarAnchorMonitor:
             return False, 0.0
 
         thr = float(self.cfg.loop_dice_thr)
+        pref_thr = float(self.cfg.sys_prefix_loop_dice_thr)
+        pref_min_toks = max(1, int(self.cfg.sys_prefix_loop_min_toks))
+        pref_min_bars = max(1, int(self.cfg.sys_prefix_loop_min_bars))
+        cur_2b = _first_n_bars_prefix(cur_norm, pref_min_bars)
         best_dice = 0.0
         n_priors = len(priors)
         for idx in range(n_priors - 1, -1, -1):
@@ -995,10 +1076,30 @@ class BarAnchorMonitor:
                 if (len(cur_norm) >= min_toks and len(prev_norm) >= min_toks)
                 else 0.0
             )
-            dice = max(dice_raw, dice_norm)
+            dice_whole = max(dice_raw, dice_norm)
+            dice_pref = 0.0
+            if len(cur_norm) >= pref_min_toks and len(prev_norm) >= pref_min_toks:
+                dice_pref = max(
+                    dice_pref,
+                    _token_sequence_dice(cur_norm[:pref_min_toks], prev_norm[:pref_min_toks]),
+                )
+                k_cmp = min(len(cur_norm), len(prev_norm))
+                if k_cmp > pref_min_toks:
+                    dice_pref = max(
+                        dice_pref,
+                        _token_sequence_dice(cur_norm[:k_cmp], prev_norm[:k_cmp]),
+                    )
+            if cur_2b is not None and len(cur_2b) >= max(min_toks, 16) and _has_note_content(cur_2b):
+                prev_2b = _first_n_bars_prefix(prev_norm, pref_min_bars)
+                if prev_2b is not None and len(prev_2b) >= max(min_toks, 16):
+                    dice_pref = max(dice_pref, _token_sequence_dice(cur_2b, prev_2b))
+
+            dice = max(dice_whole, dice_pref)
             if dice > best_dice:
                 best_dice = dice
-            if dice < thr:
+            hit_whole = dice_whole >= thr
+            hit_pref = dice_pref >= pref_thr
+            if not (hit_whole or hit_pref):
                 continue
             pair_cos: Optional[float] = None
             if idx == n_priors - 1 and sys_visual_cos is not None:
@@ -1008,15 +1109,34 @@ class BarAnchorMonitor:
             if pair_cos is not None and math.isfinite(float(pair_cos)):
                 if float(pair_cos) >= float(self.cfg.sys_visual_cos_thr):
                     continue
-            return True, float(dice)
+            return True, float(dice_whole if hit_whole else dice_pref)
         return False, float(best_dice)
 
     def evaluate_bar_loop(self) -> Tuple[Optional[str], float]:
-        """Check 2-bar verbatim loop or 4-bar unpitched percussion cycle (period=4 repeated >=3x)."""
+        """Check post-final-bar continuation, 1-bar/2-bar verbatim loop, or 4-bar unpitched percussion cycle."""
         if not self.cfg.cross_sys_loop_enabled:
             return None, 0.0
         thr = float(self.cfg.loop_dice_thr)
         min_toks = max(1, int(self.cfg.loop_min_toks))
+        # (a0) Post-`bar-light-heavy` continuation loop: >= 2 identical or rest bars without <sys>
+        if self.cur_sys_has_final_bar and self.cur_bar_toks:
+            post_bars = list(self.post_final_bars_toks) + [list(self.cur_bar_toks)]
+            if len(post_bars) >= 2:
+                n_rest_bars = sum(1 for b in post_bars if not _has_note_content(b))
+                if not _has_note_content(self.cur_bar_toks) and n_rest_bars >= 2:
+                    return "post_final_bar_loop", 1.0
+                norm_post = [_normalize_bar_note_rhythm_toks(b) for b in post_bars]
+                cur_np = norm_post[-1]
+                if len(cur_np) >= 2 and any(cur_np == prev_np for prev_np in norm_post[:-1]):
+                    return "post_final_bar_loop", 1.0
+        # (a0b) 1-bar verbatim repetition loop: >= 3 consecutive identical non-rest bars
+        all_bars = list(self.recent_bars_toks) + ([list(self.cur_bar_toks)] if self.cur_bar_toks else [])
+        if len(all_bars) >= 3:
+            b0 = _normalize_bar_note_rhythm_toks(all_bars[-3])
+            b1 = _normalize_bar_note_rhythm_toks(all_bars[-2])
+            b2 = _normalize_bar_note_rhythm_toks(all_bars[-1])
+            if len(b2) >= 2 and _has_note_content(b2) and b0 == b1 == b2:
+                return "loop_1bar", 1.0
         # (a1) Last 2 bars vs immediately preceding 2-bar window
         if len(self.recent_bars_toks) >= 3:
             cur_2bar = self.recent_bars_toks[-1] + list(self.cur_bar_toks)
@@ -1030,7 +1150,6 @@ class BarAnchorMonitor:
                 if dice_2bar >= thr:
                     return "loop_2bar", float(dice_2bar)
         # (a1b) 4-bar unpitched percussion cycle repeated >= 3 times (12 consecutive bars)
-        all_bars = list(self.recent_bars_toks) + ([list(self.cur_bar_toks)] if self.cur_bar_toks else [])
         if len(all_bars) >= 12:
             blk0 = [t for b in all_bars[-12:-8] for t in b]
             blk1 = [t for b in all_bars[-8:-4] for t in b]
@@ -1123,6 +1242,17 @@ class BarAnchorMonitor:
             return True
         return False
 
+    def _close_leading_header(self) -> None:
+        """Close the leading Layer-0 header and lock ``expected_sys_staves`` when ``>= 2`` staves were declared."""
+        self.in_leading_bar_header = False
+        self._in_part_name_span = False
+        self._pending_transpose_args = 0
+        self._after_staff_def = False
+        self._after_group = False
+        declared_staves = max(int(self.header_staff_defs), int(self.header_clefs))
+        if declared_staves >= 2 and self.expected_sys_staves is None:
+            self.expected_sys_staves = declared_staves
+
     def _advance_leading_header_state(self, tok: str, *, in_txt: Optional[bool] = None) -> bool:
         """Advance leading Layer-0 header tracking on ``tok``; return True if a header unit completed."""
         should_snapshot_hdr = False
@@ -1134,11 +1264,7 @@ class BarAnchorMonitor:
             return False
         eff_in_txt = self.in_text_span() if in_txt is None else bool(in_txt)
         if not eff_in_txt and _is_non_header_musical_tok(tok):
-            self.in_leading_bar_header = False
-            self._in_part_name_span = False
-            self._pending_transpose_args = 0
-            self._after_staff_def = False
-            self._after_group = False
+            self._close_leading_header()
             return False
         if self._in_part_name_span:
             if tok == "</text_span>":
@@ -1157,12 +1283,15 @@ class BarAnchorMonitor:
             self._after_staff_def = False
             self._after_group = False
         elif tok.startswith("<schema:") or tok.startswith("clef-") or tok.startswith("key") or tok.startswith("time-") or tok == "<part>":
+            if tok.startswith("clef-"):
+                self.header_clefs += 1
             self._after_staff_def = False
             self._after_group = False
             should_snapshot_hdr = True
         elif tok == "<staff-def>":
             self._after_staff_def = True
             self._after_group = False
+            self.header_staff_defs += 1
             should_snapshot_hdr = True
         elif self._after_staff_def and (tok.startswith("lines-") or tok in ("tuning-guitar-std", "tuning-lute-ren")):
             self._after_staff_def = False
@@ -1177,9 +1306,7 @@ class BarAnchorMonitor:
         elif tok == "<sys>":
             should_snapshot_hdr = True
         else:
-            self.in_leading_bar_header = False
-            self._after_staff_def = False
-            self._after_group = False
+            self._close_leading_header()
         return should_snapshot_hdr
 
     def observe_token(
@@ -1216,11 +1343,14 @@ class BarAnchorMonitor:
         ):
             self._advance_leading_header_state(tok, in_txt=in_txt)
         elif not in_txt and _is_non_header_musical_tok(tok):
-            self.in_leading_bar_header = False
-            self._in_part_name_span = False
-            self._pending_transpose_args = 0
-            self._after_staff_def = False
-            self._after_group = False
+            if self.in_leading_bar_header:
+                self._close_leading_header()
+            else:
+                self.in_leading_bar_header = False
+                self._in_part_name_span = False
+                self._pending_transpose_args = 0
+                self._after_staff_def = False
+                self._after_group = False
 
         # Track bar-level & text-span metadata before stepping
         if in_txt:
@@ -1353,6 +1483,10 @@ class BarAnchorMonitor:
             self.bar_idx = 0
             self.expected_sys_staves = None
             self.in_leading_bar_header = True
+            self.header_staff_defs = 0
+            self.header_clefs = 0
+            self.cur_sys_has_final_bar = False
+            self.post_final_bars_toks = []
             self._pending_transpose_args = 0
             self._in_part_name_span = False
             self._after_staff_def = False
@@ -1400,6 +1534,8 @@ class BarAnchorMonitor:
 
         if tok == "<bos>":
             self.in_leading_bar_header = True
+            self.header_staff_defs = 0
+            self.header_clefs = 0
             self._pending_transpose_args = 0
             self._in_part_name_span = False
             self._after_staff_def = False
@@ -1459,6 +1595,12 @@ class BarAnchorMonitor:
             self.recent_bars_toks.append(list(self.cur_bar_toks))
             if len(self.recent_bars_toks) > 16:
                 self.recent_bars_toks = self.recent_bars_toks[-16:]
+            if self.cur_sys_has_final_bar:
+                self.post_final_bars_toks.append(list(self.cur_bar_toks))
+                if len(self.post_final_bars_toks) > 16:
+                    self.post_final_bars_toks = self.post_final_bars_toks[-16:]
+        if bar_tok == "bar-light-heavy":
+            self.cur_sys_has_final_bar = True
         try:
             self.grammar_state.step(bar_tok)
         except ValueError:
@@ -1991,6 +2133,16 @@ def _beam_redecode_bar(
     failed_has_bar_rest = any(monitor.tok_str(t) == "bar-rest" for t in failed_bar_ids)
     conflicting_staves = set(getattr(monitor, "conflicting_staves", set()))
     bar_rest_tid = monitor.tok_to_id.get("bar-rest")
+    failed_norm_bar = (
+        _normalize_bar_note_rhythm_toks([monitor.tok_str(t) for t in failed_bar_ids])
+        if trig_reason == "loop_1bar"
+        else None
+    )
+    post_final_norm_set = (
+        {tuple(_normalize_bar_note_rhythm_toks(b)) for b in monitor.post_final_bars_toks}
+        if trig_reason == "post_final_bar_loop"
+        else None
+    )
     for _score, win_lp, win_ids, win_errs in finished:
         # Fix A: on 0-error bars (e.g. pure visual_kl trigger), never accept a barline-only swap
         # and require 0 errors + non-degrading logprob without barline-only swap.
@@ -2024,6 +2176,14 @@ def _beam_redecode_bar(
             [monitor.tok_str(t) for t in win_ids]
         ):
             continue
+        if trig_reason == "loop_1bar" and failed_norm_bar is not None:
+            cand_norm = _normalize_bar_note_rhythm_toks([monitor.tok_str(t) for t in win_ids])
+            if cand_norm == failed_norm_bar:
+                continue
+        if trig_reason == "post_final_bar_loop" and post_final_norm_set is not None:
+            cand_norm = _normalize_bar_note_rhythm_toks([monitor.tok_str(t) for t in win_ids])
+            if not _has_note_content(cand_norm) or tuple(cand_norm) in post_final_norm_set:
+                continue
         # Candidate must resolve Trigger A cleanly
         if (
             win_errs["meter_err"] <= 1e-3
@@ -2256,14 +2416,17 @@ def generate_with_bar_kv_rewind(
         "staff": 0,
         "register": 0,
         "visual_kl": 0,
+        "loop_1bar": 0,
         "loop_2bar": 0,
         "loop_4bar": 0,
+        "post_final_bar_loop": 0,
         "cross_sys_loop": 0,
         "zero_bar_eos": 0,
         "text_span_loop": 0,
     }
     flagged_measures: List[Dict[str, Any]] = []
     rewind_ms = 0.0
+    final_bar_anchor: Optional[BarAnchor] = None
 
     def _extract_drafts(mtp_logits_list: Any, pos_idx: int) -> List[int]:
         if n_mtp <= 0 or not mtp_logits_list or pending_close or monitor.in_text_span():
@@ -2627,6 +2790,7 @@ def generate_with_bar_kv_rewind(
                             "flags": ["cross_sys_loop"],
                         }
                     )
+                final_bar_anchor = None
                 anchor = monitor.snapshot_anchor(
                     kv_len=step_kv_len,
                     out_len=len(out_ids),
@@ -2656,7 +2820,11 @@ def generate_with_bar_kv_rewind(
                         sys_visual_cos=_cur_sys_cos,
                         sys_visual_cos_pair_fn=_sys_cos_pair_fn,
                     )
-                    if trig_reason is not None and trig_reason != "cross_sys_loop" and n_triggered >= _non_csl_budget:
+                    if (
+                        trig_reason is not None
+                        and trig_reason not in ("cross_sys_loop", "post_final_bar_loop")
+                        and n_triggered >= _non_csl_budget
+                    ):
                         trig_reason = None
                     if (
                         trig_reason is None
@@ -2697,7 +2865,7 @@ def generate_with_bar_kv_rewind(
                         float(rw_cfg.vcd_alpha)
                         if (
                             float(rw_cfg.vcd_alpha) > 0.0
-                            and trig_reason in ("loop_2bar", "loop_4bar", "cross_sys_loop", "visual_kl", "zero_bar_eos")
+                            and trig_reason in ("loop_1bar", "loop_2bar", "loop_4bar", "cross_sys_loop", "visual_kl", "zero_bar_eos")
                         )
                         else 0.0
                     )
@@ -2792,8 +2960,35 @@ def generate_with_bar_kv_rewind(
                             text_span_count=len(text_spans),
                             pending_close=pending_close,
                         )
+                        if last_win_tok == "bar-light-heavy":
+                            final_bar_anchor = anchor
                         cur_id = last_win_id
                         drafts = []
+                        break
+                    if trig_reason == "post_final_bar_loop":
+                        cut_anchor = (
+                            final_bar_anchor
+                            if (final_bar_anchor is not None and final_bar_anchor.sys_idx == monitor.sys_idx)
+                            else anchor
+                        )
+                        guard_state = monitor.restore_anchor(cut_anchor)
+                        out_ids = out_ids[: cut_anchor.out_len] + [int(eos_id)]
+                        if want_sys_y:
+                            sys_y_by_pos = sys_y_by_pos[: cut_anchor.kv_len]
+                        if ca_by_pos is not None:
+                            ca_by_pos = ca_by_pos[: cut_anchor.kv_len]
+                        text_spans = text_spans[: cut_anchor.text_span_count]
+                        flagged_measures.append(
+                            {
+                                "system_index": int(monitor.sys_idx),
+                                "bar_in_system": int(monitor.bar_idx),
+                                "measure": int(monitor.total_bars),
+                                "flags": ["post_final_bar_loop"],
+                            }
+                        )
+                        kv_len = cut_anchor.kv_len
+                        rewind_ms += (time.perf_counter() - t_rw) * 1000.0
+                        done = True
                         break
                     # Rejected rewind: preserve literal failed_bar_ids and flag "printed_meter_mismatch"
                     # iff failed_errs["meter_err"] > 1e-3.
@@ -2818,6 +3013,8 @@ def generate_with_bar_kv_rewind(
                     text_span_count=len(text_spans),
                     pending_close=pending_close,
                 )
+                if bar_tok == "bar-light-heavy":
+                    final_bar_anchor = anchor
 
             if opened_text_span or pending_close or monitor.in_text_span():
                 past_kvs = (

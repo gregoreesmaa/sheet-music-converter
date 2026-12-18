@@ -2061,6 +2061,265 @@ def test_anchor_spam_cap_and_repeated_dir_span_guard():
     assert alt_stats["rewind_telemetry"]["trigger_reasons"]["text_span_loop"] == 0
 
 
+def test_header_declared_staves_catches_bar0_mid_measure_split():
+    """Bucket C Fix 1: leading header with >=2 <staff-def>s locks expected_sys_staves at header close."""
+    t2i = bekern_full.FULL_TOKEN_TO_ID
+    cfg = bar_kv_rewind.BarRewindConfig(enabled=True)
+    mon = bar_kv_rewind.BarAnchorMonitor(vocab_size=bekern_full.FULL_VOCAB_SIZE, cfg=cfg)
+
+    # 17-staff header (like holy-holy-holy)
+    mon.observe_token(t2i["<schema:full>"])
+    mon.observe_token(t2i["<group>"])
+    mon.observe_token(t2i["brace"])
+    mon.observe_token(t2i["<part>"])
+    for _ in range(17):
+        for tok in ("<staff-def>", "lines-5", "clef-G-2", "key+0", "time-4-4"):
+            mon.observe_token(t2i[tok])
+    assert mon.in_leading_bar_header is True
+    assert mon.expected_sys_staves is None
+
+    # First musical body token closes leading header and locks expected_sys_staves = 17
+    mon.observe_token(t2i["quarter"])
+    assert mon.in_leading_bar_header is False
+    assert mon.expected_sys_staves == 17
+
+    # Spurious BAR 0 mid-measure split after staff 7 of 17 (even underfilled on BAR 0!)
+    mon.observe_token(t2i["C"])
+    mon.observe_token(t2i["4"])
+    for _ in range(6):
+        for tok in ("<staff>", "quarter", "D", "4"):
+            mon.observe_token(t2i[tok])
+    assert mon.observe_token(t2i["bar"]) == "bar_close"
+    reason, errs = mon.evaluate_trigger_a("bar")
+    assert reason == "staff"
+    assert errs["staff_err"] == 10.0
+    assert errs["n_staves"] == 7.0
+
+    # Multirest bar on BAR 0 remains exempt from staff_err while preserving expected_sys_staves == 17
+    mon_mr = bar_kv_rewind.BarAnchorMonitor(vocab_size=bekern_full.FULL_VOCAB_SIZE, cfg=cfg)
+    mon_mr.observe_token(t2i["<schema:full>"])
+    for _ in range(17):
+        for tok in ("<staff-def>", "lines-5", "clef-G-2", "key+0", "time-4-4"):
+            mon_mr.observe_token(t2i[tok])
+    for tok in ("<multirest>", "4"):
+        mon_mr.observe_token(t2i[tok])
+    assert mon_mr.expected_sys_staves == 17
+    assert mon_mr.cur_bar_is_multirest is True
+    assert mon_mr.observe_token(t2i["bar"]) == "bar_close"
+    reason_mr, errs_mr = mon_mr.evaluate_trigger_a("bar")
+    assert reason_mr is None and errs_mr["staff_err"] == 0.0
+    mon_mr.commit_bar_close("bar")
+    assert mon_mr.expected_sys_staves == 17
+
+
+def test_loop_1bar_and_post_final_bar_loop_preserve_2x_repeats():
+    """Bucket C Fix 2: loop_1bar (>=3x identical non-rest bar) + post_final_bar_loop (>=2 bars after bar-light-heavy)."""
+    t2i = bekern_full.FULL_TOKEN_TO_ID
+    cfg = bar_kv_rewind.BarRewindConfig(enabled=True, loop_dice_thr=0.90, loop_min_toks=8)
+
+    # 1. Pitched 1-bar repeat: 2x is preserved (normal musical repeat), 3x triggers loop_1bar
+    mon = bar_kv_rewind.BarAnchorMonitor(vocab_size=bekern_full.FULL_VOCAB_SIZE, cfg=cfg)
+    for tok in ("<schema:full>", "clef-G-2", "key+0", "time-4-4"):
+        mon.observe_token(t2i[tok])
+    rep_bar = ["quarter", "D", "4", "quarter", "D", "4", "quarter", "D", "4", "quarter", "D", "4", "bar"]
+
+    # Bar 0 (contains leading header in cur_bar_toks!) & Bar 1 (2x identical -> allowed!)
+    for _ in range(2):
+        assert _feed_bar_on(mon, t2i, rep_bar) == "bar_close"
+        r, _ = mon.evaluate_trigger_a("bar")
+        assert r is None
+        mon.commit_bar_close("bar")
+
+    # Bar 2 (3rd consecutive identical non-rest bar -> loop_1bar!)
+    assert _feed_bar_on(mon, t2i, rep_bar) == "bar_close"
+    r3, errs3 = mon.evaluate_trigger_a("bar")
+    assert r3 == "loop_1bar"
+    assert errs3["loop_dice"] == 1.0
+
+    # 2. Unpitched short 1-bar repeat (< loop_min_toks per bar) also caught at 3x
+    mon_u = bar_kv_rewind.BarAnchorMonitor(vocab_size=bekern_full.FULL_VOCAB_SIZE, cfg=cfg)
+    for tok in ("<schema:full>", "clef-p-2", "key+0", "time-4-4"):
+        mon_u.observe_token(t2i[tok])
+    u_bar = ["unpitched", "whole", "nh-x", "bar"]
+    for i in range(3):
+        assert _feed_bar_on(mon_u, t2i, u_bar) == "bar_close"
+        ru, _ = mon_u.evaluate_trigger_a("bar")
+        if i < 2:
+            assert ru is None
+            mon_u.commit_bar_close("bar")
+        else:
+            assert ru == "loop_1bar"
+
+    # 3. Post-bar-light-heavy continuation loop (>=2 rest/identical bars without <sys>)
+    mon_f = bar_kv_rewind.BarAnchorMonitor(vocab_size=bekern_full.FULL_VOCAB_SIZE, cfg=cfg)
+    for tok in ("<schema:full>", "clef-G-2", "key+0", "time-4-4", "whole", "C", "4"):
+        mon_f.observe_token(t2i[tok])
+    assert mon_f.observe_token(t2i["bar-light-heavy"]) == "bar_close"
+    assert mon_f.evaluate_trigger_a("bar-light-heavy")[0] is None
+    mon_f.commit_bar_close("bar-light-heavy")
+    assert mon_f.cur_sys_has_final_bar is True
+
+    # 1st trailing rest bar after bar-light-heavy -> not yet 2 bars
+    assert _feed_bar_on(mon_f, t2i, ["bar-rest", "bar"]) == "bar_close"
+    assert mon_f.evaluate_trigger_a("bar")[0] is None
+    mon_f.commit_bar_close("bar")
+
+    # 2nd trailing rest bar after bar-light-heavy without <sys> -> post_final_bar_loop!
+    assert _feed_bar_on(mon_f, t2i, ["bar-rest", "bar"]) == "bar_close"
+    rf, _ = mon_f.evaluate_trigger_a("bar")
+    assert rf == "post_final_bar_loop"
+
+    # <sys> resets post_final_bar_loop tracking
+    assert mon_f.observe_token(t2i["<sys>"]) == "sys"
+    assert mon_f.cur_sys_has_final_bar is False
+    for _ in range(2):
+        assert _feed_bar_on(mon_f, t2i, ["bar-rest", "bar"]) == "bar_close"
+        assert mon_f.evaluate_trigger_a("bar")[0] is None
+        mon_f.commit_bar_close("bar")
+
+    # 4. End-to-end generate_with_bar_kv_rewind truncates post-bar-light-heavy loop to <eos>
+    import types
+
+    vs = bekern_full.FULL_VOCAB_SIZE
+
+    class _PostFinalLoopModel:
+        def __init__(self):
+            self.cfg = types.SimpleNamespace(
+                vocab_size=vs,
+                bekern_full=True,
+                mode_gate_conf_thresh=0.5,
+                resolved_bos_id=lambda: bekern_full.BOS_ID,
+                resolved_eos_id=lambda: bekern_full.EOS_ID,
+            )
+            self.mtp_heads = None
+            self.tok_emb_text = None
+            self.lm_head_text = None
+            self.text_mode_gate = None
+            self.seq = [
+                t2i["<schema:full>"], t2i["clef-G-2"], t2i["key+0"], t2i["time-4-4"],
+                t2i["whole"], t2i["C"], t2i["4"], t2i["bar-light-heavy"],
+                *([t2i["bar-rest"], t2i["bar"]] * 5),
+                bekern_full.EOS_ID,
+            ]
+
+        def encode_image(self, images, **kwargs):
+            return torch.zeros((1, 4, 8)), {}, {}
+
+        def precompute_cross_kv(self, mem, coord_feat=None):
+            return []
+
+        def _slice_music_prefix_kvs(self, past_kvs, start, end):
+            return list(past_kvs[start:end])
+
+        def _decode_tokens_impl(
+            self, tok_ids, memory=None, return_mtp=False, return_aux=False,
+            past_kvs=None, use_cache=True, apply_tok_dropout=False, out_extra=None,
+        ):
+            hist = list(past_kvs or [])
+            seq = tok_ids[0].tolist()
+            logits = torch.full((1, len(seq), vs), -20.0)
+            for i, tid in enumerate(seq):
+                hist.append(tid)
+                pos = len(hist) - 1
+                next_tid = self.seq[pos] if pos < len(self.seq) else bekern_full.EOS_ID
+                logits[0, i, next_tid] = 10.0
+            return logits, None, None, None, hist
+
+    img = torch.zeros((1, 3, 32, 32), dtype=torch.float32)
+    out_seq, out_stats = bar_kv_rewind.generate_with_bar_kv_rewind(
+        _PostFinalLoopModel(),
+        img,
+        max_len=64,
+        cfg=bar_kv_rewind.BarRewindConfig(enabled=True, max_rewinds_per_page=3),
+        use_grammar=True,
+        use_mtp_spec=False,
+    )
+    out_toks = [bekern_full.FULL_ID_TO_TOKEN[int(i)] for i in out_seq[0].tolist()]
+    assert out_toks[-2:] == ["bar-light-heavy", "<eos>"]
+    assert "bar-rest" not in out_toks
+    assert out_stats["rewind_telemetry"]["trigger_reasons"]["post_final_bar_loop"] == 1
+
+
+def test_prefix_cross_sys_loop_catches_78pct_partial_copy_with_visual_cos_gate():
+    """Bucket C Fix 3: >=128-tok / 2-bar prefix Dice >= 0.78 catches partial-system copy-loops (debussy-lindaraja)."""
+    t2i = bekern_full.FULL_TOKEN_TO_ID
+    cfg = bar_kv_rewind.BarRewindConfig(
+        enabled=True,
+        loop_dice_thr=0.90,
+        sys_prefix_loop_dice_thr=0.78,
+        sys_prefix_loop_min_toks=128,
+        sys_visual_cos_thr=0.85,
+    )
+    mon = bar_kv_rewind.BarAnchorMonitor(vocab_size=bekern_full.FULL_VOCAB_SIZE, cfg=cfg)
+
+    def _make_bar(pitches):
+        toks = []
+        for p in pitches:
+            toks.extend(["16th", p, "4"])
+        toks.append("bar")
+        return toks
+
+    # Build a >=128-token metrically valid 4/4 system (4 bars x 49 toks = 196 toks)
+    bar1 = _make_bar(["C", "D", "E", "F"] * 4)  # 49 toks (16x 16th = 4 beats)
+    bar2 = _make_bar(["G", "A", "B", "C"] * 4)  # 49 toks
+    bar3 = _make_bar(["D", "E", "F", "G"] * 4)  # 49 toks
+    bar4 = _make_bar(["A", "B", "C", "D"] * 4)  # 49 toks
+    bar_div = _make_bar(["F", "E", "D", "C"] * 4)  # 49 toks (divergent bar 4)
+
+    for tok in ("<schema:full>", "clef-G-2", "key+0", "time-4-4"):
+        mon.observe_token(t2i[tok])
+    for b in (bar1, bar2, bar3, bar4):
+        assert _feed_bar_on(mon, t2i, b) == "bar_close"
+        mon.commit_bar_close("bar")
+    assert mon.observe_token(t2i["<sys>"]) == "sys"
+
+    # System 1 copies bars 1-3 (~76% of 148-tok system) + diverges in bar 4 -> whole-system Dice ~0.76 < 0.90,
+    # while first 128 tokens / first 2 bars have >= 0.78 Dice match!
+    for tok in ("clef-G-2", "key+0"):
+        mon.observe_token(t2i[tok])
+    for b in (bar1, bar2, bar3):
+        assert _feed_bar_on(mon, t2i, b) == "bar_close"
+        mon.commit_bar_close("bar")
+    assert _feed_bar_on(mon, t2i, bar_div) == "bar_close"
+
+    # Visually distinct band (cos=0.35 < 0.85) -> MUST flag cross_sys_loop!
+    flagged_lo, dice_lo = mon.evaluate_sys_loop(sys_visual_cos=0.35)
+    assert flagged_lo is True
+    assert 0.78 <= dice_lo <= 1.0
+    r_trig, errs_trig = mon.evaluate_trigger_a("bar", sys_visual_cos=0.35)
+    assert r_trig == "cross_sys_loop"
+    assert errs_trig["loop_dice"] >= 0.78
+
+    # Visually identical band (cos=0.92 >= 0.85) -> exempt as real musical repeat!
+    flagged_hi, _ = mon.evaluate_sys_loop(sys_visual_cos=0.92)
+    assert flagged_hi is False
+
+    # Partial 78%-82% prefix match within first 128 tokens (whole-system Dice < 0.90) -> caught by 0.78 prefix gate!
+    mon_p = bar_kv_rewind.BarAnchorMonitor(vocab_size=bekern_full.FULL_VOCAB_SIZE, cfg=cfg)
+    for tok in ("<schema:full>", "clef-G-2", "key+0", "time-4-4"):
+        mon_p.observe_token(t2i[tok])
+    for b in (bar1, bar2, bar3, bar4):
+        _feed_bar_on(mon_p, t2i, b)
+        mon_p.commit_bar_close("bar")
+    mon_p.observe_token(t2i["<sys>"])
+
+    # Replace 2nd half of bar3 + all of bar4 (~80% match on first 128 tokens, ~63% whole-system)
+    bar3_jitter = _make_bar(["D", "E", "F", "G"] * 2 + ["A", "B", "C", "D"] * 2)
+    for tok in ("clef-G-2", "key+0"):
+        mon_p.observe_token(t2i[tok])
+    for b in (bar1, bar2, bar3_jitter):
+        _feed_bar_on(mon_p, t2i, b)
+        mon_p.commit_bar_close("bar")
+    assert _feed_bar_on(mon_p, t2i, bar_div) == "bar_close"
+    cur_n = bar_kv_rewind._normalize_sys_bar_note_toks(mon_p.cur_sys_toks)
+    prev_n = mon_p.prior_sys_norm_toks[-1]
+    assert bar_kv_rewind._token_sequence_dice(cur_n, prev_n) < 0.90
+    flagged_p, dice_p = mon_p.evaluate_sys_loop(sys_visual_cos=0.35)
+    assert flagged_p is True and 0.78 <= dice_p <= 1.0
+    assert mon_p.evaluate_sys_loop(sys_visual_cos=0.90)[0] is False
+
+
+
 
 
 

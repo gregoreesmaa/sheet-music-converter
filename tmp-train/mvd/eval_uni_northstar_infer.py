@@ -36,6 +36,7 @@ from PIL import Image
 import amp_utils
 import band_tiler
 import bar_kv_rewind
+import bar_zoom_repair
 import bekern_canon
 import bekern_full
 import decode_flags
@@ -45,6 +46,7 @@ import ocr_bridge
 import ocr_regions
 import preprocess_dewarp
 import prose_layout_head
+import staff_space_norm
 import struct_mbr
 import uni_omr
 from dual_verifier import (
@@ -1111,6 +1113,7 @@ def build_ns_flags_summary(
     ocr_regions_enabled: bool = False,
     ocr_regions_telemetry: Optional[Mapping[str, Any]] = None,
     ocr_bridge_backend: str = "none",
+    bar_zoom_repair_enabled: bool = False,
     replay_source: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Build ``ns_infer_flags.json`` payload with explicit unreferenced rest-bar note."""
@@ -1146,6 +1149,8 @@ def build_ns_flags_summary(
     ocr_bridge_spans_kept_omr = 0
     ocr_bridge_dummy_bbox_skipped = 0
     ocr_bridge_total_ms = 0.0
+    bar_zoom_repaired_bars = 0
+    bar_zoom_decode_calls = 0
     for f in page_flags.values():
         ob = f.get("ocr_bridge")
         if isinstance(ob, Mapping):
@@ -1153,6 +1158,10 @@ def build_ns_flags_summary(
             ocr_bridge_spans_kept_omr += int(ob.get("ocr_spans_kept_omr", 0) or 0)
             ocr_bridge_dummy_bbox_skipped += int(ob.get("ocr_dummy_bbox_skipped", 0) or 0)
             ocr_bridge_total_ms += float(ob.get("ocr_ms", 0.0) or 0.0)
+        bz = f.get("bar_zoom_repair")
+        if isinstance(bz, Mapping):
+            bar_zoom_repaired_bars += int(bz.get("n_repaired", 0) or 0)
+            bar_zoom_decode_calls += int(bz.get("n_decode_calls", 0) or 0)
     summ.update(
         {
             "n_pages": int(n_pages),
@@ -1185,6 +1194,9 @@ def build_ns_flags_summary(
             "ocr_bridge_spans_kept_omr": int(ocr_bridge_spans_kept_omr),
             "ocr_bridge_dummy_bbox_skipped": int(ocr_bridge_dummy_bbox_skipped),
             "ocr_bridge_total_ms": round(float(ocr_bridge_total_ms), 3),
+            "bar_zoom_repair_enabled": bool(bar_zoom_repair_enabled),
+            "bar_zoom_repaired_bars": int(bar_zoom_repaired_bars),
+            "bar_zoom_decode_calls": int(bar_zoom_decode_calls),
             **(
                 {"replay_source": str(replay_source)}
                 if replay_source is not None
@@ -1532,6 +1544,17 @@ def build_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
         help=(
             "Opt-in Two-Gear gutter-partitioned Mode-A/Mode-B band tiling & stitching "
             "(default: False so Gear-1 single-pass eval is unchanged)."
+        ),
+    )
+    ap.add_argument(
+        "--bar-zoom-repair",
+        dest="bar_zoom_repair",
+        action="store_true",
+        default=False,
+        help=(
+            "Opt-in Step 1 zero-retrain high-res broken-bar repair: crops broken-meter "
+            "system bands from native RGB at ~16 px/sp, re-decodes with scale_id=1, "
+            "and splices strictly verified repaired bars (default: False)."
         ),
     )
     ap.add_argument(
@@ -2568,6 +2591,7 @@ def main() -> int:
     n_ok_rust, n_ok_empty, n_ok_py, n_fail = _count_export_tags(page_flags, page_ids)
     print(f"[ns-infer] rust bin: {rust_bin if rust_avail else 'absent (python fallback)'}", flush=True)
     use_struct_mbr = bool(args.struct_mbr)
+    use_bar_zoom_repair = bool(getattr(args, "bar_zoom_repair", False))
     use_crop_dark_borders = bool(getattr(args, "crop_dark_borders", False))
     use_auto_bg_flat = bool(getattr(args, "auto_bg_flat", False))
     use_dewarp_2d_3band = bool(getattr(args, "dewarp_2d_3band", False))
@@ -2669,6 +2693,7 @@ def main() -> int:
                 ocr_regions_enabled=emit_ocr_active,
                 ocr_regions_telemetry=_ocr_telem,
                 ocr_bridge_backend=ocr_backend_name,
+                bar_zoom_repair_enabled=use_bar_zoom_repair,
             )
             _atomic_write_text(_flags_path, json.dumps(_flush_summ, indent=2))
 
@@ -3030,7 +3055,8 @@ def main() -> int:
                     _bridge_regions: Optional[list[Dict[str, Any]]] = None
                     _page_sys_y: Optional[list[Any]] = None
                     _extracted_regions: Optional[list[Dict[str, Any]]] = None
-                    if emit_ocr_active or ocr_requested or save_bekern_fh is not None:
+
+                    def _resolve_page_sys_y() -> Optional[list[Any]]:
                         _n_sys_hint = int(
                             selected_cand.get("emitted_sys")
                             or struct_mbr.count_emitted_systems(toks_clean)
@@ -3039,17 +3065,112 @@ def main() -> int:
                         _raw_page_sy = selected_cand.get("sys_y_norms")
                         if _raw_page_sy is None:
                             _raw_page_sy = selected_cand.get("sys_y")
-                        _page_sys_y = (
+                        _sy_valid = (
                             decode_flags.validate_sys_y_norms(
                                 _raw_page_sy, expected_n_systems=_n_sys_hint
                             )
                             if _n_sys_hint > 0
                             else None
                         )
-                        if _page_sys_y is None and not is_empty_abstention(toks_clean):
-                            _page_sys_y = _estimate_sys_y_norms_from_image(
+                        if _sy_valid is None and not is_empty_abstention(toks_clean):
+                            _sy_valid = _estimate_sys_y_norms_from_image(
                                 selected_work_rgb, n_systems=_n_sys_hint
                             )
+                        return _sy_valid
+
+                    if use_bar_zoom_repair and not is_empty_abstention(toks_clean):
+                        if bar_zoom_repair.find_broken_meter_bars(toks_clean):
+                            _page_sys_y = _resolve_page_sys_y()
+                            _bz_sp, _bz_sp_conf = staff_space_norm.estimate_staff_space_px(
+                                selected_work_rgb
+                            )
+                            _bz_est_sp = (
+                                float(_bz_sp)
+                                if (_bz_sp_conf >= 0.25 and math.isfinite(float(_bz_sp)) and float(_bz_sp) > 0.0)
+                                else bar_zoom_repair.DEFAULT_EST_SP_PX
+                            )
+
+                            def _decode_zoom_band(
+                                band_rgb: np.ndarray,
+                                *,
+                                y_range_norm: Sequence[float],
+                                scale_id: int = 1,
+                            ) -> list[str]:
+                                band_pil = (
+                                    Image.fromarray(band_rgb)
+                                    if isinstance(band_rgb, np.ndarray)
+                                    else band_rgb
+                                )
+                                band_t = uni_omr._pil_to_chw_tensor(band_pil).unsqueeze(0).to(device)
+                                band_aux: Dict[str, Any] = {}
+                                band_dec_args = SimpleNamespace(**vars(page_dec_args))
+                                band_dec_args.max_len = min(
+                                    int(getattr(page_dec_args, "max_len", 4096) or 4096),
+                                    2048,
+                                )
+                                _bz_use_bf16 = amp_dtype == torch.bfloat16
+                                _bz_amp_ctx = (
+                                    torch.autocast(device_type="cuda", dtype=amp_dtype)
+                                    if (device.type == "cuda" and amp_dtype is not None and not _bz_use_bf16)
+                                    else contextlib.nullcontext()
+                                )
+                                with torch.inference_mode(), _bz_amp_ctx:
+                                    b_seq, _, _, _ = E._decode_single_view(
+                                        model=model,
+                                        cfg=cfg,
+                                        img_t=band_t,
+                                        args=band_dec_args,
+                                        device=device,
+                                        use_bf16=_bz_use_bf16,
+                                        beam_size=1,
+                                        beam_length_penalty=0.6,
+                                        measure_beam_size=1,
+                                        compute_logprob=False,
+                                        ilms_alpha=0.0,
+                                        ilms_conf_thr=0.85,
+                                        mem_blank=mem_blank_cached,
+                                        aux_out=band_aux,
+                                        scale_id=int(scale_id),
+                                        y_range_norm=list(y_range_norm),
+                                    )
+                                b_ids = b_seq[0].detach().cpu().tolist()
+                                del band_t, b_seq
+                                b_toks = E.decode_uni_compat(
+                                    b_ids,
+                                    vocab_size=int(cfg.vocab_size),
+                                    skip_special=True,
+                                    text_spans=band_aux.get("text_spans"),
+                                )
+                                if eos_id not in b_ids[1:]:
+                                    b_toks = E.trim_truncated_tokens(
+                                        b_toks, vocab_size=int(cfg.vocab_size)
+                                    )
+                                return list(b_toks)
+
+                            toks_clean, _bz_stats = bar_zoom_repair.repair_broken_bars_highres(
+                                toks_clean,
+                                selected_work_rgb,
+                                _page_sys_y,
+                                _decode_zoom_band,
+                                est_sp_px=_bz_est_sp,
+                            )
+                        else:
+                            _bz_stats = {
+                                "n_broken_found": 0,
+                                "n_targeted": 0,
+                                "n_systems_cropped": 0,
+                                "n_decode_calls": 0,
+                                "n_repaired": 0,
+                                "n_rejected": 0,
+                                "repaired_bars": [],
+                                "rejected_bars": [],
+                                "elapsed_ms": 0.0,
+                            }
+                        pf["bar_zoom_repair"] = _bz_stats
+
+                    if emit_ocr_active or ocr_requested or save_bekern_fh is not None:
+                        if _page_sys_y is None:
+                            _page_sys_y = _resolve_page_sys_y()
                         _extracted_regions = extract_page_ocr_regions(
                             selected_cand,
                             tokens=toks_clean,
@@ -3273,6 +3394,7 @@ def main() -> int:
         ocr_regions_enabled=emit_ocr_active,
         ocr_regions_telemetry=_final_ocr_telem,
         ocr_bridge_backend=ocr_backend_name,
+        bar_zoom_repair_enabled=use_bar_zoom_repair,
     )
     _atomic_write_text(_flags_path, json.dumps(summ, indent=2))
     mbr_msg = (
