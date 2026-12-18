@@ -229,6 +229,133 @@ def _cfg_attr_bool(cfg: Any, attr: str) -> bool:
     return bool(getattr(cfg, attr, False))
 
 
+def _get_arg_or_key(obj: Any, name: str, default: Any = None) -> Any:
+    if obj is None:
+        return default
+    if isinstance(obj, Mapping):
+        return obj.get(name, default)
+    return getattr(obj, name, default)
+
+
+def compute_effective_sp(
+    raw_sp_px: float,
+    raw_h: int,
+    raw_w: int,
+    max_dim: int = 1536,
+    two_gear: bool = False,
+    target_gear2_sp: float = 14.5,
+) -> float:
+    """Compute effective staff-space in pixels after Gear-1 full-page or Gear-2 band scaling.
+
+    Gear-1 (``two_gear=False``) fits the full ``(raw_h, raw_w)`` page inside ``max_dim``
+    without upscaling (``min(1.0, max_dim / max(raw_h, raw_w))``), matching
+    ``_resize_fullpage_pil(..., min_max_dim=0)``.
+
+    Gear-2 (``two_gear=True``) tiles vertically into bands so ``raw_h`` does not crush
+    acuity, targeting ``target_gear2_sp`` (clamped to ``max_scale=2.5`` and the banded
+    width budget ``max_dim * (3584 / 1536)``, matching ``staff_space_norm.py``).
+    """
+    sp = float(raw_sp_px)
+    h = float(raw_h)
+    w = float(raw_w)
+    md = float(max_dim)
+    if (
+        not math.isfinite(sp)
+        or sp <= 0.0
+        or not math.isfinite(h)
+        or h <= 0.0
+        or not math.isfinite(w)
+        or w <= 0.0
+        or not math.isfinite(md)
+        or md <= 0.0
+    ):
+        return 0.0
+
+    if not two_gear:
+        scale = min(1.0, md / max(h, w))
+        return sp * scale
+
+    t_sp = float(target_gear2_sp)
+    if not math.isfinite(t_sp) or t_sp <= 0.0:
+        return 0.0
+    band_w_cap = md * (3584.0 / 1536.0)
+    scale = min(t_sp / sp, 2.5, band_w_cap / w)
+    return sp * scale
+
+
+def check_high_staff_and_acuity_contract(
+    args: Any,
+    model: Optional[nn.Module] = None,
+    strict: bool = True,
+) -> Dict[str, Any]:
+    """Enforce the 20+-staff & acuity pre-launch contract on training ``args`` and ``model``.
+
+    Checks:
+      1. If ``online_jit_render`` is enabled, ``online_jit_hwsim_max_parts >= 24``.
+      2. If ``fullpage_max_dim`` is provided on ``args``, ``fullpage_max_dim >= 1024``.
+      3. If ``model`` is provided with ``cfg.use_prose_layout_head=True`` AND either
+         ``cotrain_prose_head`` or ``train_prose_head_only`` is enabled on ``args``,
+         ``prose_layout_head`` must be present and have trainable parameters.
+    """
+    failures: List[str] = []
+
+    online_jit = bool(_get_arg_or_key(args, "online_jit_render", False))
+    hwsim_max_parts_raw = _get_arg_or_key(args, "online_jit_hwsim_max_parts", None)
+    hwsim_max_parts = int(hwsim_max_parts_raw) if hwsim_max_parts_raw is not None else 0
+    if online_jit and hwsim_max_parts < 24:
+        failures.append(
+            f"[Gate High-Staff Contract] online_jit_render=True requires "
+            f"online_jit_hwsim_max_parts >= 24 (got {hwsim_max_parts})."
+        )
+
+    fp_max_dim_raw = _get_arg_or_key(args, "fullpage_max_dim", None)
+    if fp_max_dim_raw is not None:
+        fp_max_dim = int(fp_max_dim_raw)
+        if fp_max_dim < 1024:
+            failures.append(
+                f"[Gate High-Staff Contract] fullpage_max_dim={fp_max_dim} < 1024 "
+                f"(silent downscale below 1024px is forbidden)."
+            )
+
+    cotrain_prose = bool(_get_arg_or_key(args, "cotrain_prose_head", False))
+    prose_only = bool(_get_arg_or_key(args, "train_prose_head_only", False))
+    prose_checked = False
+    if model is not None:
+        raw = _unwrap_model(model)
+        cfg = getattr(raw, "cfg", None)
+        use_prose_cfg = bool(getattr(cfg, "use_prose_layout_head", False)) if cfg is not None else False
+        if use_prose_cfg and (cotrain_prose or prose_only):
+            prose_checked = True
+            enc = getattr(raw, "encoder", None)
+            prose_head = getattr(enc, "prose_layout_head", None)
+            if prose_head is None:
+                prose_head = getattr(raw, "prose_layout_head", None)
+            if prose_head is None or not isinstance(prose_head, nn.Module):
+                failures.append(
+                    "[Gate High-Staff Contract] model.cfg.use_prose_layout_head=True and prose "
+                    "training requested, but prose_layout_head is missing."
+                )
+            else:
+                prose_params = list(prose_head.parameters())
+                if not prose_params or not any(p.requires_grad for p in prose_params):
+                    failures.append(
+                        "[Gate High-Staff Contract] prose_layout_head is present but has no "
+                        "trainable parameters (requires_grad=True)."
+                    )
+
+    if failures and strict:
+        raise PrelaunchGateError(" | ".join(failures))
+
+    return {
+        "passed": len(failures) == 0,
+        "errors": list(failures),
+        "online_jit_render": online_jit,
+        "online_jit_hwsim_max_parts": hwsim_max_parts_raw,
+        "fullpage_max_dim": fp_max_dim_raw,
+        "prose_head_checked": prose_checked,
+    }
+
+
 # ---------------------------------------------------------------------------
 # Gate 4.1: Programmatic Head-Bundle Guard
 # ---------------------------------------------------------------------------
@@ -1190,6 +1317,7 @@ def run_prelaunch_gate(
     opt: Any,
     gpu_ema: Optional[Any] = None,
     steps: int,
+    args: Optional[Any] = None,
     train_prose_head_only: bool = False,
     rlvr_grpo: bool = False,
     perf_gate: bool = False,
@@ -1237,6 +1365,14 @@ def run_prelaunch_gate(
         eff_dev = p0.device if p0 is not None else torch.device("cpu")
 
     report: Dict[str, Any] = {"skipped": False}
+
+    # 0. 20+-Staff & Acuity Contract Gate
+    if args is not None:
+        report["high_staff_acuity_contract"] = check_high_staff_and_acuity_contract(
+            args,
+            model=raw,
+            strict=True,
+        )
 
     # 1. Gate 4.1: Head-bundle guard
     if parent_cfg is not None:

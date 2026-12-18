@@ -441,7 +441,7 @@ def test_recipe_iter38_builds_valid_cli_for_local_and_colab_h100(tmp_path: Path)
     parser = train_uni_v2.build_arg_parser()
     defaults = parser.parse_args([])
     assert defaults.g11_directed_realhw_style_prob == 0.0
-    assert defaults.online_jit_hwsim_max_parts == 16
+    assert defaults.online_jit_hwsim_max_parts == 52
 
     for plat in ("local", "colab_h100"):
         cmd, _warns = iter_recipe.build_train_cmd(

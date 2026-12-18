@@ -122,6 +122,17 @@ resolves to the WSL stub and fails. Each crate also runs standalone —
   every single page completely standalone without relying on multiple sheets or
   prior-page `<prev_state>` carryover. Always use boundary-tolerant single-page
   decoding and `pseudo_consensus_filter.py` (`standalone_page_only=True`).
+- **`20+`-Staff Native Support & Zero Resolution-Excuse Rule (MANDATORY):**
+  Full orchestral/band conductor scores (`20–52` staves) are a first-class
+  `[P0]` target. Input resolution and visual-token bandwidth are part of model
+  capacity — NEVER treat downscaled single-pass resolution (e.g., `3.0 px/sp`)
+  as an external ceiling or excuse for `20+`-staff errors. Enforce
+  `hwsim_max_parts >= 24` (`52` orchestral target) and guarantee
+  `effective_sp >= 10.0 px` via Gear-2 `Thumb (512×512) || B4p/B4l`
+  (`band_tiler.py` Mode-A vertical staff-group slicing + Mode-B multi-system
+  packing & bar-aligned stitching) for any page whose single-pass Gear-1 resize
+  drops below `10.0 px` (`100%` of `20+`-staff pages). See
+  `docs/superpowers/specs/2026-12-18-20plus-staff-highres-architecture.md`.
 - **Calendar Compute Rule (Customer Decision — MANDATORY):**
   **December 2026: `0.00` Colab CU burn** — preserve all `301.79 CU` untouched.
   All December training, distillation, evaluation, and data harvests run on
@@ -194,6 +205,12 @@ resolves to the WSL stub and fails. Each crate also runs standalone —
   **converged Final v14 technical architecture spec** (Two-Gear `144M`,
   Safari/NPU ONNX contracts, 11-class `ProseLayoutHead`, packet splitter,
   two-mode stitcher, 5-layer verification & errata isolation).
+- `docs/superpowers/specs/2026-12-18-20plus-staff-highres-architecture.md` —
+  **`20–52` staff high-resolution architecture spec** (Adaptive Two-Gear
+  `effective_sp >= 10.0 px`, Mode-A/B `band_tiler`, `max_dec_len=12288` +
+  `NTK rope_base=100000`, lossless `beKern` compression, crop-first 4080S /
+  Jan H100 `colab_h100_highres`, `VerticalSpatialLayoutHead`, `jit_orch_stacker.py`,
+  `OP_MEASURE_REPEAT`, and 4-phase rollout).
 - `docs/superpowers/plans/2026-12-13-practical-edge-omr-library-plan.md` —
   **task-by-task implementation plan (`Tasks 1–10`)** paired with `goal.md`.
 - `todo.md` — the plan of record: verdicts, workstreams, experiment log.

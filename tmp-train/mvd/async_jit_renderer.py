@@ -127,7 +127,7 @@ HWSIM_ORCH_LANDSCAPE_BASES: Tuple[Tuple[int, int], ...] = (
     (2970, 2100),  # A3 landscape
     (3168, 2240),  # A3 landscape (bounded to avoid OOM)
 )
-DEFAULT_HWSIM_MAX_PARTS: int = 16
+DEFAULT_HWSIM_MAX_PARTS: int = 52
 
 # 40-slot era cycle: 23 x 20c_21c (57.5%), 10 x 19c (25.0%), 7 x 18c (17.5%)
 _ERA_CYCLE_40: Tuple[str, ...] = (
@@ -925,7 +925,7 @@ def _select_hwsim_page_geometry(
     """Select (page_w, page_h, is_landscape, dpi_bucket) for hw_sim rendering.
 
     For ``n_parts <= 16``, preserves the exact standard 4-bucket A4 portrait/landscape
-    geometry (30% landscape). For ``n_parts > 16`` (17..24-staff orchestral scores),
+    geometry (30% landscape). For ``n_parts > 16`` (17..52-staff orchestral scores),
     automatically prefers tall A3/B4 portrait (65%) or larger A3/B4 landscape (35%)
     canvases so vertical ``staff_space_px`` remains legible without OOM.
     """
@@ -1227,10 +1227,35 @@ def render_lilypond_page(
             xml_path = score_path
 
         total_xml_measures, total_staves = jit_lilypond.inspect_musicxml_structure(xml_path)
-        if total_xml_measures < 2 or total_staves > 12:
+        if total_xml_measures < 2 or total_staves > 52:
             return None
 
         style = jit_lilypond.sample_lilypond_style(seed=int(seed), fonts=fonts)
+        if total_staves > 12:
+            import dataclasses
+
+            # Ensure tall portrait conductor sheet when >16 staves sample a compact/landscape preset
+            if total_staves > 16 and (style.is_landscape or float(style.height_mm) < 275.0):
+                style = dataclasses.replace(
+                    style,
+                    paper_preset="B4",
+                    paper_size="b4",
+                    width_mm=250.0,
+                    height_mm=353.0,
+                    is_landscape=False,
+                )
+            avail_mm = max(
+                120.0,
+                float(style.height_mm)
+                - float(style.margin_top_mm)
+                - float(style.margin_bottom_mm)
+                - 18.0,
+            )
+            max_fit_pt = avail_mm / float(total_staves)
+            stave_cap_pt = 20.0 * (12.0 / float(total_staves)) ** 0.55
+            scaled_pt = round(max(6.0, min(float(style.staff_size), max_fit_pt, stave_cap_pt)), 2)
+            if scaled_pt < float(style.staff_size):
+                style = dataclasses.replace(style, staff_size=scaled_pt)
         start_m, end_m = jit_lilypond.choose_lilypond_measure_window(
             total_measures=total_xml_measures,
             total_staves=total_staves,

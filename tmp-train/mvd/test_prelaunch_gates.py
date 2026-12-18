@@ -1403,3 +1403,115 @@ def test_canary12_default_max_new_tokens_2560_and_seq_len_cap(tmp_path: Path) ->
     m_seq.cfg.max_seq_len = 700
     res_seq = pg.run_internal_canary12(m_seq, tok, mpath, torch.device("cpu"))
     assert res_seq["max_new_tokens"] == 700
+
+
+# ---------------------------------------------------------------------------
+# High-Staff (20+) & Acuity Pre-Launch Contract Gate
+# ---------------------------------------------------------------------------
+
+
+def test_high_staff_and_acuity_contract_parts_and_dim_and_prose() -> None:
+    from types import SimpleNamespace
+
+    # 1. online_jit_render=True with hwsim_max_parts < 24 raises PrelaunchGateError
+    bad_parts_args = SimpleNamespace(
+        online_jit_render=True,
+        online_jit_hwsim_max_parts=16,
+        fullpage_max_dim=1280,
+    )
+    with pytest.raises(pg.PrelaunchGateError, match="online_jit_hwsim_max_parts"):
+        pg.check_high_staff_and_acuity_contract(bad_parts_args)
+
+    # strict=False reports failure without raising
+    rep_non_strict = pg.check_high_staff_and_acuity_contract(bad_parts_args, strict=False)
+    assert rep_non_strict["passed"] is False
+    assert any("online_jit_hwsim_max_parts" in e for e in rep_non_strict["errors"])
+
+    # 2. online_jit_render=True with hwsim_max_parts >= 24 (24 and 52) passes
+    for ok_parts in (24, 52):
+        ok_args = SimpleNamespace(
+            online_jit_render=True,
+            online_jit_hwsim_max_parts=ok_parts,
+            fullpage_max_dim=1280,
+        )
+        rep = pg.check_high_staff_and_acuity_contract(ok_args)
+        assert rep["passed"] is True
+        assert rep["errors"] == []
+
+    # When online_jit_render=False, hwsim_max_parts < 24 does not fail
+    off_jit_args = SimpleNamespace(
+        online_jit_render=False,
+        online_jit_hwsim_max_parts=16,
+        fullpage_max_dim=1024,
+    )
+    assert pg.check_high_staff_and_acuity_contract(off_jit_args)["passed"] is True
+
+    # 3. fullpage_max_dim < 1024 raises PrelaunchGateError
+    bad_dim_args = SimpleNamespace(
+        online_jit_render=False,
+        online_jit_hwsim_max_parts=52,
+        fullpage_max_dim=768,
+    )
+    with pytest.raises(pg.PrelaunchGateError, match="fullpage_max_dim"):
+        pg.check_high_staff_and_acuity_contract(bad_dim_args)
+
+    # 4. ProseLayoutHead trainability check when use_prose_layout_head=True + prose training requested
+    class _FakeProseModel(nn.Module):
+        def __init__(self, *, has_head: bool = True, trainable: bool = True) -> None:
+            super().__init__()
+            self.cfg = uni_omr_v2.UniOMRv2Config(
+                d_model=64,
+                n_heads=4,
+                n_kv_heads=2,
+                n_dec_layers=1,
+                use_prose_layout_head=True,
+            )
+            self.encoder = nn.Module()
+            if has_head:
+                head = nn.Linear(8, 4)
+                for p in head.parameters():
+                    p.requires_grad_(trainable)
+                self.encoder.prose_layout_head = head
+            else:
+                self.encoder.prose_layout_head = None
+
+    prose_args = SimpleNamespace(
+        online_jit_render=True,
+        online_jit_hwsim_max_parts=52,
+        fullpage_max_dim=1536,
+        cotrain_prose_head=True,
+        train_prose_head_only=False,
+    )
+    assert pg.check_high_staff_and_acuity_contract(prose_args, model=_FakeProseModel(has_head=True, trainable=True))["passed"] is True
+
+    with pytest.raises(pg.PrelaunchGateError, match="prose_layout_head is missing"):
+        pg.check_high_staff_and_acuity_contract(prose_args, model=_FakeProseModel(has_head=False))
+
+    with pytest.raises(pg.PrelaunchGateError, match="no trainable parameters"):
+        pg.check_high_staff_and_acuity_contract(prose_args, model=_FakeProseModel(has_head=True, trainable=False))
+
+    # run_prelaunch_gate invokes check_high_staff_and_acuity_contract when args is provided
+    tiny = _make_tiny_v2().train()
+    opt = train_uni_v2.build_optimizer_v2(tiny, optimizer_name="adamw", lr=1e-3, weight_decay=0.01)
+    with pytest.raises(pg.PrelaunchGateError, match="online_jit_hwsim_max_parts"):
+        pg.run_prelaunch_gate(model=tiny, opt=opt, steps=5000, args=bad_parts_args)
+    rep_gate = pg.run_prelaunch_gate(model=tiny, opt=opt, steps=5000, args=ok_args)
+    assert rep_gate["high_staff_acuity_contract"]["passed"] is True
+
+
+def test_compute_effective_sp_tableaux_52_gear1_fails_gear2_passes() -> None:
+    # 52-staff Mussorgsky/Ravel Tableaux conductor score at 300 DPI (2480x3508) and 420 DPI (3508x4960)
+    for raw_sp, raw_h, raw_w in (
+        (12.0, 3508, 2480),
+        (8.5, 3508, 2480),
+        (14.5, 4960, 3508),
+    ):
+        g1_sp = pg.compute_effective_sp(raw_sp, raw_h, raw_w, max_dim=1536, two_gear=False)
+        g2_sp = pg.compute_effective_sp(raw_sp, raw_h, raw_w, max_dim=1536, two_gear=True, target_gear2_sp=14.5)
+        assert g1_sp < 10.0, f"Expected Gear-1 to fall below 10px on 52-staff tableaux, got {g1_sp:.2f}"
+        assert g2_sp >= 10.0, f"Expected Gear-2 to achieve >=10px on 52-staff tableaux, got {g2_sp:.2f}"
+
+    # Invalid / degenerate inputs return 0.0 cleanly
+    assert pg.compute_effective_sp(0.0, 3508, 2480) == 0.0
+    assert pg.compute_effective_sp(12.0, 0, 2480) == 0.0
+    assert pg.compute_effective_sp(12.0, 3508, 2480, max_dim=0) == 0.0

@@ -1571,7 +1571,7 @@ def test_render_hw_sim_page_supports_up_to_16_parts(tmp_path: Path) -> None:
         )
     assert seen_max_parts == [12], f"Expected max_parts=12 for 12-part score, got {seen_max_parts}"
 
-    # 17 parts still rejected (> 16)
+    # Explicit hwsim_max_parts=16 rejects 17 parts (> 16), while default 52 accepts >16 and rejects 53
     seen_max_parts.clear()
     with (
         mock.patch.object(hw_mc, "parse_score", return_value=_FakeParsed(17, 8)),
@@ -1585,8 +1585,43 @@ def test_render_hw_sim_page_supports_up_to_16_parts(tmp_path: Path) -> None:
             draw_idx=1,
             era_styles=era_styles,
             modern_preset_names=(),
+            hwsim_max_parts=16,
         )
     assert res17 is None
+    assert seen_max_parts == []
+
+    # Default 52 accepts 52 parts and rejects 53
+    seen_max_parts.clear()
+    with (
+        mock.patch.object(hw_mc, "parse_score", return_value=_FakeParsed(52, 8)),
+        mock.patch.object(hw_ren, "render_score_handwritten", side_effect=_fake_render_handwritten),
+        mock.patch("hw_score_sim.styles.get_style", return_value="dummy_style"),
+    ):
+        ajr.render_hw_sim_page(
+            score_entry={"path": str(fake_score), "work_id": "orch52", "source": "test"},
+            out_png=tmp_path / "out52.png",
+            seed=101,
+            draw_idx=1,
+            era_styles=era_styles,
+            modern_preset_names=(),
+        )
+    assert seen_max_parts == [52]
+
+    seen_max_parts.clear()
+    with (
+        mock.patch.object(hw_mc, "parse_score", return_value=_FakeParsed(53, 8)),
+        mock.patch.object(hw_ren, "render_score_handwritten", side_effect=_fake_render_handwritten),
+        mock.patch("hw_score_sim.styles.get_style", return_value="dummy_style"),
+    ):
+        res53 = ajr.render_hw_sim_page(
+            score_entry={"path": str(fake_score), "work_id": "orch53", "source": "test"},
+            out_png=tmp_path / "out53.png",
+            seed=102,
+            draw_idx=1,
+            era_styles=era_styles,
+            modern_preset_names=(),
+        )
+    assert res53 is None
     assert seen_max_parts == []
 
 
@@ -1697,11 +1732,11 @@ def test_tail_buckets_never_diluted_by_generic_jit_pop(tmp_path: Path) -> None:
 
 
 def test_hwsim_max_parts_default_16_and_iter38_24_upgrade(tmp_path: Path) -> None:
-    """iter38: configurable hwsim_max_parts (default 16, iter38=24) with A3/B4 geometry & telemetry."""
+    """Configurable hwsim_max_parts (default 52, iter38=24) with A3/B4 geometry & telemetry."""
     cat_path = tmp_path / "cat_max_parts.jsonl"
     cat_path.write_text("", encoding="utf-8")
 
-    # 1. Default AsyncJitRenderer / AsyncJitRenderPool preserves hwsim_max_parts=16 in attr & stats
+    # 1. Default AsyncJitRenderer / AsyncJitRenderPool preserves DEFAULT_HWSIM_MAX_PARTS=52 in attr & stats
     pool_default = ajr.AsyncJitRenderer(
         catalog_path=cat_path,
         n_workers=0,
@@ -1710,8 +1745,9 @@ def test_hwsim_max_parts_default_16_and_iter38_24_upgrade(tmp_path: Path) -> Non
         temp_dir=tmp_path / "pool_def",
     )
     try:
-        assert pool_default.hwsim_max_parts == 16
-        assert pool_default.stats()["hwsim_max_parts"] == 16
+        assert ajr.DEFAULT_HWSIM_MAX_PARTS == 52
+        assert pool_default.hwsim_max_parts == 52
+        assert pool_default.stats()["hwsim_max_parts"] == 52
     finally:
         pool_default.close()
 
@@ -1820,7 +1856,7 @@ def test_hwsim_max_parts_default_16_and_iter38_24_upgrade(tmp_path: Path) -> Non
 
     era_styles = {"18c": ["s18"], "19c": ["s19"], "20c_21c": ["s20"]}
 
-    # 4a. Default hwsim_max_parts=16 rejects n_parts=20
+    # 4a. Explicit hwsim_max_parts=16 rejects n_parts=20
     seen_calls.clear()
     with (
         mock.patch.object(hw_mc, "parse_score", return_value=_FakeParsed(20, 8)),
@@ -1834,6 +1870,7 @@ def test_hwsim_max_parts_default_16_and_iter38_24_upgrade(tmp_path: Path) -> Non
             draw_idx=1,
             era_styles=era_styles,
             modern_preset_names=(),
+            hwsim_max_parts=16,
         )
     assert res_def_20 is None
     assert seen_calls == []
@@ -2003,5 +2040,59 @@ def test_hwsim_max_parts_default_16_and_iter38_24_upgrade(tmp_path: Path) -> Non
             hwsim_max_parts=24,
         )
     assert res_nested_ok is not None
+
+
+def test_render_lilypond_page_lifts_staves_cap_to_52_with_staff_size_scaling(tmp_path: Path) -> None:
+    """render_lilypond_page accepts up to 52 staves (scaling staff_size for >12 staves) and rejects 53."""
+    import jit_lilypond as jl
+
+    fake_xml = tmp_path / "orch_lp.musicxml"
+    fake_xml.write_text("<score-partwise/>", encoding="utf-8")
+    captured_styles: List[Any] = []
+
+    def _capture_render(*args: Any, **kwargs: Any) -> None:
+        captured_styles.append(kwargs.get("style_override"))
+        return None
+
+    base_style = jl.sample_lilypond_style(seed=77)
+    assert base_style.staff_size > 10.0
+
+    # 1. 24 and 52 staves proceed to render_musicxml_lilypond with scaled-down staff_size
+    for n_staves in (24, 52):
+        captured_styles.clear()
+        with (
+            mock.patch.object(jl, "inspect_musicxml_structure", return_value=(16, n_staves)),
+            mock.patch.object(jl, "sample_lilypond_style", return_value=base_style),
+            mock.patch.object(jl, "slice_musicxml_measures", return_value=fake_xml),
+            mock.patch.object(jl, "render_musicxml_lilypond", side_effect=_capture_render),
+        ):
+            ajr.render_lilypond_page(
+                score_entry={"path": str(fake_xml), "work_id": f"lp_{n_staves}"},
+                out_png=tmp_path / f"lp_{n_staves}.png",
+                seed=77,
+                timeout_sec=30.0,
+                tools=object(),
+            )
+        assert len(captured_styles) >= 1
+        assert captured_styles[0].staff_size < base_style.staff_size
+        assert captured_styles[0].staff_size >= 6.0
+        assert captured_styles[0].is_landscape is False
+
+    # 2. 53 staves is rejected (> 52 cap)
+    captured_styles.clear()
+    with (
+        mock.patch.object(jl, "inspect_musicxml_structure", return_value=(16, 53)),
+        mock.patch.object(jl, "render_musicxml_lilypond", side_effect=_capture_render),
+    ):
+        res53 = ajr.render_lilypond_page(
+            score_entry={"path": str(fake_xml), "work_id": "lp_53"},
+            out_png=tmp_path / "lp_53.png",
+            seed=77,
+            timeout_sec=30.0,
+            tools=object(),
+        )
+    assert res53 is None
+    assert captured_styles == []
+
 
 

@@ -1285,15 +1285,17 @@ def _init_decode_out_extra(
     *,
     batch_idx: Optional[int] = None,
 ) -> Optional[Dict[str, Any]]:
-    """Build ``out_extra`` dict for ``band_bias_alpha`` / ``eos_progress_gate`` / ``enc_valid_mask`` / ``use_query_spatial_bias``."""
+    """Build ``out_extra`` dict for ``band_bias_alpha`` / ``eos_progress_gate`` / ``enc_valid_mask`` / ``use_query_spatial_bias`` / ``coord_moments_fg``."""
     enc_vm = router_info.get("enc_valid_mask")
     has_enc_vm = enc_vm is not None and not bool(enc_vm.all().item())
     use_qsb = bool(getattr(getattr(model, "cfg", None), "use_query_spatial_bias", False))
+    has_ca_moments = router_info.get("coord_moments_fg") is not None
     if (
         getattr(model, "band_bias_alpha", None) is None
         and getattr(model, "eos_progress_gate", None) is None
         and not has_enc_vm
         and not use_qsb
+        and not has_ca_moments
     ):
         return None
     extra: Dict[str, Any] = {
@@ -1329,6 +1331,8 @@ def _init_decode_out_extra(
         extra["mem_y_norm"] = _slice_b(router_info["mem_y_norm"])
     if has_enc_vm and enc_vm is not None:
         extra["enc_valid_mask"] = _slice_b(enc_vm)
+    if has_ca_moments:
+        extra["coord_moments_fg"] = _slice_b(router_info["coord_moments_fg"])
     return extra
 
 
@@ -1338,6 +1342,8 @@ def _expand_decode_out_extra(
     sys_counts: Sequence[int],
     staff_def_counts: Sequence[int],
     device: torch.device,
+    *,
+    include_ca_stats: bool = True,
 ) -> Optional[Dict[str, Any]]:
     """Expand a single-item ``out_extra`` to ``n_active`` beam hypotheses."""
     if base_extra is None:
@@ -1361,6 +1367,8 @@ def _expand_decode_out_extra(
         out["mem_y_norm"] = _exp(base_extra["mem_y_norm"])
     if "enc_valid_mask" in base_extra:
         out["enc_valid_mask"] = _exp(base_extra["enc_valid_mask"])
+    if include_ca_stats and "coord_moments_fg" in base_extra:
+        out["coord_moments_fg"] = _exp(base_extra["coord_moments_fg"])
     return out
 
 
@@ -1372,12 +1380,15 @@ def _encode_image_compat(
     return_aux: bool = False,
     scale_id: Optional[Any] = None,
     y_range_norm: Optional[Any] = None,
+    want_ca_xy_stats: bool = False,
 ) -> Any:
-    """Call ``model.encode_image`` forwarding ``scale_id`` / ``y_range_norm`` only when provided."""
+    """Call ``model.encode_image`` forwarding ``scale_id`` / ``y_range_norm`` / ``want_ca_xy_stats`` only when provided."""
     enc_kwargs: Dict[str, Any] = dict(
         keep_ratio_override=keep_ratio_override,
         return_aux=return_aux,
     )
+    if want_ca_xy_stats:
+        enc_kwargs["want_ca_xy_stats"] = True
     if scale_id is not None:
         enc_kwargs["scale_id"] = (
             scale_id.to(device=images.device, dtype=torch.long)
@@ -1488,6 +1499,7 @@ def generate_constrained(
     enforce_declared_staff_cap: bool = False,
     scale_id: Optional[Any] = None,
     y_range_norm: Optional[Any] = None,
+    want_ca_xy_stats: bool = False,
 ) -> Any:
     """KV-cached greedy decoding with per-item ``grammar.PrefixState`` masking.
 
@@ -1510,6 +1522,7 @@ def generate_constrained(
         return_aux=need_aux,
         scale_id=scale_id,
         y_range_norm=y_range_norm,
+        want_ca_xy_stats=want_ca_xy_stats,
     )
     coord_feat = router_info.get("coord_feat")
     B = int(images.shape[0])
@@ -1589,6 +1602,10 @@ def generate_constrained(
     gen_extra = _init_decode_out_extra(model, router_info, B, device)
     want_sys_y = getattr(model, "sys_y_head", None) is not None
     sys_y_traces: Optional[List[List[Optional[float]]]] = [[] for _ in range(B)] if want_sys_y else None
+    want_ca = bool(want_ca_xy_stats and gen_extra is not None and gen_extra.get("coord_moments_fg") is not None)
+    ca_xy_traces: Optional[List[List[List[float]]]] = [[] for _ in range(B)] if want_ca else None
+    want_ca = bool(want_ca_xy_stats and gen_extra is not None and gen_extra.get("coord_moments_fg") is not None)
+    ca_xy_traces: Optional[List[torch.Tensor]] = [] if want_ca else None
 
     for _ in range(max_len):
         dec_kwargs: Dict[str, Any] = dict(
@@ -1599,9 +1616,17 @@ def generate_constrained(
         )
         if past_kvs is None and coord_feat is not None:
             dec_kwargs["coord_feat"] = coord_feat
+        if gen_extra is not None:
+            gen_extra.pop("ca_xy_stats", None)
         logits, _, sys_y_step, past_kvs = _decode_tokens_step(
             model, cur_ids, out_extra=gen_extra, return_sys_y=want_sys_y, **dec_kwargs
         )
+        if ca_xy_traces is not None and gen_extra is not None:
+            _ca_s = gen_extra.get("ca_xy_stats")
+            if isinstance(_ca_s, torch.Tensor):
+                ca_xy_traces.append(_ca_s[:, -1:, :].detach().float().cpu())
+            else:
+                ca_xy_traces.append(torch.zeros((B, 1, 4), dtype=torch.float32))
         if sys_y_traces is not None:
             if isinstance(sys_y_step, torch.Tensor) and sys_y_step.ndim == 2:
                 _sy_vals = sys_y_step[:, -1].detach().float().cpu().tolist()
@@ -1687,6 +1712,8 @@ def generate_constrained(
         cur_ids = next_tok.unsqueeze(1)
 
     seq = torch.cat(out_tokens, dim=1)
+    if ca_xy_traces is not None and ca_xy_traces:
+        router_info["ca_xy_stats"] = torch.cat(ca_xy_traces, dim=1)
     if can_decode_text:
         router_info["text_spans"] = text_spans_per_batch[0] if B == 1 else text_spans_per_batch
     if sys_y_traces is not None:
@@ -1774,6 +1801,7 @@ def generate_conf_gated_ilms(
     enforce_declared_staff_cap: bool = False,
     scale_id: Optional[Any] = None,
     y_range_norm: Optional[Any] = None,
+    want_ca_xy_stats: bool = False,
 ) -> Any:
     """KV-cached greedy/FSA decoding with promoted ``i13-18b`` confidence-gated lazy ILMS.
 
@@ -1803,6 +1831,7 @@ def generate_conf_gated_ilms(
         return_aux=need_aux,
         scale_id=scale_id,
         y_range_norm=y_range_norm,
+        want_ca_xy_stats=want_ca_xy_stats,
     )
     coord_feat = router_info.get("coord_feat")
     sys_preds = _extract_sys_count_pred(aux_enc, 1)
@@ -1901,6 +1930,8 @@ def generate_conf_gated_ilms(
     orig_extra = _init_decode_out_extra(model, router_info, 1, device)
     want_sys_y = getattr(model, "sys_y_head", None) is not None
     sys_y_trace: Optional[List[Optional[float]]] = [] if want_sys_y else None
+    want_ca = bool(want_ca_xy_stats and orig_extra is not None and orig_extra.get("coord_moments_fg") is not None)
+    ca_xy_trace: Optional[List[torch.Tensor]] = [] if want_ca else None
     blank_extra: Optional[Dict[str, Any]] = None
     if blank_rinfo is not None:
         blank_extra = _init_decode_out_extra(model, blank_rinfo, 1, device)
@@ -1927,9 +1958,17 @@ def generate_conf_gated_ilms(
         )
         if past_orig is None and coord_feat is not None:
             orig_kwargs["coord_feat"] = coord_feat
+        if orig_extra is not None:
+            orig_extra.pop("ca_xy_stats", None)
         logits_o, _, sys_y_step, past_orig = _decode_tokens_step(
             model, cur_t, out_extra=orig_extra, return_sys_y=want_sys_y, **orig_kwargs
         )
+        if ca_xy_trace is not None and orig_extra is not None:
+            _ca_o = orig_extra.get("ca_xy_stats")
+            if isinstance(_ca_o, torch.Tensor):
+                ca_xy_trace.append(_ca_o[:, -1:, :].detach().float().cpu())
+            else:
+                ca_xy_trace.append(torch.zeros((1, 1, 4), dtype=torch.float32))
         if sys_y_trace is not None:
             if isinstance(sys_y_step, torch.Tensor) and sys_y_step.ndim == 2:
                 sys_y_trace.append(float(sys_y_step[0, -1].item()))
@@ -2062,6 +2101,8 @@ def generate_conf_gated_ilms(
         cur_id = tok_id
 
     seq = torch.tensor([out_ids], dtype=torch.long, device=device)
+    if ca_xy_trace is not None and ca_xy_trace:
+        router_info["ca_xy_stats"] = torch.cat(ca_xy_trace, dim=1)
     if can_decode_text:
         router_info["text_spans"] = text_spans
     if sys_y_trace is not None:
@@ -2117,6 +2158,7 @@ def generate_mtp_spec(
     use_static_kv: bool = True,
     scale_id: Optional[Any] = None,
     y_range_norm: Optional[Any] = None,
+    want_ca_xy_stats: bool = False,
 ) -> Any:
     """MTP-k self-speculative KV-cached decoding using ``model.mtp_heads``.
 
@@ -2189,6 +2231,7 @@ def generate_mtp_spec(
                     if isinstance(y_range_norm, torch.Tensor) and y_range_norm.ndim >= 2 and int(y_range_norm.shape[0]) == B
                     else y_range_norm
                 ),
+                want_ca_xy_stats=want_ca_xy_stats,
             )
             seqs_b.append(s_b[0])
             tot_prop += int(st_b["draft_proposed"])
@@ -2252,6 +2295,7 @@ def generate_mtp_spec(
         return_aux=need_aux,
         scale_id=scale_id,
         y_range_norm=y_range_norm,
+        want_ca_xy_stats=want_ca_xy_stats,
     )
     coord_feat = router_info.get("coord_feat")
     sys_preds = _extract_sys_count_pred(aux_enc, B)
@@ -2546,6 +2590,8 @@ def generate_mtp_spec(
     gen_extra = _init_decode_out_extra(model, router_info, B, device)
     want_sys_y = getattr(model, "sys_y_head", None) is not None
     sys_y_traces: Optional[List[List[Optional[float]]]] = [[] for _ in range(B)] if want_sys_y else None
+    want_ca = bool(want_ca_xy_stats and gen_extra is not None and gen_extra.get("coord_moments_fg") is not None)
+    ca_xy_traces: Optional[List[List[List[float]]]] = [[] for _ in range(B)] if want_ca else None
     static_cap: Optional[int] = None
     if use_static_kv and hasattr(model, "precompute_cross_kv"):
         # Reserve room for BOS + max_len + MTP drafts + temporary UTF-8 text span.
@@ -2572,6 +2618,15 @@ def generate_mtp_spec(
     logits0, mtp0, sys_y0, past_kvs = _decode_tokens_step(
         model, bos, out_extra=gen_extra, return_sys_y=want_sys_y, **step0_kwargs
     )
+    if ca_xy_traces is not None and gen_extra is not None:
+        _ca0 = gen_extra.get("ca_xy_stats")
+        if isinstance(_ca0, torch.Tensor) and _ca0.ndim == 3:
+            _ca0_list = _ca0[:, -1, :].detach().float().cpu().tolist()
+            for b in range(B):
+                ca_xy_traces[b].append(_ca0_list[b])
+        else:
+            for b in range(B):
+                ca_xy_traces[b].append([0.0, 0.0, 0.0, 0.0])
     if sys_y_traces is not None:
         if isinstance(sys_y0, torch.Tensor) and sys_y0.ndim == 2:
             _s0_vals = sys_y0[:, -1].detach().float().cpu().tolist()
@@ -2633,7 +2688,7 @@ def generate_mtp_spec(
             strict_grammar=strict_grammar,
             device=device,
             max_lp_drop=measure_beam_lp,
-            base_extra=gen_extra,
+            base_extra=({k: v for k, v in gen_extra.items() if k not in ("coord_moments_fg", "ca_xy_stats")} if gen_extra is not None else None),
             bar_start_sys_count=bar_start_sys_count,
             bar_start_staff_def_count=bar_start_staff_def_count,
         )
@@ -2643,6 +2698,8 @@ def generate_mtp_spec(
             out_ids[bar_start_idx:] = [[t] for t in best_toks]
             if sys_y_traces is not None:
                 sys_y_traces[0] = sys_y_traces[0][:bar_start_idx]
+            if ca_xy_traces is not None:
+                ca_xy_traces[0] = ca_xy_traces[0][:bar_start_idx]
             total_sys_counts[0] = sum(1 for row in out_ids if row[0] == sys_id)
             if staff_def_id is not None:
                 _sdef = int(staff_def_id)
@@ -2696,6 +2753,12 @@ def generate_mtp_spec(
                             sys_y_traces[0].extend(float(x) for x in prefill_sys_y[0].detach().float().cpu().tolist())
                         else:
                             sys_y_traces[0].extend([None] * len(best_toks[:-1]))
+                    if ca_xy_traces is not None and prefill_extra is not None:
+                        _pca = prefill_extra.get("ca_xy_stats")
+                        if isinstance(_pca, torch.Tensor) and _pca.ndim == 3:
+                            ca_xy_traces[0].extend(_pca[0].detach().float().cpu().tolist())
+                        else:
+                            ca_xy_traces[0].extend([[0.0, 0.0, 0.0, 0.0]] * len(best_toks[:-1]))
                 else:
                     past_kvs = kv0
                 cur_tok = [best_toks[-1]]
@@ -2758,6 +2821,8 @@ def generate_mtp_spec(
             else:
                 gen_extra["sys_emitted_offset"] = torch.zeros(B, dtype=torch.float32, device=device)
                 gen_extra["staves_emitted_offset"] = torch.zeros(B, dtype=torch.float32, device=device)
+        if gen_extra is not None:
+            gen_extra.pop("ca_xy_stats", None)
         v_logits, v_mtp, v_sys_y, new_past_kvs = _decode_tokens_step(
             model,
             verify_ids,
@@ -2767,6 +2832,11 @@ def generate_mtp_spec(
             return_mtp=(n_mtp > 0),
             past_kvs=past_kvs,
             use_cache=True,
+        )
+        v_ca_cpu: Optional[List[List[List[float]]]] = (
+            gen_extra["ca_xy_stats"].detach().float().cpu().tolist()
+            if (ca_xy_traces is not None and gen_extra is not None and isinstance(gen_extra.get("ca_xy_stats"), torch.Tensor))
+            else None
         )
         v_sys_y_cpu: Optional[List[List[float]]] = (
             v_sys_y.detach().float().cpu().tolist()
@@ -2786,15 +2856,22 @@ def generate_mtp_spec(
         draft_proposed += m
 
         def _record_sys_y_col(col_idx: int) -> None:
-            if sys_y_traces is None:
-                return
-            for _b in range(B):
-                if finished[_b]:
-                    sys_y_traces[_b].append(None)
-                elif v_sys_y_cpu is not None and _b < len(v_sys_y_cpu) and col_idx < len(v_sys_y_cpu[_b]):
-                    sys_y_traces[_b].append(float(v_sys_y_cpu[_b][col_idx]))
-                else:
-                    sys_y_traces[_b].append(None)
+            if sys_y_traces is not None:
+                for _b in range(B):
+                    if finished[_b]:
+                        sys_y_traces[_b].append(None)
+                    elif v_sys_y_cpu is not None and _b < len(v_sys_y_cpu) and col_idx < len(v_sys_y_cpu[_b]):
+                        sys_y_traces[_b].append(float(v_sys_y_cpu[_b][col_idx]))
+                    else:
+                        sys_y_traces[_b].append(None)
+            if ca_xy_traces is not None:
+                for _b in range(B):
+                    if finished[_b]:
+                        ca_xy_traces[_b].append([0.0, 0.0, 0.0, 0.0])
+                    elif v_ca_cpu is not None and _b < len(v_ca_cpu) and col_idx < len(v_ca_cpu[_b]):
+                        ca_xy_traces[_b].append(v_ca_cpu[_b][col_idx])
+                    else:
+                        ca_xy_traces[_b].append([0.0, 0.0, 0.0, 0.0])
 
         n_acc = 0
         mismatched = False
@@ -2867,6 +2944,16 @@ def generate_mtp_spec(
 
     elapsed = max(1e-6, time.perf_counter() - t0)
     seq = torch.tensor(out_ids, dtype=torch.long, device=device).transpose(0, 1).contiguous()
+    if ca_xy_traces is not None:
+        max_ca_t = max((len(c) for c in ca_xy_traces), default=0)
+        if max_ca_t > 0:
+            ca_t = torch.zeros((B, max_ca_t, 4), dtype=torch.float32)
+            for _b, _c in enumerate(ca_xy_traces):
+                if _c:
+                    ca_t[_b, : len(_c)] = torch.tensor(_c, dtype=torch.float32)
+            router_info["ca_xy_stats"] = ca_t
+        else:
+            router_info["ca_xy_stats"] = torch.zeros((B, 0, 4), dtype=torch.float32)
     if can_decode_text:
         router_info["text_spans"] = text_spans_per_batch[0] if B == 1 else text_spans_per_batch
     if sys_y_traces is not None:
@@ -2982,6 +3069,7 @@ def generate_beam(
     enforce_declared_staff_cap: bool = False,
     scale_id: Optional[Any] = None,
     y_range_norm: Optional[Any] = None,
+    want_ca_xy_stats: bool = False,
 ) -> Any:
     """KV-cached, length-normalized, FSA-grammar-constrained beam search.
 
@@ -3011,6 +3099,7 @@ def generate_beam(
         return_aux=need_aux,
         scale_id=scale_id,
         y_range_norm=y_range_norm,
+        want_ca_xy_stats=want_ca_xy_stats,
     )
     coord_feat = router_info.get("coord_feat")
     B = int(images.shape[0])
@@ -3068,6 +3157,8 @@ def generate_beam(
     text_spans_per_batch: List[List[List[int]]] = [[] for _ in range(B)]
     want_sys_y = getattr(model, "sys_y_head", None) is not None
     sys_y_traces: Optional[List[List[Optional[float]]]] = [[] for _ in range(B)] if want_sys_y else None
+    want_ca = bool(want_ca_xy_stats and router_info.get("coord_moments_fg") is not None)
+    ca_xy_traces: Optional[List[List[List[float]]]] = [[] for _ in range(B)] if want_ca else None
 
     best_seqs: List[List[int]] = []
     lp_exp = float(length_penalty)
@@ -3096,6 +3187,8 @@ def generate_beam(
         )
         if init_kvs0 is None and coord_feat_b is not None:
             prefill_kwargs["coord_feat"] = coord_feat_b
+        if base_extra_b is not None:
+            base_extra_b.pop("ca_xy_stats", None)
         logits0, _, sys_y0, past_kvs0 = _decode_tokens_step(
             model, bos_b, out_extra=base_extra_b, return_sys_y=want_sys_y, **prefill_kwargs
         )
@@ -3103,6 +3196,11 @@ def generate_beam(
             float(sys_y0[0, -1].item())
             if (want_sys_y and isinstance(sys_y0, torch.Tensor) and sys_y0.ndim == 2)
             else None
+        )
+        ca0_val: List[float] = (
+            base_extra_b["ca_xy_stats"][0, -1, :].detach().float().cpu().tolist()
+            if (want_ca and base_extra_b is not None and isinstance(base_extra_b.get("ca_xy_stats"), torch.Tensor))
+            else [0.0, 0.0, 0.0, 0.0]
         )
         step_gate_probs = getattr(model, "_last_text_gate_prob", None) if _text_open_ids_list else None
         if isinstance(step_gate_probs, torch.Tensor):
@@ -3112,7 +3210,7 @@ def generate_beam(
         # so slicing [:n_active] is zero-copy and safe on all SDPA backends.
         base_cross_kvs = _extract_cross_kvs(past_kvs0, expand_beam=beam_size)
 
-        # Active beam tuples: (tokens, raw_score, grammar_state, guard_state, pending_close, text_spans, sys_y_trace)
+        # Active beam tuples: (tokens, raw_score, grammar_state, guard_state, pending_close, text_spans, sys_y_trace, ca_trace)
         init_state = (
             _make_grammar_state(
                 vocab_size,
@@ -3142,19 +3240,21 @@ def generate_beam(
                 bool,
                 List[List[int]],
                 List[Optional[float]],
+                List[List[float]],
             ]
-        ] = [([], 0.0, init_state, init_guard, False, [], [s0_val] if want_sys_y else [])]
-        # Completed beam tuples: (norm_score, raw_score, tokens, text_spans, sys_y_trace)
-        finished_beams: List[Tuple[float, float, List[int], List[List[int]], List[Optional[float]]]] = []
+        ] = [([], 0.0, init_state, init_guard, False, [], [s0_val] if want_sys_y else [], [ca0_val] if want_ca else [])]
+        # Completed beam tuples: (norm_score, raw_score, tokens, text_spans, sys_y_trace, ca_trace)
+        finished_beams: List[Tuple[float, float, List[int], List[List[int]], List[Optional[float]], List[List[float]]]] = []
 
         step_logits = logits0[:, -1, :].float().cpu()  # (1, V)
         past_kvs: List[Any] = past_kvs0
 
         for step_idx in range(max_len):
             step_sys_y: Optional[List[float]] = None
+            step_ca_xy: Optional[List[List[float]]] = None
             if step_idx > 0:
                 cur_ids = torch.tensor(
-                    [[beam_toks[-1]] for beam_toks, _, _, _, _, _, _ in active_beams],
+                    [[beam_toks[-1]] for beam_toks, _, _, _, _, _, _, _ in active_beams],
                     dtype=torch.long,
                     device=device,
                 )
@@ -3162,10 +3262,10 @@ def generate_beam(
                     _expand_decode_out_extra(
                         base_extra_b,
                         len(active_beams),
-                        [sum(1 for t in bt[:-1] if t == sys_id) for bt, _, _, _, _, _, _ in active_beams],
+                        [sum(1 for t in bt[:-1] if t == sys_id) for bt, _, _, _, _, _, _, _ in active_beams],
                         [
                             sum(1 for t in bt[:-1] if staff_def_id is not None and t == staff_def_id)
-                            for bt, _, _, _, _, _, _ in active_beams
+                            for bt, _, _, _, _, _, _, _ in active_beams
                         ],
                         device,
                     )
@@ -3184,6 +3284,8 @@ def generate_beam(
                 )
                 if want_sys_y and isinstance(sys_y_step, torch.Tensor) and sys_y_step.ndim == 2:
                     step_sys_y = [float(x) for x in sys_y_step[:, -1].detach().float().cpu().tolist()]
+                if want_ca and beam_extra is not None and isinstance(beam_extra.get("ca_xy_stats"), torch.Tensor):
+                    step_ca_xy = beam_extra["ca_xy_stats"][:, -1, :].detach().float().cpu().tolist()
                 step_logits = logits[:, -1, :].float().cpu()  # (n_active, V)
                 step_gate_probs = (
                     getattr(model, "_last_text_gate_prob", None) if _text_open_ids_list else None
@@ -3195,7 +3297,7 @@ def generate_beam(
             has_gate = bool(_text_open_ids_list and step_gate_probs is not None)
             if has_guard or has_gate:
                 adj_rows = []
-                for i, (_, _, beam_state, beam_guard, _, _, _) in enumerate(active_beams):
+                for i, (_, _, beam_state, beam_guard, _, _, _, _) in enumerate(active_beams):
                     row_l = (
                         _apply_decode_guard_logits(
                             step_logits[i],
@@ -3235,7 +3337,7 @@ def generate_beam(
             candidates: List[Tuple[float, float, int, int]] = []
             k_per_beam = 1 if beam_size == 1 else min(vocab_size, beam_size + 1)
 
-            for i, (beam_toks, beam_score, beam_state, _, beam_pending_close, _, _) in enumerate(active_beams):
+            for i, (beam_toks, beam_score, beam_state, _, beam_pending_close, _, _, _) in enumerate(active_beams):
                 next_len = len(beam_toks) + 1
                 row_logits = step_logits_eff[i]
                 row_lp = step_log_probs[i]
@@ -3290,6 +3392,7 @@ def generate_beam(
                     bool,
                     List[List[int]],
                     List[Optional[float]],
+                    List[List[float]],
                 ]
             ] = []
             next_parents: List[int] = []
@@ -3306,13 +3409,26 @@ def generate_beam(
                 )
                 return base_sy + [val_i]
 
+            def _extend_ca_xy(parent_idx_i: int, base_ca: List[List[float]]) -> List[List[float]]:
+                if not want_ca:
+                    return []
+                if step_idx == 0:
+                    return list(base_ca)
+                val_i = (
+                    step_ca_xy[parent_idx_i]
+                    if (step_ca_xy is not None and parent_idx_i < len(step_ca_xy))
+                    else [0.0, 0.0, 0.0, 0.0]
+                )
+                return base_ca + [val_i]
+
             if beam_size == 1:
                 norm_s, raw_s, parent_i, tok_id = candidates[0]
-                p_toks, _, p_state, p_guard, _, p_spans, p_sy = active_beams[parent_i]
+                p_toks, _, p_state, p_guard, _, p_spans, p_sy, p_ca = active_beams[parent_i]
                 new_toks = p_toks + [tok_id]
                 c_sy = _extend_sys_y(parent_i, p_sy)
+                c_ca = _extend_ca_xy(parent_i, p_ca)
                 if tok_id == eos_id:
-                    finished_beams.append((norm_s, raw_s, new_toks, list(p_spans), c_sy))
+                    finished_beams.append((norm_s, raw_s, new_toks, list(p_spans), c_sy, c_ca))
                 else:
                     if use_grammar and p_state is not None:
                         c_state = _advance_grammar_state(
@@ -3336,16 +3452,16 @@ def generate_beam(
                         )
                         c_spans.append(span_bytes)
                         c_pending_close = True
-                    next_active.append((new_toks, raw_s, c_state, c_guard, c_pending_close, c_spans, c_sy))
+                    next_active.append((new_toks, raw_s, c_state, c_guard, c_pending_close, c_spans, c_sy, c_ca))
                     next_parents.append(parent_i)
             else:
                 for rank, (norm_s, raw_s, parent_i, tok_id) in enumerate(candidates):
-                    p_toks, _, p_state, p_guard, _, p_spans, p_sy = active_beams[parent_i]
+                    p_toks, _, p_state, p_guard, _, p_spans, p_sy, p_ca = active_beams[parent_i]
                     new_toks = p_toks + [tok_id]
                     if tok_id == eos_id:
                         if rank < beam_size:
                             finished_beams.append(
-                                (norm_s, raw_s, new_toks, list(p_spans), _extend_sys_y(parent_i, p_sy))
+                                (norm_s, raw_s, new_toks, list(p_spans), _extend_sys_y(parent_i, p_sy), _extend_ca_xy(parent_i, p_ca))
                             )
                         continue
                     if len(next_active) < beam_size:
@@ -3372,7 +3488,7 @@ def generate_beam(
                             c_spans.append(span_bytes)
                             c_pending_close = True
                         next_active.append(
-                            (new_toks, raw_s, c_state, c_guard, c_pending_close, c_spans, _extend_sys_y(parent_i, p_sy))
+                            (new_toks, raw_s, c_state, c_guard, c_pending_close, c_spans, _extend_sys_y(parent_i, p_sy), _extend_ca_xy(parent_i, p_ca))
                         )
                         next_parents.append(parent_i)
                     if len(next_active) >= beam_size and rank >= beam_size - 1:
@@ -3402,6 +3518,7 @@ def generate_beam(
             best_toks = best_fin[2]
             best_spans = best_fin[3]
             best_sy = best_fin[4]
+            best_ca = best_fin[5]
         elif active_beams:
             best_act = max(
                 active_beams,
@@ -3410,21 +3527,35 @@ def generate_beam(
             best_toks = best_act[0]
             best_spans = best_act[5]
             best_sy = best_act[6]
+            best_ca = best_act[7]
         else:
             best_toks = []
             best_spans = []
             best_sy = []
+            best_ca = []
 
         best_seqs.append([bos_id] + best_toks)
         text_spans_per_batch[b] = best_spans
         if sys_y_traces is not None:
             sys_y_traces[b] = best_sy
+        if ca_xy_traces is not None:
+            ca_xy_traces[b] = best_ca
 
     max_out_len = max(len(s) for s in best_seqs)
     seq_tensor = torch.full((B, max_out_len), pad_id, dtype=torch.long, device=device)
     for b, s in enumerate(best_seqs):
         seq_tensor[b, : len(s)] = torch.tensor(s, dtype=torch.long, device=device)
 
+    if ca_xy_traces is not None:
+        max_ca_t = max((len(c) for c in ca_xy_traces), default=0)
+        if max_ca_t > 0:
+            ca_t = torch.zeros((B, max_ca_t, 4), dtype=torch.float32)
+            for _b, _c in enumerate(ca_xy_traces):
+                if _c:
+                    ca_t[_b, : len(_c)] = torch.tensor(_c, dtype=torch.float32)
+            router_info["ca_xy_stats"] = ca_t
+        else:
+            router_info["ca_xy_stats"] = torch.zeros((B, 0, 4), dtype=torch.float32)
     if can_decode_text:
         router_info["text_spans"] = text_spans_per_batch[0] if B == 1 else text_spans_per_batch
     if sys_y_traces is not None:
@@ -4205,6 +4336,7 @@ def _decode_single_view(
     aux_out: Optional[Dict[str, Any]] = None,
     scale_id: Optional[Any] = None,
     y_range_norm: Optional[Any] = None,
+    want_ca_xy_stats: bool = False,
 ) -> Tuple[torch.Tensor, Optional[Dict[str, Any]], float, Optional[float]]:
     """Decode one ``(1, 3, H, W)`` image tensor using the configured decoder mode."""
     pad_id, _, _, _, _, _ = _vocab_spec(int(cfg.vocab_size))
@@ -4238,9 +4370,7 @@ def _decode_single_view(
                     visual_kl_enabled=vkl_enabled,
                     visual_kl_thr=vkl_thr,
                 )
-                seq, _rw_st = bar_kv_rewind.generate_with_bar_kv_rewind(
-                    model,
-                    img_t,
+                _rw_kwargs: Dict[str, Any] = dict(
                     max_len=args.max_len,
                     cfg=rw_cfg,
                     use_grammar=args.use_grammar,
@@ -4250,6 +4380,13 @@ def _decode_single_view(
                     mem_blank=mem_blank,
                     scale_id=scale_id,
                     y_range_norm=y_range_norm,
+                )
+                if want_ca_xy_stats:
+                    _rw_kwargs["want_ca_xy_stats"] = True
+                seq, _rw_st = bar_kv_rewind.generate_with_bar_kv_rewind(
+                    model,
+                    img_t,
+                    **_rw_kwargs,
                 )
                 if isinstance(_rw_st, dict):
                     router_info_out = _rw_st.get("router_info")
@@ -4272,6 +4409,7 @@ def _decode_single_view(
                     enforce_declared_staff_cap=enforce_staff_cap,
                     scale_id=scale_id,
                     y_range_norm=y_range_norm,
+                    want_ca_xy_stats=want_ca_xy_stats,
                 )
             elif float(ilms_alpha) > 0.0 and mem_blank is not None:
                 seq, _ilms_st = generate_conf_gated_ilms(
@@ -4288,6 +4426,7 @@ def _decode_single_view(
                     enforce_declared_staff_cap=enforce_staff_cap,
                     scale_id=scale_id,
                     y_range_norm=y_range_norm,
+                    want_ca_xy_stats=want_ca_xy_stats,
                 )
                 if isinstance(_ilms_st, dict):
                     router_info_out = _ilms_st.get("router_info")
@@ -4307,6 +4446,7 @@ def _decode_single_view(
                     enforce_declared_staff_cap=enforce_staff_cap,
                     scale_id=scale_id,
                     y_range_norm=y_range_norm,
+                    want_ca_xy_stats=want_ca_xy_stats,
                 )
                 if isinstance(mtp_stats, dict):
                     router_info_out = mtp_stats.get("router_info")
@@ -4321,12 +4461,14 @@ def _decode_single_view(
                     enforce_declared_staff_cap=enforce_staff_cap,
                     scale_id=scale_id,
                     y_range_norm=y_range_norm,
+                    want_ca_xy_stats=want_ca_xy_stats,
                 )
             elif (
                 int(cfg.vocab_size) != uni_omr.VOCAB_SIZE
                 or decode_guard_cfg is not None
                 or scale_id is not None
                 or y_range_norm is not None
+                or want_ca_xy_stats
             ):
                 seq, _st = generate_mtp_spec(
                     model,
@@ -4339,6 +4481,7 @@ def _decode_single_view(
                     use_mtp=False,
                     scale_id=scale_id,
                     y_range_norm=y_range_norm,
+                    want_ca_xy_stats=want_ca_xy_stats,
                 )
                 if isinstance(_st, dict):
                     router_info_out = _st.get("router_info")
@@ -4362,6 +4505,8 @@ def _decode_single_view(
             aux_out["prose_layout_out"] = router_info_out["prose_layout_out"]
         if router_info_out.get("sys_y_norms") is not None:
             aux_out["sys_y_norms"] = router_info_out["sys_y_norms"]
+        if router_info_out.get("ca_xy_stats") is not None:
+            aux_out["ca_xy_stats"] = router_info_out["ca_xy_stats"]
     if device.type == "cuda":
         torch.cuda.synchronize()
     elapsed = max(1e-6, time.perf_counter() - t0)
@@ -4428,6 +4573,215 @@ def _estimate_staff_centers_for_two_gear(work_rgb: Image.Image, sp_px: float) ->
     return peaks
 
 
+def compute_gear2_band_resize_dims(
+    orig_w: int,
+    orig_h: int,
+    *,
+    sp_px: float,
+    sp_conf: float = 1.0,
+    max_dim: int = 1536,
+    max_band_w: int = 4096,
+    max_band_h: int = 1280,
+    target_sp: float = 14.5,
+) -> Tuple[int, int, float]:
+    """Compute Gear-2 band dimensions ``(target_w, target_h, eff_scale)`` under encoder area budget.
+
+    Targets ``target_sp = 14.5 px/sp`` while capping ``target_w <= max_band_w``
+    (``4096``, staying ``<= 2496`` whenever ``s_target * orig_w <= 2496``),
+    ``target_h <= max_band_h`` (``1280``), and ``target_w * target_h <= max_dim * max_dim``.
+    """
+    w = max(1, int(orig_w))
+    h = max(1, int(orig_h))
+    eff_sp = (
+        float(sp_px)
+        if (float(sp_conf) >= 0.25 and math.isfinite(float(sp_px)) and float(sp_px) > 0.0)
+        else 12.0
+    )
+    area_budget_px = max(256, int(max_dim) * int(max_dim))
+    eff_max_w = max(16, int(max_band_w))
+    eff_max_h = max(16, int(max_band_h))
+
+    s_target = min(float(target_sp) / max(eff_sp, 1e-3), float(eff_max_w) / float(w))
+    area_scale = math.sqrt(float(area_budget_px) / float(w * h))
+    height_scale = float(eff_max_h) / float(h)
+    scale = min(s_target, area_scale, height_scale)
+
+    raw_w = float(w) * scale
+    raw_h = float(h) * scale
+    target_w = uni_omr._round_mult16(raw_w, min_val=16, max_val=eff_max_w)
+    target_h = uni_omr._round_mult16(raw_h, min_val=16, max_val=eff_max_h)
+
+    while target_w * target_h > area_budget_px and (target_w > 16 or target_h > 16):
+        err_w = target_w - raw_w
+        err_h = target_h - raw_h
+        if target_w > 16 and (target_h <= 16 or err_w > err_h or (err_w == err_h and target_w >= target_h)):
+            target_w -= 16
+        elif target_h > 16:
+            target_h -= 16
+        else:
+            break
+
+    eff_scale = min(float(target_w) / float(w), float(target_h) / float(h))
+    return target_w, target_h, eff_scale
+
+
+def _resize_gear2_band_pil(
+    crop_im: Image.Image,
+    *,
+    sp_px: float,
+    sp_conf: float = 1.0,
+    max_dim: int = 1536,
+    max_band_w: int = 4096,
+    max_band_h: int = 1280,
+) -> Tuple[Image.Image, float]:
+    """Resize a Gear-2 band crop to native acuity using area-budgeted dims."""
+    orig_w, orig_h = crop_im.size
+    target_w, target_h, eff_scale = compute_gear2_band_resize_dims(
+        orig_w,
+        orig_h,
+        sp_px=sp_px,
+        sp_conf=sp_conf,
+        max_dim=max_dim,
+        max_band_w=max_band_w,
+        max_band_h=max_band_h,
+    )
+    if (orig_w, orig_h) == (target_w, target_h):
+        rgb = crop_im if crop_im.mode == "RGB" else crop_im.convert("RGB")
+        return rgb, eff_scale
+    if target_w > orig_w or target_h > orig_h:
+        rgb = crop_im if crop_im.mode == "RGB" else crop_im.convert("RGB")
+        return rgb.resize((target_w, target_h), Image.Resampling.LANCZOS), eff_scale
+    return uni_omr._fast_resize_rgb(crop_im, (target_w, target_h)), eff_scale
+
+
+def _align_ca_xy_stats_to_decoded_tokens(
+    seq_ids: Sequence[int],
+    ca_xy_stats: Optional[Any],
+    decoded_toks: Sequence[str],
+    *,
+    vocab_size: int,
+    text_spans: Optional[Sequence[Any]] = None,
+) -> Optional[List[List[float]]]:
+    """Align raw ``(1, T_gen, 4)`` decoder-step ``ca_xy_stats`` to ``decoded_toks``."""
+    if ca_xy_stats is None or not decoded_toks:
+        return None
+    if isinstance(ca_xy_stats, torch.Tensor):
+        t = ca_xy_stats.detach().float().cpu()
+        if t.ndim == 3:
+            t = t[0]
+        ca_rows: List[List[float]] = t.tolist()
+    elif isinstance(ca_xy_stats, (list, tuple)):
+        raw_list = list(ca_xy_stats)
+        if raw_list and isinstance(raw_list[0], (list, tuple)) and raw_list[0] and isinstance(raw_list[0][0], (list, tuple)):
+            ca_rows = [[float(x) for x in r] for r in raw_list[0]]
+        else:
+            ca_rows = [[float(x) for x in r] for r in raw_list]
+    else:
+        return None
+
+    if not ca_rows:
+        return None
+
+    def _row_at(pos: int) -> List[float]:
+        if 0 <= pos < len(ca_rows):
+            return ca_rows[pos]
+        return [0.0, 0.0, 0.0, 0.0]
+
+    pad_id, bos_id, eos_id, _, _, id_to_tok = _vocab_spec(int(vocab_size))
+    aligned: List[List[float]] = []
+
+    if not bekern_full.is_bekern_full_vocab_size(int(vocab_size)):
+        for pos, raw_i in enumerate(seq_ids[1:]):
+            i = int(raw_i)
+            if i == eos_id:
+                break
+            if i in (pad_id, bos_id):
+                continue
+            if id_to_tok.get(i) is not None:
+                aligned.append(_row_at(pos))
+    else:
+        spans_list = list(text_spans) if text_spans is not None else []
+        span_idx = 0
+        tok_stream: List[Tuple[int, int, str]] = []
+        for pos, raw_i in enumerate(seq_ids[1:]):
+            i = int(raw_i)
+            if i == bekern_full.EOS_ID:
+                break
+            if i in (bekern_full.PAD_ID, bekern_full.BOS_ID):
+                continue
+            tok = bekern_full.FULL_ID_TO_TOKEN.get(i)
+            if tok is not None:
+                tok_stream.append((pos, i, tok))
+
+        idx = 0
+        n_toks = len(tok_stream)
+        in_open_span = False
+        while idx < n_toks:
+            pos, i, tok = tok_stream[idx]
+            row_cur = _row_at(pos)
+            if tok == "<sys>" and in_open_span:
+                aligned.append(row_cur)
+                in_open_span = False
+            if not in_open_span and tok == "tup-open":
+                j = idx + 1
+                a_parts = []
+                while j < n_toks and tok_stream[j][2] in bekern_full._UINT_ARG_SET:
+                    a_parts.append(tok_stream[j][2])
+                    j += 1
+                if a_parts and j < n_toks and tok_stream[j][2] == ":":
+                    k = j + 1
+                    n_parts = []
+                    while k < n_toks and tok_stream[k][2] in bekern_full._UINT_ARG_SET:
+                        n_parts.append(tok_stream[k][2])
+                        k += 1
+                    if n_parts:
+                        aligned.append(row_cur)
+                        idx = k
+                        continue
+            if not in_open_span and tok == "<multirest>":
+                j = idx + 1
+                has_d = False
+                while j < n_toks and tok_stream[j][2] in bekern_full._UINT_ARG_SET:
+                    has_d = True
+                    j += 1
+                aligned.append(row_cur)
+                if has_d:
+                    aligned.append(row_cur)
+                    idx = j
+                else:
+                    idx += 1
+                continue
+            if i in bekern_full.TEXT_SPAN_OPEN_TOKEN_IDS:
+                if in_open_span:
+                    aligned.append(row_cur)
+                aligned.append(row_cur)
+                in_open_span = True
+                if span_idx < len(spans_list):
+                    sp = spans_list[span_idx]
+                    span_idx += 1
+                    decoded = sp if isinstance(sp, str) else bekern_full.decode_text_span_utf8(sp)
+                    decoded = bekern_full.sanitize_decoded_text_span(decoded)
+                    if tok == "<sys_lyr>" or (tok.startswith("<sys_lyr:") and tok.endswith(">")):
+                        decoded = " ".join(bekern_full.strip_sys_lyr_span_body(decoded.split()))
+                    for _ in decoded.split():
+                        aligned.append(row_cur)
+            elif tok == bekern_full.TEXT_SPAN_CLOSE_TOKEN:
+                aligned.append(row_cur)
+                in_open_span = False
+            else:
+                aligned.append(row_cur)
+            idx += 1
+        if in_open_span:
+            aligned.append(aligned[-1] if aligned else [0.0, 0.0, 0.0, 0.0])
+
+    n_target = len(decoded_toks)
+    if len(aligned) > n_target:
+        return aligned[:n_target]
+    while len(aligned) < n_target:
+        aligned.append(aligned[-1] if aligned else [0.0, 0.0, 0.0, 0.0])
+    return aligned
+
+
 def decode_two_gear_page(
     *,
     work_rgb: Image.Image,
@@ -4451,14 +4805,41 @@ def decode_two_gear_page(
 ) -> Dict[str, Any]:
     """Two-Gear page decoder using gutter-partitioned Mode-A / Mode-B band planning & stitching."""
     max_dim = int(getattr(args, "max_dim", 1536) or 1536)
+    page_w = max(1, int(work_rgb.width))
+    page_h_px = max(1, int(work_rgb.height))
     sp_px, sp_conf = staff_space_norm.estimate_staff_space_px(work_rgb)
     staff_centers = _estimate_staff_centers_for_two_gear(work_rgb, sp_px) if sp_conf >= 0.25 else []
+
+    eff_sp = (
+        float(sp_px)
+        if (sp_conf >= 0.25 and math.isfinite(float(sp_px)) and float(sp_px) > 0.0)
+        else 12.0
+    )
+    area_budget_px = max(256, int(max_dim) * int(max_dim))
+    gear2_max_band_w = 4096
+    gear2_max_band_h = 1280
+    s_gear2 = min(14.5 / max(eff_sp, 1e-3), float(gear2_max_band_w) / float(page_w))
+    target_band_w = uni_omr._round_mult16(
+        float(page_w) * s_gear2, min_val=16, max_val=gear2_max_band_w
+    )
+    max_scaled_band_h = min(
+        gear2_max_band_h, max(16, area_budget_px // max(16, target_band_w))
+    )
+    plan_max_band_h = max(
+        max(32, int(round(10.0 * eff_sp))),
+        min(gear2_max_band_h, int(math.floor(float(max_scaled_band_h) / max(s_gear2, 1e-6)))),
+    )
+    sp_at_single = (
+        float(sp_px) * min(1.0, float(max_dim) / float(max(page_w, page_h_px)))
+        if (sp_conf >= 0.25 and sp_px > 0.0)
+        else None
+    )
     plan = band_tiler.plan_two_mode_bands(
         work_rgb,
         staff_centers,
-        sp_px if sp_px > 0.0 else 12.0,
-        max_band_h=max_dim,
-        est_sp_px=(sp_px if sp_conf >= 0.25 and sp_px > 0.0 else None),
+        eff_sp,
+        max_band_h=plan_max_band_h,
+        est_sp_px=(min(float(sp_px), float(sp_at_single)) if sp_at_single is not None else None),
         est_staves=(len(staff_centers) if staff_centers else None),
     )
 
@@ -4521,7 +4902,7 @@ def decode_two_gear_page(
     band_records: List[Dict[str, Any]] = []
     prose_bands: List[Dict[str, Any]] = []
     band_sys_y_vals: List[float] = []
-    page_h_px = max(1, int(work_rgb.height))
+    band_effective_sps: List[float] = []
     total_elapsed = 0.0
     all_hit_eos = True
     last_mtp_stats: Optional[Dict[str, Any]] = None
@@ -4535,13 +4916,15 @@ def decode_two_gear_page(
             else None
         )
         crop_im = band_tiler.crop_band_image(work_rgb, (b.y0, b.y1, b.band_idx, b.is_last))
-        band_pil = uni_omr._resize_fullpage_pil(
+        band_pil, eff_band_scale = _resize_gear2_band_pil(
             crop_im,
-            max_dim,
-            min_max_dim=int(getattr(args, "min_max_dim", 0) or 0),
-            area_budget=bool(getattr(args, "area_budget", False)),
-            max_edge=int(getattr(args, "area_budget_max_edge", 2048) or 2048),
+            sp_px=sp_px,
+            sp_conf=sp_conf,
+            max_dim=max_dim,
+            max_band_w=gear2_max_band_w,
+            max_band_h=gear2_max_band_h,
         )
+        band_effective_sps.append(float(eff_sp) * float(eff_band_scale))
         img_t = uni_omr._pil_to_chw_tensor(band_pil).unsqueeze(0).to(device)
         b_aux: Dict[str, Any] = {}
         if band_prev_state:
@@ -4567,6 +4950,7 @@ def decode_two_gear_page(
             aux_out=b_aux,
             scale_id=1,
             y_range_norm=band_y_range,
+            want_ca_xy_stats=True,
         )
         seq_ids = seq[0].detach().cpu().tolist()
         del img_t, seq
@@ -4579,6 +4963,13 @@ def decode_two_gear_page(
         b_eos = eos_id in seq_ids[1:]
         if not b_eos:
             b_toks = trim_truncated_tokens(b_toks, vocab_size=int(cfg.vocab_size))
+        aligned_ca_xy = _align_ca_xy_stats_to_decoded_tokens(
+            seq_ids,
+            b_aux.get("ca_xy_stats"),
+            b_toks,
+            vocab_size=int(cfg.vocab_size),
+            text_spans=b_aux.get("text_spans"),
+        )
         all_hit_eos = all_hit_eos and b_eos
         total_elapsed += float(elapsed)
         last_mtp_stats = mtp_stats
@@ -4602,11 +4993,12 @@ def decode_two_gear_page(
                 "tokens": b_toks,
                 "y0": b.y0,
                 "y1": b.y1,
+                "page_h": page_h_px,
                 "mode": b.mode,
                 "sys_indices": b.sys_indices,
                 "staff_start": b.staff_start,
                 "staff_end": b.staff_end,
-                "ca_xy_stats": b_aux.get("ca_xy_stats"),
+                "ca_xy_stats": aligned_ca_xy,
             }
         )
 
@@ -4669,6 +5061,8 @@ def decode_two_gear_page(
             "sp_px": round(float(sp_px), 2),
             "sp_conf": round(float(sp_conf), 3),
             "n_staves": len(staff_centers),
+            "band_effective_sps": [round(float(v), 2) for v in band_effective_sps],
+            "min_effective_sp": round(min(band_effective_sps), 2) if band_effective_sps else None,
         },
     }
 

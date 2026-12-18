@@ -7,6 +7,7 @@
 - **Baseline:** `master @ 134ab04` + companion repos (`mscz-rs@ac51588`, `hw-score-sim@a66d471`, `doc-photo-degrade@d49019e`, `omr-northstar@02a944c`)
 - **Canonical Document Graph:**
   - **Technical Specification (Final v14 — Converged Across 11 Blind Multi-Agent Adversarial Verification Rounds):** [`docs/superpowers/specs/2026-12-13-practical-edge-omr-library-design.md`](docs/superpowers/specs/2026-12-13-practical-edge-omr-library-design.md)
+  - **`20–52` Staff High-Resolution Architecture Spec:** [`docs/superpowers/specs/2026-12-18-20plus-staff-highres-architecture.md`](docs/superpowers/specs/2026-12-18-20plus-staff-highres-architecture.md)
   - **Task-by-Task Implementation Plan (`Tasks 1–10`):** [`docs/superpowers/plans/2026-12-13-practical-edge-omr-library-plan.md`](docs/superpowers/plans/2026-12-13-practical-edge-omr-library-plan.md)
   - **Live Execution & Engineering Ledgers:** [`AGENTS.md`](AGENTS.md) | [`todo.md`](todo.md) | [`progress.md`](progress.md) | [`VARIANCE.md`](VARIANCE.md) | [`docs/UNIOMR.md`](docs/UNIOMR.md)
 
@@ -72,15 +73,16 @@ This project builds the **core OMR and score-intelligence model + on-device infe
 1. **Editable Errata Fixing:** Preserve literal printed rhythmic mistakes inside isolated numbered measures of exact `actual_beats` duration (never shifting downstream bar numbers or injecting visible rests into sibling staves) and flag `"printed_meter_mismatch"` in `flagged_measures[]` + WebUI overlay.
 2. **Old & Handwritten Score Digitization:** Transcribe aged/faded `18c–21c` publisher plates, photocopies, copyist manuscripts, and composer autographs (**`OMR-NorthStar v0.3` `HWM Q >= 80` [clean & photo], `CDR/RWP >= 95`, `S_note >= 0.96`**).
 3. **Library Intelligence, Packet Splitting & Symbolic Reflow:** Auto-split multi-part PDFs into `ScoreConversionDocument[]`, extract musical metadata, flag 100% of prose/OCR regions across 11 semantic classes (`Prose/OCR Region Detection Recall >= 0.96`, `< 2%` page-number-as-composer confusion), reach **`OMR-NorthStar v0.3 NS >= 80`** and **`24/24` Negative Controls (`0.0% NMHR`)**.
-4. **Zero-Datacenter On-Device Execution:** Export ONNX bundles for both browser (`WebGPU`/`WebNN`/`WASM`) and native mobile/desktop apps (`CoreML`/`QNN`/`DirectML`); `10–65+ s/page` upload latency is acceptable (`2–8 s` laptop / `6–18 s` phone standard pages; `10–35 s` laptop / `25–65 s` phone dense 16–30 staff pages).
-5. **Rare to Have a Mistake (Even on Edge Cases):** Universal `VARIANCE.md v5` repertoire (1–30 staves, cutaway orchestral, `<multirest>`, transposing winds, percussion, guitar TAB, chord symbols, multi-verse choir lyrics), `0%` compile failure, `CFR_max <= 5%`, calibrated per-measure confidence.
+4. **Zero-Datacenter On-Device Execution:** Export ONNX bundles for both browser (`WebGPU`/`WebNN`/`WASM`) and native mobile/desktop apps (`CoreML`/`QNN`/`DirectML`); `10–65+ s/page` upload latency is acceptable (`2–8 s` laptop / `6–18 s` phone standard pages; `10–35 s` laptop / `25–65 s` phone dense 16–52 staff pages, scaling proportionally across Gear-2 bands).
+5. **Rare to Have a Mistake (Even on Edge Cases):** Universal `VARIANCE.md` repertoire (**`1–52` staves** including full orchestral/band conductor scores with **`20+`-staff sub-slice `NS >= 75`, `0%` staff truncation, and `effective_sp >= 10.0 px` on `100%` of `20+`-staff pages**; cutaway orchestral, `<multirest>`, transposing winds, percussion, guitar TAB, chord symbols, multi-verse choir lyrics), `0%` compile failure, `CFR_max <= 5%`, calibrated per-measure confidence.
 
-### 2.4 The 5 Locked Customer Product Decisions (`§7` of Spec — Do Not Re-Litigate)
+### 2.4 The 6 Locked Customer Product Decisions (`§7` of Spec — Do Not Re-Litigate)
 1. **Auto-Split Multi-Part PDFs** into `ScoreConversionDocument[]` records.
 2. **Preserve Literal Printed Errata + Flag** `"printed_meter_mismatch"` verbatim without shifting measure numbers or corrupting adjacent bars/staves.
 3. **Browser + Native App Export Capability** (opset-19 W4A16 WebGPU + opset-17 static INT8 NPU/CoreML/QNN; routine testing focused on Python + Browser).
 4. **OCR Deferred Downstream — OMR Flags All OCR Needs** via 11-class `ProseLayoutHead` `ocr_regions[]`.
 5. **Compute Calendar Rule:** `0.00 CU` Colab spend in December 2026 (`301.79 CU` preserved); Local RTX 4080S + free Kaggle only in Dec 2026; Colab CU bursts unlock Jan 2027+.
+6. **Native `20–52` Staff Support & Zero Resolution-Excuse Rule:** Full orchestral and concert-band conductor scores (**`20–52` staves**) are a first-class `[P0]` product target. Input resolution and visual-token bandwidth are part of model capacity — **never** blamed as an external ceiling or excused via crushed downscaling (`3.0 px/sp`). Every `20+`-staff page MUST achieve **`effective_sp >= 10.0 px`** via Gear-2 `Thumb (512×512) || B4p/B4l` band tiling (Mode-A vertical staff-group slicing + Mode-B multi-system packing) and Mode-A/B bar-aligned stitching (`band_tiler`); **never** cap `max_parts < 24` (target `52` orchestral parts).
 
 ---
 
@@ -114,7 +116,7 @@ This project builds the **core OMR and score-intelligence model + on-device infe
 4. **Phase 4 Gate — Unified Two-Gear `144M` Edge Flagship Ship (`Tasks 8–10`, Days 14–24 Dec on Local 4080S; Jan+ optional CU bursts):**
    - Single unified bundle: **`<= 90 MB` WebGPU INT4** (`~84.5 MB` + `1.2 MB` WASM) and **`<= 155 MB` static INT8 NPU** (deduplicated `.bin` weights).
    - Memory bounds: **`<= 72.0 MiB`** single WebGPU buffer; peak worker RAM **`<= 260 MB` WebGPU / `<= 280 MB` NPU INT8**.
-   - Accuracy & robustness (`OMR-NorthStar v0.3` ONLY): **`NS >= 80`**, **`HWM Q >= 80` (clean & photo)**, **`CDR/RWP >= 95`**, **`S_note >= 0.96`**, **`24/24` NC (`0.0% NMHR`)**, **`CFR_max <= 5%`**, **`0%` multi-page part-count drift**, and **`0%` `.mscz`/MusicXML compile failure**.
+   - Accuracy & robustness (`OMR-NorthStar v0.3` ONLY, **`1–52` staves**): **`NS >= 80`**, **`20+`-staff sub-slice `NS >= 75` (`0%` staff truncation, `effective_sp >= 10.0 px` on `100%` of `20+`-staff pages)**, **`HWM Q >= 80` (clean & photo)**, **`CDR/RWP >= 95`**, **`S_note >= 0.96`**, **`24/24` NC (`0.0% NMHR`)**, **`CFR_max <= 5%`**, **`0%` multi-page part-count drift**, and **`0%` `.mscz`/MusicXML compile failure**.
 
 ---
 

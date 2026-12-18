@@ -116,11 +116,13 @@ def _init_rewind_out_extra(
     enc_vm = rinfo.get("enc_valid_mask")
     has_enc_vm = enc_vm is not None and not bool(enc_vm.all().item())
     use_qsb = bool(getattr(getattr(model, "cfg", None), "use_query_spatial_bias", False))
+    has_ca_moments = rinfo.get("coord_moments_fg") is not None
     if (
         getattr(model, "band_bias_alpha", None) is None
         and getattr(model, "eos_progress_gate", None) is None
         and not has_enc_vm
         and not use_qsb
+        and not has_ca_moments
     ):
         return None
     extra: Dict[str, Any] = {
@@ -151,6 +153,8 @@ def _init_rewind_out_extra(
         extra["mem_y_norm"] = rinfo["mem_y_norm"]
     if has_enc_vm and enc_vm is not None:
         extra["enc_valid_mask"] = enc_vm
+    if has_ca_moments:
+        extra["coord_moments_fg"] = rinfo["coord_moments_fg"]
     return extra
 
 
@@ -160,11 +164,15 @@ def _step_out_extra(
     sys_count: int = 0,
     staff_def_count: int = 0,
     device: Optional[torch.device] = None,
+    include_ca_stats: bool = True,
 ) -> Optional[Dict[str, Any]]:
     """Return a fresh shallow copy of ``base_extra`` with updated system/staff offsets."""
     if base_extra is None:
         return None
     out = dict(base_extra)
+    out.pop("ca_xy_stats", None)
+    if not include_ca_stats:
+        out.pop("coord_moments_fg", None)
     dev = device if device is not None else out["sys_emitted_offset"].device
     out["sys_emitted_offset"] = torch.tensor([float(sys_count)], dtype=torch.float32, device=dev)
     out["staves_emitted_offset"] = torch.tensor(
@@ -2041,6 +2049,7 @@ def generate_with_bar_kv_rewind(
     use_mtp_spec: bool = True,
     scale_id: Optional[Any] = None,
     y_range_norm: Optional[Any] = None,
+    want_ca_xy_stats: bool = False,
 ) -> Tuple[torch.Tensor, Dict[str, Any]]:
     """KV-cached greedy decoding with bar-level verifier-triggered ``past_kvs`` rewind.
 
@@ -2068,6 +2077,8 @@ def generate_with_bar_kv_rewind(
 
     enc_kwargs: Dict[str, Any] = {"return_aux": True}
     blank_enc_kwargs: Dict[str, Any] = {"return_aux": False}
+    if want_ca_xy_stats:
+        enc_kwargs["want_ca_xy_stats"] = True
     if scale_id is not None:
         _scale_id_t = (
             scale_id.to(device=images.device, dtype=torch.long)
@@ -2142,6 +2153,8 @@ def generate_with_bar_kv_rewind(
     out_ids: List[int] = [int(bos_id)]
     want_sys_y = getattr(model, "sys_y_head", None) is not None
     sys_y_by_pos: List[Optional[float]] = []
+    want_ca = bool(want_ca_xy_stats and isinstance(router_info, dict) and router_info.get("coord_moments_fg") is not None)
+    ca_by_pos: Optional[List[List[float]]] = [] if want_ca else None
     text_spans: List[List[int]] = []
     pending_close = False
     kv_len = 0
@@ -2178,13 +2191,24 @@ def generate_with_bar_kv_rewind(
     past_ref: Any = None
     ref_synced_len: int = 0
 
-    def _make_extra_at(base_ex: Optional[Dict[str, Any]], prefix_len: int) -> Optional[Dict[str, Any]]:
+    def _make_extra_at(
+        base_ex: Optional[Dict[str, Any]],
+        prefix_len: int,
+        *,
+        include_ca_stats: bool = True,
+    ) -> Optional[Dict[str, Any]]:
         if base_ex is None:
             return None
         pref = out_ids[:prefix_len]
         s_cnt = sum(1 for t in pref if _guard_sys_id is not None and t == _guard_sys_id)
         sd_cnt = sum(1 for t in pref if _staff_def_id is not None and t == _staff_def_id)
-        return _step_out_extra(base_ex, sys_count=s_cnt, staff_def_count=sd_cnt, device=device)
+        return _step_out_extra(
+            base_ex,
+            sys_count=s_cnt,
+            staff_def_count=sd_cnt,
+            device=device,
+            include_ca_stats=include_ca_stats,
+        )
 
     def _prepare_past_ref_anchor(anchor_kv_len: int) -> Any:
         nonlocal cached_mem_blank, cached_coord_blank, cached_blank_out_extra, past_ref, ref_synced_len
@@ -2268,6 +2292,7 @@ def generate_with_bar_kv_rewind(
         else:
             verify_ids = torch.tensor([[cur_id]], dtype=torch.long, device=device)
 
+        step_extra = _make_extra_at(base_out_extra, past_len, include_ca_stats=want_ca)
         v_logits, v_mtp, v_sys_y, _, new_past_kvs = model._decode_tokens_impl(
             verify_ids,
             memory=None,
@@ -2276,10 +2301,16 @@ def generate_with_bar_kv_rewind(
             past_kvs=past_kvs,
             use_cache=True,
             apply_tok_dropout=False,
-            out_extra=_make_extra_at(base_out_extra, past_len),
+            out_extra=step_extra,
         )
         verify_passes += 1
         draft_proposed += m
+
+        v_ca_rows: Optional[List[List[float]]] = (
+            step_extra["ca_xy_stats"][0].detach().float().cpu().tolist()
+            if (ca_by_pos is not None and step_extra is not None and isinstance(step_extra.get("ca_xy_stats"), torch.Tensor))
+            else None
+        )
 
         v_sys_y_row: Optional[List[float]] = (
             [float(x) for x in v_sys_y[0].detach().float().cpu().tolist()]
@@ -2375,6 +2406,15 @@ def generate_with_bar_kv_rewind(
                     sys_y_by_pos[pos_j] = sy_j
                 else:
                     sys_y_by_pos.append(sy_j)
+            if ca_by_pos is not None:
+                ca_j: List[float] = (
+                    v_ca_rows[j] if (v_ca_rows is not None and j < len(v_ca_rows)) else [0.0, 0.0, 0.0, 0.0]
+                )
+                pos_ca_j = past_len + j
+                if pos_ca_j < len(ca_by_pos):
+                    ca_by_pos[pos_ca_j] = ca_j
+                else:
+                    ca_by_pos.append(ca_j)
             steps_taken += 1
 
             is_draft_pos = j < m
@@ -2463,8 +2503,8 @@ def generate_with_bar_kv_rewind(
                         past_ref_anchor=eos_past_ref,
                         vcd_alpha=eos_vcd_alpha,
                         trig_reason="zero_bar_eos",
-                        out_extra=_make_extra_at(base_out_extra, eos_anchor.kv_len),
-                        blank_out_extra=_make_extra_at(cached_blank_out_extra, eos_anchor.kv_len),
+                        out_extra=_make_extra_at(base_out_extra, eos_anchor.kv_len, include_ca_stats=False),
+                        blank_out_extra=_make_extra_at(cached_blank_out_extra, eos_anchor.kv_len, include_ca_stats=False),
                     )
                     if win is not None:
                         win_ids, _win_lp, _win_errs = win
@@ -2477,6 +2517,8 @@ def generate_with_bar_kv_rewind(
                         out_ids = out_ids[: eos_anchor.out_len]
                         if want_sys_y:
                             sys_y_by_pos = sys_y_by_pos[: eos_anchor.kv_len]
+                        if ca_by_pos is not None:
+                            ca_by_pos = ca_by_pos[: eos_anchor.kv_len]
                         text_spans = text_spans[: eos_anchor.text_span_count]
                         pending_close = eos_anchor.pending_close
                         past_kvs = model._slice_music_prefix_kvs(new_past_kvs, 0, eos_anchor.kv_len)
@@ -2487,6 +2529,7 @@ def generate_with_bar_kv_rewind(
                         replay_in = [eos_anchor.trigger_id] + win_ids[:-1]
                         if replay_in:
                             rep_t = torch.tensor([replay_in], dtype=torch.long, device=device)
+                            rep_extra = _make_extra_at(base_out_extra, kv_len, include_ca_stats=want_ca)
                             _, _, rep_sys_y, _, past_kvs = model._decode_tokens_impl(
                                 rep_t,
                                 memory=None,
@@ -2495,13 +2538,18 @@ def generate_with_bar_kv_rewind(
                                 past_kvs=past_kvs,
                                 use_cache=True,
                                 apply_tok_dropout=False,
-                                out_extra=_make_extra_at(base_out_extra, kv_len),
+                                out_extra=rep_extra,
                             )
                             if want_sys_y:
                                 if isinstance(rep_sys_y, torch.Tensor) and rep_sys_y.ndim == 2 and int(rep_sys_y.shape[0]) >= 1:
                                     sys_y_by_pos.extend(float(x) for x in rep_sys_y[0].detach().float().cpu().tolist())
                                 else:
                                     sys_y_by_pos.extend([None] * len(replay_in))
+                            if ca_by_pos is not None:
+                                if rep_extra is not None and isinstance(rep_extra.get("ca_xy_stats"), torch.Tensor):
+                                    ca_by_pos.extend(rep_extra["ca_xy_stats"][0].detach().float().cpu().tolist())
+                                else:
+                                    ca_by_pos.extend([[0.0, 0.0, 0.0, 0.0]] * len(replay_in))
                             kv_len += len(replay_in)
                         out_ids.extend(win_ids)
                         for wid in win_ids[:-1]:
@@ -2666,8 +2714,8 @@ def generate_with_bar_kv_rewind(
                         vcd_alpha=bar_vcd_alpha,
                         trig_reason=trig_reason,
                         failed_errs=failed_errs,
-                        out_extra=_make_extra_at(base_out_extra, anchor.kv_len),
-                        blank_out_extra=_make_extra_at(cached_blank_out_extra, anchor.kv_len),
+                        out_extra=_make_extra_at(base_out_extra, anchor.kv_len, include_ca_stats=False),
+                        blank_out_extra=_make_extra_at(cached_blank_out_extra, anchor.kv_len, include_ca_stats=False),
                     )
                     if win is not None:
                         win_ids, _win_lp, _win_errs = win
@@ -2681,6 +2729,8 @@ def generate_with_bar_kv_rewind(
                         out_ids = out_ids[: anchor.out_len]
                         if want_sys_y:
                             sys_y_by_pos = sys_y_by_pos[: anchor.kv_len]
+                        if ca_by_pos is not None:
+                            ca_by_pos = ca_by_pos[: anchor.kv_len]
                         text_spans = text_spans[: anchor.text_span_count]
                         pending_close = anchor.pending_close
                         past_kvs = model._slice_music_prefix_kvs(new_past_kvs, 0, anchor.kv_len)
@@ -2694,6 +2744,7 @@ def generate_with_bar_kv_rewind(
                         replay_in = [anchor.trigger_id] + win_ids[:-1]
                         if replay_in:
                             rep_t = torch.tensor([replay_in], dtype=torch.long, device=device)
+                            rep_extra = _make_extra_at(base_out_extra, kv_len, include_ca_stats=want_ca)
                             _, _, rep_sys_y, _, past_kvs = model._decode_tokens_impl(
                                 rep_t,
                                 memory=None,
@@ -2702,13 +2753,18 @@ def generate_with_bar_kv_rewind(
                                 past_kvs=past_kvs,
                                 use_cache=True,
                                 apply_tok_dropout=False,
-                                out_extra=_make_extra_at(base_out_extra, kv_len),
+                                out_extra=rep_extra,
                             )
                             if want_sys_y:
                                 if isinstance(rep_sys_y, torch.Tensor) and rep_sys_y.ndim == 2 and int(rep_sys_y.shape[0]) >= 1:
                                     sys_y_by_pos.extend(float(x) for x in rep_sys_y[0].detach().float().cpu().tolist())
                                 else:
                                     sys_y_by_pos.extend([None] * len(replay_in))
+                            if ca_by_pos is not None:
+                                if rep_extra is not None and isinstance(rep_extra.get("ca_xy_stats"), torch.Tensor):
+                                    ca_by_pos.extend(rep_extra["ca_xy_stats"][0].detach().float().cpu().tolist())
+                                else:
+                                    ca_by_pos.extend([[0.0, 0.0, 0.0, 0.0]] * len(replay_in))
                             kv_len += len(replay_in)
 
                         out_ids.extend(win_ids)
@@ -2808,9 +2864,17 @@ def generate_with_bar_kv_rewind(
         )
         if sys_y_norms is not None:
             router_info["sys_y_norms"] = sys_y_norms
+    if ca_by_pos is not None:
+        ca_t = (
+            torch.tensor(ca_by_pos, dtype=torch.float32).unsqueeze(0)
+            if ca_by_pos
+            else torch.zeros((1, 0, 4), dtype=torch.float32)
+        )
+        router_info["ca_xy_stats"] = ca_t
     stats: Dict[str, Any] = {
         "router_info": router_info,
         "sys_y_norms": sys_y_norms,
+        "ca_xy_stats": router_info.get("ca_xy_stats"),
         "text_spans": text_spans,
         "flagged_measures": flagged_measures,
         "rewind_telemetry": {

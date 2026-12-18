@@ -10687,7 +10687,7 @@ def _build_datasets_and_iters(
             _jit_hwsim_sc_blend_raw = float(getattr(args, "online_jit_hwsim_scorestroke_blend", 0.0) or 0.0)
             _jit_hwsim_sc_blend = _jit_hwsim_sc_blend_raw if _jit_hwsim_sc_blend_raw > 0.0 else 0.35
             _jit_hwsim_jazz_prob = float(getattr(args, "online_jit_hwsim_jazz_prob", 0.0) or 0.0)
-            _jit_hwsim_max_parts = int(getattr(args, "online_jit_hwsim_max_parts", 16) or 16)
+            _jit_hwsim_max_parts = int(getattr(args, "online_jit_hwsim_max_parts", 52) or 52)
             _jit_pool_extra: Dict[str, Any] = dict(_deficit_pool_kwargs)
             try:
                 import inspect as _inspect_jit
@@ -12152,6 +12152,7 @@ def run_train_v2(args: argparse.Namespace) -> Dict[str, Any]:
                 opt=opt,
                 gpu_ema=gpu_ema,
                 steps=int(steps),
+                args=args,
                 train_prose_head_only=train_prose_head_only,
                 rlvr_grpo=rlvr_enabled,
                 perf_gate=_perf_gate_req,
@@ -16060,8 +16061,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument(
         "--online-jit-hwsim-max-parts",
         type=int,
-        default=16,
-        help="Maximum instrument parts for hw-score-sim synthesis inside AsyncJitRenderPool (default: 16)",
+        default=52,
+        help="Maximum instrument parts for hw-score-sim synthesis inside AsyncJitRenderPool (default: 52)",
     )
     # Meta-Guardrails v17 escape hatches & Gate 3 in-process canary configuration
     p.add_argument(

@@ -63,7 +63,7 @@
 |---|---|---:|---|
 | **`D1`** | `genre` | 5 | `classical`, `romantic_art_song`, `jazz_bigband`, `pop_rock_folk_hymnal`, `contemporary_20c21c` |
 | **`D2`** | `era` | 5 | `<=18c`, `19c`, `early_20c_1900_1959`, `contemporary_1960_2026`, `unknown` *(excluded from required cells; `<= 5%` cap)* |
-| **`D3`** | `tier_staves` | 6 | `T1_1st`, `T3_2st`, `T4_4st`, `T5_3_5_7st`, `T6_8_24st` *(incl. `T6_16_24st`)*, `T7_25plus_st` |
+| **`D3`** | `tier_staves` | 7 | `T1_1st`, `T3_2st`, `T4_4st`, `T5_3_5_7st`, `T6_8_19st`, `T7_20_32st` *(`>=1.2%` `[P1]`, `[P0]` `>=60p/15w` printed+`hw_sim`)*, `T8_33_52st` *(`>=0.8%` `[P1]`, `[P0]` `>=30p/10w` printed+`hw_sim`; legacy `T6_8_24st`/`T7_25plus_st` parsed as aliases)* |
 | **`D4`** | `engraver_style` | 6 | `musescore`, `verovio_osmd`, `lilypond`, `pre_engraved_plate`, `hw_sim`, `real_hw` |
 | **`D5`** | `idiom` *(multi-label)* | 7 | `standard_poly`, `jazz_slash_mrep`, `tab_guitar`, `percussion_drumkit`, `choral_vocal`, `keyboard_organ_harp`, `cutaway_part_multirest` |
 | **`D6`** | `font_script` | 6 | `std_engraving`, `jazz_copyist_font`, `vintage_baroque_font`, `latin_ext_diacritics`, `nonlatin_unicode`, `hw_script` |
@@ -86,7 +86,7 @@
   - **Hygiene `[P0]`:** `harm_leaked_into_dir <= 0.1%`, **`nh_slash_pitched_leak == 0`**
   - **Quotas `[P1]`:** `t6_landscape_jazz_font_share >= 35%`, `spiral_left >= 15%` of `t6_landscape` photo
 - **All 5 Non-Jazz Blind-Spot Families:**
-  1. **Classical:** `25+`st A3 conductor scores (`T7_25plus_st`), `clef-C-3` & `clef-C-4` (`>= 1.5%` of corpus each `[P1]`), **2-piano 4-staff** (`[P0]` `>= 15p/5w`), multi-span solo `<multirest>` (`>= 3` spans/page).
+  1. **Classical:** `20–52`st A3/Folio conductor scores (`T7_20_32st` `20–32`st & `T8_33_52st` `33–52`st; `>= 2.0%` combined `[P1]`), `clef-C-3` & `clef-C-4` (`>= 1.5%` of corpus each `[P1]`), **2-piano 4-staff** (`[P0]` `>= 15p/5w`), multi-span solo `<multirest>` (`>= 3` spans/page).
   2. **Piano / Organ / Harp:** **`xstaff-1..16`** (`[P0]` — fixes v4 `xstaff-up/down` typo!), 3-staff × pedaling × `xstaff`, `arp-up/down/non`, grace clusters (`>= 2` consecutive `grace`).
   3. **Choral / Vocal:** Melisma (`___`/`‿`), `v >= 3` stacked verses (`>= 0.8%` of corpus `[P1]`), vocal+piano brace + cue notes.
   4. **Pop / Rock / Guitar / Drums:** **2-voice drum kits** (`clef-p-2` + `nh-x`/`nh-circle-x` + `voice-2`, `[P0]` `>= 15p/5w`, `[P1]` `>= 1.5%` of corpus — subset inside `>= 2.0%` total drum kits per §1.5), dual standard+TAB (`>= 95%` non-empty `fret-*` + `hopo`/`bend`), `nav_volta` (`D.S.`/`D.C.`/`Segno`/`Coda`/`volta-1..2`).
@@ -100,14 +100,14 @@
 
 ### 0.1 Three Compact 2D Joint-Coverage Matrices
 
-- **Matrix A — `StaffBand × Orientation` (`9 × 2`):**
-  `StaffBand ∈ {1, 2, 3, 4, 5–7, 8–11, 12–15, 16–19, 20–24}` × `Orientation ∈ {Portrait, Landscape}`.
-  - `[P0]` Every `(StaffBand, Orientation)` cell non-zero (`>= 15` pages, `>= 5` works).
-  - `[P1]` `Landscape` holds `30–40%` inside **each** of `8–11`, `12–15`, `16–19`, `20–24` staves (and `30–38%` corpus-wide).
-- **Matrix B — `StaffBand × Modality` (`9 × 4`):**
-  `StaffBand ∈ {1, 2, 3, 4, 5–7, 8–11, 12–15, 16–19, 20–24}` × `Modality ∈ {printed, pre_engraved, hw_sim, real_hw_*}`.
-  - `[P0]` Non-zero in all `printed`, `pre_engraved`, and `hw_sim` cells across `1–24`st, and in `real_hw_*` across `1–11`st (`12–24`st `real_hw_*` tracked `[P1]` as Mega-Corpus GOLD/stitched scales).
-  - `[P1]` `hw_sim` holds `>= 15%` inside `12–24`st combined.
+- **Matrix A — `StaffBand × Orientation` (`10 × 2`):**
+  `StaffBand ∈ {1, 2, 3, 4, 5–7, 8–11, 12–15, 16–19, 20–32, 33–52}` × `Orientation ∈ {Portrait, Landscape}`.
+  - `[P0]` Every `(StaffBand, Orientation)` cell non-zero (`>= 15` pages, `>= 5` works; `20–32`st `T7_20_32st` `>= 60p/15w` and `33–52`st `T8_33_52st` `>= 30p/10w` across `printed + hw_sim`).
+  - `[P1]` `Landscape` holds `30–40%` inside **each** of `8–11`, `12–15`, `16–19`, `20–32`, `33–52` staves (and `30–38%` corpus-wide).
+- **Matrix B — `StaffBand × Modality` (`10 × 4`):**
+  `StaffBand ∈ {1, 2, 3, 4, 5–7, 8–11, 12–15, 16–19, 20–32, 33–52}` × `Modality ∈ {printed, pre_engraved, hw_sim, real_hw_*}`.
+  - `[P0]` Non-zero in all `printed`, `pre_engraved`, and `hw_sim` cells across `1–52`st (with `T7_20_32st` `>= 60p/15w` and `T8_33_52st` `>= 30p/10w` across `printed + hw_sim`), and in `real_hw_*` across `1–11`st (`12–52`st `real_hw_*` tracked `[P1]` as Mega-Corpus GOLD/stitched scales).
+  - `[P1]` `hw_sim` holds `>= 15%` inside `12–52`st combined.
 - **Matrix C — `Modality × Capture` (`5 × 2`):**
   `Modality ∈ {printed, pre_engraved, hw_sim, real_hw_*, neg_control}` × `Capture ∈ {clean, photo}`.
   - `[P0]` Every cell non-zero; effective phone-photo rate `p_eff ∈ [0.55, 0.68]` globally AND per clean-source modality (§4.2); `neg_control` `50/50` clean/photo (§1.4).
@@ -116,12 +116,12 @@
 
 | # | Production Triple | Required Joint Intersection | `[P1]` Target |
 |---|---|---|---|
-| **1** | **Landscape Big Band / Concert Band** | `8–24`st × `landscape` × (`jazz_font` / `mrep-1/2/4` / `nh-slash`) | `>= 1.5%` corpus (`>= 20%` of `8–24`st) |
+| **1** | **Landscape Big Band / Concert Band** | `8–52`st × `landscape` × (`jazz_font` / `mrep-1/2/4` / `nh-slash`) | `>= 1.5%` corpus (`>= 20%` of `8–52`st) |
 | **2** | **3-Staff PVG / Pop / Worship** | `3`st × (`<harm>` + `<sys_lyr>`) × (positive `<frame>` chord boxes / `D.S. al Coda`) | `>= 2.0%` corpus |
 | **3** | **Dual Standard + TAB** | (`clef-[GFC]` + `clef-T-*`) × (`str-*` / `fret-*`, `>= 95%` non-empty) × (`hopo` / `bend`) | `>= 1.5%` `[P0]` (`2.5–4.5%` `[P1]`) |
 | **4** | **Drum Kit & Marching Percussion** | (`clef-p-2` / `lines-1..4`) × (`nh-x` / `circle-x`) × (`mrep-1/2` / `R`/`L` stickings) | `>= 1.5%` corpus |
 | **5** | **Closed-Score 2-Staff SATB Hymnal** | `2`st × (`sv0 >= 2 & sv1 >= 2`) × (`<sys_lyr>` `v >= 3` verses) | `>= 0.5%` corpus (`>= 1.5%` `[P0]` all closed-score SATB) |
-| **6** | **Cutaway Vocal & Orchestral** | `min_st < max_st` × (`6–7`st SATB+Piano/Organ OR `8–24`st Orchestral) | `>= 2.0%` corpus (`>= 3%` all cutaway) |
+| **6** | **Cutaway Vocal & Orchestral** | `min_st < max_st` × (`6–7`st SATB+Piano/Organ OR `8–52`st Orchestral) | `>= 2.0%` corpus (`>= 3%` all cutaway) |
 | **7** | **Dense 1-Staff Stand Part** | `1`st × `10–14` sys/page × (`<multirest> >= 2` + `cue` + `<transpose>`) | `>= 1.5%` corpus |
 | **8** | **Contemporary Everyday HW** | `hw_sim` `contemporary_1960_2026` × (bright-white / spiral / tablet) × (`<harm>` / pencil / ballpoint) | `>= 3.0%` corpus |
 
@@ -135,7 +135,7 @@ Every primitive below MUST have `>= 15` pages & `>= 5` unique works in any full 
 4. **`clef-T-*` / `fret-*` + `hopo` / `bend`** (with **`[P0]` `>= 95%` non-empty `fret-*` GT guard** on TAB staves)
 5. **`<multirest> >= 2`** (**`[P0]` ban degenerate `<multirest> 1`**; span buckets `2–3`, `4–7`, `8–15`, `16–31`, `32+`)
 6. **`cue`** (small-scale cue notes — **explicitly decoupled from `grace`!**)
-7. **`cutaway`** (`min_st < max_st` via `align_cutaway_staves`; `[P0] > 0%`, `[P1] >= 3%` corpus-wide, `>= 8%` of `8–24`st)
+7. **`cutaway`** (`min_st < max_st` via `align_cutaway_staves`; `[P0] > 0%`, `[P1] >= 3%` corpus-wide, `>= 8%` of `8–52`st)
 8. **`Ped.` / `pedal-sost` / `pedal-uc`** (text & bracketed sustain/sostenuto/una-corda pedals)
 9. **`8vb` / `15ma` / `15mb`** (octave & two-octave ottava spans beyond `8va`)
 10. **`tup-open-(5|7|9|11)`** (non-triplet quintuplets, septuplets, nontuplets, undecuplets)
@@ -155,7 +155,7 @@ To guarantee that every newly added or historically under-represented `bekern-fu
 | **`staff_hidden_cutaway`** | `<staff-hidden>` cutaway (`<staff-details print-object="no"/>`) or `min_st < max_st` | **`>= 1.0%`** |
 | **`clef_octave_ext`** | `clef-G-2-15ma`, `clef-F-4-8va` | **`>= 0.3%`** |
 | **`slash_notation`** | `<slash-start>`, `<slash-stop>`, `nh-slash` | **`>= 1.5%`** |
-| **`mrep`** | `mrep-1`, `mrep-2`, `mrep-4` | **`>= 1.5%`** |
+| **`mrep`** | `mrep-1`, `mrep-2`, `mrep-4` | **`>= 3.5%`** |
 | **`cue`** | `cue` | **`>= 1.0%`** |
 | **`tab`** | `clef-T-*`, `fret-*`, `tuning-guitar-std`, `tuning-lute-ren` | **`>= 1.5%`** |
 | **`drumkit_2voice`** | (`clef-p-2` / `lines-1..4`) + `voice-2` + (`nh-x` / `nh-circle-x`) | **`>= 1.5%`** |
@@ -173,13 +173,13 @@ To guarantee that every newly added or historically under-represented `bekern-fu
 | **`T3_keyboard`** (`2` staves) | **24–30%** | 19c Romantic / Art Song | **26–31%** | Performance Parts (`<multirest>`) | **16–20%** |
 | **`T4_quartet_satb`** (`4` staves; see §0.2, §1.5) | **16–22%** | Folk / Pop / Hymnal / Liturgical | **15–21%** | Chamber / String Quartet (`T4`) | **15–20%** |
 | **`T5_ensemble`** (`3`, `5–7` staves: PVG, Organ, SATB+Pno) | **18–24%** | **Jazz / Swing / Real-Book** | **10–15%** | Vocal / PVG / Lieder / Choral SATB | **15–20%** |
-| **`T6_large_band_orch`** (`8–24+` staves; see below) | **8–12%** | 20c–21c Contemporary / Band / Stage | **10–15%** | Conductor / Large Band & Orch (`8–24+` st.) | **10–14%** |
+| **`T6_large_band_orch`** (`8–52` staves; see `T6/T7/T8` split below) | **8–12%** | 20c–21c Contemporary / Band / Stage | **10–15%** | Conductor / Large Band & Orch (`8–52` st.) | **10–14%** |
 | — | — | — | — | Lead Sheets / Rhythm / Slash / TAB Charts | **6–10%** |
 | — | — | — | — | Pedagogical / Etudes & Composer Drafts | **4–8%** |
 
-- **`T6_large_band_orch` (`8–24+` staves) Sub-Buckets & Joint Floors:**
-  - **Staff-count sub-buckets (`[P1]`):** `8–11`st **`>= 3.5%`** · `12–15`st **`>= 2.0%`** · `16–19`st **`>= 1.5%`** · `20–24`st **`>= 1.0%`**, with **`30–40%` landscape floors inside each sub-bucket**.
-  - **Joint floors inside `8–24`st (`[P1]` unless noted):** Jazz/Modern Fonts (`MuseJazz`/`Petaluma`/`Finale Broadway` **`>= 25%`**) · Slash Comping (`nh-slash` + `<harm>` **`>= 15%`**) · `%` Measure-Repeats (`mrep-1/2/4` **`>= 15%`**) · Transposing Horns (`Bb`/`Eb`/`F` **`>= 40%`** combined, **`>= 25%`** multi-key `diffkeys`) · Rehearsal Boxes (`<reh>` **`>= 35%`**) · Cutaway/Tacet (`min_st < max_st` **`>= 8%`** of `8–24`st; `>= 3%` corpus-wide, **`[P0]` `> 0%`**) · Spiral/Wire-O Binding (**`>= 12%`** of `8–24`st photo) · `hw_sim` on `12–24`st (**`>= 15%`**).
+- **`T6_large_band_orch` / `STAFF_BANDS` (`8–52` staves) Sub-Buckets & Joint Floors:**
+  - **Staff-count sub-buckets & `20+`st `D3`/`STAFF_BANDS` split:** `8–11`st **`>= 3.5%`** `[P1]` · `12–15`st **`>= 2.0%`** `[P1]` · `16–19`st **`>= 1.5%`** `[P1]` · **`T7_20_32st` (`20–32`st) `>= 1.2%` `[P1]` (`[P0]` `>= 60p/15w` printed + `hw_sim`)** · **`T8_33_52st` (`33–52`st) `>= 0.8%` `[P1]` (`[P0]` `>= 30p/10w` printed + `hw_sim`)** (**`>= 2.0%` combined `20+` staves**), with **`30–40%` landscape floors inside each sub-bucket**.
+  - **Joint floors inside `8–52`st (`[P1]` unless noted):** Jazz/Modern Fonts (`MuseJazz`/`Petaluma`/`Finale Broadway` **`>= 25%`**) · Slash Comping (`nh-slash` + `<harm>` **`>= 15%`**) · `%` Measure-Repeats (`mrep-1/2/4` **`>= 15%`** inside `8–52`st; **`>= 3.5%` corpus-wide**) · Transposing Horns (`Bb`/`Eb`/`F` **`>= 40%`** combined, **`>= 25%`** multi-key `diffkeys`) · Rehearsal Boxes (`<reh>` **`>= 35%`**) · Cutaway/Tacet (`min_st < max_st` **`>= 8%`** of `8–52`st; `>= 3%` corpus-wide, **`[P0]` `> 0%`**) · Spiral/Wire-O Binding (**`>= 12%`** of `8–52`st photo) · `hw_sim` on `12–52`st (**`>= 15%`**).
 
 **Overall `iter29+` / Phase 3–4 Domain Mix (midpoints = `100.0%`):** `synth_hw` **34–39%** · `real_hw_stitched` **18–22%** · `real_hw_archival + GOLD` **12–16%** · `real_hw_pseudo` **10–14%** (`[P0] <= 15%` cap) · `printed + pre_engraved` **13–16.5%** · `neg_control` **2.0–3.5%** (`[P0] <= 4.0%` cap). *(Aggregate `real_hw_*` floor **`>= 15%` `[P0]`** once Mega-Corpus GOLD/stitched scales.)*
 
@@ -190,7 +190,7 @@ To guarantee that every newly added or historically under-represented `bekern-fu
 |---|---|---|
 | **Polyphony & Cross-Staff** | `>=15%` multi-voice; `>=4%` xstaff | `>=2` `<voice>`/staff (incl. 2-staff SATB short-scores), **`xstaff-1..16`** (canonical numeric staff target; v4 `xstaff-up/down` retired), 2nd/cluster opposite-stem voicings, exact per-voice duration parity. |
 | **Dynamics, Articulations & Spans** | Active across all styles | `dyn-*` (`pp..ff`, `sfz`, subito/stacked), `hairpin-cresc/dim`, `stacc`/`tenuto`/`accent`/`marcato`/`fermata`/`breath`/`caesura`, `Ped.` (`<dir>`)/`pedal-sost/uc` (text & brackets), `8va`/`8vb`/`15ma`/`15mb`. |
-| **Ornaments, Tuplets & Repeats** | `>=6%` grace; `>=2%` `cue` (decoupled); `>=6%` tup; `>=4%` trem; `>=8%` rep; `>=3%` mrep | `cue` (decoupled from `grace`/`grace-slash`), `>=30%` non-triplet/nested `tup-open-(5\|7\|9\|11)`, `art-tremolo`/`tremolo-2n`/`trill-line`/`mordent`/`turn`/`gliss`/`arp-up/down`/`harmonics`/`nh-diamond`, double-dotted (`..`), breve/64ths, `volta-1/2`/`D.C.`/`D.S.`/`Segno`/`Coda`/`Fine`, `mrep-1/2/4` (`%`/`//`), `<multirest> >= 2` (`2–3`, `4–7`, `8–15`, `16–31`, `32+`; `[P0]` ban `<multirest> 1`). |
+| **Ornaments, Tuplets & Repeats** | `>=6%` grace; `>=2%` `cue` (decoupled); `>=6%` tup; `>=4%` trem; `>=8%` rep; **`>=3.5%` `mrep`** | `cue` (decoupled from `grace`/`grace-slash`), `>=30%` non-triplet/nested `tup-open-(5\|7\|9\|11)`, `art-tremolo`/`tremolo-2n`/`trill-line`/`mordent`/`turn`/`gliss`/`arp-up/down`/`harmonics`/`nh-diamond`, double-dotted (`..`), breve/64ths, `volta-1/2`/`D.C.`/`D.S.`/`Segno`/`Coda`/`Fine`, `mrep-1/2/4` (`%`/`//`, `>=3.5%` corpus floor), `<multirest> >= 2` (`2–3`, `4–7`, `8–15`, `16–31`, `32+`; `[P0]` ban `<multirest> 1`). |
 | **Key & Meter Anti-Collapse** | `<=45%` `{C,G,F}`; `>=15%` `>=4` `#/b`; `<=55%` `4/4`; `>=8%` asym/comp | Explicit natural key cancellations on modulations; `C`/`¢` common/cut-time; `5/4, 7/8, 6/8, 9/8, 12/8`; `>=5%` mid-bar/mid-system clef/key/meter switches. |
 | **Clefs, Accidentals & Register** | `>=10%` `>=2` ledger lines | `C-1..5`, `F-3`, `F-5`, `G-1`, `G-2-8va/8vb`, `clef-T-*` (TAB), `clef-p-2`; `acc-caut`/`acc-paren`, `q#/qb/3q#/3qb` & `x`/`bb`; distinct `slur-*` vs. `tie-*`. |
 | **TAB, Percussion, Slash & Shape-Notes** | See §1.5 for TAB & Perc; `>=3%` slash; `>=2%` shape | Native `clef-T-*` + `str-*`/`fret-*` + `hopo`/`bend`; `clef-p-2` & `lines-1..4` (NEVER `clef-G-2` fallback); `nh-x/diamond/slash/triangle/circle-x/square`, 2-voice drumset, `R`/`L` stickings; `nh-slash` + `<harm>` (`0` hallucinated pitches). |
@@ -286,7 +286,7 @@ To guarantee that every newly added or historically under-represented `bekern-fu
 
 ### 4.1 DPI, Scale & Legibility
 - **`[P1]` 4 DPI buckets:** `115–145` (`<=15%`, strictly `<=4` staves), `150–185` (`30%`), `190–240` (`35%`), `250–300` (`20%`); `0` `>300 DPI` waste; `[P0]` `max_width <= 2480`.
-- **`[P0]` Staff-space floor:** `min_staff_space_px >= 6.5` on **raw renders**; downscaled/pocket pages **`>= 4.5 px` at `sp@1024` on `>= 96%` of pages** (`p10≈5, p50≈7, p90≈14–15 px`, `[P1]` `|log(ratio)| <= log(1.25)`), with an explicit `<= 4%` high-contrast Nyquist tail down to **`3.5 px`** per `G6` (`0% < 3.5 px`).
+- **`[P0]` Staff-space floor & Gear-2 `effective_sp >= 10.0 px` rule:** `min_staff_space_px >= 6.5` on **raw renders**; single-pass `@1024`-normalized pages `>= 4.5 px` at `sp@1024` on `>= 96%` of pages (`p10≈5, p50≈7, p90≈14–15 px`, `[P1]` `|log(ratio)| <= log(1.25)`), with an explicit `<= 4%` high-contrast Nyquist tail down to `3.5 px` strictly on single-pass `<=4`-staff pocket scores per `G6` (`0% < 3.5 px`). **Mandatory Gear-2 Reading-Band Resolution (`effective_sp >= 10.0 px`):** Any page whose single-pass Gear-1 resize drops below `10.0 px` (including `100%` of `20+`-staff orchestral/band pages) MUST enter Gear-2 (`Thumb 512×512 || B4p 896×2496 / B4l 704×3072` via `band_tiler`) so the final encoder-fed reading band satisfies **`effective_sp >= 10.0 px`** (`~14.5 px/sp` target); **`3.0 px` is explicitly BANNED as a final reading-band excuse**.
 - **JPEG:** Stored shards `q ∈ [72, 92]` (`4:2:0`, varied resampling); phone-photo/online-aug tail **`q < 70` strictly `<= 6%`** (`q < 65` strictly `<= 3%`) + `enable_double_jpeg`.
 
 ### 4.2 Unified 65/35 Photo/Clean Parity, Profile Mix & Zero-Double-Deg Guard (`[P0]`)
@@ -380,7 +380,7 @@ To guarantee that every newly added or historically under-represented `bekern-fu
 
 ### 6.2 Component Ownership, Canonical Row Schema, `hw_meta` & `micro_v6` Sub-Schemas
 - **Ownership:** `score-render`/`jit_musescore`/`jit_verovio`+`jit_svg_perturb`/`jit_lilypond`/OSMD (v6 `M0–M10`/`E1–E10`/`G1–G10`, v5, §0, §1.1–1.5, §2, §4.1) · `hw-score-sim@aad9ca1` (§0, §3, `M0–M10`/`E1–E10`/`G1–G7`, §5.2 overlays) · `doc-photo-degrade@92bf525` (v6 JIT, §0, §4.1–4.3, `G5`/`G7`) · `harvest_*`/GOLD/Pre-Engraved (§1.4 NC, §2.1 plates, §3.1 real-HW, §5.2 alignment/pseudo, §6.1–6.2) · `uni_omr.py` / `uni_omr_v2.py` / `train_uni_v2.py` / `epoch_aug.py` (§1.1 mix, §4.2/4.4–4.5, `G6`/`G9`/`G10`/`G11`) · `mscz-rs@4d777e0` (§0.3, §1.2–1.5 `bekern-full`, §2.2 cutaway/TAB, §5.2 `bekern_canon`/FSA) · `omr-northstar@02a944c` (§6.1 eval-leakage/NorthStar v0.3) · `audit_hw_variance.py` (v6/v5/§0/§5–6.3 CI).
-- **14-Field Canonical Row Schema (`[P0-Manifest CI]` on new rows; legacy aliases supported):** `image`, `bekerns`, `layer_mask` (`15|14|0`), `domain` (`printed|pre_engraved|hw_sim|real_hw_gold|real_hw_pseudo|real_hw_stitched|neg_control`), `license`, `source_id`, `xml_ref` (`{sha256, xml_entry, page:[i,n], measures:[[s,e],...]} | null`), `generator` (`<family>@<ver>`), `capture` (`clean|photo`), `era` (`<=18c|19c|early_20c_1900_1959|contemporary_1960_2026|20c_21c|unknown`), `style`, `purpose`, `tier` (`T1_solo|T3_keyboard|T4_quartet_satb|T5_ensemble|T6_large_band_orch`, with `25+`st split into `T7_25plus_st` in `var10.tier_staves`), `orientation` (`portrait|landscape`). *(One deduplicated `.musicxml.gz` sidecar per `xml_ref.sha256`.)*
+- **14-Field Canonical Row Schema (`[P0-Manifest CI]` on new rows; legacy aliases supported):** `image`, `bekerns`, `layer_mask` (`15|14|0`), `domain` (`printed|pre_engraved|hw_sim|real_hw_gold|real_hw_pseudo|real_hw_stitched|neg_control`), `license`, `source_id`, `xml_ref` (`{sha256, xml_entry, page:[i,n], measures:[[s,e],...]} | null`), `generator` (`<family>@<ver>`), `capture` (`clean|photo`), `era` (`<=18c|19c|early_20c_1900_1959|contemporary_1960_2026|20c_21c|unknown`), `style`, `purpose`, `tier` (`T1_solo|T3_keyboard|T4_quartet_satb|T5_ensemble|T6_large_band_orch`, with `8–19`st mapped to `T6_8_19st`, `20–32`st split into `T7_20_32st`, and `33–52`st split into `T8_33_52st` in `var10.tier_staves` / `STAFF_BANDS`; legacy `T6_8_24st` & `T7_25plus_st` supported as aliases), `orientation` (`portrait|landscape`). *(One deduplicated `.musicxml.gz` sidecar per `xml_ref.sha256`.)*
 - **`hw_meta` Provenance Sub-Schema (`[P1]` on `hw_sim` & `real_hw_*` rows):**
   `hw_meta: {era_bucket, substrate, paper_tone, binding, implement, nib_width_px, slant_deg, scribe_id, has_harm, is_tablet_stylus, font_family, photo_profile}`.
 - **`micro_v6` Provenance Sub-Schema & `--v6-micro` CLI Contract (`[P1]` on JIT/v6 rows; legacy v4/v5 rows skipped cleanly):**
@@ -397,10 +397,10 @@ To guarantee that every newly added or historically under-represented `bekern-fu
 | **v6.4 Meta (`G1–G11`)** | **`[P0-Renderer CI]`** `G2` `min_onset_gap >= 0.9 sp` (`0` inversions); `G3` `0` core/clef/key/time occlusions `>35%`; `G5` `0` non-GT text leak & `0` erased noteheads; `G7` all hollow noteheads counter `>=18%`, `>=3` L1–L5 staff lines `>=10%`, `|Δy_rel| <= 0.14 sp`; `G9` LilyPond `--no-page-layout`+`tagline=##f` & MuseScore `minEmptyMeasures=2`.<br>**`[P0-Manifest CI]`** `G7` `polarity==-1 <= 4.0%` union cap, `>= 35%` clean anchor (`Φ=0`), `0` double-transfer on `real_hw_*` + per-row meta guards; `G9` `>=3` engines/idiom (`max_share <= 55%`, IQR overlap `>=30%`), 18-D/Patch-16 AUC & `NMI` ceilings.<br>**`[P0-Stream CI]`** `G10` `0` dead knobs ($H_{\text{norm}} \ge 0.25$ over `>=5k`), `jit_fallback <= 15%`, post-sampler `p_eff ∈ [0.55, 0.68]`, `<=4×` repeat cap. | `G1` `70/20/10` manifold mix & NMI/CV bounds; `G2–G8` spatial/density-driven HW, collision, intra-page, SVG-bbox clutter, spectral/FDA/elastic, 6D grammar/print-tech/sprites/staff/`Φ` physics & `15–25%` symbolic bands; `G10` NorthStar-to-deficits loop; `G11` GPU dual-view/GRL/Group-DRO. |
 | **v6. Micro-Var (`M0–M10`/`E1–E10`)** | **`[P0-Renderer CI]`** GT-invariance guard (`0` semantic token flips, `hideEmptyStaves=0`, `0` double-aging on real HW); **`[P0-Manifest CI]`** per-row `hide_empty_staves==False` & `gt_invariance_ok==True`, non-zero `M0` tuplet styles, active `M1–M10` families & `m7_has_ossia >= 15p/5w` in `>= 10k` manifests. | `M0–M10` + `E1–E10` engraving-layer distributions via `micro_v6`, 13 page sizes, live multi-renderer JIT mix (`Verovio`/`MuseScore`/`LilyPond`/`hw-score-sim`), reprographic & web-app screenshot caps. |
 | **v5. 10D Hypercube (`D1..D10`)** | **`[P0-Manifest CI]`** 45 valid `t=2` pairs `>= 15p/5w` (`--v5-10d`), `harm_leaked_into_dir <= 0.1%`, `nh_slash_pitched_leak == 0`, `lead_sheet_1st`, 2-piano 4-st, `xstaff-1..16`, 2-voice drum kits, `mid_piece_pickup >= 15p/5w` (v5.1–5.2). | 12+ `t=3` risk slices (`t6_landscape_jazz_font_share`, `spiral_left`, `clef-C-3/4`, `v >= 3`, `mid_piece_pickup`), `--emit-deficits` auto-planner. |
-| **0. Joint Coverage (v4)** | **`[P0-Manifest CI]`** `0-CELL BLIND SPOT` guard (`>= 15p/5w`) across Matrices A–C, 8 Triples, and 14 Primitives (§0.1–0.3); ban `<multirest> 1`; `>= 95%` non-empty `fret-*` on TAB; true `clef-p-2` (no `clef-G-2` fallback). | Matrix A landscape sub-buckets, Matrix B `hw_sim` on `12–24`st, §0.2 Triple targets. |
-| **1. Musical & L3** | **`[P0-Manifest CI]`** `<harm>` band & hygiene, positive `<frame>` `>= 2.0%`, Unicode NFC, `neg_control` band (§1.4); TAB/SATB/Organ/2-Piano/Solo family floors (§1.5); **`[P0-Renderer CI]`** zero-tofu OFL fonts. | §1.1 volume tables (`T1..T6`), §1.2 notation breadth, §1.3 transposition/doubling, §1.4 L3/UTF-8 & per-modality language quotas, §1.5 detailed targets. |
+| **0. Joint Coverage (v4)** | **`[P0-Manifest CI]`** `0-CELL BLIND SPOT` guard (`>= 15p/5w`; **`T7_20_32st >= 60p/15w` & `T8_33_52st >= 30p/10w`** across `printed + hw_sim`) across Matrices A–C (`10×2`/`10×4` `STAFF_BANDS`), 8 Triples, and 14 Primitives (§0.1–0.3); ban `<multirest> 1`; `>= 95%` non-empty `fret-*` on TAB; true `clef-p-2` (no `clef-G-2` fallback). | Matrix A landscape sub-buckets (`8–52`st), Matrix B `hw_sim` on `12–52`st, §0.2 Triple targets, §0.4 `mrep >= 3.5%`. |
+| **1. Musical & L3** | **`[P0-Manifest CI]`** `<harm>` band & hygiene, positive `<frame>` `>= 2.0%`, Unicode NFC, `neg_control` band (§1.4); TAB/SATB/Organ/2-Piano/Solo family floors (§1.5); **`[P0-Renderer CI]`** zero-tofu OFL fonts. | §1.1 volume tables (`T1..T6` + `T7_20_32st >= 1.2%` & `T8_33_52st >= 0.8%`), §1.2 notation breadth (`mrep-* >= 3.5%`), §1.3 transposition/doubling, §1.4 L3/UTF-8 & per-modality language quotas, §1.5 detailed targets. |
 | **2. Layout & Engravers** | **`[P0-Manifest CI]`** `0` MuseScore/Verovio mislabeled in `pre_engraved`, LilyPond/pre-engraved non-zero floor, `>=3` engines/idiom (`<=55%` share, `>=30%` IQR overlap), valid dims (§2.1); `cutaway > 0%` (§2.2); **`[P0-Renderer CI]`** LilyPond/MuseScore anti-shortcut guards (§2.1). | §2.1 `65/35` printed split + `font_diversity_v4` (multi-role split, `dynamSingleGlyphs`, *Gesperrt*), §2.2 13 page sizes (portrait+landscape), geometry/continuation/tails/cutaway/native TAB. |
 | **3. Era & HW** | **`[P0-Manifest CI]`** Synth-HW era band (`50–65%` 20c–21c) + `synth_hw` `era=unknown <= 5%`, `real_hw_* >= 15%` (§3.1). | §3.1 Real-HW era floors/caps (`[P1 / Advisory]` — Real-HW Scarcity Clause: keep 100% of verified real HW; balance via `work_freq_alpha=0.5` + `--max-run-epochs-per-bucket` + `hw-score-sim`), contemporary split (`early_20c` vs `contemporary_1960_2026`), modern substrates/implements (§3.2). |
-| **4. Resolution & Capture** | **`[P0-Manifest CI]`** Raw/downscaled staff-space floor (`>=4.5 px` on `>=96%`, `0% <3.5 px`), `max_width <= 2480`, manifest `p_eff`, `*_photo.jpg`, `0` double-deg; **`[P0-Stream CI]`** online `p_eff ∈ [0.55, 0.68]` & `0` `do_archival`/`verso_bleed`/`pencil_lift` on real/aged HW (§4.1–4.2, §4.5). | §4.1 DPI/`sp@1024`/JPEG tail, §4.2 `variance_v5` 7-profile mix + `CameraOnly`, §4.3 22 capture/visual artifact bands/caps (`V3–V6`, `V10`), §4.4 curriculum ramp. |
+| **4. Resolution & Capture** | **`[P0-Manifest CI]`** Raw/downscaled staff-space floor (`>=4.5 px` on `>=96%`, `0% <3.5 px`), **`effective_sp >= 10.0 px` after Gear-2 band selection (`0` `3.0 px` reading-band excuses)**, `max_width <= 2480`, manifest `p_eff`, `*_photo.jpg`, `0` double-deg; **`[P0-Stream CI]`** online `p_eff ∈ [0.55, 0.68]` & `0` `do_archival`/`verso_bleed`/`pencil_lift` on real/aged HW (§4.1–4.2, §4.5). | §4.1 DPI/`sp@1024`/Gear-2 `effective_sp >= 10.0 px`/JPEG tail, §4.2 `variance_v5` 7-profile mix + `CameraOnly`, §4.3 22 capture/visual artifact bands/caps (`V3–V6`, `V10`), §4.4 curriculum ramp. |
 | **5. Distribution & Hygiene** | **`[P0-Manifest CI]`** Anti-collapse floors, composer/work caps (printed/synth/mixed; `[P1 / Advisory]` on real-HW-only manifests per §3.1), group split + pHash/dHash dedup, cross-modal alignment, `bekern_canon` idempotency, strip overlap `0%`, pixel hygiene, pseudo cap/gating, L3 non-poisoning, `NMI <= 0.15` (§5.1–5.2). | §5.1 anti-collapse bands, real-HW-only composer/work concentration advisories, variant/MinHash/repeat caps, AUC shortcut probe, §5.2 pseudo rare-token retention. |
 | **6. Governance** | **`[P0-Manifest CI]`** 3-tier commercial/Art. 4 private-train/hard-denylist/20c-PD/eval-leakage rule (`OMR-NorthStar v0.3`, `Vault-60`) + 14-field Canonical Row Schema (§6.1–6.2). | Tier-2 `art4_private_train_rows` audit ledger, `.musicxml.gz` sidecar + `hw_meta` + `micro_v6` provenance coverage (§6.1–6.2). |

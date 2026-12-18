@@ -4627,6 +4627,7 @@ class GroupedQueryAttention(nn.Module):
             )
         else:
             self.query_spatial_bias = None
+        self._last_ca_xy_stats: Optional[torch.Tensor] = None
 
     _COORDKEY_LOG_SCALE_MIN: float = math.log(0.1)
     _COORDKEY_LOG_SCALE_MAX: float = math.log(4.0)
@@ -4667,6 +4668,37 @@ class GroupedQueryAttention(nn.Module):
             self._ht_is_unit = bool(torch.all(self.head_temp == 1.0).item())
             self._ht_ver = ver
         return self._ht_is_unit
+
+    def _compute_ca_xy_stats(
+        self,
+        q_heads: torch.Tensor,
+        k_kv_heads: torch.Tensor,
+        coord_moments_fg: torch.Tensor,
+        attn_mask: Optional[torch.Tensor] = None,
+    ) -> torch.Tensor:
+        """Compute FP32 foreground-masked spatial moments ``(B, Lq, 4) = [E_x, E_y, std_x, std_y]``."""
+        with torch.no_grad():
+            q_f = q_heads.float()
+            k_f = self._expand_kv(k_kv_heads).float()
+            scale = 1.0 / math.sqrt(float(max(1, q_f.shape[-1])))
+            scores = torch.matmul(q_f, k_f.transpose(-2, -1)) * scale
+            if attn_mask is not None:
+                if attn_mask.dtype == torch.bool:
+                    scores = scores.masked_fill(~attn_mask, -1e9)
+                else:
+                    scores = scores + attn_mask.float()
+            probs = F.softmax(scores, dim=-1)  # (B, H, Lq, Lk) float32
+            probs_mean = probs.mean(dim=1)  # (B, Lq, Lk)
+            cm = coord_moments_fg.to(device=probs_mean.device, dtype=torch.float32)
+            if cm.ndim == 2:
+                cm = cm.unsqueeze(0)
+            if cm.shape[0] == 1 and probs_mean.shape[0] > 1:
+                cm = cm.expand(probs_mean.shape[0], -1, -1)
+            moments = torch.matmul(probs_mean, cm)  # (B, Lq, 5)
+            z_m = moments[..., 4:5].clamp(min=1e-6)
+            e_xy = moments[..., 0:2] / z_m
+            std_xy = (moments[..., 2:4] / z_m - e_xy * e_xy).clamp(min=0.0).sqrt()
+            return torch.cat((e_xy, std_xy), dim=-1)
 
     def _expand_kv(self, x: torch.Tensor) -> torch.Tensor:
         if self.n_rep == 1:
@@ -4861,6 +4893,7 @@ class GroupedQueryAttention(nn.Module):
         v0: Optional[torch.Tensor] = None,
         return_v_cur: bool = False,
         mem_y_norm: Optional[torch.Tensor] = None,
+        coord_moments_fg: Optional[torch.Tensor] = None,
     ) -> Any:
         B, Lq, _ = q_in.shape
 
@@ -5021,6 +5054,17 @@ class GroupedQueryAttention(nn.Module):
                 attn12 = _sdpa(q12, k12_exp, v12, attn_mask=attn_mask_12, is_causal=False, enable_gqa=use_diff_gqa)
 
             attn1, attn2 = attn12.chunk(2, dim=1)
+            if is_cross and coord_moments_fg is not None:
+                self._last_ca_xy_stats = self._compute_ca_xy_stats(
+                    q12[:, : self.n_heads, :, :],
+                    k_packed[:, : self.n_kv_heads, :, :],
+                    coord_moments_fg,
+                    attn_mask=(
+                        attn_mask[:, : self.n_heads, :, :]
+                        if (attn_mask is not None and attn_mask.ndim == 4 and attn_mask.shape[1] == 2 * self.n_heads)
+                        else attn_mask
+                    ),
+                )
             lam = self._compute_lambda(q12.dtype)
             out = self.subln(attn1 - lam * attn2) * (1.0 - self.lambda_init)
             out = self.o_proj(out.transpose(1, 2).reshape(B, Lq, self.d_model))
@@ -5189,6 +5233,13 @@ class GroupedQueryAttention(nn.Module):
                 enable_gqa=False,
                 dropout_p=eff_drop_p,
             )
+        if is_cross and coord_moments_fg is not None:
+            self._last_ca_xy_stats = self._compute_ca_xy_stats(
+                q,
+                k,
+                coord_moments_fg,
+                attn_mask=eff_mask,
+            )
         out = out.transpose(1, 2).reshape(B, Lq, self.d_model)
         out = self.o_proj(out)
         if return_v_cur:
@@ -5341,6 +5392,7 @@ class GQADecoderLayer(nn.Module):
         self_attn_mask: Optional[torch.Tensor] = None,
         cross_attn_mask: Optional[torch.Tensor] = None,
         mem_y_norm: Optional[torch.Tensor] = None,
+        coord_moments_fg: Optional[torch.Tensor] = None,
     ) -> Any:
         h = self.norm1(x)
         r_cos = rope_cos if self.use_rope else None
@@ -5378,6 +5430,7 @@ class GQADecoderLayer(nn.Module):
                 v0=cross_v0,
                 return_v_cur=True,
                 mem_y_norm=mem_y_norm,
+                coord_moments_fg=coord_moments_fg,
             )
             ca_drop = self.drop(ca_out)
             x = self._apply_visual_gated_residual(x, sa_drop, ca_drop) if self.visual_gate is not None else (x_sa + ca_drop)
@@ -5410,6 +5463,7 @@ class GQADecoderLayer(nn.Module):
                 is_cross=True,
                 coord_feat=coord_feat,
                 mem_y_norm=mem_y_norm,
+                coord_moments_fg=coord_moments_fg,
             )
             ca_drop = self.drop(ca_out)
             x = self._apply_visual_gated_residual(x, sa_drop, ca_drop) if self.visual_gate is not None else (x_sa + ca_drop)
@@ -5438,6 +5492,7 @@ class GQADecoderLayer(nn.Module):
                 is_cross=True,
                 coord_feat=coord_feat,
                 mem_y_norm=mem_y_norm,
+                coord_moments_fg=coord_moments_fg,
             )
         )
         x = self._apply_visual_gated_residual(x, sa_drop, ca_drop) if self.visual_gate is not None else (x_sa + ca_drop)
@@ -6253,6 +6308,61 @@ class UniOMRv2Net(nn.Module):
         """Attach zero-schema-change Hybrid FP16/INT4 QAT controller."""
         return QATInt4ControllerV2(self, block_size=block_size, enabled=enabled)
 
+    def _build_coord_moments_fg(
+        self,
+        router_info: Mapping[str, Any],
+        y_range_norm: Optional[torch.Tensor] = None,
+    ) -> Optional[torch.Tensor]:
+        """Build FP32 foreground-masked spatial moments ``(B, K_mem, 5)`` = ``[x*m, y*m, x^2*m, y^2*m, m]``."""
+        grid_hw = router_info.get("grid_hw")
+        if grid_hw is None:
+            return None
+        h_p, w_p = max(1, int(grid_hw[0])), max(1, int(grid_hw[1]))
+        rc = router_info.get("routed_coords")
+        if rc is None:
+            kept_idx = router_info.get("kept_idx")
+            if kept_idx is None:
+                return None
+            dev = kept_idx.device
+            ys = (kept_idx // w_p).to(torch.float32)
+            xs = (kept_idx % w_p).to(torch.float32)
+            rc = torch.stack((ys, xs), dim=-1)
+            n_bg_fb = int(router_info.get("n_bg_summary", 0) or 0)
+            if n_bg_fb > 0 and bool(router_info.get("kept_idx_ext") is not None):
+                k_ext = router_info["kept_idx_ext"]
+                if int(k_ext.shape[1]) > int(kept_idx.shape[1]):
+                    pad_c = rc.new_zeros((rc.shape[0], int(k_ext.shape[1]) - int(kept_idx.shape[1]), 2))
+                    rc = torch.cat((rc, pad_c), dim=1)
+        rc_f = rc.to(torch.float32)
+        B_rc, K_mem, _ = rc_f.shape
+        y_norm = rc_f[..., 0] / float(max(1, h_p - 1))
+        x_norm = rc_f[..., 1] / float(max(1, w_p - 1))
+        if y_range_norm is not None:
+            yr = y_range_norm.to(device=rc_f.device, dtype=torch.float32)
+            if yr.ndim == 1:
+                y0, y1 = yr[0], yr[1]
+            else:
+                y0 = yr[:, 0].view((-1,) + (1,) * (y_norm.ndim - 1))
+                y1 = yr[:, 1].view((-1,) + (1,) * (y_norm.ndim - 1))
+            y_norm = y0 + y_norm * (y1 - y0)
+        x_norm = x_norm.clamp(0.0, 1.0)
+        y_norm = y_norm.clamp(0.0, 1.0)
+
+        n_bg = int(router_info.get("n_bg_summary", 0) or 0)
+        enc_valid_len = router_info.get("enc_valid_len")
+        pos = torch.arange(K_mem, device=rc_f.device, dtype=torch.long).unsqueeze(0)
+        if enc_valid_len is not None:
+            evl = enc_valid_len.to(device=rc_f.device, dtype=torch.long).view(B_rc, 1)
+            k_fg = (evl - n_bg).clamp(min=0)
+            m = (pos < k_fg).to(torch.float32)
+        else:
+            k_kept = int(router_info.get("k_kept", max(0, K_mem - n_bg)))
+            m = (pos < k_kept).to(torch.float32).expand(B_rc, -1)
+
+        xm = x_norm * m
+        ym = y_norm * m
+        return torch.stack((xm, ym, x_norm * xm, y_norm * ym, m), dim=-1)
+
     def encode_image(
         self,
         images: torch.Tensor,
@@ -6267,6 +6377,7 @@ class UniOMRv2Net(nn.Module):
         forced_router_state: Optional[Mapping[str, Any]] = None,
         jepa_fg_mask: Optional[torch.Tensor] = None,
         jepa_mask_token: Optional[torch.Tensor] = None,
+        want_ca_xy_stats: bool = False,
     ) -> Tuple[Tuple[torch.Tensor, torch.Tensor, torch.Tensor], Dict[str, Optional[torch.Tensor]], Dict[str, Any]]:
         """Encode arbitrary-resolution ``(B, 3, H, W)`` images into DeepStack ``mem_levels``."""
         want_aux = self.training if return_aux is None else bool(return_aux)
@@ -6299,6 +6410,10 @@ class UniOMRv2Net(nn.Module):
                 "vprofile_sys_pred": None,
                 "vprofile_staves_pred": None,
             }
+            if want_ca_xy_stats:
+                cm_fg = self._build_coord_moments_fg(router_info, y_range_norm=y_range_norm)
+                if cm_fg is not None:
+                    router_info["coord_moments_fg"] = cm_fg
             return mem_levels, aux_enc, router_info
 
         need_vprofile = self.vprofile_struct_head is not None
@@ -6460,6 +6575,11 @@ class UniOMRv2Net(nn.Module):
                 }
             else:
                 router_info["prose_layout_out"] = prose_out
+
+        if want_ca_xy_stats:
+            cm_fg = self._build_coord_moments_fg(router_info, y_range_norm=y_range_norm)
+            if cm_fg is not None:
+                router_info["coord_moments_fg"] = cm_fg
 
         return mem_levels, aux_enc, router_info
 
@@ -6767,6 +6887,13 @@ class UniOMRv2Net(nn.Module):
         ):
             mem_y_norm_t = out_extra["mem_y_norm"].to(device=x.device, dtype=torch.float32)
 
+        coord_moments_fg_t: Optional[torch.Tensor] = (
+            out_extra.get("coord_moments_fg")
+            if (not use_text_emb and out_extra is not None)
+            else None
+        )
+        last_dec_idx = len(self.dec_layers) - 1
+
         def _combine_cross_mask(
             _bd2: Optional[torch.Tensor],
             _balpha: Optional[torch.Tensor],
@@ -6841,6 +6968,7 @@ class UniOMRv2Net(nn.Module):
                         self_attn_mask=self_attn_mask,
                         cross_attn_mask=layer_cross_mask,
                         mem_y_norm=mem_y_norm_t,
+                        coord_moments_fg=(coord_moments_fg_t if idx == last_dec_idx else None),
                     )
                 elif use_dec_full_ckpt:
                     ss_k = None if (layer.owns_self_kv or cur_self_kv is None) else cur_self_kv[0]
@@ -6951,6 +7079,7 @@ class UniOMRv2Net(nn.Module):
                         self_attn_mask=self_attn_mask,
                         cross_attn_mask=layer_cross_mask,
                         mem_y_norm=mem_y_norm_t,
+                        coord_moments_fg=(coord_moments_fg_t if idx == last_dec_idx else None),
                     )
 
                 if layer.owns_self_kv:
@@ -7008,6 +7137,7 @@ class UniOMRv2Net(nn.Module):
                         self_attn_mask=self_attn_mask,
                         cross_attn_mask=layer_cross_mask,
                         mem_y_norm=mem_y_norm_t,
+                        coord_moments_fg=(coord_moments_fg_t if idx == last_dec_idx else None),
                     )
                     if layer_past is not None and isinstance(layer_past[0], StaticSelfKVCache):
                         new_past_kvs.append((layer_past[0], layer_kv[1]))
@@ -7092,6 +7222,7 @@ class UniOMRv2Net(nn.Module):
                         self_attn_mask=self_attn_mask,
                         cross_attn_mask=layer_cross_mask,
                         mem_y_norm=mem_y_norm_t,
+                        coord_moments_fg=(coord_moments_fg_t if idx == last_dec_idx else None),
                     )
                     if layer_past is not None and isinstance(layer_past[0], StaticSelfKVCache):
                         new_past_kvs.append((layer_past[0], layer_kv[1]))
@@ -7106,6 +7237,7 @@ class UniOMRv2Net(nn.Module):
                         self_attn_mask=self_attn_mask,
                         cross_attn_mask=layer_cross_mask,
                         mem_y_norm=mem_y_norm_t,
+                        coord_moments_fg=(coord_moments_fg_t if idx == last_dec_idx else None),
                     )
             if use_cache:
                 new_past_kvs_out = new_past_kvs
@@ -7119,6 +7251,9 @@ class UniOMRv2Net(nn.Module):
                     else None
                     for entry in new_past_kvs
                 ]
+
+        if coord_moments_fg_t is not None and out_extra is not None and last_dec_idx >= 0:
+            out_extra["ca_xy_stats"] = getattr(self.dec_layers[last_dec_idx].cross_attn, "_last_ca_xy_stats", None)
 
         h = self.dec_norm(x)
         if out_extra is not None and bool(out_extra.get("want_dec_h", False)):
@@ -7800,6 +7935,7 @@ class UniOMRv2Net(nn.Module):
         disable_cycle_guard: bool = False,
         scale_id: Optional[torch.Tensor] = None,
         y_range_norm: Optional[torch.Tensor] = None,
+        want_ca_xy_stats: bool = False,
     ) -> Any:
         """Fast KV-cached GQA greedy decoding (with optional bekern-full UTF-8 text span decoding)."""
         if use_mtp_draft:
@@ -7815,6 +7951,7 @@ class UniOMRv2Net(nn.Module):
             return_aux=False,
             scale_id=scale_id,
             y_range_norm=y_range_norm,
+            want_ca_xy_stats=want_ca_xy_stats,
         )
         coord_feat = router_info.get("coord_feat")
         B = images.shape[0]
@@ -7891,11 +8028,17 @@ class UniOMRv2Net(nn.Module):
             if gen_extra is None:
                 gen_extra = {}
             gen_extra["enc_valid_mask"] = router_info["enc_valid_mask"]
+        want_ca = bool(want_ca_xy_stats and router_info.get("coord_moments_fg") is not None)
+        if want_ca:
+            if gen_extra is None:
+                gen_extra = {}
+            gen_extra["coord_moments_fg"] = router_info["coord_moments_fg"]
 
         want_sys_y = bool(return_info and getattr(self, "sys_y_head", None) is not None)
         sys_y_traces: Optional[List[List[Optional[float]]]] = (
             [[] for _ in range(B)] if want_sys_y else None
         )
+        ca_xy_traces: Optional[List[torch.Tensor]] = [] if want_ca else None
         step = 0
         while step < max_len:
             logits, _, sys_y_step, _, past_kvs = self._decode_tokens_impl(
@@ -7908,6 +8051,12 @@ class UniOMRv2Net(nn.Module):
                 apply_tok_dropout=False,
                 out_extra=gen_extra,
             )
+            if ca_xy_traces is not None and gen_extra is not None:
+                _ca_step = gen_extra.get("ca_xy_stats")
+                if isinstance(_ca_step, torch.Tensor):
+                    ca_xy_traces.append(_ca_step[:, -1:, :].detach().float().cpu())
+                else:
+                    ca_xy_traces.append(torch.zeros((B, 1, 4), dtype=torch.float32))
             if sys_y_traces is not None:
                 if isinstance(sys_y_step, torch.Tensor) and sys_y_step.ndim == 2:
                     _sy_vals = sys_y_step[:, -1].detach().float().cpu().tolist()
@@ -7974,6 +8123,8 @@ class UniOMRv2Net(nn.Module):
             cur_ids = next_tok.unsqueeze(1)
 
         seq = torch.cat(out_tokens, dim=1)
+        if ca_xy_traces is not None and ca_xy_traces:
+            router_info["ca_xy_stats"] = torch.cat(ca_xy_traces, dim=1)
         if sys_y_traces is not None:
             import decode_flags as _dflags  # type: ignore
 
