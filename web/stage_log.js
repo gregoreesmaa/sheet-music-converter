@@ -10,30 +10,28 @@
  * `msg` is a single `stage=<name> k=v ...` line and `extra` carries the
  * structured fields (the `/__log` sink in `web/serve_lan.py` stores both).
  */
-
 export const WORKER_STAGES = [
-  'ort-import',
-  'selectV2Target',
-  'session-create',
-  'warmup',
-  'first-encode',
-  'first-decode',
+    'ort-import',
+    'selectV2Target',
+    'session-create',
+    'warmup',
+    'first-encode',
+    'first-decode',
 ];
-
 export function formatStageMessage(stage, extra = {}) {
-  const parts = [`stage=${stage}`];
-  for (const [k, v] of Object.entries(extra || {})) {
-    if (v !== null && typeof v === 'object') continue;
-    parts.push(`${k}=${String(v)}`);
-  }
-  return parts.join(' ');
+    const parts = [`stage=${stage}`];
+    for (const [k, v] of Object.entries(extra || {})) {
+        if (v !== null && typeof v === 'object')
+            continue;
+        parts.push(`${k}=${String(v)}`);
+    }
+    return parts.join(' ');
 }
-
 export function buildStagePayload(stage, extra = {}) {
-  return {
-    level: 'info',
-    src: 'worker',
-    msg: formatStageMessage(stage, extra),
-    extra: { stage, ...(extra || {}) },
-  };
+    return {
+        level: 'info',
+        src: 'worker',
+        msg: formatStageMessage(stage, extra),
+        extra: { stage, ...(extra || {}) },
+    };
 }

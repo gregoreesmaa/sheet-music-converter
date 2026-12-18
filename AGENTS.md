@@ -173,6 +173,13 @@ resolves to the WSL stub and fails. Each crate also runs standalone —
   preserved verbatim inside isolated numbered `actual_beats` measures and
   flagged `"printed_meter_mismatch"` (never shifting downstream measure numbers
   or injecting visible rests into sibling staves).
+- **TypeScript-First Frontend & ~100% FE Test Coverage (`web/AGENTS.md`):**
+  All first-party `web/` frontend code lives in strict TypeScript (`web/src/*.ts`)
+  and compiles via `npm --prefix web run build` (`tsc`) to zero-bundler ES modules
+  (`web/*.js`). Never hand-edit emitted `web/*.js` files. All new/modified FE logic
+  MUST have TypeScript tests in `web/tests/` (`npm --prefix web test` +
+  `npm --prefix web run test:coverage`) targeting **~100% coverage** via fast
+  pure-TS unit tests plus focused E2E integration tests. See `web/AGENTS.md`.
 - **Git checkpoint before training:** Always run tests, commit, and push
   (using `Gregor Eesmaa <6941817+gregoreesmaa@users.noreply.github.com>`)
   after every set of code/doc changes **before** launching a new GPU

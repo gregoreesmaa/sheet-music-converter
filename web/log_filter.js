@@ -17,11 +17,12 @@
  * method before consulting this filter.
  */
 const BENIGN_PATTERNS = [/VerifyEachNodeIsAssignedToAnEp/];
-
 export function shouldForwardClientLog(msg) {
-  if (typeof msg !== 'string') return true;
-  for (const re of BENIGN_PATTERNS) {
-    if (re.test(msg)) return false;
-  }
-  return true;
+    if (typeof msg !== 'string')
+        return true;
+    for (const re of BENIGN_PATTERNS) {
+        if (re.test(msg))
+            return false;
+    }
+    return true;
 }
