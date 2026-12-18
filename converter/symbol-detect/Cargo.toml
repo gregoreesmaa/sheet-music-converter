@@ -3,7 +3,8 @@ name = "symbol-detect"
 version = "0.1.0"
 edition = "2021"
 description = "Detect music-symbol glyph boxes/labels from staff crops plus a staff map (classical stub; ONNX hook trait included)."
-license = "PolyForm-Noncommercial-1.0.0"
+publish = false
+license-file = "../../LICENSE"
 
 [[bin]]
 name = "symbol-detect"

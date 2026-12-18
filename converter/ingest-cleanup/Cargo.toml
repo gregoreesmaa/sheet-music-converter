@@ -3,7 +3,8 @@ name = "ingest-cleanup"
 version = "0.1.0"
 edition = "2021"
 description = "Sheet-music photo ingest: EXIF-normalize, blur/glare quality gates, deskew, and binarize to a clean black-on-white image."
-license = "PolyForm-Noncommercial-1.0.0"
+publish = false
+license-file = "../../LICENSE"
 
 [[bin]]
 name = "ingest-cleanup"

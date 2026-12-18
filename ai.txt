@@ -11,5 +11,5 @@ TDM-Reservation: 1
 Content-Usage: train-ai=n, ai-input=n
 Disallow: /
 Policy: https://bigband.eesmaa.eu/omr/TERMS.txt
-License-Code: PolyForm-Noncommercial-1.0.0
-License-Models: CC-BY-NC-ND-4.0
+License-Code: Proprietary — All Rights Reserved (LICENSE)
+License-Models: Proprietary — All Rights Reserved (MODEL_LICENSE.txt)

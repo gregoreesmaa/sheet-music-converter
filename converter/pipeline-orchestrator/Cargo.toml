@@ -3,7 +3,8 @@ name = "pipeline-orchestrator"
 version = "0.1.0"
 edition = "2021"
 description = "Deterministic, seeded, resumable ingest -> layout -> symbols -> serialize sheet-music conversion driver"
-license = "PolyForm-Noncommercial-1.0.0"
+publish = false
+license-file = "../../LICENSE"
 
 [[bin]]
 name = "pipeline-orchestrator"

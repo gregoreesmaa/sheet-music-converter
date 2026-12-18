@@ -72,9 +72,10 @@ resolves to the WSL stub and fails. Each crate also runs standalone —
 - **Licenses:** keep all third-party dependencies and training inputs
   permissive (`MIT/BSD/Apache/CC0/PDM-1.0/CC-BY-4.0`; no AGPL/GPL tools in the
   path, no Ghostscript, no MuseScore binary dependency). Outbound repository
-  code is licensed under `PolyForm-Noncommercial-1.0.0` (`LICENSE` + `NOTICE`)
-  and UniOMR trained weights/ONNX artifacts under `CC BY-NC-ND 4.0 + CC+`
-  (`MODEL_LICENSE.txt`).
+  code (`LICENSE` + `NOTICE`) and UniOMR trained weights/ONNX artifacts
+  (`MODEL_LICENSE.txt`) are **Proprietary — All Rights Reserved** (no
+  commercial or non-commercial license granted outside narrow revocable
+  interactive use at `https://bigband.eesmaa.eu/omr/`).
 - **Notation:** MusicXML 3.1 is the default emit; 4.0 is opt-in with an
   explicit loss table. `assembly-serialize pack` is the reference for
   `.mscz` output. Fixes-per-page vs manual-entry time is the correction-UX

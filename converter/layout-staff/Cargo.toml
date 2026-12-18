@@ -3,7 +3,8 @@ name = "layout-staff"
 version = "0.1.0"
 edition = "2021"
 description = "Detect staff systems/staves in cleaned sheet-music images (classical projection fallback with a neural-model hook trait); writes systems/staves JSON + staff-probability map PNG."
-license = "PolyForm-Noncommercial-1.0.0"
+publish = false
+license-file = "../../LICENSE"
 
 [[bin]]
 name = "layout-staff"

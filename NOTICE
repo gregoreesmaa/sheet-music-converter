@@ -1,30 +1,57 @@
-Required Notice: Copyright (c) 2026 Gregor Eesmaa (https://bigband.eesmaa.eu).
-Required Notice: Code & architecture implementation licensed under PolyForm Noncommercial 1.0.0 (LICENSE); UniOMR trained weights, ONNX graphs & model artifacts licensed under CC BY-NC-ND 4.0 + CC+ Additional Permissions (MODEL_LICENSE.txt). Non-commercial off-site use requires attribution to Gregor Eesmaa; converted .mscz/MusicXML outputs are 100% unrestricted (including commercial sale).
+PROPRIETARY RIGHTS NOTICE
+Copyright © 2026 Gregor Eesmaa (https://bigband.eesmaa.eu). All Rights Reserved.
 
-Statutory Liability Caveat (EU / Estonia)
------------------------------------------
-Mandatory statutory liability protections under applicable EU and Estonian law
-(including intent, gross negligence, and personal injury under the Estonian Law
-of Obligations Act, Võlaõigusseadus, VÕS § 42) remain unaffected by the "No
-Liability" disclaimer in LICENSE.
+1. Proprietary Source Code & UniOMR Model Artifacts
+---------------------------------------------------
+- Source Code & Repository Materials ("Software"): Proprietary — All Rights Reserved
+  under LICENSE. No license is granted for commercial or non-commercial copying,
+  execution, hosting, modification, redistribution, or AI/ML training without a
+  prior written license signed by Gregor Eesmaa (subject only to minimum GitHub
+  platform Terms of Service viewing/forking rights if publicly hosted on GitHub).
+- UniOMR Model Artifacts (trained weights, checkpoints, ONNX computation graphs,
+  vocabs, manifests): Proprietary — All Rights Reserved under MODEL_LICENSE.txt.
+  Zero off-site copying, downloading, extraction (including from browser
+  OPFS/IndexedDB/Cache), mirroring, redistribution, re-hosting, off-site inference,
+  fine-tuning, re-quantizing, or distillation—commercial or non-commercial. Only
+  narrow revocable human interactive browser execution is permitted directly at
+  https://bigband.eesmaa.eu/omr/.
+- Third-Party Dependencies: Upstream open-source dependencies remain governed by
+  their own permissive licenses (see THIRD_PARTY_NOTICES.md).
 
-No Obligation to Maintain or Continue Service
----------------------------------------------
+2. 100% Unrestricted Converted Outputs
+--------------------------------------
+Converted musical notation outputs (.mscz and MusicXML) produced via the official
+tool are 100% unrestricted—including commercial use and sale with zero attribution
+required—subject only to third-party rights in the input sheet music.
+
+3. No Obligation to Maintain or Continue Service
+------------------------------------------------
 https://bigband.eesmaa.eu/omr/ is provided gratuitously, "as-is" and
-"as-available", with zero uptime or reliability guarantee. Gregor Eesmaa may
-modify, suspend, or permanently discontinue the website or any hosted models at
-any time without notice or liability.
+"as-available", with zero uptime or reliability guarantee. Gregor Eesmaa may modify,
+suspend, or permanently discontinue the website or any hosted models at any time
+without notice or liability.
 
-Commercial TDM & AI-Training Opt-Out
-------------------------------------
-Subject to mandatory statutory exceptions for scientific research (Directive
-(EU) 2019/790 [CDSM] Art. 3 and Estonian Copyright Act, Autoriõiguse seadus,
-AutÕS § 19¹), all rights against commercial text and data mining (TDM) and
-AI/ML model training are expressly reserved pursuant to Directive (EU) 2019/790
-Art. 4(3), AutÕS § 19²(2), and Regulation (EU) 2024/1689 (EU AI Act) Art.
-53(1)(c). Intentional removal or alteration of copyright management information
-is prohibited under AutÕS § 80⁴ and 17 U.S.C. § 1202.
+4. Statutory Liability Caveat (EU / Estonia)
+--------------------------------------------
+Mandatory statutory liability protections under applicable EU and Estonian law
+(including intent, gross negligence, and personal injury under the Estonian Law of
+Obligations Act, Võlaõigusseadus, VÕS § 42) remain unaffected by the warranty and
+liability disclaimers in LICENSE and MODEL_LICENSE.txt.
 
-Commercial Licensing Contact
+5. TDM & AI-Training Opt-Out
 ----------------------------
+Subject to mandatory statutory exceptions for scientific research (Directive (EU)
+2019/790 [CDSM] Art. 3 and Estonian Copyright Act, Autoriõiguse seadus,
+AutÕS § 19¹), all rights against text and data mining (TDM), scraping, model
+distillation, and AI/ML model training are expressly reserved pursuant to Directive
+(EU) 2019/790 Art. 4(3), AutÕS § 19²(2), and Regulation (EU) 2024/1689 (EU AI Act)
+Art. 53(1)(c).
+
+6. Copyright Management Information (CMI)
+-----------------------------------------
+Intentional removal or alteration of copyright management information (CMI) is
+prohibited under 17 U.S.C. § 1202 and AutÕS § 80⁴.
+
+7. Licensing Contact
+--------------------
 Gregor Eesmaa — https://bigband.eesmaa.eu

@@ -3,7 +3,8 @@ name = "dataset-pack"
 version = "0.1.0"
 edition = "2021"
 description = "Validate image<->notation pairs, make deterministic train/val/test splits, and pack manifest.jsonl + dataset card (DVC-friendly)."
-license = "PolyForm-Noncommercial-1.0.0"
+publish = false
+license-file = "../../LICENSE"
 
 [[bin]]
 name = "dataset-pack"

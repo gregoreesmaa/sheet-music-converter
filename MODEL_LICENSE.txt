@@ -1,56 +1,80 @@
-SPDX-License-Identifier: CC-BY-NC-ND-4.0
-Copyright (c) 2026 Gregor Eesmaa (https://bigband.eesmaa.eu)
+SPDX-License-Identifier: LicenseRef-Proprietary-All-Rights-Reserved
+Copyright © 2026 Gregor Eesmaa. All Rights Reserved.
 
-UNIOMR ASSETS LICENSE — CC BY-NC-ND 4.0 + CC+ ADDITIONAL PERMISSIONS
-====================================================================
+UNIOMR MODEL ARTIFACTS LICENSE (v3.0 — PROPRIETARY — ALL RIGHTS RESERVED)
+Aligned 1:1 with https://bigband.eesmaa.eu/omr/LICENSE.txt
+========================================================================
 
-1. DEFINITIONS
-"UniOMR Assets" means:
-  (a) UniOMR Model Artifacts: trained weights and checkpoints (*.onnx, *.pt,
-      *.safetensors, external weight blobs), serialized ONNX computation graphs,
-      vocabulary files, and model manifests/configs; and
-  (b) the First-Party Runtime: the official browser/WASM/ONNX inference
-      runtime hosted at https://bigband.eesmaa.eu/omr/.
+1. DEFINITIONS AND SCOPE SEPARATION
+"UniOMR Model Artifacts" means all trained neural network weights, checkpoints
+(*.onnx, *.pt, *.pth, *.safetensors, *.bin, external weight blobs, and quantized
+bundles), serialized ONNX computation graphs, vocabulary files, and model manifests
+or configs associated with UniOMR.
 
-Scope Separation: Source code (*.py, *.rs, *.js) is governed by LICENSE
-(PolyForm-Noncommercial-1.0.0) + NOTICE. UniOMR Model Artifacts are governed
-by this MODEL_LICENSE.txt (CC BY-NC-ND 4.0 + CC+).
+Scope Separation:
+  - Source code and repository software are governed by LICENSE (Proprietary —
+    All Rights Reserved).
+  - UniOMR Model Artifacts are governed exclusively by this MODEL_LICENSE.txt
+    (Proprietary — All Rights Reserved).
+  - Third-party open-source runtime dependencies remain governed by their respective
+    upstream licenses (see THIRD_PARTY_NOTICES.md).
 
-2. BASE LICENSE (UNMODIFIED CC BY-NC-ND 4.0)
-The UniOMR Assets are licensed under the unmodified Creative Commons
-Attribution-NonCommercial-NoDerivatives 4.0 International Public License:
-  https://creativecommons.org/licenses/by-nc-nd/4.0/legalcode
+2. ALL RIGHTS RESERVED — ZERO OFF-SITE USE OR EXTRACTION
+All rights in and to the UniOMR Model Artifacts are reserved by Gregor Eesmaa.
+Except for the narrow interactive permission in Section 3 below, you have ZERO right
+or license—whether for commercial OR non-commercial, personal, hobbyist, educational,
+or academic purposes—to:
+  - copy, download, extract (including extracting cached files or weights from browser
+    OPFS, IndexedDB, or Cache Storage), mirror, redistribute, or re-host any UniOMR
+    Model Artifacts;
+  - run off-site inference (local or server-side) on any UniOMR Model Artifacts; or
+  - modify, fine-tune, prune, re-quantize, convert, create derivative weights from,
+    distill, or train any AI/ML model using UniOMR Model Artifacts or their outputs.
 
-Outside the Additional Permissions below, you must:
-  - Attribution (BY): give credit using the exact string
-    "UniOMR © 2026 Gregor Eesmaa — CC BY-NC-ND 4.0", link to the license,
-    and preserve all embedded notices (including ONNX metadata_props);
-  - NonCommercial (NC): not copy, extract, host, or use UniOMR Assets for
-    commercial purposes without a separate written commercial license;
-  - NoDerivatives (ND): not distribute modified, fine-tuned, pruned,
-    re-quantized, or distilled derivatives of the Model.
+3. NARROW REVOCABLE OFFICIAL-SITE INTERACTIVE BROWSER PERMISSION
+Gregor Eesmaa grants you a strictly personal, non-exclusive, non-transferable,
+non-sublicensable, revocable permission to execute the UniOMR Model Artifacts
+exclusively via human interactive use in a standard web browser directly on the
+official website https://bigband.eesmaa.eu/omr/ (including transient storage in
+browser RAM, OPFS, or Cache Storage solely as technically required for operating
+that webpage).
 
-3. CC+ ADDITIONAL PERMISSIONS (SEPARATE GRANT)
-As a separate grant that does not modify CC BY-NC-ND 4.0, Gregor Eesmaa grants:
-  (1) On-Site Interactive Use: unrestricted human interactive browser use of
-      UniOMR Assets strictly on https://bigband.eesmaa.eu/omr/ (commercial or
-      non-commercial, no attribution required). Automated/headless SaaS-wrapping,
-      reverse-proxying, iframing, scraping, or weight extraction is excluded.
-      No Obligation to Maintain or Continue Service: https://bigband.eesmaa.eu/omr/
-      is provided gratuitously, "as-is" and "as-available", with zero uptime or
-      reliability guarantee. Gregor Eesmaa may modify, suspend, or permanently
-      discontinue the website or any hosted models at any time without notice
-      or liability.
-  (2) Unrestricted Outputs: 100% unrestricted ownership, distribution, and
-      commercial sale of converted .mscz/MusicXML outputs (zero attribution
-      required), subject only to third-party rights in your input sheet music.
+Automated or headless access, SaaS-wrapping, reverse-proxying, iframing, scraping,
+batch API exploitation, or weight extraction is strictly prohibited and immediately
+terminates this permission.
 
-4. COMMERCIAL TDM & AI-TRAINING OPT-OUT
-Subject to mandatory scientific-research exceptions (CDSM Directive (EU)
-2019/790 Art. 3; Estonian Copyright Act AutÕS § 19¹), all rights against
-commercial TDM, model distillation, and AI/ML training are expressly reserved
-under Directive (EU) 2019/790 Art. 4(3), AutÕS § 19²(2), and EU AI Act Art.
-53(1)(c). Removal or alteration of copyright management information is
-prohibited under AutÕS § 80⁴ and 17 U.S.C. § 1202.
+4. NO OBLIGATION TO MAINTAIN OR CONTINUE SERVICE
+https://bigband.eesmaa.eu/omr/ and any hosted UniOMR Model Artifacts are provided
+gratuitously, "AS-IS" and "AS-AVAILABLE", with zero uptime, availability, or
+reliability guarantee. Gregor Eesmaa may modify, suspend, revoke access to, or
+permanently discontinue the website or any hosted models at any time without notice
+or liability.
 
-Commercial Licensing: Gregor Eesmaa — https://bigband.eesmaa.eu
+5. 100% UNRESTRICTED CONVERTED OUTPUTS
+You retain 100% unrestricted ownership and usage rights over the musical notation
+files (.mscz and MusicXML) converted from your sheet music via the official tool—
+including commercial distribution and commercial sale, with zero attribution
+required—subject only to any third-party intellectual property rights in the input
+sheet music you submit.
+
+6. MANDATORY STATUTORY EXCEPTIONS, TDM/AI-TRAINING OPT-OUT & CMI
+Subject to mandatory statutory exceptions for scientific research (Directive (EU)
+2019/790 [CDSM] Art. 3; Estonian Copyright Act AutÕS § 19¹), all rights against
+text and data mining (TDM), scraping, model distillation, and AI/ML training are
+expressly reserved and opted out under Directive (EU) 2019/790 Art. 4(3),
+AutÕS § 19²(2), and Regulation (EU) 2024/1689 (EU AI Act) Art. 53(1)(c).
+
+Intentional removal, suppression, or alteration of copyright management information
+(CMI), including embedded ONNX metadata_props, notices, and license identifiers, is
+prohibited under 17 U.S.C. § 1202 and AutÕS § 80⁴.
+
+7. NO WARRANTY AND STATUTORY LIABILITY CAVEAT (EU / ESTONIA)
+THE UNIOMR MODEL ARTIFACTS ARE PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND,
+EXPRESS OR IMPLIED. TO THE MAXIMUM EXTENT PERMITTED BY LAW, GREGOR EESMAA SHALL NOT
+BE LIABLE FOR ANY DAMAGES ARISING FROM OR RELATED TO THE UNIOMR MODEL ARTIFACTS OR
+SERVICE. Mandatory statutory liability protections under applicable EU and Estonian
+law (including intent, gross negligence, and personal injury under the Estonian Law
+of Obligations Act, Võlaõigusseadus, VÕS § 42) remain unaffected.
+
+8. LICENSING INQUIRIES
+Gregor Eesmaa — https://bigband.eesmaa.eu

@@ -4146,58 +4146,75 @@ def parse_targets(spec: str) -> List[str]:
 
 UNIOMR_ONNX_METADATA_PROPS: Dict[str, str] = {
     "model_author": "Gregor Eesmaa",
-    "model_license": (
-        "CC-BY-NC-ND-4.0 (https://creativecommons.org/licenses/by-nc-nd/4.0/legalcode) "
-        "+ CC+ Additional Permissions (https://bigband.eesmaa.eu/omr/LICENSE.txt)"
+    "model_license": "Proprietary-All-Rights-Reserved (https://bigband.eesmaa.eu/omr/LICENSE.txt)",
+    "license": "Proprietary-All-Rights-Reserved",
+    "license_url": "https://bigband.eesmaa.eu/omr/LICENSE.txt",
+    "copyright": "Copyright (c) 2026 Gregor Eesmaa. All Rights Reserved.",
+    "tdm_reservation": "1; EU CDSM Art. 4(3), AutÕS § 19²(2), EU AI Act Art. 53(1)(c)",
+    "usage_restriction": (
+        "Interactive on-site browser use at https://bigband.eesmaa.eu/omr/ only. "
+        "Zero copying, downloading, redistribution, re-hosting, derivative works, "
+        "fine-tuning, distillation, or AI/ML training (commercial or non-commercial) "
+        "without prior written permission. Converted .mscz/MusicXML user outputs are unrestricted."
     ),
-    "eu.eesmaa.uniomr.copyright": "UniOMR © 2026 Gregor Eesmaa",
+    "eu.eesmaa.uniomr.copyright": "Copyright (c) 2026 Gregor Eesmaa. All Rights Reserved.",
     "eu.eesmaa.uniomr.notice": (
-        "CC BY-NC-ND 4.0 + CC+ Additional Permissions (https://bigband.eesmaa.eu/omr/LICENSE.txt); "
-        "attribution 'UniOMR © 2026 Gregor Eesmaa — CC BY-NC-ND 4.0' mandatory off-site; "
-        "converted .mscz/MusicXML outputs are unrestricted."
+        "Proprietary — All Rights Reserved (https://bigband.eesmaa.eu/omr/LICENSE.txt). "
+        "No copying, redistribution, derivatives, or commercial/non-commercial off-site use. "
+        "Interactive on-site use at https://bigband.eesmaa.eu/omr/ and user-converted "
+        ".mscz/MusicXML outputs are permitted."
     ),
     "eu.eesmaa.uniomr.terms_url": "https://bigband.eesmaa.eu/omr/TERMS.txt",
-    "eu.eesmaa.uniomr.commercial_contact": "https://bigband.eesmaa.eu",
+    "eu.eesmaa.uniomr.contact": "https://bigband.eesmaa.eu",
 }
 
 UNIOMR_MANIFEST_LICENSE_FIELDS: Dict[str, Any] = {
-    "license": "CC-BY-NC-ND-4.0",
-    "license_url": "https://creativecommons.org/licenses/by-nc-nd/4.0/legalcode",
-    "additional_permissions_url": "https://bigband.eesmaa.eu/omr/LICENSE.txt",
+    "license": "Proprietary-All-Rights-Reserved",
+    "license_url": "https://bigband.eesmaa.eu/omr/LICENSE.txt",
     "terms_url": "https://bigband.eesmaa.eu/omr/TERMS.txt",
     "author": "Gregor Eesmaa",
-    "copyright": "UniOMR © 2026 Gregor Eesmaa",
-    "attribution_required": True,
+    "copyright": "Copyright (c) 2026 Gregor Eesmaa. All Rights Reserved.",
+    "tdm_reservation": True,
+    "usage_restriction": (
+        "Interactive on-site browser use at https://bigband.eesmaa.eu/omr/ only; "
+        "zero copying, redistribution, derivatives, or AI/TDM training (commercial or non-commercial); "
+        "converted .mscz/MusicXML outputs unrestricted."
+    ),
+    "copying_allowed": False,
+    "redistribution_allowed": False,
     "derivatives_allowed": False,
-    "commercial_license_contact": "https://bigband.eesmaa.eu",
+    "contact": "https://bigband.eesmaa.eu",
 }
 
 _UNIOMR_LICENSE_TEXT_FALLBACK: str = (
-    "SPDX-License-Identifier: CC-BY-NC-ND-4.0\n"
-    "Copyright (c) 2026 Gregor Eesmaa (https://bigband.eesmaa.eu)\n"
+    "License: Proprietary-All-Rights-Reserved (https://bigband.eesmaa.eu/omr/LICENSE.txt)\n"
+    "Copyright (c) 2026 Gregor Eesmaa. All Rights Reserved. (https://bigband.eesmaa.eu)\n"
     "\n"
-    "UniOMR Assets are licensed under CC BY-NC-ND 4.0\n"
-    "(https://creativecommons.org/licenses/by-nc-nd/4.0/legalcode) plus CC+\n"
-    "Additional Permissions (https://bigband.eesmaa.eu/omr/LICENSE.txt):\n"
-    "  - Attribution: \"UniOMR © 2026 Gregor Eesmaa — CC BY-NC-ND 4.0\"\n"
-    "  - On-site interactive browser use on https://bigband.eesmaa.eu/omr/ is\n"
-    "    unrestricted (commercial or non-commercial).\n"
-    "  - Converted .mscz/MusicXML outputs are 100% unrestricted (including\n"
+    "UniOMR Model Assets are proprietary and all rights are reserved:\n"
+    "  - Interactive on-site browser use strictly on https://bigband.eesmaa.eu/omr/\n"
+    "    is permitted (no uptime or availability warranty).\n"
+    "  - No copying, downloading, redistribution, re-hosting, derivative works,\n"
+    "    fine-tuning, pruning, re-quantization, or distillation without prior\n"
+    "    written permission.\n"
+    "  - Converted .mscz/MusicXML user outputs are 100% unrestricted (including\n"
     "    commercial sale, zero attribution required).\n"
-    "  - Commercial TDM & AI-training rights reserved (EU CDSM Art. 4(3),\n"
-    "    AutÕS § 19²(2), EU AI Act Art. 53(1)(c); CDSM Art. 3 / AutÕS § 19²(1)\n"
-    "    scientific-research exceptions unaffected).\n"
+    "  - TDM & AI-training rights expressly reserved (EU CDSM Art. 4(3),\n"
+    "    AutÕS § 19²(2), EU AI Act Art. 53(1)(c)).\n"
     "\n"
-    "Commercial Licensing: Gregor Eesmaa — https://bigband.eesmaa.eu\n"
+    "Terms: https://bigband.eesmaa.eu/omr/TERMS.txt\n"
+    "Contact: Gregor Eesmaa — https://bigband.eesmaa.eu\n"
 )
 
 
 def _load_uniomr_license_text() -> str:
-    """Load canonical MODEL_LICENSE.txt from repo root, falling back if unavailable."""
+    """Load canonical MODEL_LICENSE.txt from repo root, falling back if unavailable or stale."""
     model_license_path = REPO_ROOT / "MODEL_LICENSE.txt"
     if model_license_path.is_file():
         text = model_license_path.read_text(encoding="utf-8")
-        if text.strip():
+        low = text.lower()
+        if text.strip() and not any(
+            stale in low for stale in ("cc-by-nc-nd", "cc by-nc-nd", "creativecommons", "polyform")
+        ):
             return text if text.endswith("\n") else text + "\n"
     return _UNIOMR_LICENSE_TEXT_FALLBACK
 
@@ -4218,11 +4235,22 @@ def stamp_onnx_license_metadata(
 
     target_props = UNIOMR_ONNX_METADATA_PROPS if props is None else props
     proto = onnx.load(str(onnx_path), load_external_data=False)
-    existing = {entry.key: entry for entry in proto.metadata_props}
+    kept = [
+        (entry.key, entry.value)
+        for entry in proto.metadata_props
+        if not (entry.key.startswith("eu.eesmaa.uniomr.") and entry.key not in target_props)
+    ]
+    del proto.metadata_props[:]
+    seen = set()
+    for key, val in kept:
+        if key in seen:
+            continue
+        entry = proto.metadata_props.add()
+        entry.key = key
+        entry.value = str(target_props[key]) if key in target_props else val
+        seen.add(key)
     for key, val in target_props.items():
-        if key in existing:
-            existing[key].value = str(val)
-        else:
+        if key not in seen:
             entry = proto.metadata_props.add()
             entry.key = str(key)
             entry.value = str(val)
@@ -4242,20 +4270,27 @@ def write_license_txt_atomic(out_dir: Path, text: Optional[str] = None) -> Path:
 
 
 def _refresh_target_entry_bytes(out_dir: Path, target_entries: Dict[str, Any]) -> None:
-    """Re-sync ``encoder_bytes`` / ``decoder_bytes`` / ``total_bytes`` after metadata stamping."""
+    """Re-sync ``encoder_bytes`` / ``decoder_bytes`` / ``total_bytes`` / ``size_bytes`` after metadata stamping."""
     for entry in target_entries.values():
         if not isinstance(entry, dict):
             continue
         enc_rel = entry.get("encoder_file")
         dec_rel = entry.get("decoder_file")
-        enc_bytes = (out_dir / enc_rel).stat().st_size if enc_rel and (out_dir / enc_rel).is_file() else None
-        dec_bytes = (out_dir / dec_rel).stat().st_size if dec_rel and (out_dir / dec_rel).is_file() else None
+        file_rel = entry.get("file")
+        enc_bytes = (out_dir / enc_rel).stat().st_size if isinstance(enc_rel, str) and (out_dir / enc_rel).is_file() else None
+        dec_bytes = (out_dir / dec_rel).stat().st_size if isinstance(dec_rel, str) and (out_dir / dec_rel).is_file() else None
+        file_bytes = (out_dir / file_rel).stat().st_size if isinstance(file_rel, str) and (out_dir / file_rel).is_file() else None
         if enc_bytes is not None and "encoder_bytes" in entry:
             entry["encoder_bytes"] = enc_bytes
         if dec_bytes is not None and "decoder_bytes" in entry:
             entry["decoder_bytes"] = dec_bytes
         if enc_bytes is not None and dec_bytes is not None and "total_bytes" in entry:
             entry["total_bytes"] = enc_bytes + dec_bytes
+        if "size_bytes" in entry:
+            if file_bytes is not None:
+                entry["size_bytes"] = file_bytes
+            elif enc_bytes is not None and dec_bytes is not None:
+                entry["size_bytes"] = enc_bytes + dec_bytes
 
 
 def stamp_bundle_license_metadata(
@@ -4266,7 +4301,8 @@ def stamp_bundle_license_metadata(
     """Stamp ``metadata_props`` on all ``*.onnx`` files in ``out_dir`` and write ``LICENSE.txt``.
 
     When ``update_manifest=True`` and ``out_dir/manifest.json`` exists, also
-    injects ``UNIOMR_MANIFEST_LICENSE_FIELDS`` and refreshes target byte counts.
+    injects ``UNIOMR_MANIFEST_LICENSE_FIELDS``, prunes stale license keys, and
+    refreshes target byte counts.
     """
     out_dir = Path(out_dir)
     stamped: List[Path] = []
@@ -4279,7 +4315,13 @@ def stamp_bundle_license_metadata(
         if manifest_path.is_file():
             manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
             if isinstance(manifest, dict):
-                manifest.pop("commercial_use", None)
+                for stale_key in (
+                    "commercial_use",
+                    "additional_permissions_url",
+                    "attribution_required",
+                    "commercial_license_contact",
+                ):
+                    manifest.pop(stale_key, None)
                 for k, v in UNIOMR_MANIFEST_LICENSE_FIELDS.items():
                     manifest[k] = v
                 if isinstance(manifest.get("targets"), dict):

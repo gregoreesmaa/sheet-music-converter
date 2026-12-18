@@ -7,7 +7,7 @@ This document tracks legal, licensing, data-provenance, privacy, and IP risks th
 *(Engineering & product planning reference — not formal legal counsel.)*
 
 ### Already Mitigated (For Reference)
-- Root source-code [LICENSE](LICENSE) (`PolyForm-Noncommercial-1.0.0`) + [NOTICE](NOTICE), [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md), and separate [MODEL_LICENSE.txt](MODEL_LICENSE.txt) (`CC BY-NC-ND 4.0 + CC+`, EU-safe liability caveat, no derivative redistribution, commercial TDM/distillation opt-out) added (`ab6a850`, `19095c0`, updated to PolyForm-Noncommercial-1.0.0 / CC BY-NC-ND 4.0 + CC+).
+- Root source-code [LICENSE](LICENSE) (`Proprietary — All Rights Reserved`) + [NOTICE](NOTICE), [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md), and separate [MODEL_LICENSE.txt](MODEL_LICENSE.txt) (`Proprietary — All Rights Reserved`, EU-safe liability caveat, zero off-site use or derivative redistribution, TDM/AI-training/distillation opt-out) added (`ab6a850`, `19095c0`, updated to Proprietary — All Rights Reserved).
 - `converter/layout-staff/Cargo.toml` license field added (`ab6a850`); trademark-safe MuseScore phrasing & non-affiliation notice added to `mscz-rs/README.md` (`a6619e4`).
 - Mislabelled licenses fixed in `pull_corpus100k.py` (`nifc_hw` → `EU-2019/1024-Art14 / POPC-2.3.2-PD`; `debussy-omr` & `openewld` quarantined by default); `"research"` User-Agent replaced with `SheetMusicConverterBot/1.0`; HTTP `TDM-Reservation: 1` checks added to active harvesters; `realism_ref_pool.jsonl` & `uni_fullpage_commercial_clean.jsonl` stripped of BnF Gallica rows (`44e3c2e`).
 - Product architecture locked to **100% local/offline on-device execution** (zero datacenter GPU APIs, zero server-side score processing).
@@ -68,13 +68,13 @@ This document tracks legal, licensing, data-provenance, privacy, and IP risks th
 
 ### R6. Non-Encrypted ONNX Model Weight IP Protection
 - **Status (`2026-12-13`):** Phase 1–4 ships quantized W4A16 WebGPU (`<= 90 MB` Phase 4 / `117.8 MB` `iter27_s2_6k`) and static INT8 NPU (`.onnx` + `.bin` external weights `<= 155 MB`) artifacts; FP32/BF16 master checkpoints stay private. Weight fingerprinting / embedded packaging remains open for commercial release.
-- **Risk:** Raw neural network weights have weak/uncertain copyright protection. Even with `MODEL_LICENSE.txt` (`CC BY-NC-ND 4.0 + CC+`) in place, shipping loose `.onnx` / `.bin` files makes it easy for competitors to extract and wrap the model in a rival app/SaaS without detection.
+- **Risk:** Raw neural network weights have weak/uncertain copyright protection. Even with `MODEL_LICENSE.txt` (`Proprietary — All Rights Reserved`) in place, shipping loose `.onnx` / `.bin` files makes it easy for competitors to extract and wrap the model in a rival app/SaaS without detection.
 - **Severity / Likelihood:** High / Medium–High.
 - **Potential Solutions (Without Heavy Crypto DRM):**
   1. **Behavioral / Output Canary Fingerprints:** Bake 2–3 invisible, deterministic canary triggers or beam tie-break signatures into the shipped model so unauthorized commercial cloning can be proven forensically.
   2. **Ship Quantized Inference Weights Only:** Distribute only quantized INT8/INT4 `.onnx` / `.bin` artifacts (harder to fine-tune cleanly); keep FP32/BF16 master checkpoints, teacher models, and training recipes private.
   3. **Lightweight Packaging Speedbump:** Strip ONNX debug/op metadata and optionally embed quantized weights inside compiled native app bundles rather than exposing loose public files.
-  4. Require explicit click-wrap acceptance of `MODEL_LICENSE.txt` (`CC BY-NC-ND 4.0 + CC+`) during app install/first run so contractual restrictions are enforceable.
+  4. Require explicit click-wrap acceptance of `MODEL_LICENSE.txt` (`Proprietary — All Rights Reserved`) during app install/first run so contractual restrictions are enforceable.
 
 ### R7. Shipping Local App Privacy, Zero-CDN Offline Hygiene & Legal Guardrails
 - **Status (`2026-12-13`):** **Phase 1 Task 3 replaces `web/` jsDelivr CDN runtime fetches with same-origin vendored `./vendor/ort` (`MIT`) + `./vendor/pdfjs` (`Apache-2.0`, incl. `cmaps/` + `standard_fonts/`) and adds offline Service Worker `web/sw.js` (precaching app shell + vendored runtimes, bypassing `/models/` to avoid OPFS double-caching, preserving `COOP`/`COEP`/`CORP` headers for `SharedArrayBuffer`).** Dev-only `/__log` telemetry, encrypted-PDF refusal, and marketing/UI copy guardrails remain P1 release checks.

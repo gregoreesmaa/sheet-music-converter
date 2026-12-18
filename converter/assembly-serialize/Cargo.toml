@@ -3,7 +3,8 @@ name = "assembly-serialize"
 version = "0.1.0"
 edition = "2021"
 description = "Thin CLI and compatibility facade over the published `mscz` crate"
-license = "PolyForm-Noncommercial-1.0.0"
+publish = false
+license-file = "../../LICENSE"
 
 [lib]
 name = "assembly_serialize"

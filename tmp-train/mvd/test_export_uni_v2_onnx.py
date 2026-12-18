@@ -2631,5 +2631,105 @@ def test_npu_s_tier_bucket_dedup_chunk64_and_4d_ane_guard(tmp_path):
         assert (out_dir / "npu" / bin_name).stat().st_size > 0
 
 
+def test_proprietary_license_metadata_stamping_and_manifest_refresh(tmp_path: Path) -> None:
+    """Verify Proprietary — All Rights Reserved ONNX/manifest stamping, key pruning, and bit-exact weights."""
+    from onnx import TensorProto, helper, numpy_helper
+
+    weights = np.linspace(-1.5, 2.5, num=12, dtype=np.float32).reshape(3, 4)
+    raw_bytes = weights.tobytes()
+
+    def _make_synthetic_onnx(path: Path) -> None:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        init = numpy_helper.from_array(weights, name="W")
+        x_vi = helper.make_tensor_value_info("x", TensorProto.FLOAT, [1, 3])
+        y_vi = helper.make_tensor_value_info("y", TensorProto.FLOAT, [1, 4])
+        node = helper.make_node("MatMul", ["x", "W"], ["y"])
+        graph = helper.make_graph([node], "tiny_prop_test", [x_vi], [y_vi], initializer=[init])
+        proto = helper.make_model(graph, opset_imports=[helper.make_opsetid("", 17)])
+        for k, v in (
+            ("onnx.infer", "onnxruntime.quant"),
+            ("model_license", "CC-BY-NC-ND-4.0 (https://creativecommons.org/licenses/by-nc-nd/4.0/legalcode) + CC+"),
+            ("eu.eesmaa.uniomr.copyright", "UniOMR © 2026 Gregor Eesmaa"),
+            ("eu.eesmaa.uniomr.commercial_contact", "https://bigband.eesmaa.eu"),
+        ):
+            entry = proto.metadata_props.add()
+            entry.key = k
+            entry.value = v
+        onnx.save(proto, str(path))
+
+    enc_path = tmp_path / "webgpu" / "uni_omr_v2_encoder.onnx"
+    dec_path = tmp_path / "webgpu" / "uni_omr_v2_decoder.onnx"
+    _make_synthetic_onnx(enc_path)
+    _make_synthetic_onnx(dec_path)
+
+    manifest_path = tmp_path / "manifest.json"
+    manifest_path.write_text(
+        json.dumps(
+            {
+                "schema_version": 2,
+                "license": "CC-BY-NC-ND-4.0",
+                "license_url": "https://creativecommons.org/licenses/by-nc-nd/4.0/legalcode",
+                "additional_permissions_url": "https://bigband.eesmaa.eu/omr/LICENSE.txt",
+                "attribution_required": True,
+                "commercial_license_contact": "https://bigband.eesmaa.eu",
+                "commercial_use": False,
+                "targets": {
+                    "webgpu": {
+                        "encoder_file": "webgpu/uni_omr_v2_encoder.onnx",
+                        "decoder_file": "webgpu/uni_omr_v2_decoder.onnx",
+                        "encoder_bytes": 1,
+                        "decoder_bytes": 1,
+                        "total_bytes": 2,
+                        "size_bytes": 2,
+                    }
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    stamped = exp.stamp_bundle_license_metadata(tmp_path, update_manifest=True)
+    assert set(stamped) == {enc_path, dec_path}
+
+    for onnx_p in (enc_path, dec_path):
+        proto = onnx.load(str(onnx_p), load_external_data=False)
+        props = {m.key: m.value for m in proto.metadata_props}
+        assert props["onnx.infer"] == "onnxruntime.quant"
+        assert "eu.eesmaa.uniomr.commercial_contact" not in props
+        for k, v in exp.UNIOMR_ONNX_METADATA_PROPS.items():
+            assert props[k] == v
+        joined = "\n".join(f"{k}={v}" for k, v in props.items()).lower()
+        for forbidden in ("cc-by", "polyform", "creativecommons"):
+            assert forbidden not in joined, f"Found forbidden substring {forbidden!r} in {onnx_p}"
+        loaded_w = numpy_helper.to_array(proto.graph.initializer[0])
+        assert loaded_w.tobytes() == raw_bytes
+
+    lic_txt = (tmp_path / "LICENSE.txt").read_text(encoding="utf-8").lower()
+    for forbidden in ("cc-by", "polyform", "creativecommons"):
+        assert forbidden not in lic_txt
+
+    manifest_raw = manifest_path.read_text(encoding="utf-8")
+    for forbidden in ("cc-by", "polyform", "creativecommons"):
+        assert forbidden not in manifest_raw.lower()
+    manifest = json.loads(manifest_raw)
+    for stale_key in (
+        "additional_permissions_url",
+        "attribution_required",
+        "commercial_license_contact",
+        "commercial_use",
+    ):
+        assert stale_key not in manifest
+    assert manifest["license"] == "Proprietary-All-Rights-Reserved"
+    assert manifest["copying_allowed"] is False
+    assert manifest["redistribution_allowed"] is False
+    assert manifest["derivatives_allowed"] is False
+    assert manifest["tdm_reservation"] is True
+    wg_entry = manifest["targets"]["webgpu"]
+    assert wg_entry["encoder_bytes"] == enc_path.stat().st_size
+    assert wg_entry["decoder_bytes"] == dec_path.stat().st_size
+    assert wg_entry["total_bytes"] == enc_path.stat().st_size + dec_path.stat().st_size
+    assert wg_entry["size_bytes"] == enc_path.stat().st_size + dec_path.stat().st_size
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

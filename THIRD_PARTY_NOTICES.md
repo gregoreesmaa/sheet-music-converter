@@ -6,7 +6,7 @@ This file summarizes third-party software licenses, dataset attributions, tradem
 
 ## Model Weights Notice
 
-Trained neural network weights (`.onnx`, `.pt`) are NOT covered by the repository's source-code MIT license and are governed by a separate model license.
+Trained neural network weights, checkpoints, ONNX computation graphs, vocabs, and model manifests ("UniOMR Model Artifacts") are governed exclusively by [`MODEL_LICENSE.txt`](MODEL_LICENSE.txt) (Proprietary — All Rights Reserved), while this repository's source code and documentation are governed by [`LICENSE`](LICENSE) (Proprietary — All Rights Reserved).
 
 ---
 
@@ -18,7 +18,7 @@ MuseScore is a registered trademark of Muse Group. This project is an independen
 
 ## Rust Crate Dependencies
 
-The Rust workspace crates in this repository are dual-licensed under `MIT OR Apache-2.0` and depend solely on permissively licensed third-party crates (zero GPL or AGPL runtime dependencies). Transitive crate licenses across the workspace include:
+The in-repo Rust crates in this repository are Proprietary — All Rights Reserved (governed by [`LICENSE`](LICENSE)) and depend solely on permissively licensed third-party upstream crates (zero GPL or AGPL runtime dependencies). Transitive third-party crate licenses across the workspace include:
 
 - `MIT`
 - `Apache-2.0`
