@@ -3975,6 +3975,134 @@ def parse_targets(spec: str) -> List[str]:
     return out
 
 
+UNIOMR_ONNX_METADATA_PROPS: Dict[str, str] = {
+    "model_author": "Gregor Eesmaa",
+    "model_license": "CC-BY-NC-ND-4.0 (https://creativecommons.org/licenses/by-nc-nd/4.0/)",
+    "eu.eesmaa.uniomr.copyright": "Copyright (c) 2026 Gregor Eesmaa",
+    "eu.eesmaa.uniomr.notice": "Non-commercial use only; attribution to Gregor Eesmaa mandatory; no derivative distribution.",
+    "eu.eesmaa.uniomr.commercial_contact": "https://bigband.eesmaa.eu",
+}
+
+UNIOMR_MANIFEST_LICENSE_FIELDS: Dict[str, Any] = {
+    "license": "CC-BY-NC-ND-4.0",
+    "license_url": "https://creativecommons.org/licenses/by-nc-nd/4.0/",
+    "author": "Gregor Eesmaa",
+    "copyright": "© 2026 Gregor Eesmaa",
+    "attribution_required": True,
+    "commercial_use": False,
+    "derivatives_allowed": False,
+    "commercial_license_contact": "https://bigband.eesmaa.eu",
+}
+
+UNIOMR_LICENSE_TEXT: str = (
+    "SPDX-License-Identifier: CC-BY-NC-ND-4.0\n"
+    "Copyright (c) 2026 Gregor Eesmaa\n"
+    "\n"
+    "This UniOMR ONNX model bundle and its associated weights, metadata, and\n"
+    "configuration files are licensed under the Creative Commons\n"
+    "Attribution-NonCommercial-NoDerivatives 4.0 International License\n"
+    "(CC BY-NC-ND 4.0).\n"
+    "\n"
+    "Full license text:\n"
+    "  https://creativecommons.org/licenses/by-nc-nd/4.0/legalcode\n"
+    "Human-readable summary:\n"
+    "  https://creativecommons.org/licenses/by-nc-nd/4.0/\n"
+    "\n"
+    "Under the following terms:\n"
+    "  - Attribution (BY): You must give appropriate credit to Gregor Eesmaa,\n"
+    "    provide a link to the license, and preserve all copyright and\n"
+    "    Copyright Management Information (CMI) notices.\n"
+    "  - NonCommercial (NC): You may not use this model or its weights for\n"
+    "    commercial purposes.\n"
+    "  - NoDerivatives (ND): If you remix, transform, fine-tune, or build upon\n"
+    "    this model, you may not distribute the modified material.\n"
+    "\n"
+    "Commercial licensing inquiries:\n"
+    "  https://bigband.eesmaa.eu\n"
+)
+
+
+def stamp_onnx_license_metadata(
+    onnx_path: Path,
+    props: Optional[Dict[str, str]] = None,
+) -> None:
+    """Stamp CMI/license ``metadata_props`` onto an ONNX file atomically.
+
+    Loads with ``load_external_data=False`` so both self-contained and
+    external-data (e.g., NPU ``*.bin``) models preserve their weights verbatim.
+    """
+    import onnx
+
+    target_props = UNIOMR_ONNX_METADATA_PROPS if props is None else props
+    proto = onnx.load(str(onnx_path), load_external_data=False)
+    existing = {entry.key: entry for entry in proto.metadata_props}
+    for key, val in target_props.items():
+        if key in existing:
+            existing[key].value = str(val)
+        else:
+            entry = proto.metadata_props.add()
+            entry.key = str(key)
+            entry.value = str(val)
+    tmp_path = onnx_path.with_name(onnx_path.name + ".tmp")
+    onnx.save(proto, str(tmp_path))
+    os.replace(tmp_path, onnx_path)
+
+
+def write_license_txt_atomic(out_dir: Path, text: str = UNIOMR_LICENSE_TEXT) -> Path:
+    """Write ``LICENSE.txt`` beside ``manifest.json`` atomically."""
+    license_path = out_dir / "LICENSE.txt"
+    tmp_path = license_path.with_suffix(license_path.suffix + ".tmp")
+    tmp_path.write_text(text, encoding="utf-8")
+    os.replace(tmp_path, license_path)
+    return license_path
+
+
+def _refresh_target_entry_bytes(out_dir: Path, target_entries: Dict[str, Any]) -> None:
+    """Re-sync ``encoder_bytes`` / ``decoder_bytes`` / ``total_bytes`` after metadata stamping."""
+    for entry in target_entries.values():
+        if not isinstance(entry, dict):
+            continue
+        enc_rel = entry.get("encoder_file")
+        dec_rel = entry.get("decoder_file")
+        enc_bytes = (out_dir / enc_rel).stat().st_size if enc_rel and (out_dir / enc_rel).is_file() else None
+        dec_bytes = (out_dir / dec_rel).stat().st_size if dec_rel and (out_dir / dec_rel).is_file() else None
+        if enc_bytes is not None and "encoder_bytes" in entry:
+            entry["encoder_bytes"] = enc_bytes
+        if dec_bytes is not None and "decoder_bytes" in entry:
+            entry["decoder_bytes"] = dec_bytes
+        if enc_bytes is not None and dec_bytes is not None and "total_bytes" in entry:
+            entry["total_bytes"] = enc_bytes + dec_bytes
+
+
+def stamp_bundle_license_metadata(
+    out_dir: Path,
+    *,
+    update_manifest: bool = False,
+) -> List[Path]:
+    """Stamp ``metadata_props`` on all ``*.onnx`` files in ``out_dir`` and write ``LICENSE.txt``.
+
+    When ``update_manifest=True`` and ``out_dir/manifest.json`` exists, also
+    injects ``UNIOMR_MANIFEST_LICENSE_FIELDS`` and refreshes target byte counts.
+    """
+    out_dir = Path(out_dir)
+    stamped: List[Path] = []
+    for onnx_path in sorted(out_dir.rglob("*.onnx")):
+        stamp_onnx_license_metadata(onnx_path)
+        stamped.append(onnx_path)
+    write_license_txt_atomic(out_dir)
+    if update_manifest:
+        manifest_path = out_dir / "manifest.json"
+        if manifest_path.is_file():
+            manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+            if isinstance(manifest, dict):
+                for k, v in UNIOMR_MANIFEST_LICENSE_FIELDS.items():
+                    manifest[k] = v
+                if isinstance(manifest.get("targets"), dict):
+                    _refresh_target_entry_bytes(out_dir, manifest["targets"])
+                _write_json_atomic(manifest_path, manifest)
+    return stamped
+
+
 def _write_json_atomic(path: Path, payload: Any) -> None:
     tmp_path = path.with_suffix(path.suffix + ".tmp")
     tmp_path.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
@@ -4103,12 +4231,15 @@ def export_all_targets(
             opset=int(opset),
             verify_parity=False,
         )
+    stamp_bundle_license_metadata(out_dir)
+    _refresh_target_entry_bytes(out_dir, target_entries)
     cross_k_pack_heads, cross_k_pack_width = _cross_k_pack_dims(cfg)
     manifest: Dict[str, Any] = {
         "schema_version": 2,
         "arch": "uni_omr_v2",
         "opset": int(opset),
         "vocab_file": "vocab.json",
+        **UNIOMR_MANIFEST_LICENSE_FIELDS,
         "model": {
             "d_model": int(cfg.d_model),
             "n_heads": int(cfg.n_heads),
@@ -5118,6 +5249,8 @@ def export_v2_bundle(
     vocab_meta = build_vocab_json_v2(cfg, ckpt_vocab=meta.get("vocab"), text_decoder_exported=False)
     _write_json_atomic(out_dir / "vocab.json", vocab_meta)
 
+    stamp_bundle_license_metadata(out_dir)
+    _refresh_target_entry_bytes(out_dir, target_entries)
     has_prose_layout_head = bool(export_prose_head) and (
         getattr(getattr(model, "encoder", None), "prose_layout_head", None) is not None
     )
@@ -5126,6 +5259,7 @@ def export_v2_bundle(
         "arch": "uni_omr_v2",
         "opset": int(opset_webgpu if "webgpu" in targets else opset_npu),
         "vocab_file": "vocab.json",
+        **UNIOMR_MANIFEST_LICENSE_FIELDS,
         "model": {
             "backbone_channels": [int(c) for c in cfg.backbone_channels],
             "stage_expand": stage_expand,

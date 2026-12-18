@@ -65,9 +65,9 @@
       "target": "webgpu",
       "encoder_file": "webgpu/uni_omr_v2_encoder.onnx",
       "decoder_file": "webgpu/uni_omr_v2_decoder.onnx",
-      "encoder_bytes": 54313054,
-      "decoder_bytes": 36168671,
-      "total_bytes": 90481725,
+      "encoder_bytes": 54313423,
+      "decoder_bytes": 36169040,
+      "total_bytes": 90482463,
       "d_model": 768,
       "n_heads": 12,
       "n_kv_heads": 6,
@@ -105,9 +105,9 @@
       "target": "cpu",
       "encoder_file": "cpu/uni_omr_v2_encoder.onnx",
       "decoder_file": "cpu/uni_omr_v2_decoder.onnx",
-      "encoder_bytes": 87571738,
-      "decoder_bytes": 60427332,
-      "total_bytes": 147999070,
+      "encoder_bytes": 87572107,
+      "decoder_bytes": 60427701,
+      "total_bytes": 147999808,
       "d_model": 768,
       "n_heads": 12,
       "n_kv_heads": 6,
@@ -141,5 +141,13 @@
       ],
       "exclude_encoder_conv_from_int8": false
     }
-  }
+  },
+  "license": "CC-BY-NC-ND-4.0",
+  "license_url": "https://creativecommons.org/licenses/by-nc-nd/4.0/",
+  "author": "Gregor Eesmaa",
+  "copyright": "\u00a9 2026 Gregor Eesmaa",
+  "attribution_required": true,
+  "commercial_use": false,
+  "derivatives_allowed": false,
+  "commercial_license_contact": "https://bigband.eesmaa.eu"
 }

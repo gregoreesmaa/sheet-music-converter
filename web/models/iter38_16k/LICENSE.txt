@@ -1,0 +1,24 @@
+SPDX-License-Identifier: CC-BY-NC-ND-4.0
+Copyright (c) 2026 Gregor Eesmaa
+
+This UniOMR ONNX model bundle and its associated weights, metadata, and
+configuration files are licensed under the Creative Commons
+Attribution-NonCommercial-NoDerivatives 4.0 International License
+(CC BY-NC-ND 4.0).
+
+Full license text:
+  https://creativecommons.org/licenses/by-nc-nd/4.0/legalcode
+Human-readable summary:
+  https://creativecommons.org/licenses/by-nc-nd/4.0/
+
+Under the following terms:
+  - Attribution (BY): You must give appropriate credit to Gregor Eesmaa,
+    provide a link to the license, and preserve all copyright and
+    Copyright Management Information (CMI) notices.
+  - NonCommercial (NC): You may not use this model or its weights for
+    commercial purposes.
+  - NoDerivatives (ND): If you remix, transform, fine-tune, or build upon
+    this model, you may not distribute the modified material.
+
+Commercial licensing inquiries:
+  https://bigband.eesmaa.eu
