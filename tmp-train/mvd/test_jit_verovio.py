@@ -1262,3 +1262,96 @@ def test_figured_bass_css_preserves_smufl_and_footer_always_none(tmp_path: Path)
     out_png = tmp_path / "fb_clean.png"
     jit_verovio.render_svg_to_rgb_png(svg, width_px=1024, out_png=out_png, font_files=aux["font_files"])
     _assert_valid_white_bg_rgb_png(out_png)
+
+
+def test_v65_verovio_publisher_fingerprints_and_expanded_options_zero_warnings(
+    capfd: pytest.CaptureFixture[str],
+) -> None:
+    import verovio  # type: ignore
+
+    runtime_opts = jit_verovio.get_runtime_available_options()
+    v65_opts = (
+        "breaksNoWidow",
+        "breaksSmartSb",
+        "measureMinWidth",
+        "minLastJustification",
+        "evenNoteSpacing",
+        "textEnclosureThickness",
+        "leftMarginClef",
+        "rightMarginClef",
+        "leftMarginKeySig",
+        "rightMarginKeySig",
+        "leftMarginMeterSig",
+        "rightMarginMeterSig",
+        "topMarginHarm",
+        "bottomMarginHarm",
+        "bottomMarginOctave",
+        "dashedBarLineDashLength",
+        "dashedBarLineGapLength",
+        "lyricHeightFactor",
+        "lyricNoStartHyphen",
+        "lyricTopMinMargin",
+        "extenderLineMinSpace",
+    )
+    for opt_name in v65_opts:
+        assert opt_name in jit_verovio.VERIFIED_VEROVIO_OPTIONS, f"{opt_name} missing from VERIFIED_VEROVIO_OPTIONS"
+        assert opt_name in runtime_opts, f"{opt_name} rejected by installed Verovio runtime"
+    # Verify non-existent beamMinSlope is never emitted
+    assert "beamMinSlope" not in runtime_opts
+    assert "beamMinSlope" not in jit_verovio.VERIFIED_VEROVIO_OPTIONS
+
+    reg = jit_verovio.FontRegistry(fonts_root=None)
+    verovio.enableLog(verovio.LOG_WARNING)
+    capfd.readouterr()
+
+    seen_fonts: set[str] = set()
+    seen_headers: set[str] = set()
+    seen_no_widow: set[bool] = set()
+    for seed in range(1, 61):
+        opts, _ = jit_verovio.sample_verovio_options(random.Random(seed), font_registry=reg)
+        assert set(opts.keys()) <= runtime_opts
+        seen_fonts.add(opts["font"])
+        seen_headers.add(opts["header"])
+        seen_no_widow.add(bool(opts["breaksNoWidow"]))
+        assert opts["breaks"] == "auto"
+        assert 10 <= int(opts["measureMinWidth"]) <= 22
+        assert 0.45 <= float(opts["minLastJustification"]) <= 0.95
+        assert 0.15 <= float(opts["textEnclosureThickness"]) <= 0.48
+        assert 0.55 <= float(opts["leftMarginClef"]) <= 1.55
+
+    assert seen_fonts == set(jit_verovio.VEROVIO_BUILTIN_SMUFL_FONTS)
+    assert seen_headers == {"auto", "none"}
+    assert seen_no_widow == {True, False}
+
+    # Verify all 4 VARIANCE.md v6.5 publisher fingerprint overlays render cleanly with zero warnings
+    for idx, fp_name in enumerate(jit_verovio.VEROVIO_PUBLISHER_FINGERPRINTS):
+        opts, aux = jit_verovio.sample_verovio_options(
+            random.Random(500 + idx),
+            font_registry=reg,
+            publisher_fingerprint=fp_name,
+        )
+        assert aux["publisher_fingerprint"] == fp_name
+        assert set(opts.keys()) <= runtime_opts
+        assert not (set(opts.keys()) & jit_verovio.FORBIDDEN_GT_OPTIONS)
+
+        tk = verovio.toolkit()
+        assert tk.setOptions(opts) is True
+        assert tk.loadData(RICH_ENGRAVING_MUSICXML) is True
+        svg = tk.renderToSVG(1)
+        assert svg.count('class="measure"') == 2
+
+    # Muzgiz slab overlay must be heavier than Peters/Henle Urtext overlay
+    muz_opts, _ = jit_verovio.sample_verovio_options(
+        random.Random(77), font_registry=reg, publisher_fingerprint="muzgiz_slab"
+    )
+    urt_opts, _ = jit_verovio.sample_verovio_options(
+        random.Random(77), font_registry=reg, publisher_fingerprint="peters_henle_urtext"
+    )
+    assert float(muz_opts["staffLineWidth"]) > float(urt_opts["staffLineWidth"])
+    assert float(muz_opts["textEnclosureThickness"]) > float(urt_opts["textEnclosureThickness"])
+
+    captured = capfd.readouterr()
+    combined = (captured.out + "\n" + captured.err).strip()
+    assert "Warning" not in combined and "Error" not in combined and "Unknown" not in combined, (
+        f"Verovio emitted warnings/errors on v6.5 publisher fingerprints:\n{combined}"
+    )

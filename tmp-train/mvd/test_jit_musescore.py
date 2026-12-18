@@ -49,6 +49,8 @@ VALID_MS470_TAGS = (
     "staffLineWidth",
     "stemWidth",
     "barWidth",
+    "doubleBarWidth",
+    "endBarWidth",
     "ledgerLineWidth",
     "ledgerLineLength",
     "beamWidth",
@@ -131,11 +133,16 @@ VALID_MS470_TAGS = (
     "smallClefMag",
     "smallStaffMag",
     "pedalLineWidth",
+    "pedalHookHeight",
     "dividerLeft",
     "dividerRight",
     "measureNumberMode",
+    "measureNumberVPlacement",
+    "measureNumberHPlacement",
     "measureNumberFrameType",
     "rehearsalMarkFrameType",
+    "rehearsalMarkFrameWidth",
+    "rehearsalMarkFrameRound",
     "staffDistance",
     "minSystemDistance",
 )
@@ -148,8 +155,10 @@ FORBIDDEN_MS470_TAGS = (
 )
 
 
-def test_all_seven_publisher_archetypes_emit_valid_ms470_mss():
-    assert len(jms.PUBLISHER_ARCHETYPES) == 7
+def test_all_nine_publisher_archetypes_emit_valid_ms470_mss():
+    assert len(jms.PUBLISHER_ARCHETYPES) == 9
+    assert "muzgiz_slab" in jms.PUBLISHER_ARCHETYPES
+    assert "baroque_orchestral" in jms.PUBLISHER_ARCHETYPES
 
     for idx, arch in enumerate(jms.PUBLISHER_ARCHETYPES):
         spec1 = jms.sample_publisher_style(seed=1000 + idx, archetype=arch)
@@ -591,3 +600,68 @@ def test_tab_fret_number_font_face_inherits_utility_font():
     style = root.find("Style")
     assert style is not None
     assert style.findtext("tabFretNumberFontFace") == "MuseJazz Text"
+
+
+def test_v65_publisher_fingerprints_muzgiz_urtext_jazz_baroque(tmp_path: Path):
+    # 1. Muzgiz heavy slab preset vs Peters Urtext: heavier beams/bars/endBarWidth/staffLineWidth & boxed mNums
+    muzgiz_specs = [jms.sample_publisher_style(seed=40000 + i, archetype="muzgiz_slab") for i in range(150)]
+    peters_specs = [jms.sample_publisher_style(seed=40000 + i, archetype="peters") for i in range(150)]
+    henle_specs = [jms.sample_publisher_style(seed=40000 + i, archetype="henle") for i in range(150)]
+    jazz_specs = [jms.sample_publisher_style(seed=40000 + i, archetype="modern_jazz_realbook") for i in range(150)]
+    baroque_specs = [jms.sample_publisher_style(seed=40000 + i, archetype="baroque_orchestral") for i in range(150)]
+
+    assert sum(s["beamWidth"] for s in muzgiz_specs) / len(muzgiz_specs) > 0.55
+    assert sum(s["barWidth"] for s in muzgiz_specs) / len(muzgiz_specs) > 0.22
+    assert sum(s["endBarWidth"] for s in muzgiz_specs) / len(muzgiz_specs) > 0.65
+    assert sum(s["staffLineWidth"] for s in muzgiz_specs) / len(muzgiz_specs) > 0.14
+    assert sum(s["measureNumberFrameType"] == 1 for s in muzgiz_specs) / len(muzgiz_specs) > 0.55
+    assert sum(s["ledgerLineLength"] for s in muzgiz_specs) / len(muzgiz_specs) > (
+        sum(s["ledgerLineLength"] for s in peters_specs) / len(peters_specs) + 0.08
+    )
+
+    # 2. Peters & Henle Urtext: tight ledgerLineLength, mNum placement/mode/frame variety,
+    #    winged repeats, // dividers, pedalLineStyle + pedalHookHeight variety, oldStyleMultiMeasureRests
+    urtext_specs = peters_specs + henle_specs
+    assert sum(s["ledgerLineLength"] for s in peters_specs) / len(peters_specs) < 0.30
+    assert {s["measureNumberVPlacement"] for s in urtext_specs} == {0, 1}
+    assert {"left", "center", "right"} == {s["measureNumberHPlacement"] for s in urtext_specs}
+    assert {s["measureNumberMode"] for s in urtext_specs} == {0, 1, 2}
+    assert {s["measureNumberFrameType"] for s in urtext_specs} == {0, 1, 2}
+    assert {s["repeatBarTips"] for s in urtext_specs} == {0, 1}
+    assert any(s["dividerLeft"] == 1 for s in urtext_specs)
+    assert any(s["dividerRight"] == 1 for s in urtext_specs)
+    assert {"solid", "dashed", "dotted"} <= {s["pedalLineStyle"] for s in urtext_specs}
+    assert {-1.2, 0.0, 1.2} <= {s["pedalHookHeight"] for s in urtext_specs}
+    assert {s["oldStyleMultiMeasureRests"] for s in urtext_specs} == {0, 1}
+
+    # 3. Jazz BigBand / RealBook: repeatBarTips=1, framed rehearsal marks, chordStyle=jazz,
+    #    tupletBracketType & tupletNumberType variety
+    assert all(s["repeatBarTips"] == 1 for s in jazz_specs)
+    assert all(s["chordStyle"] == "jazz" for s in jazz_specs)
+    assert all(s["rehearsalMarkFrameType"] in (1, 2) for s in jazz_specs)
+    assert {s["tupletBracketType"] for s in jazz_specs} == {0, 1, 2}
+    assert {s["tupletNumberType"] for s in jazz_specs} == {0, 1}
+
+    # 4. Baroque / Orchestral: elevated church multi-measure rests, baroque ornaments, dividers
+    assert sum(s["oldStyleMultiMeasureRests"] == 1 for s in baroque_specs) / len(baroque_specs) > 0.35
+    assert sum(s["dividerLeft"] == 1 for s in baroque_specs) / len(baroque_specs) > 0.25
+    assert sum(s["ornamentStyle"] == 1 for s in baroque_specs) / len(baroque_specs) > 0.40
+
+    # 5. Real MuseScore 4.70 render verification for muzgiz_slab preset (if MS4 installed)
+    ms_bin = jms.find_musescore_binary()
+    if ms_bin is not None:
+        item1 = REPO_ROOT / "data-gen" / "score-corpus" / "big500" / "ds0001.mscx"
+        if item1.is_file():
+            res = jms.render_batch_musescore(
+                items=[{"path": item1, "stem": "muzgiz_smoke", "work_id": "ds0001"}],
+                seed=20261218,
+                out_dir=tmp_path / "muzgiz_out",
+                musescore_bin=ms_bin,
+                archetype="muzgiz_slab",
+                dpi=200,
+                timeout_sec=60.0,
+            )
+            assert len(res) == 1 and res[0]["ok"] is True and res[0]["returncode"] == 0
+            assert res[0]["style"]["archetype"] == "muzgiz_slab"
+            assert len(res[0]["pages"]) >= 1
+            assert _count_running_musescore_processes() == 0

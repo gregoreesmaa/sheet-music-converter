@@ -161,6 +161,14 @@ CANONICAL_MICRO_V6_KEYS: Tuple[str, ...] = (
 # VARIANCE.md v5 4 DPI buckets
 VARIANCE_V5_DPI_BUCKETS: Tuple[int, ...] = (150, 200, 250, 300)
 
+# VARIANCE.md v6.5 Verovio publisher engraving fingerprint overlays
+VEROVIO_PUBLISHER_FINGERPRINTS: Tuple[str, ...] = (
+    "muzgiz_slab",
+    "peters_henle_urtext",
+    "jazz_bigband_realbook",
+    "baroque_orchestral",
+)
+
 # Strictly forbidden Verovio options that could drop/alter staves, systems, or pitches vs GT.
 FORBIDDEN_GT_OPTIONS: FrozenSet[str] = frozenset(
     (
@@ -197,12 +205,18 @@ VERIFIED_VEROVIO_OPTIONS: Tuple[str, ...] = (
     "pageMarginRight",
     "adjustPageHeight",
     "breaks",
+    "breaksNoWidow",
+    "breaksSmartSb",
     "condense",
+    "measureMinWidth",
+    "minLastJustification",
+    "evenNoteSpacing",
     # Headers / footers / measure numbers / system dividers
     "header",
     "footer",
     "mnumInterval",
     "systemDivider",
+    "textEnclosureThickness",
     "svgAdditionalAttribute",
     # Spacing & vertical justification
     "spacingStaff",
@@ -214,8 +228,17 @@ VERIFIED_VEROVIO_OPTIONS: Tuple[str, ...] = (
     "spacingNonLinear",
     "leftMarginAccid",
     "rightMarginAccid",
+    "leftMarginClef",
+    "rightMarginClef",
+    "leftMarginKeySig",
+    "rightMarginKeySig",
+    "leftMarginMeterSig",
+    "rightMarginMeterSig",
     "topMarginArtic",
     "bottomMarginArtic",
+    "topMarginHarm",
+    "bottomMarginHarm",
+    "bottomMarginOctave",
     "justifyVertically",
     "justificationMaxVertical",
     "justificationStaff",
@@ -227,6 +250,8 @@ VERIFIED_VEROVIO_OPTIONS: Tuple[str, ...] = (
     "stemWidth",
     "barLineWidth",
     "barLineSeparation",
+    "dashedBarLineDashLength",
+    "dashedBarLineGapLength",
     "thickBarlineThickness",
     "repeatEndingLineThickness",
     "repeatBarLineDotSeparation",
@@ -274,6 +299,10 @@ VERIFIED_VEROVIO_OPTIONS: Tuple[str, ...] = (
     "lyricWordSpace",
     "lyricElision",
     "lyricLineThickness",
+    "lyricHeightFactor",
+    "lyricNoStartHyphen",
+    "lyricTopMinMargin",
+    "extenderLineMinSpace",
     "staccatoCenter",
     "useBraceGlyph",
 )
@@ -598,6 +627,7 @@ def sample_verovio_options(
     font_registry: Optional[FontRegistry] = None,
     manifold: Optional[jit_style_manifold.StyleManifoldSample] = None,
     n_staves: Optional[int] = None,
+    publisher_fingerprint: Optional[str] = None,
 ) -> Tuple[Dict[str, Any], Dict[str, Any]]:
     """Sample a deterministic, GT-safe Verovio 6.4.1 option dict + auxiliary render metadata.
 
@@ -663,12 +693,25 @@ def sample_verovio_options(
         top_margin_artic = round(rng.uniform(0.15, 0.45), 2)
         bottom_margin_artic = round(rng.uniform(0.15, 0.45), 2)
         slur_margin = round(rng.uniform(0.20, 0.60), 2)
+        hdr_lo, hdr_hi = 0.55, 1.05
     else:
         left_margin_accid = round(rng.uniform(0.55, 1.45), 2)
         right_margin_accid = round(rng.uniform(0.25, 0.90), 2)
         top_margin_artic = round(rng.uniform(0.30, 1.30), 2)
         bottom_margin_artic = round(rng.uniform(0.30, 1.30), 2)
         slur_margin = round(rng.uniform(0.40, 2.00), 2)
+        hdr_lo, hdr_hi = 0.65, 1.55
+
+    if mf.spacing_regime == "cramped":
+        measure_min_width = rng.randint(10, 15)
+    elif mf.spacing_regime == "stretched":
+        measure_min_width = rng.randint(16, 22)
+    else:
+        measure_min_width = rng.randint(13, 18)
+
+    # Keep breaks="auto" so scores without explicit <print new-system="yes"/> never emit
+    # Verovio "[Warning] Requesting layout with smart breaks but nothing provided in the data".
+    breaks_mode = "auto"
 
     vrv_opts: Dict[str, Any] = {
         # Font & CSS
@@ -687,15 +730,21 @@ def sample_verovio_options(
         "pageMarginLeft": rng.randint(m_lo, m_hi),
         "pageMarginRight": rng.randint(m_lo, m_hi),
         "adjustPageHeight": False,
-        "breaks": "auto",
+        "breaks": breaks_mode,
+        "breaksNoWidow": rng.random() < 0.35,
+        "breaksSmartSb": round(rng.uniform(0.45, 0.85), 2),
         "condense": "none",  # NEVER condense/hide empty staves vs bekern GT
+        "measureMinWidth": int(measure_min_width),
+        "minLastJustification": round(rng.uniform(0.45, 0.95), 2),
+        "evenNoteSpacing": (not mf.crowded_touching) and (rng.random() < 0.08),
         # Headers, footers, measure numbers, system dividers
         "header": rng.choice(("auto", "none")),
         "footer": "none",  # NEVER "auto"/"encoded" (eliminates "MEI engraved with Verovio" footer fingerprint, G9)
         "mnumInterval": rng.choice((0, 1, 5, 10)),
         "systemDivider": rng.choice(("auto", "none", "left", "left-right")),
+        "textEnclosureThickness": round(rng.uniform(0.15, 0.45), 2),
         "svgAdditionalAttribute": ["measure@n"],
-        # Spacing & justification (G2 regime + G3 crowded skyline)
+        # Spacing & justification (G2 regime + G3 crowded skyline + E5 header spacing)
         "spacingStaff": int(mf.spacing_staff),
         "spacingSystem": int(mf.spacing_system),
         "spacingBraceGroup": int(mf.spacing_brace_group),
@@ -705,8 +754,17 @@ def sample_verovio_options(
         "spacingNonLinear": float(mf.spacing_non_linear),
         "leftMarginAccid": left_margin_accid,
         "rightMarginAccid": right_margin_accid,
+        "leftMarginClef": round(rng.uniform(hdr_lo, hdr_hi), 2),
+        "rightMarginClef": round(rng.uniform(hdr_lo, hdr_hi), 2),
+        "leftMarginKeySig": round(rng.uniform(hdr_lo, hdr_hi), 2),
+        "rightMarginKeySig": round(rng.uniform(hdr_lo, hdr_hi), 2),
+        "leftMarginMeterSig": round(rng.uniform(hdr_lo, hdr_hi), 2),
+        "rightMarginMeterSig": round(rng.uniform(hdr_lo, hdr_hi), 2),
         "topMarginArtic": top_margin_artic,
         "bottomMarginArtic": bottom_margin_artic,
+        "topMarginHarm": round(rng.uniform(0.50, 2.00), 2),
+        "bottomMarginHarm": round(rng.uniform(0.50, 2.00), 2),
+        "bottomMarginOctave": round(rng.uniform(0.50, 2.00), 2),
         "justifyVertically": bool(mf.justify_vertically),
         "justificationMaxVertical": round(rng.uniform(0.15, 0.55), 3),
         "justificationStaff": round(rng.uniform(0.6, 1.8), 2),
@@ -718,6 +776,8 @@ def sample_verovio_options(
         "stemWidth": float(mf.stem_width),
         "barLineWidth": float(mf.bar_line_width),
         "barLineSeparation": round(rng.uniform(0.65, 1.25), 2),
+        "dashedBarLineDashLength": round(rng.uniform(0.75, 1.85), 2),
+        "dashedBarLineGapLength": round(rng.uniform(0.75, 1.85), 2),
         "thickBarlineThickness": round(rng.uniform(0.75, 1.45), 2),
         "repeatEndingLineThickness": round(rng.uniform(0.12, 0.45), 2),
         "repeatBarLineDotSeparation": round(rng.uniform(0.22, 0.65), 2),
@@ -765,9 +825,46 @@ def sample_verovio_options(
         "lyricWordSpace": round(rng.uniform(0.9, 1.8), 2),
         "lyricElision": rng.choice(("unicode", "narrow", "regular", "wide")),
         "lyricLineThickness": round(rng.uniform(0.15, 0.45), 2),
+        "lyricHeightFactor": round(rng.uniform(1.00, 1.45), 2),
+        "lyricNoStartHyphen": rng.random() < 0.35,
+        "lyricTopMinMargin": round(rng.uniform(1.20, 3.50), 2),
+        "extenderLineMinSpace": round(rng.uniform(1.50, 3.00), 2),
         "staccatoCenter": bool(mf.staccato_center),
         "useBraceGlyph": bool(mf.use_brace_glyph),
     }
+
+    # Optional VARIANCE.md v6.5 explicit publisher engraving fingerprint overlay
+    active_fp = publisher_fingerprint if publisher_fingerprint in VEROVIO_PUBLISHER_FINGERPRINTS else None
+    if active_fp == "muzgiz_slab":
+        vrv_opts["font"] = rng.choice(("Gootville", "Leipzig", "Bravura"))
+        vrv_opts["staffLineWidth"] = round(rng.uniform(0.20, 0.27), 3)
+        vrv_opts["stemWidth"] = round(rng.uniform(0.24, 0.34), 3)
+        vrv_opts["barLineWidth"] = round(rng.uniform(0.42, 0.62), 3)
+        vrv_opts["thickBarlineThickness"] = round(rng.uniform(1.20, 1.55), 2)
+        vrv_opts["ledgerLineThickness"] = round(rng.uniform(0.32, 0.44), 3)
+        vrv_opts["textEnclosureThickness"] = round(rng.uniform(0.30, 0.48), 2)
+        vrv_opts["beamMaxSlope"] = rng.randint(6, 12)
+    elif active_fp == "peters_henle_urtext":
+        vrv_opts["font"] = rng.choice(("Leipzig", "Leland", "Bravura"))
+        vrv_opts["staffLineWidth"] = round(rng.uniform(0.135, 0.175), 3)
+        vrv_opts["ledgerLineExtension"] = round(rng.uniform(0.35, 0.48), 3)
+        vrv_opts["mnumInterval"] = rng.choice((1, 5))
+        vrv_opts["systemDivider"] = rng.choice(("left", "left-right", "auto"))
+        vrv_opts["pedalStyle"] = rng.choice(("line", "pedstar", "altpedstar"))
+        vrv_opts["multiRestStyle"] = rng.choice(("symbols", "block", "default"))
+        vrv_opts["textEnclosureThickness"] = round(rng.uniform(0.15, 0.24), 2)
+    elif active_fp == "jazz_bigband_realbook":
+        vrv_opts["font"] = rng.choice(("Petaluma", "Gootville"))
+        vrv_opts["beamMaxSlope"] = 0 if rng.random() < 0.45 else rng.randint(4, 9)
+        vrv_opts["tupletBracketThickness"] = round(rng.uniform(0.28, 0.42), 3)
+        vrv_opts["textEnclosureThickness"] = round(rng.uniform(0.28, 0.45), 2)
+        vrv_opts["mnumInterval"] = rng.choice((1, 4, 5))
+    elif active_fp == "baroque_orchestral":
+        vrv_opts["font"] = rng.choice(("Leipzig", "Bravura", "Leland"))
+        vrv_opts["multiRestStyle"] = rng.choice(("symbols", "default"))
+        vrv_opts["systemDivider"] = rng.choice(("left", "left-right"))
+        vrv_opts["pedalStyle"] = rng.choice(("pedstar", "auto"))
+        vrv_opts["beamFrenchStyle"] = rng.random() < 0.35
 
     aux = {
         "page_preset": preset_name,
@@ -781,6 +878,7 @@ def sample_verovio_options(
         "manifold": mf,
         "manifold_mode": mf.manifold_mode,
         "archetype_id": mf.archetype_id,
+        "publisher_fingerprint": active_fp,
         "spacing_regime": mf.spacing_regime,
         "crowded_touching": mf.crowded_touching,
         "stem_to_staff_ratio": mf.stem_to_staff_ratio,

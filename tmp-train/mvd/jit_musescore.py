@@ -164,6 +164,8 @@ PUBLISHER_ARCHETYPES: Tuple[str, ...] = (
     "modern_jazz_realbook",
     "pocket_miniature",
     "choral_octavo",
+    "muzgiz_slab",
+    "baroque_orchestral",
 )
 
 # Per-archetype parameter bounds & preferred font pools
@@ -176,8 +178,10 @@ _ARCHETYPE_SPECS: Dict[str, Dict[str, Any]] = {
         "staff_line_width": (0.09, 0.12),
         "stem_width": (0.09, 0.12),
         "bar_width": (0.15, 0.19),
+        "double_bar_width": (0.15, 0.20),
+        "end_bar_width": (0.48, 0.58),
         "ledger_line_width": (0.13, 0.17),
-        "ledger_line_length": (0.28, 0.36),
+        "ledger_line_length": (0.26, 0.34),
         "beam_width": (0.46, 0.52),
         "beam_distance": (0.22, 0.42),
         "beam_min_len": (1.20, 1.45),
@@ -189,6 +193,12 @@ _ARCHETYPE_SPECS: Dict[str, Dict[str, Any]] = {
         "bracket_width": (0.42, 0.50),
         "pedal_styles": ("solid", "dashed"),
         "mnum_intervals": (1, 5),
+        "mnum_v_below_prob": 0.20,
+        "mnum_frame_weights": (0.75, 0.15, 0.10),
+        "rehearsal_frame_weights": (0.25, 0.50, 0.25),
+        "repeat_bar_tips_prob": 0.14,
+        "divider_left_prob": 0.20,
+        "old_style_mm_rest_prob": 0.20,
         "title_tier": "standard",
         "body_tier": "standard",
         "utility_tier": "standard",
@@ -206,8 +216,10 @@ _ARCHETYPE_SPECS: Dict[str, Dict[str, Any]] = {
         "staff_line_width": (0.10, 0.14),
         "stem_width": (0.10, 0.13),
         "bar_width": (0.16, 0.21),
+        "double_bar_width": (0.16, 0.22),
+        "end_bar_width": (0.50, 0.60),
         "ledger_line_width": (0.14, 0.19),
-        "ledger_line_length": (0.30, 0.40),
+        "ledger_line_length": (0.24, 0.32),
         "beam_width": (0.48, 0.55),
         "beam_distance": (0.24, 0.42),
         "beam_min_len": (1.25, 1.48),
@@ -217,8 +229,14 @@ _ARCHETYPE_SPECS: Dict[str, Dict[str, Any]] = {
         "measure_spacing": (1.25, 1.52),
         "min_measure_width": (7.0, 9.4),
         "bracket_width": (0.45, 0.55),
-        "pedal_styles": ("solid",),
+        "pedal_styles": ("solid", "dashed", "dotted"),
         "mnum_intervals": (1, 5),
+        "mnum_v_below_prob": 0.30,
+        "mnum_frame_weights": (0.65, 0.25, 0.10),
+        "rehearsal_frame_weights": (0.25, 0.55, 0.20),
+        "repeat_bar_tips_prob": 0.16,
+        "divider_left_prob": 0.25,
+        "old_style_mm_rest_prob": 0.25,
         "title_tier": "standard",
         "body_tier": "standard",
         "utility_tier": "standard",
@@ -236,8 +254,10 @@ _ARCHETYPE_SPECS: Dict[str, Dict[str, Any]] = {
         "staff_line_width": (0.09, 0.13),
         "stem_width": (0.09, 0.13),
         "bar_width": (0.15, 0.20),
+        "double_bar_width": (0.15, 0.21),
+        "end_bar_width": (0.50, 0.62),
         "ledger_line_width": (0.13, 0.18),
-        "ledger_line_length": (0.26, 0.35),
+        "ledger_line_length": (0.22, 0.30),
         "beam_width": (0.46, 0.54),
         "beam_distance": (0.22, 0.40),
         "beam_min_len": (1.15, 1.40),
@@ -247,8 +267,14 @@ _ARCHETYPE_SPECS: Dict[str, Dict[str, Any]] = {
         "measure_spacing": (1.05, 1.30),
         "min_measure_width": (5.5, 7.8),
         "bracket_width": (0.42, 0.52),
-        "pedal_styles": ("solid", "dashed"),
+        "pedal_styles": ("solid", "dashed", "dotted"),
         "mnum_intervals": (1, 5),
+        "mnum_v_below_prob": 0.35,
+        "mnum_frame_weights": (0.60, 0.30, 0.10),
+        "rehearsal_frame_weights": (0.20, 0.55, 0.25),
+        "repeat_bar_tips_prob": 0.18,
+        "divider_left_prob": 0.30,
+        "old_style_mm_rest_prob": 0.28,
         "title_tier": "standard",
         "body_tier": "standard",
         "utility_tier": "standard",
@@ -266,6 +292,8 @@ _ARCHETYPE_SPECS: Dict[str, Dict[str, Any]] = {
         "staff_line_width": (0.11, 0.15),
         "stem_width": (0.10, 0.15),
         "bar_width": (0.17, 0.24),
+        "double_bar_width": (0.18, 0.25),
+        "end_bar_width": (0.54, 0.66),
         "ledger_line_width": (0.15, 0.22),
         "ledger_line_length": (0.27, 0.38),
         "beam_width": (0.50, 0.58),
@@ -279,6 +307,12 @@ _ARCHETYPE_SPECS: Dict[str, Dict[str, Any]] = {
         "bracket_width": (0.46, 0.60),
         "pedal_styles": ("solid", "dotted"),
         "mnum_intervals": (5, 10),
+        "mnum_v_below_prob": 0.25,
+        "mnum_frame_weights": (0.75, 0.15, 0.10),
+        "rehearsal_frame_weights": (0.30, 0.45, 0.25),
+        "repeat_bar_tips_prob": 0.14,
+        "divider_left_prob": 0.18,
+        "old_style_mm_rest_prob": 0.30,
         "title_tier": "distinctive",
         "body_tier": "standard",
         "utility_tier": "standard",
@@ -296,6 +330,8 @@ _ARCHETYPE_SPECS: Dict[str, Dict[str, Any]] = {
         "staff_line_width": (0.11, 0.15),
         "stem_width": (0.11, 0.15),
         "bar_width": (0.18, 0.24),
+        "double_bar_width": (0.20, 0.28),
+        "end_bar_width": (0.56, 0.68),
         "ledger_line_width": (0.16, 0.22),
         "ledger_line_length": (0.30, 0.42),
         "beam_width": (0.48, 0.58),
@@ -309,10 +345,16 @@ _ARCHETYPE_SPECS: Dict[str, Dict[str, Any]] = {
         "bracket_width": (0.44, 0.58),
         "pedal_styles": ("dashed", "solid"),
         "mnum_intervals": (1, 4, 5),
+        "mnum_v_below_prob": 0.45,
+        "mnum_frame_weights": (0.50, 0.40, 0.10),
+        "rehearsal_frame_weights": (0.0, 0.65, 0.35),
+        "repeat_bar_tips_prob": 1.0,
+        "divider_left_prob": 0.12,
+        "old_style_mm_rest_prob": 0.08,
         "title_tier": "distinctive",
         "body_tier": "distinctive",
         "utility_tier": "distinctive",
-        "tuplet_bracket_weights": (0.20, 0.75, 0.05),
+        "tuplet_bracket_weights": (0.20, 0.70, 0.10),
         "tuplet_out_of_staff_prob": 0.80,
         "tuplet_flat_slope_prob": 0.50,
         "tuplet_use_symbols_prob": 0.20,
@@ -326,6 +368,8 @@ _ARCHETYPE_SPECS: Dict[str, Dict[str, Any]] = {
         "staff_line_width": (0.08, 0.11),
         "stem_width": (0.08, 0.11),
         "bar_width": (0.14, 0.18),
+        "double_bar_width": (0.14, 0.19),
+        "end_bar_width": (0.46, 0.56),
         "ledger_line_width": (0.12, 0.16),
         "ledger_line_length": (0.25, 0.33),
         "beam_width": (0.45, 0.51),
@@ -339,6 +383,12 @@ _ARCHETYPE_SPECS: Dict[str, Dict[str, Any]] = {
         "bracket_width": (0.40, 0.48),
         "pedal_styles": ("solid",),
         "mnum_intervals": (1, 5),
+        "mnum_v_below_prob": 0.20,
+        "mnum_frame_weights": (0.80, 0.10, 0.10),
+        "rehearsal_frame_weights": (0.30, 0.50, 0.20),
+        "repeat_bar_tips_prob": 0.12,
+        "divider_left_prob": 0.15,
+        "old_style_mm_rest_prob": 0.20,
         "title_tier": "standard",
         "body_tier": "standard",
         "utility_tier": "standard",
@@ -356,6 +406,8 @@ _ARCHETYPE_SPECS: Dict[str, Dict[str, Any]] = {
         "staff_line_width": (0.09, 0.13),
         "stem_width": (0.09, 0.13),
         "bar_width": (0.15, 0.20),
+        "double_bar_width": (0.16, 0.21),
+        "end_bar_width": (0.48, 0.58),
         "ledger_line_width": (0.13, 0.18),
         "ledger_line_length": (0.26, 0.36),
         "beam_width": (0.46, 0.54),
@@ -369,6 +421,12 @@ _ARCHETYPE_SPECS: Dict[str, Dict[str, Any]] = {
         "bracket_width": (0.42, 0.54),
         "pedal_styles": ("solid", "dashed"),
         "mnum_intervals": (1, 5),
+        "mnum_v_below_prob": 0.15,
+        "mnum_frame_weights": (0.75, 0.15, 0.10),
+        "rehearsal_frame_weights": (0.25, 0.50, 0.25),
+        "repeat_bar_tips_prob": 0.12,
+        "divider_left_prob": 0.18,
+        "old_style_mm_rest_prob": 0.20,
         "title_tier": "standard",
         "body_tier": "standard",
         "utility_tier": "standard",
@@ -377,6 +435,84 @@ _ARCHETYPE_SPECS: Dict[str, Dict[str, Any]] = {
         "tuplet_flat_slope_prob": 0.25,
         "tuplet_use_symbols_prob": 0.50,
         "tuplet_font_style_weights": (0.20, 0.15, 0.50, 0.15),
+    },
+    "muzgiz_slab": {
+        "page_presets": ("a4", "b4", "folio", "concert_9x12", "concert_10x13"),
+        "spatium_mm": (1.58, 1.82),
+        "margin_mm": (11.5, 16.5),
+        "preferred_music": ("Gootville", "Finale Legacy", "Leipzig", "Bravura", "Leland"),
+        "staff_line_width": (0.13, 0.17),
+        "stem_width": (0.12, 0.17),
+        "bar_width": (0.20, 0.28),
+        "double_bar_width": (0.22, 0.30),
+        "end_bar_width": (0.62, 0.78),
+        "ledger_line_width": (0.18, 0.26),
+        "ledger_line_length": (0.34, 0.46),
+        "beam_width": (0.54, 0.62),
+        "beam_distance": (0.20, 0.38),
+        "beam_min_len": (1.15, 1.45),
+        "beam_no_slope_prob": 0.08,
+        "slur_mid_width": (0.22, 0.28),
+        "slur_end_width": (0.07, 0.11),
+        "measure_spacing": (1.02, 1.28),
+        "min_measure_width": (5.5, 7.8),
+        "bracket_width": (0.50, 0.60),
+        "pedal_styles": ("solid", "dotted"),
+        "mnum_intervals": (1, 5),
+        "mnum_v_below_prob": 0.25,
+        "mnum_frame_weights": (0.20, 0.70, 0.10),
+        "rehearsal_frame_weights": (0.15, 0.70, 0.15),
+        "repeat_bar_tips_prob": 0.16,
+        "divider_left_prob": 0.22,
+        "old_style_mm_rest_prob": 0.24,
+        "title_tier": "distinctive",
+        "body_tier": "standard",
+        "utility_tier": "standard",
+        "tuplet_bracket_weights": (0.45, 0.35, 0.20),
+        "tuplet_out_of_staff_prob": 0.45,
+        "tuplet_flat_slope_prob": 0.20,
+        "tuplet_use_symbols_prob": 0.45,
+        "tuplet_font_style_weights": (0.20, 0.15, 0.55, 0.10),
+    },
+    "baroque_orchestral": {
+        "page_presets": ("folio", "b4", "a4", "concert_10x13", "a4_land"),
+        "spatium_mm": (1.52, 1.78),
+        "margin_mm": (13.0, 18.5),
+        "preferred_music": ("Leipzig", "Bravura", "Leland", "Finale Maestro", "Gootville"),
+        "staff_line_width": (0.09, 0.12),
+        "stem_width": (0.09, 0.12),
+        "bar_width": (0.15, 0.20),
+        "double_bar_width": (0.16, 0.22),
+        "end_bar_width": (0.50, 0.62),
+        "ledger_line_width": (0.13, 0.18),
+        "ledger_line_length": (0.25, 0.34),
+        "beam_width": (0.46, 0.53),
+        "beam_distance": (0.22, 0.40),
+        "beam_min_len": (1.15, 1.42),
+        "beam_no_slope_prob": 0.04,
+        "slur_mid_width": (0.19, 0.25),
+        "slur_end_width": (0.05, 0.09),
+        "measure_spacing": (1.10, 1.38),
+        "min_measure_width": (6.0, 8.4),
+        "bracket_width": (0.44, 0.54),
+        "pedal_styles": ("solid", "dashed"),
+        "mnum_intervals": (1, 5, 10),
+        "mnum_v_below_prob": 0.20,
+        "mnum_frame_weights": (0.70, 0.20, 0.10),
+        "rehearsal_frame_weights": (0.20, 0.55, 0.25),
+        "repeat_bar_tips_prob": 0.23,
+        "divider_left_prob": 0.40,
+        "old_style_mm_rest_prob": 0.50,
+        "ornament_baroque_prob": 0.55,
+        "figured_bass_historic_prob": 0.55,
+        "title_tier": "standard",
+        "body_tier": "standard",
+        "utility_tier": "standard",
+        "tuplet_bracket_weights": (0.50, 0.25, 0.25),
+        "tuplet_out_of_staff_prob": 0.55,
+        "tuplet_flat_slope_prob": 0.15,
+        "tuplet_use_symbols_prob": 0.65,
+        "tuplet_font_style_weights": (0.15, 0.10, 0.65, 0.10),
     },
 }
 
@@ -630,12 +766,14 @@ def _pick_text_font(rng: random.Random, tier: str, catalog: Dict[str, Any]) -> s
 _GLOBAL_CONT_BOUNDS: Dict[str, Tuple[float, float]] = {
     "spatium_mm": (1.35, 1.98),
     "margin_mm": (9.5, 22.0),
-    "staff_line_width": (0.08, 0.15),
-    "stem_width": (0.08, 0.15),
-    "bar_width": (0.14, 0.24),
-    "ledger_line_width": (0.12, 0.22),
-    "ledger_line_length": (0.25, 0.42),
-    "beam_width": (0.45, 0.58),
+    "staff_line_width": (0.08, 0.18),
+    "stem_width": (0.08, 0.18),
+    "bar_width": (0.14, 0.28),
+    "double_bar_width": (0.14, 0.30),
+    "end_bar_width": (0.46, 0.78),
+    "ledger_line_width": (0.12, 0.26),
+    "ledger_line_length": (0.22, 0.46),
+    "beam_width": (0.45, 0.62),
     "beam_distance": (0.20, 0.46),
     "beam_min_len": (1.05, 1.50),
     "slur_mid_width": (0.18, 0.28),
@@ -732,18 +870,20 @@ def sample_publisher_style(
 
     def _prob_key(key: str, default_p: float) -> float:
         if m_mode == "archetype" and spec_a is not None:
-            return float(spec_a[key])
+            return float(spec_a.get(key, default_p))
         if m_mode == "interp" and spec_a is not None and spec_b is not None:
-            return (1.0 - lam) * float(spec_a[key]) + lam * float(spec_b[key])
+            return (1.0 - lam) * float(spec_a.get(key, default_p)) + lam * float(spec_b.get(key, default_p))
         return default_p
 
     def _weights_key(key: str, default_w: Sequence[float]) -> List[float]:
         if m_mode == "archetype" and spec_a is not None:
-            return list(spec_a[key])
+            return list(spec_a.get(key, default_w))
         if m_mode == "interp" and spec_a is not None and spec_b is not None:
+            wa_seq = spec_a.get(key, default_w)
+            wb_seq = spec_b.get(key, default_w)
             return [
                 (1.0 - lam) * float(wa) + lam * float(wb)
-                for wa, wb in zip(spec_a[key], spec_b[key])
+                for wa, wb in zip(wa_seq, wb_seq)
             ]
         return list(default_w)
 
@@ -796,12 +936,12 @@ def sample_publisher_style(
     tuplet_v_head_distance = _u3((0.30, 1.00))
     tuplet_v_stem_distance = _u3((0.25, 0.95))
     tuplet_stem_left_distance = _u3((0.0, 0.80))
-    old_style_mm_rests = 1 if rng.random() < 0.25 else 0
+    old_style_mm_rests = 1 if rng.random() < _prob_key("old_style_mm_rest_prob", 0.25) else 0
     # Operational anti-shortcut guard: ALWAYS minEmptyMeasures = 2 whenever createMultiMeasureRests = 1
     create_mm_rests = 1 if rng.random() < 0.50 else 0
     min_empty_measures = 2
 
-    # VARIANCE.md v6.3 M1-M10 / E1-E10 verified MS 4.70 pure engraving-layer keys
+    # VARIANCE.md v6.5 M1-M10 / E1-E10 verified MS 4.70 pure engraving-layer keys
     # M1 / E2
     is_jazz = arch == "modern_jazz_realbook"
     is_choral = arch == "choral_octavo"
@@ -820,7 +960,7 @@ def sample_publisher_style(
     key_sig_naturals = int(rng.choice((0, 1, 2)))
     start_barline_single = 1 if rng.random() < 0.30 else 0
     time_sig_placement = int(rng.choices((0, 1, 2), weights=(0.75, 0.15, 0.10), k=1)[0])
-    repeat_bar_tips = 1 if rng.random() < 0.25 else 0
+    repeat_bar_tips = 1 if rng.random() < _prob_key("repeat_bar_tips_prob", 0.25) else 0
     mm_rest_show_range = 1 if rng.random() < 0.30 else 0
     volta_line_width = _u3((0.09, 0.22))
     volta_hook = round(rng.uniform(1.4, 2.6), 2)
@@ -839,7 +979,7 @@ def sample_publisher_style(
     ottava_hook_above = round(rng.uniform(0.6, 1.8), 2)
     ottava_hook_below = round(rng.uniform(-1.8, -0.6), 2)
     ottava_font_style = int(rng.choices((0, 1, 2, 3), weights=(0.25, 0.15, 0.45, 0.15), k=1)[0])
-    ornament_style = 1 if rng.random() < 0.25 else 0
+    ornament_style = 1 if rng.random() < _prob_key("ornament_baroque_prob", 0.25) else 0
     chord_style = "jazz" if (is_jazz or rng.random() < 0.30) else "std"
     fret_mag = round(rng.uniform(0.80, 1.30), 2)
     fret_num_pos = 1 if rng.random() < 0.35 else 0
@@ -847,7 +987,7 @@ def sample_publisher_style(
     fret_dot_size = _u3((0.35, 0.60))
     fret_fret_spacing = _u3((0.75, 1.15))
     fret_string_spacing = _u3((0.65, 1.05))
-    figured_bass_style = 1 if rng.random() < 0.30 else 0
+    figured_bass_style = 1 if rng.random() < _prob_key("figured_bass_historic_prob", 0.30) else 0
     figured_bass_alignment = 1 if rng.random() < 0.45 else 0
     figured_bass_font_size = round(rng.uniform(7.5, 10.5), 2)
     figured_bass_line_height = round(rng.uniform(0.85, 1.20), 2)
@@ -872,12 +1012,21 @@ def sample_publisher_style(
     small_clef_mag = round(rng.uniform(0.68, 0.88), 2)
     small_staff_mag = round(rng.uniform(0.62, 0.82), 2)
     pedal_line_width = _u3((0.09, 0.22))
-    divider_left = 1 if rng.random() < 0.20 else 0
+    pedal_hook_height = float(rng.choice((-1.2, 0.0, 1.2)))
+    divider_left = 1 if rng.random() < _prob_key("divider_left_prob", 0.20) else 0
     divider_right = 1 if (divider_left == 1 and rng.random() < 0.40) else 0
     show_measure_number = 0 if rng.random() < 0.20 else 1
     measure_number_mode = int(rng.choice((0, 1, 2)))
-    measure_number_frame_type = int(rng.choices((0, 1, 2), weights=(0.75, 0.15, 0.10), k=1)[0])
-    rehearsal_mark_frame_type = int(rng.choices((0, 1, 2), weights=(0.25, 0.50, 0.25), k=1)[0])
+    measure_number_v_placement = 1 if rng.random() < _prob_key("mnum_v_below_prob", 0.25) else 0
+    measure_number_h_placement = str(rng.choices(("left", "center", "right"), weights=(0.65, 0.25, 0.10), k=1)[0])
+    measure_number_frame_type = int(
+        rng.choices((0, 1, 2), weights=_weights_key("mnum_frame_weights", (0.70, 0.20, 0.10)), k=1)[0]
+    )
+    rehearsal_mark_frame_type = int(
+        rng.choices((0, 1, 2), weights=_weights_key("rehearsal_frame_weights", (0.25, 0.50, 0.25)), k=1)[0]
+    )
+    rehearsal_mark_frame_width = round(rng.uniform(0.14, 0.26), 2)
+    rehearsal_mark_frame_round = int(rng.choice((0, 0, 10, 20))) if is_jazz else int(rng.choice((0, 0, 0, 10)))
     # G3 Crowded staffDistance (~24% crowded in [3.6, 5.0] vs normal [5.0, 9.0])
     crowded_staff = rng.random() < 0.24
     staff_distance = round(rng.uniform(3.6, 4.95) if crowded_staff else rng.uniform(5.0, 9.0), 2)
@@ -902,6 +1051,8 @@ def sample_publisher_style(
         "staffLineWidth": _cont_key("staff_line_width", digits=3),
         "stemWidth": _cont_key("stem_width", digits=3),
         "barWidth": _cont_key("bar_width", digits=3),
+        "doubleBarWidth": _cont_key("double_bar_width", digits=3),
+        "endBarWidth": _cont_key("end_bar_width", digits=3),
         "ledgerLineWidth": _cont_key("ledger_line_width", digits=3),
         "ledgerLineLength": _cont_key("ledger_line_length", digits=3),
         "beamWidth": _cont_key("beam_width", digits=3),
@@ -1001,11 +1152,16 @@ def sample_publisher_style(
         "smallClefMag": small_clef_mag,
         "smallStaffMag": small_staff_mag,
         "pedalLineWidth": pedal_line_width,
+        "pedalHookHeight": pedal_hook_height,
         "dividerLeft": divider_left,
         "dividerRight": divider_right,
         "measureNumberMode": measure_number_mode,
+        "measureNumberVPlacement": measure_number_v_placement,
+        "measureNumberHPlacement": measure_number_h_placement,
         "measureNumberFrameType": measure_number_frame_type,
         "rehearsalMarkFrameType": rehearsal_mark_frame_type,
+        "rehearsalMarkFrameWidth": rehearsal_mark_frame_width,
+        "rehearsalMarkFrameRound": rehearsal_mark_frame_round,
         "crowded_staff": crowded_staff,
         "staffDistance": staff_distance,
         "minSystemDistance": min_system_distance,
@@ -1156,8 +1312,15 @@ def build_musescore_micro_v6(style_spec: Dict[str, Any]) -> Dict[str, Any]:
         "dynamics_size": round(float(style_spec.get("dynamicsSize", 1.0)), 2),
         "small_clef_mag": round(float(style_spec.get("smallClefMag", 0.8)), 2),
         "small_staff_mag": round(float(style_spec.get("smallStaffMag", 0.7)), 2),
+        "end_bar_width": round(float(style_spec.get("endBarWidth", 0.55)), 3),
+        "double_bar_width": round(float(style_spec.get("doubleBarWidth", 0.18)), 3),
         "pedal_line_width": round(float(style_spec.get("pedalLineWidth", 0.15)), 3),
+        "pedal_hook_height": round(float(style_spec.get("pedalHookHeight", 1.2)), 2),
+        "measure_number_v_placement": int(style_spec.get("measureNumberVPlacement", 0)),
+        "measure_number_h_placement": str(style_spec.get("measureNumberHPlacement", "left")),
         "measure_number_frame_type": int(style_spec.get("measureNumberFrameType", 0)),
+        "rehearsal_mark_frame_width": round(float(style_spec.get("rehearsalMarkFrameWidth", 0.16)), 2),
+        "rehearsal_mark_frame_round": int(style_spec.get("rehearsalMarkFrameRound", 0)),
         "staff_distance": round(float(style_spec.get("staffDistance", 6.5)), 2),
         "min_system_distance": round(float(style_spec.get("minSystemDistance", 8.5)), 2),
         "dot_note_distance": round(float(style_spec.get("dotNoteDistance", 0.35)), 3),
@@ -1209,6 +1372,8 @@ def build_style_mss_xml(style_spec: Dict[str, Any]) -> str:
         f"    <staffLineWidth>{float(style_spec['staffLineWidth']):.3f}</staffLineWidth>",
         f"    <stemWidth>{float(style_spec['stemWidth']):.3f}</stemWidth>",
         f"    <barWidth>{float(style_spec['barWidth']):.3f}</barWidth>",
+        f"    <doubleBarWidth>{float(style_spec.get('doubleBarWidth', 0.18)):.3f}</doubleBarWidth>",
+        f"    <endBarWidth>{float(style_spec.get('endBarWidth', 0.55)):.3f}</endBarWidth>",
         f"    <ledgerLineWidth>{float(style_spec['ledgerLineWidth']):.3f}</ledgerLineWidth>",
         f"    <ledgerLineLength>{float(style_spec['ledgerLineLength']):.3f}</ledgerLineLength>",
         f"    <beamWidth>{float(style_spec['beamWidth']):.3f}</beamWidth>",
@@ -1305,11 +1470,16 @@ def build_style_mss_xml(style_spec: Dict[str, Any]) -> str:
         f"    <smallClefMag>{float(style_spec.get('smallClefMag', 0.8)):.2f}</smallClefMag>",
         f"    <smallStaffMag>{float(style_spec.get('smallStaffMag', 0.7)):.2f}</smallStaffMag>",
         f"    <pedalLineWidth>{float(style_spec.get('pedalLineWidth', 0.15)):.3f}</pedalLineWidth>",
+        f"    <pedalHookHeight>{float(style_spec.get('pedalHookHeight', 1.2)):.2f}</pedalHookHeight>",
         f"    <dividerLeft>{int(style_spec.get('dividerLeft', 0))}</dividerLeft>",
         f"    <dividerRight>{int(style_spec.get('dividerRight', 0))}</dividerRight>",
         f"    <measureNumberMode>{int(style_spec.get('measureNumberMode', 0))}</measureNumberMode>",
+        f"    <measureNumberVPlacement>{int(style_spec.get('measureNumberVPlacement', 0))}</measureNumberVPlacement>",
+        f"    <measureNumberHPlacement>{xml_escape(str(style_spec.get('measureNumberHPlacement', 'left')))}</measureNumberHPlacement>",
         f"    <measureNumberFrameType>{int(style_spec.get('measureNumberFrameType', 0))}</measureNumberFrameType>",
         f"    <rehearsalMarkFrameType>{int(style_spec.get('rehearsalMarkFrameType', 1))}</rehearsalMarkFrameType>",
+        f"    <rehearsalMarkFrameWidth>{float(style_spec.get('rehearsalMarkFrameWidth', 0.16)):.2f}</rehearsalMarkFrameWidth>",
+        f"    <rehearsalMarkFrameRound>{int(style_spec.get('rehearsalMarkFrameRound', 0))}</rehearsalMarkFrameRound>",
         f"    <staffDistance>{float(style_spec.get('staffDistance', 6.5)):.2f}</staffDistance>",
         f"    <minSystemDistance>{float(style_spec.get('minSystemDistance', 8.5)):.2f}</minSystemDistance>",
     ]
