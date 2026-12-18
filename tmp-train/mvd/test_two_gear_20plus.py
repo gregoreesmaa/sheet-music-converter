@@ -386,3 +386,186 @@ def test_align_ca_xy_stats_handles_bekern_full_text_span_expansion() -> None:
     assert len(aligned) == len(decoded)
     bar_idx = decoded.index("bar")
     assert abs(aligned[bar_idx][0] - (12.0 / 20.0)) < 1e-6
+
+
+def test_eos_retry_and_struct_mbr_preserve_valid_two_gear_output(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """eos_retry and struct_mbr must NOT overwrite a valid multi-band Gear-2 output with 1536px single-pass."""
+    import json
+    import eval_uni_northstar_infer as nsi
+
+    # 1. Unit-level guard checks
+    tg_valid_cand = {
+        "view": "two_gear",
+        "used_two_gear": True,
+        "two_gear_meta": {"gear": 2, "n_bands": 3},
+        "hit_eos": True,
+        "emitted_sys": 1,
+        "sys_count_pred": 3.5,
+        "toks": ["<schema:full>", "<part>", "<staff-def>", "clef-G-2", "quarter", "C", "4", "bar"],
+    }
+    assert nsi.is_valid_two_gear_cand(tg_valid_cand) is True
+    assert nsi.should_trigger_eos_retry(tg_valid_cand) is False
+
+    # Same candidate WITHOUT multi-band Gear-2 triggers eos_retry normally
+    single_pass_cand = dict(tg_valid_cand, used_two_gear=False, two_gear_meta={"gear": 1, "n_bands": 1})
+    assert nsi.is_valid_two_gear_cand(single_pass_cand) is False
+    assert nsi.should_trigger_eos_retry(single_pass_cand) is True
+
+    # Failed/empty Gear-2 output is NOT considered valid -> allows fallback rescue
+    tg_failed_empty = {
+        "view": "two_gear",
+        "used_two_gear": True,
+        "two_gear_meta": {"gear": 2, "n_bands": 3},
+        "hit_eos": False,
+        "emitted_sys": 0,
+        "sys_count_pred": 3.0,
+        "toks": [],
+    }
+    assert nsi.is_valid_two_gear_cand(tg_failed_empty) is False
+
+    # 2. End-to-end eval_uni_northstar_infer.main() integration check
+    img_path = tmp_path / "orch_52.png"
+    Image.new("RGB", (600, 800), (255, 255, 255)).save(img_path)
+    manifest_path = tmp_path / "manifest.json"
+    manifest_path.write_text(
+        json.dumps({"pages": [{"page_id": "orch_p1", "domain": "ALS", "image_path": str(img_path)}]}),
+        encoding="utf-8",
+    )
+
+    class _DummyModel:
+        def __init__(self) -> None:
+            self.encoder = SimpleNamespace(prose_layout_head=None)
+            self.cfg = SimpleNamespace(vocab_size=265, max_mem_tokens=4096, mode_gate_conf_thresh=0.5)
+
+    fake_cfg = SimpleNamespace(vocab_size=265, max_mem_tokens=4096, mode_gate_conf_thresh=0.5)
+    fake_meta = {"arch": "uni_omr_v2", "step": 100, "missing_keys": []}
+    fake_rust = tmp_path / "fake_rust.exe"
+    fake_rust.write_text("", encoding="utf-8")
+
+    monkeypatch.setattr(nsi, "find_assembly_serialize_bin", lambda: fake_rust)
+    monkeypatch.setattr(E, "load_uni_checkpoint", lambda ckpt, dev: (_DummyModel(), fake_cfg, fake_meta))
+    monkeypatch.setattr(E, "apply_raw_decode_overrides", lambda args, model=None: None)
+    monkeypatch.setattr(E, "_get_model_router", lambda model: None)
+    monkeypatch.setattr(E, "override_router_eval_thr", lambda m, t: nsi.contextlib.nullcontext())
+    monkeypatch.setattr(E, "override_router_percentile_border_thr", lambda m, b: nsi.contextlib.nullcontext())
+
+    tg_tokens = [
+        "<schema:full>",
+        "<part>",
+        "<staff-def>",
+        "lines-5",
+        "clef-G-2",
+        "key+0",
+        "time-4-4",
+        "quarter",
+        "E",
+        "4",
+        "bar",
+    ]
+    tg_mode_state = {"empty": False}
+
+    def _fake_two_gear(**_kw):
+        if tg_mode_state["empty"]:
+            return {
+                "tokens": [],
+                "hit_eos": False,
+                "mtp_stats": None,
+                "elapsed": 0.01,
+                "mean_logprob": -0.60,
+                "aux_out": {"sys_count_pred": 3.0},
+                "two_gear_meta": {"gear": 2, "n_bands": 3, "sp_px": 7.0, "sp_conf": 0.9, "n_staves": 24},
+            }
+        return {
+            "tokens": list(tg_tokens),
+            "hit_eos": True,
+            "mtp_stats": {"acceptance_rate": 0.75},
+            "elapsed": 0.01,
+            "mean_logprob": -0.25,
+            "aux_out": {"sys_count_pred": 4.0},
+            "two_gear_meta": {"gear": 2, "n_bands": 3, "sp_px": 7.0, "sp_conf": 0.9, "n_staves": 24},
+        }
+
+    single_pass_calls: list[str] = []
+
+    def _spy_single_pass(view_name: str, **_kw):
+        single_pass_calls.append(view_name)
+        toks = ["<schema:full>", "clef-G-2", "quarter", "C", "4", "bar", "<sys>", "quarter", "D", "4", "bar"]
+        return {
+            "view": view_name,
+            "toks": toks,
+            "hyp_toks": toks,
+            "hit_eos": True,
+            "mean_logprob": -0.05,
+            "mtp_acc": 0.98,
+            "sys_count_pred": 3.0,
+            "sys_y_norms": [0.25, 0.75],
+            "rewind_telemetry": None,
+            "prose_layout_out": None,
+            "emitted_sys": 2,
+            "rest_bar_excess": 0,
+            "rest_bar_excess_unreferenced": True,
+            "pf": {"truncated": False, "no_eos": False, "rest_bar_hyp": 0, "rest_bar_excess": 0, "n_sys": 2},
+        }
+
+    exported_toks: list[list[str]] = []
+
+    def _spy_export(toks, **_kw):
+        exported_toks.append(list(toks))
+        return '<score-partwise version="3.1"><part id="P1"><measure number="1"/></part></score-partwise>'
+
+    monkeypatch.setattr(E, "decode_two_gear_page", _fake_two_gear)
+    monkeypatch.setattr(nsi, "_decode_view_candidate", _spy_single_pass)
+    monkeypatch.setattr(nsi, "bekern_to_musicxml", _spy_export)
+
+    # Case A: Valid Gear-2 output MUST NOT be overwritten by eos_retry or struct_mbr
+    pred_dir_a = tmp_path / "pred_valid_tg"
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "eval_uni_northstar_infer.py",
+            "--ckpt", "dummy.pt",
+            "--manifest", str(manifest_path),
+            "--pred-dir", str(pred_dir_a),
+            "--device", "cpu",
+            "--two-gear",
+            "--struct-mbr",
+            "--prefetch-workers", "0",
+            "--export-workers", "0",
+        ],
+    )
+    assert nsi.main() == 0
+    assert single_pass_calls == []
+    assert exported_toks == [tg_tokens]
+    flags_a = json.loads((pred_dir_a / "ns_infer_flags.json").read_text(encoding="utf-8"))
+    p_flag = flags_a["pages"]["orch_p1"]
+    assert p_flag["mbr_triggered"] is False
+    assert p_flag["mbr_swapped"] is False
+    assert p_flag["mbr_selected_view"] == "two_gear"
+
+    # Case B: Failed/empty Gear-2 output on non-NC page IS allowed to fall back to struct_mbr rescue
+    tg_mode_state["empty"] = True
+    single_pass_calls.clear()
+    exported_toks.clear()
+    pred_dir_b = tmp_path / "pred_empty_tg"
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "eval_uni_northstar_infer.py",
+            "--ckpt", "dummy.pt",
+            "--manifest", str(manifest_path),
+            "--pred-dir", str(pred_dir_b),
+            "--device", "cpu",
+            "--two-gear",
+            "--struct-mbr",
+            "--prefetch-workers", "0",
+            "--export-workers", "0",
+        ],
+    )
+    assert nsi.main() == 0
+    assert len(single_pass_calls) >= 1
+    assert exported_toks[0] != []

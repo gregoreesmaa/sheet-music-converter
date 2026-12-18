@@ -75,7 +75,7 @@ VEROVIO_BUILTIN_SMUFL_FONTS: Tuple[str, ...] = (
 )
 
 # (name, pageWidth_vrv, pageHeight_vrv, width_mm, scale_min, scale_max, is_landscape)
-# 13 standard engraving & publishing page sizes (VARIANCE.md v6.3 >= 12 sizes)
+# 15 standard engraving & publishing page sizes (VARIANCE.md v6.3 >= 12 sizes + A3 conductor presets)
 VEROVIO_PAGE_PRESETS: Tuple[Tuple[str, int, int, float, int, int, bool], ...] = (
     ("A4", 2100, 2970, 210.0, 34, 48, False),
     ("Letter", 2159, 2794, 215.9, 34, 48, False),
@@ -90,7 +90,11 @@ VEROVIO_PAGE_PRESETS: Tuple[Tuple[str, int, int, float, int, int, bool], ...] = 
     ("concert_10x13", 2540, 3300, 254.0, 38, 52, False),
     ("Landscape_A4", 2970, 2100, 297.0, 34, 46, True),
     ("Landscape_Letter", 2794, 2159, 279.4, 34, 46, True),
+    ("A3_Portrait", 2970, 4200, 297.0, 32, 44, False),
+    ("A3_Landscape", 4200, 2970, 420.0, 26, 36, True),
 )
+
+VEROVIO_CONDUCTOR_A3_PRESETS: Tuple[str, ...] = ("A3_Portrait", "A3_Landscape")
 
 # Canonical micro_v6 flat-prefixed schema keys (VARIANCE.md v6.3 §6.2)
 CANONICAL_MICRO_V6_KEYS: Tuple[str, ...] = (
@@ -186,6 +190,7 @@ VERIFIED_VEROVIO_OPTIONS: Tuple[str, ...] = (
     "pageWidth",
     "pageHeight",
     "scale",
+    "scaleToPageSize",
     "pageMarginTop",
     "pageMarginBottom",
     "pageMarginLeft",
@@ -592,6 +597,7 @@ def sample_verovio_options(
     rng: random.Random,
     font_registry: Optional[FontRegistry] = None,
     manifold: Optional[jit_style_manifold.StyleManifoldSample] = None,
+    n_staves: Optional[int] = None,
 ) -> Tuple[Dict[str, Any], Dict[str, Any]]:
     """Sample a deterministic, GT-safe Verovio 6.4.1 option dict + auxiliary render metadata.
 
@@ -599,13 +605,27 @@ def sample_verovio_options(
     house styles, E1 stroke triad, G2 spacing regime, G3 crowded-skyline mode).
     Every option key is verified against Verovio 6.4.1 ``getAvailableOptions()`` and
     strictly excludes ``hideEmptyStaves`` or any option that drops systems/staves/measures.
+    When ``n_staves >= 20``, restricts page presets to ``A3_Portrait`` (2970x4200) and
+    ``A3_Landscape`` (4200x2970) with ``scaleToPageSize=True`` so 20-52st conductor
+    scores are never squashed onto A4/A5 canvases.
     """
     reg = font_registry if font_registry is not None else discover_staged_fonts()
     mf = manifold if manifold is not None else jit_style_manifold.sample_style_manifold(rng)
 
     font = mf.smufl_font if mf.smufl_font in reg.verovio_smufl_fonts else rng.choice(reg.verovio_smufl_fonts)
     font_fallback = rng.choice(("Leipzig", "Bravura"))
-    preset_name, page_w, page_h, width_mm, sc_lo, sc_hi, is_land = rng.choice(VEROVIO_PAGE_PRESETS)
+    is_conductor_20plus = n_staves is not None and int(n_staves) >= 20
+    if is_conductor_20plus:
+        a3_presets = [p for p in VEROVIO_PAGE_PRESETS if p[0] in VEROVIO_CONDUCTOR_A3_PRESETS]
+        a3_weights = [0.70 if not p[6] else 0.30 for p in a3_presets]
+        preset_name, page_w, page_h, width_mm, sc_lo, sc_hi, is_land = rng.choices(
+            a3_presets, weights=a3_weights, k=1
+        )[0]
+        if int(n_staves) >= 33:
+            sc_lo = min(sc_lo, 28 if not is_land else 24)
+            sc_hi = min(sc_hi, 40 if not is_land else 34)
+    else:
+        preset_name, page_w, page_h, width_mm, sc_lo, sc_hi, is_land = rng.choice(VEROVIO_PAGE_PRESETS)
     dpi = rng.choice(VARIANCE_V5_DPI_BUCKETS)
     width_px = max(1024, min(2480, int(round((width_mm / 25.4) * dpi))))
     scale = rng.randint(sc_lo, sc_hi)
@@ -661,6 +681,7 @@ def sample_verovio_options(
         "pageWidth": int(page_w),
         "pageHeight": int(page_h),
         "scale": int(scale),
+        "scaleToPageSize": bool(is_conductor_20plus or preset_name in VEROVIO_CONDUCTOR_A3_PRESETS),
         "pageMarginTop": rng.randint(m_lo, m_hi),
         "pageMarginBottom": rng.randint(m_lo, m_hi),
         "pageMarginLeft": rng.randint(m_lo, m_hi),
@@ -814,6 +835,33 @@ def _extract_mxl_to_xml(mxl_path: Path, tmp_dir: Path) -> Optional[Path]:
         return None
 
 
+def _count_xml_staves(xml_path: Path) -> int:
+    """Count total staves across all ``<part>`` elements (accounting for ``<staves>N</staves>``)."""
+    try:
+        root = ET.parse(str(xml_path)).getroot()
+        parts = [
+            el
+            for el in root
+            if (el.tag.rsplit("}", 1)[-1] if "}" in el.tag else el.tag) == "part"
+        ]
+        if not parts:
+            return 0
+        total = 0
+        for part in parts:
+            st_max = 1
+            for el in part.iter():
+                tag = el.tag.rsplit("}", 1)[-1] if "}" in el.tag else el.tag
+                if tag == "staves" and el.text:
+                    try:
+                        st_max = max(st_max, int(el.text.strip()))
+                    except ValueError:
+                        pass
+            total += st_max
+        return total
+    except Exception:
+        return 0
+
+
 def _count_xml_measures(xml_path: Path) -> int:
     try:
         root = ET.parse(str(xml_path)).getroot()
@@ -945,7 +993,6 @@ def render_verovio_page_v2(
 
     reg = font_registry if font_registry is not None else discover_staged_fonts(fonts_root)
     rng = random.Random(int(seed))
-    vrv_opts, aux = sample_verovio_options(rng, font_registry=reg)
 
     with tempfile.TemporaryDirectory(prefix="vrv2_jit_") as td:
         td_p = Path(td)
@@ -959,6 +1006,8 @@ def render_verovio_page_v2(
         total_xml_measures = _count_xml_measures(xml_path)
         if total_xml_measures < 2:
             return None
+        n_staves_xml = _count_xml_staves(xml_path)
+        vrv_opts, aux = sample_verovio_options(rng, font_registry=reg, n_staves=n_staves_xml)
 
         tk = verovio.toolkit()
         tk.setOptions(vrv_opts)

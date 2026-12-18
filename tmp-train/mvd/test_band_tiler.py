@@ -438,7 +438,7 @@ def test_vertical_gt_slicer_and_prev_state_band_slice():
 
 def test_mode_a_24_staff_tempo_beat0_layer3_prune_and_mode_b_strophic():
     """Review Focus #3: 24-staff Mode-A (beat-0 tempo, overlap L3 prune) + 2x12-staff Mode-B strophic."""
-    from band_tiler import stitch_mode_a_bands, stitch_mode_b_bands
+    from band_tiler import _split_body_into_measures, stitch_mode_a_bands, stitch_mode_b_bands
 
     # Build a 24-staff system tiled into 3 Mode-A bands:
     #   Band 0: staves 0..8   (9 staves)
@@ -562,7 +562,7 @@ def test_mode_a_24_staff_tempo_beat0_layer3_prune_and_mode_b_strophic():
 
 def test_mode_a_dp_1_to_2_bar_split_with_tie_split_i_remap():
     """Mode-A monotonic DP splits a merged 1->2 bar at beat cursor barlen(m_j) and updates @i."""
-    from band_tiler import stitch_mode_a_bands
+    from band_tiler import _split_body_into_measures, stitch_mode_a_bands
 
     # Band 0 (staves 0..1): 2 measures of 4/4 (bar 0: whole C4, bar 1: whole D4)
     # Band 1 (staves 1..2): overlap staff 1 + staff 2 merged into 1 bar (half C4 + whole E4 + half G4)
@@ -654,5 +654,161 @@ def test_plan_two_mode_bands_gear2_trigger_est_sp_px_and_est_staves():
     assert plan_orch.bands[0].staff_start == 0
     assert plan_orch.bands[-1].staff_end == 26
     assert plan_orch.bands[-1].is_last is True
+
+
+def _build_mode_a_synthetic_band(
+    staff_start: int,
+    staff_end: int,
+    measure_specs: list[tuple[list[list[str]], float]],
+) -> dict:
+    """Build a synthetic Mode-A band dict with exact per-token `ca_xy_stats` barline E[x]."""
+    n_st = staff_end - staff_start
+    toks = ["<schema:full>"]
+    ca_xy: list[list[float]] = [[0.02, 0.5, 0.01, 0.01]]
+    for _ in range(n_st):
+        blk = ["<part>", "<staff-def>", "lines-5", "clef-G-2", "key0", "time-4-4"]
+        toks.extend(blk)
+        ca_xy.extend([[0.05, 0.5, 0.01, 0.01]] * len(blk))
+
+    for st_segs, bar_x in measure_specs:
+        assert len(st_segs) == n_st
+        for st_i, seg in enumerate(st_segs):
+            if st_i > 0:
+                toks.append("<staff>")
+                ca_xy.append([bar_x - 0.1, 0.5, 0.01, 0.01])
+            for t in seg:
+                toks.append(t)
+                ca_xy.append([bar_x - 0.1, 0.5, 0.01, 0.01])
+        toks.append("bar")
+        ca_xy.append([bar_x, 0.5, 0.01, 0.01])
+
+    return {
+        "tokens": toks,
+        "ca_xy_stats": ca_xy,
+        "staff_start": staff_start,
+        "staff_end": staff_end,
+    }
+
+
+def test_mode_a_cross_band_consensus_beats_band0_bias():
+    """Cross-band consensus measure count beats Band-0 bias when Band 0 drops a bar while Bands 1-3 agree."""
+    from band_tiler import _split_body_into_measures, stitch_mode_a_bands
+
+    bar_xs_4 = [0.25, 0.50, 0.75, 0.95]
+    pitches = ["C", "D", "E", "F"]
+
+    def make_st_segs(n_st: int, m_idx: int, rest_only: bool = False) -> list[list[str]]:
+        if rest_only:
+            return [["bar-rest"] for _ in range(n_st)]
+        return [["quarter", pitches[m_idx], "4"] for _ in range(n_st)]
+
+    # Band 0 (staves 0..5) dropped M1 (only 3 measures at x=[0.25, 0.75, 0.95])
+    b0 = _build_mode_a_synthetic_band(
+        0,
+        6,
+        [(make_st_segs(6, m_idx), bar_xs_4[m_idx]) for m_idx in (0, 2, 3)],
+    )
+    # Bands 1-3 all agree on all 4 measures at x=[0.25, 0.50, 0.75, 0.95]
+    b1 = _build_mode_a_synthetic_band(
+        4,
+        10,
+        [(make_st_segs(6, m_idx), bar_xs_4[m_idx]) for m_idx in range(4)],
+    )
+    b2 = _build_mode_a_synthetic_band(
+        8,
+        14,
+        [(make_st_segs(6, m_idx), bar_xs_4[m_idx]) for m_idx in range(4)],
+    )
+    b3 = _build_mode_a_synthetic_band(
+        12,
+        18,
+        [(make_st_segs(6, m_idx), bar_xs_4[m_idx]) for m_idx in range(4)],
+    )
+
+    stitched = stitch_mode_a_bands([b0, b1, b2, b3])
+    # Consensus 4 bars preserved (Band-0 bias of 3 bars defeated!)
+    assert stitched.split().count("bar") == 4
+    # Split body into measures and verify Band 0's kept top staff (staff 0) got M0=C, M1=bar-rest, M2=E, M3=F
+    body_toks = stitched.split("time-4-4")[-1].strip().split()
+    bars = _split_body_into_measures(body_toks)
+    assert len(bars) == 4
+    m0_staves = [" ".join(s) for s in bars[0][0]]
+    m1_staves = [" ".join(s) for s in bars[1][0]]
+    m2_staves = [" ".join(s) for s in bars[2][0]]
+    m3_staves = [" ".join(s) for s in bars[3][0]]
+    assert len(m0_staves) == 18
+    assert m0_staves[0] == "quarter C 4"
+    assert m1_staves[0] == "bar-rest"
+    assert m1_staves[10] == "quarter D 4"  # Band 2 keeps M1 intact!
+    assert m2_staves[0] == "quarter E 4"
+    assert m3_staves[0] == "quarter F 4"
+
+    # Also verify 2-band tie break: Band 0 (all bar-rest, 3 bars) vs Band 1 (non-rest notes, 4 bars)
+    b0_rest = _build_mode_a_synthetic_band(
+        0,
+        4,
+        [(make_st_segs(4, m_idx, rest_only=True), bar_xs_4[m_idx]) for m_idx in (0, 2, 3)],
+    )
+    b1_notes = _build_mode_a_synthetic_band(
+        2,
+        6,
+        [(make_st_segs(4, m_idx, rest_only=False), bar_xs_4[m_idx]) for m_idx in range(4)],
+    )
+    stitched_2 = stitch_mode_a_bands([b0_rest, b1_notes])
+    assert stitched_2.split().count("bar") == 4
+
+
+def test_mode_a_multi_overlap_staff_dp_with_ex_prevents_bar_rest_slide():
+    """When overlap_staves >= 2, joint multi-staff + E[x] DP prevents bar-rest-heavy staves from sliding."""
+    from band_tiler import _align_measures_monotonic_dp, _split_body_into_measures, stitch_mode_a_bands
+
+    # 1. Direct DP test where BOTH overlap staves are pure `bar-rest` and cand dropped M0:
+    #    E[x] (0.5 weight) MUST prevent sliding [0,1,2] onto [0,1,2] and align [1,2,3] -> [0,1,2].
+    ref_all_rest = [
+        ([["bar-rest"], ["bar-rest"]], 0.25),
+        ([["bar-rest"], ["bar-rest"]], 0.50),
+        ([["bar-rest"], ["bar-rest"]], 0.75),
+        ([["bar-rest"], ["bar-rest"]], 0.95),
+    ]
+    cand_drop_m0 = [
+        ([["bar-rest"], ["bar-rest"]], 0.50),
+        ([["bar-rest"], ["bar-rest"]], 0.75),
+        ([["bar-rest"], ["bar-rest"]], 0.95),
+    ]
+    align = _align_measures_monotonic_dp(ref_all_rest, cand_drop_m0)
+    assert align == [([0], []), ([1], [0]), ([2], [1]), ([3], [2])]
+
+    # 2. End-to-end Mode-A stitch with 2 overlap staves (staff 0 of overlap = all bar-rest brass,
+    #    staff 1 of overlap = pitched strings) where Band 1 dropped M0 -> kept staff 5 must NOT slide left!
+    bar_xs = [0.25, 0.50, 0.75, 0.95]
+    # Band 0: staves 0..4 (overlap with Band 1 is local staves 3, 4)
+    #   staves 0..2: whole C 4; staff 3 (ov0): bar-rest; staff 4 (ov1): distinct M0..M3 pitches
+    ov1_notes = [["quarter", "C", "4"], ["quarter", "D", "4"], ["quarter", "E", "4"], ["quarter", "F", "4"]]
+    b0_specs = []
+    for m in range(4):
+        segs = [["whole", "C", "4"], ["whole", "C", "4"], ["whole", "C", "4"], ["bar-rest"], ov1_notes[m]]
+        b0_specs.append((segs, bar_xs[m]))
+    b0 = _build_mode_a_synthetic_band(0, 5, b0_specs)
+
+    # Band 1: staves 3..6 (local staves 0, 1 overlap Band 0's 3, 4; local staves 2, 3 are kept global staves 5, 6)
+    # Band 1 dropped M0 -> has only M1, M2, M3 at bar_xs=[0.50, 0.75, 0.95]
+    kept_notes = [["quarter", "G", "4"], ["quarter", "A", "4"], ["quarter", "B", "4"]]
+    b1_specs = []
+    for j, m_orig in enumerate((1, 2, 3)):
+        segs = [["bar-rest"], ov1_notes[m_orig], kept_notes[j], kept_notes[j]]
+        b1_specs.append((segs, bar_xs[m_orig]))
+    b1 = _build_mode_a_synthetic_band(3, 7, b1_specs)
+
+    stitched = stitch_mode_a_bands([b0, b1])
+    assert stitched.split().count("bar") == 4
+    body_toks = stitched.split("time-4-4")[-1].strip().split()
+    bars = _split_body_into_measures(body_toks)
+    assert len(bars) == 4
+    # Global staff 5 (Band 1 kept) MUST have M0=bar-rest, M1=G4, M2=A4, M3=B4 (NO left slide!)
+    assert " ".join(bars[0][0][5]) == "bar-rest"
+    assert " ".join(bars[1][0][5]) == "quarter G 4"
+    assert " ".join(bars[2][0][5]) == "quarter A 4"
+    assert " ".join(bars[3][0][5]) == "quarter B 4"
+
 
 

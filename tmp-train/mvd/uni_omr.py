@@ -5924,6 +5924,85 @@ def _load_and_resize_fullpage_array(
         return _load_and_resize_rgb_array(img_path, target_w, target_h, raw)
 
 
+def _load_native_rgb_array(img_path: Path) -> np.ndarray:
+    """Load ``img_path`` into a writeable uint8 ``(H, W, 3)`` RGB array at native resolution."""
+    rgb = _open_rgb_white_bg(img_path)
+    arr = np.asarray(rgb, dtype=np.uint8)
+    return arr if arr.flags.writeable else arr.copy()
+
+
+def _resize_gear2_crop_to_budget(
+    arr: np.ndarray,
+    target_dim: int,
+    *,
+    sp_px: Optional[float] = None,
+    sp_conf: float = 0.0,
+    target_sp: float = 14.5,
+    max_aspect_w_mult: float = 2.4,
+) -> np.ndarray:
+    """Resize a Gear-2 Mode-A/Mode-B crop to fit ``target_dim * target_dim`` area budget.
+
+    Preserves native ``12..16 px/sp`` acuity whenever the crop already fits inside
+    ``target_dim * target_dim`` area and ``(max_w, max_h)`` bounds, downscales to
+    ``target_sp`` or the area cap when larger, and keeps exact mult-16 dimensions.
+    """
+    arr_u8 = np.asarray(arr, dtype=np.uint8)
+    orig_h, orig_w = arr_u8.shape[:2]
+    eff_dim = max(16, int(target_dim))
+    area_budget = eff_dim * eff_dim
+    max_w = _round_mult16(
+        min(4096, max(eff_dim, int(round(float(eff_dim) * float(max_aspect_w_mult))))),
+        min_val=16,
+    )
+    max_h = _round_mult16(eff_dim, min_val=16)
+
+    area_scale = math.sqrt(float(area_budget) / float(max(1, orig_w * orig_h)))
+    w_scale = float(max_w) / float(max(1, orig_w))
+    h_scale = float(max_h) / float(max(1, orig_h))
+
+    if (
+        sp_px is not None
+        and float(sp_conf) >= 0.25
+        and math.isfinite(float(sp_px))
+        and float(sp_px) > 1.0
+    ):
+        sp_f = float(sp_px)
+        desired_scale = (float(target_sp) / sp_f) if (sp_f > 16.0 or sp_f < 12.0) else 1.0
+    else:
+        desired_scale = 1.0
+
+    scale = min(desired_scale, area_scale, w_scale, h_scale)
+    raw_w = float(orig_w) * scale
+    raw_h = float(orig_h) * scale
+    target_w = _round_mult16(raw_w, min_val=16, max_val=max_w)
+    target_h = _round_mult16(raw_h, min_val=16, max_val=max_h)
+
+    while target_w * target_h > area_budget and (target_w > 16 or target_h > 16):
+        err_w = target_w - raw_w
+        err_h = target_h - raw_h
+        if target_w > 16 and (target_h <= 16 or err_w > err_h or (err_w == err_h and target_w >= target_h)):
+            target_w -= 16
+        elif target_h > 16:
+            target_h -= 16
+
+    if (orig_w, orig_h) == (target_w, target_h):
+        return arr_u8 if arr_u8.flags.writeable else arr_u8.copy()
+    if _cv2 is not None:
+        interp = (
+            _cv2.INTER_AREA
+            if (target_w < orig_w or target_h < orig_h)
+            else _cv2.INTER_CUBIC
+        )
+        return _cv2.resize(arr_u8, (target_w, target_h), interpolation=interp)
+    pil_im = Image.fromarray(arr_u8, mode="RGB")
+    pil_resamp = (
+        Image.Resampling.LANCZOS
+        if (target_w > orig_w or target_h > orig_h)
+        else Image.Resampling.BOX
+    )
+    return np.array(pil_im.resize((target_w, target_h), pil_resamp), dtype=np.uint8, copy=True)
+
+
 def _resize_fullpage_rgb_array(
     arr: np.ndarray,
     fullpage_max_dim: int = 768,
@@ -6785,6 +6864,206 @@ def estimate_sys_y_norms_np(arr: np.ndarray, n_systems: int) -> List[float]:
         return uniform
 
 
+def _detect_staff_centers_np(arr: np.ndarray, sp_px: float) -> List[float]:
+    """Fast baseline-subtracted 5-line comb staff center detector on an RGB/gray ndarray."""
+    if arr is None or arr.ndim < 2 or float(sp_px) <= 1.0:
+        return []
+    h, w = int(arr.shape[0]), int(arr.shape[1])
+    if h < max(32, int(round(6.0 * float(sp_px)))) or w < 16:
+        return []
+    try:
+        x0 = int(round(w * 0.08))
+        x1 = max(x0 + 1, int(round(w * 0.92)))
+        sub = arr[:, x0:x1]
+        if sub.ndim == 3:
+            gray = sub.astype(np.float32).mean(axis=2)
+        else:
+            gray = sub.astype(np.float32)
+        proj = gray.mean(axis=1)
+        # Subtract local vertical paper baseline so uneven lighting/shadows never hide staves
+        win = max(11, int(round(2.5 * float(sp_px))) | 1)
+        if win >= h:
+            win = max(3, (h // 2) | 1)
+        pad = win // 2
+        padded = np.pad(proj, (pad, pad), mode="edge")
+        csum = np.empty(padded.shape[0] + 1, dtype=np.float32)
+        csum[0] = 0.0
+        np.cumsum(padded, out=csum[1:])
+        local_bg = (csum[win:] - csum[:-win]) * (1.0 / float(win))
+        hp = np.maximum(0.0, local_bg - proj)
+
+        r2 = int(round(2.0 * float(sp_px)))
+        r1 = int(round(1.0 * float(sp_px)))
+        if r2 <= 0 or h <= 2 * r2 + 1:
+            return []
+        ys = np.arange(r2, h - r2)
+        comb = (
+            hp[ys - r2]
+            + hp[ys - r1]
+            + hp[ys]
+            + hp[ys + r1]
+            + hp[ys + r2]
+        ) * 0.2
+        c_max = float(comb.max())
+        if c_max <= 1.0:
+            return []
+        thr = max(0.15 * c_max, float(np.mean(comb) + 0.75 * np.std(comb)))
+        min_sep = max(int(round(4.5 * float(sp_px))), 8)
+        peaks: List[float] = []
+        order = np.argsort(comb)[::-1]
+        for idx in order:
+            val = float(comb[idx])
+            if val < thr:
+                break
+            y_pos = float(ys[idx])
+            if all(abs(y_pos - p) >= min_sep for p in peaks):
+                peaks.append(y_pos)
+        peaks.sort()
+        return peaks
+    except Exception:
+        return []
+
+
+def _round_crop_rows_mult16(
+    r0: int,
+    r1: int,
+    min_bound: int,
+    max_bound: int,
+    H: int,
+) -> Tuple[int, int]:
+    """Round ``[r0, r1)`` height to a multiple of 16 while respecting bounds."""
+    lo_b = max(0, int(min_bound))
+    hi_b = min(int(H), int(max_bound))
+    if hi_b - lo_b < 16:
+        lo_b, hi_b = 0, int(H)
+    span = max(16, hi_b - lo_b)
+    max_mult16_h = max(16, (span // 16) * 16)
+    raw_h = max(16, r1 - r0)
+    target_h = min(max_mult16_h, max(16, ((raw_h + 15) // 16) * 16))
+    r0_c = max(lo_b, min(hi_b - target_h, int(r0)))
+    r1_c = r0_c + target_h
+    if r1_c > hi_b:
+        r1_c = hi_b
+        r0_c = max(lo_b, r1_c - target_h)
+    return int(r0_c), int(r1_c)
+
+
+def _remap_prose_boxes_y_crop(
+    prose_gt_boxes: Optional[List[Dict[str, Any]]],
+    y0_exact: float,
+    y1_exact: float,
+) -> Optional[List[Dict[str, Any]]]:
+    """Remap normalized prose bounding boxes from full-page Y into a vertical crop."""
+    if prose_gt_boxes is None:
+        return None
+    span_y = max(1e-6, float(y1_exact) - float(y0_exact))
+    remapped: List[Dict[str, Any]] = []
+    for bx in prose_gt_boxes:
+        if not isinstance(bx, dict):
+            continue
+        nb = dict(bx)
+        if "y0" in nb and "y1" in nb:
+            by0, by1 = float(nb["y0"]), float(nb["y1"])
+            if by1 <= y0_exact or by0 >= y1_exact:
+                continue
+            nb["y0"] = max(0.0, min(1.0, (by0 - y0_exact) / span_y))
+            nb["y1"] = max(0.0, min(1.0, (by1 - y0_exact) / span_y))
+        elif "cy" in nb and "h" in nb:
+            bcy, bh = float(nb["cy"]), float(nb["h"])
+            if (bcy + 0.5 * bh) <= y0_exact or (bcy - 0.5 * bh) >= y1_exact:
+                continue
+            nb["cy"] = max(0.0, min(1.0, (bcy - y0_exact) / span_y))
+            nb["h"] = max(1e-4, min(1.0, bh / span_y))
+        remapped.append(nb)
+    return remapped
+
+
+_GEAR2_SCHEMA_PREFIXES = frozenset(("<schema:v1>", "<schema:v2>", "<schema:v2a>", "<schema:full>"))
+
+
+def _extract_gear2_sys_parts(
+    jit_bekern_text: Optional[str],
+    bekern_paths: Sequence[Any],
+) -> Tuple[Optional[str], List[str]]:
+    """Extract ``(schema_tok, sys_parts)`` from inline JIT text or on-disk bekern paths."""
+    schema_tok: Optional[str] = None
+    sys_parts: List[str] = []
+    if jit_bekern_text is not None:
+        txt = jit_bekern_text.strip()
+        while True:
+            sp = txt.split(None, 1)
+            if not sp or sp[0] not in _GEAR2_SCHEMA_PREFIXES:
+                break
+            if schema_tok is None:
+                schema_tok = "<schema:v2a>" if sp[0] == "<schema:v2>" else sp[0]
+            txt = sp[1].strip() if len(sp) > 1 else ""
+        if txt:
+            sys_parts = [s.strip() for s in txt.split(SYS_TOKEN) if s.strip()]
+        return schema_tok, sys_parts
+
+    for bp in bekern_paths:
+        pt = Path(bp).read_text(encoding="utf-8").strip()
+        if not pt:
+            continue
+        while True:
+            sp = pt.split(None, 1)
+            if not sp or sp[0] not in _GEAR2_SCHEMA_PREFIXES:
+                break
+            if schema_tok is None and not sys_parts:
+                schema_tok = "<schema:v2a>" if sp[0] == "<schema:v2>" else sp[0]
+            pt = sp[1].strip() if len(sp) > 1 else ""
+        if pt:
+            for sub in pt.split(SYS_TOKEN):
+                sub_s = sub.strip()
+                if sub_s:
+                    sys_parts.append(sub_s)
+    return schema_tok, sys_parts
+
+
+def _check_gear2_mode_a_eligibility(
+    sys_parts: Sequence[str],
+    *,
+    schema_tok: Optional[str] = None,
+) -> List[Tuple[int, int]]:
+    """Return ``[(sys_idx, n_staves), ...]`` for 1-2 system pages eligible for Mode-A slicing."""
+    if not (1 <= len(sys_parts) <= 2):
+        return []
+    try:
+        import band_tiler  # type: ignore
+
+        full_body = f" {SYS_TOKEN} ".join(sys_parts)
+        full_str = f"{schema_tok} {full_body}".strip() if schema_tok else full_body
+        toks = band_tiler._clean_band_tokens(full_str)
+        if not toks:
+            return []
+        _, body = band_tiler._split_stream_wrappers(toks)
+        systems: List[List[str]] = []
+        cur: List[str] = []
+        for t in body:
+            if t == SYS_TOKEN:
+                systems.append(cur)
+                cur = []
+            else:
+                cur.append(t)
+        if cur:
+            systems.append(cur)
+        if len(systems) != len(sys_parts):
+            return []
+        eligible: List[Tuple[int, int]] = []
+        for s_idx, s_toks in enumerate(systems):
+            hdr_blocks, sys_body, _ = band_tiler._split_system_header_and_body(s_toks)
+            n_st = len(hdr_blocks)
+            if n_st < 8 or "<brest>" in sys_body:
+                continue
+            measures = band_tiler._split_body_into_measures(sys_body)
+            if not measures or any(len(staves) != n_st for staves, _ in measures):
+                continue
+            eligible.append((s_idx, n_st))
+        return eligible
+    except Exception:
+        return []
+
+
 def apply_gear2_system_crop(
     arr: np.ndarray,
     sys_parts: Sequence[str],
@@ -6793,18 +7072,210 @@ def apply_gear2_system_crop(
     rng: Optional[Any] = None,
     prose_gt_boxes: Optional[List[Dict[str, Any]]] = None,
     pad_frac: float = 0.02,
+    schema_tok: Optional[str] = None,
+    target_dim: Optional[int] = None,
+    staff_centers_y: Optional[Sequence[float]] = None,
 ) -> Tuple[np.ndarray, List[str], Tuple[float, float], Tuple[int, int], Tuple[int, int], Optional[List[Dict[str, Any]]]]:
-    """Crop a contiguous subset of ``1..max(1, n_sys // 2)`` systems for Two-Gear ``scale_id=1`` co-training.
+    """Crop a Gear-2 ``scale_id=1`` band at native acuity for Two-Gear co-training.
+
+    Supports both:
+      - **Mode-B** (``n_sys >= 3``): crops ``1..2`` contiguous whole systems.
+      - **Mode-A** (``n_sys <= 2`` and ``n_staves >= 8``): vertically slices a
+        contiguous ``6..10``-staff band via ``band_tiler.slice_gt_for_band`` at
+        native ``>= 12 px/sp`` acuity (within ``target_dim * target_dim`` area budget).
+
+    Safely falls back to the unmodified input page if GT is incompatible or
+    vertical slicing fails.
 
     Returns ``(cropped_arr, sliced_sys_parts, (y0_norm, y1_norm), (s_start, s_end), (r0, r1), remapped_prose_boxes)``.
     """
     n_sys = len(sys_parts)
-    if n_sys < 3 or arr is None or arr.ndim < 2 or int(arr.shape[0]) < 32:
+    if n_sys <= 0 or arr is None or arr.ndim < 2 or int(arr.shape[0]) < 32 or int(arr.shape[1]) < 16:
         H = int(arr.shape[0]) if (arr is not None and arr.ndim >= 2) else 0
         return arr, list(sys_parts), (0.0, 1.0), (0, n_sys), (0, H), prose_gt_boxes
 
+    H = int(arr.shape[0])
     r = rng if rng is not None else random
-    k_len = int(r.randint(1, max(1, n_sys // 2)))
+
+    # --- Mode-A: 1-2 systems with >= 8 staves (orchestral / band vertical staff-group slice) ---
+    if n_sys <= 2:
+        eligible = _check_gear2_mode_a_eligibility(sys_parts, schema_tok=schema_tok)
+        if not eligible:
+            return arr, list(sys_parts), (0.0, 1.0), (0, n_sys), (0, H), prose_gt_boxes
+        try:
+            import band_tiler  # type: ignore
+            import staff_space_norm  # type: ignore
+
+            full_body = f" {SYS_TOKEN} ".join(sys_parts)
+            eff_schema = schema_tok or "<schema:full>"
+            full_bekern_str = f"{eff_schema} {full_body}".strip()
+
+            toks = band_tiler._clean_band_tokens(full_bekern_str)
+            _, body = band_tiler._split_stream_wrappers(toks)
+            parsed_systems: List[List[str]] = []
+            cur_s: List[str] = []
+            for t in body:
+                if t == SYS_TOKEN:
+                    parsed_systems.append(cur_s)
+                    cur_s = []
+                else:
+                    cur_s.append(t)
+            if cur_s:
+                parsed_systems.append(cur_s)
+
+            sys_idx, n_staves = eligible[int(r.randrange(len(eligible)))]
+            per_sys_staves = [
+                len(band_tiler._split_system_header_and_body(ps)[0])
+                for ps in parsed_systems
+            ]
+            total_staves_page = sum(per_sys_staves)
+
+            sp_px, sp_conf = staff_space_norm.estimate_staff_space_px(arr, min_notation_ink=0.0)
+
+            # Determine system pixel bounds [sys_y0, sys_y1)
+            if n_sys == 1:
+                sys_y0, sys_y1 = 0, H
+            else:
+                sys_centers_norm: Optional[List[float]] = None
+                if sys_y_norms is not None and len(sys_y_norms) == 2:
+                    try:
+                        cand_sy = [float(v) for v in sys_y_norms]
+                        if 0.0 < cand_sy[0] < cand_sy[1] < 1.0:
+                            sys_centers_norm = cand_sy
+                    except Exception:
+                        sys_centers_norm = None
+                if sys_centers_norm is None:
+                    sys_centers_norm = estimate_sys_y_norms_np(arr, 2)
+                split_y = max(16, min(H - 16, int(round(0.5 * (sys_centers_norm[0] + sys_centers_norm[1]) * H))))
+                sys_y0, sys_y1 = (0, split_y) if sys_idx == 0 else (split_y, H)
+
+            # Resolve pixel y-centers for the staves in system `sys_idx`
+            sys_staff_centers: Optional[List[float]] = None
+            if staff_centers_y is not None and len(staff_centers_y) == total_staves_page:
+                cand_sc = sorted(float(v) for v in staff_centers_y)
+                if all(0.0 <= v < float(H) for v in cand_sc):
+                    offset = sum(per_sys_staves[:sys_idx])
+                    sys_staff_centers = cand_sc[offset : offset + n_staves]
+
+            if sys_staff_centers is None:
+                det_centers = (
+                    _detect_staff_centers_np(arr, sp_px)
+                    if (sp_conf >= 0.25 and sp_px > 1.0)
+                    else []
+                )
+                if n_sys == 1 and len(det_centers) == n_staves:
+                    sys_staff_centers = det_centers
+                elif n_sys == 2 and len(det_centers) == total_staves_page:
+                    offset = sum(per_sys_staves[:sys_idx])
+                    sys_staff_centers = det_centers[offset : offset + n_staves]
+                else:
+                    in_sys = [c for c in det_centers if float(sys_y0) <= c < float(sys_y1)]
+                    if len(in_sys) == n_staves:
+                        sys_staff_centers = in_sys
+                    elif len(in_sys) >= 2:
+                        sys_staff_centers = [
+                            float(v) for v in np.linspace(in_sys[0], in_sys[-1], n_staves)
+                        ]
+                    else:
+                        # Ink-span fallback inside [sys_y0, sys_y1)
+                        span_h = max(32, sys_y1 - sys_y0)
+                        top_f = float(sys_y0) + 0.06 * float(span_h)
+                        bot_f = float(sys_y1) - 0.06 * float(span_h)
+                        sys_staff_centers = [
+                            float(v) for v in np.linspace(top_f, bot_f, n_staves)
+                        ]
+
+            diffs = [
+                sys_staff_centers[i + 1] - sys_staff_centers[i]
+                for i in range(len(sys_staff_centers) - 1)
+                if sys_staff_centers[i + 1] > sys_staff_centers[i]
+            ]
+            staff_pitch = (
+                float(np.median(diffs))
+                if diffs
+                else float(max(32.0, (sys_staff_centers[-1] - sys_staff_centers[0]) / max(1, n_staves - 1)))
+            )
+            eff_sp = (
+                float(sp_px)
+                if (sp_conf >= 0.25 and math.isfinite(float(sp_px)) and float(sp_px) > 1.0)
+                else max(4.0, staff_pitch / 8.5)
+            )
+            margin_px = max(int(round(0.65 * staff_pitch)), int(round(4.5 * eff_sp)))
+
+            min_k = 6
+            max_k = min(10, (n_staves - 1) if n_sys == 1 else n_staves)
+            if max_k < min_k:
+                return arr, list(sys_parts), (0.0, 1.0), (0, n_sys), (0, H), prose_gt_boxes
+
+            cand_ks = list(range(min_k, max_k + 1))
+            if target_dim is not None and eff_sp >= 12.0:
+                area_budget = float(max(16, int(target_dim)) ** 2)
+                W_img = float(arr.shape[1])
+                acuity_ks: List[int] = []
+                for k_cand in cand_ks:
+                    est_h = float(k_cand - 1) * staff_pitch + 2.0 * float(margin_px)
+                    est_scale = min(1.0, math.sqrt(area_budget / max(1.0, W_img * est_h)))
+                    if eff_sp * est_scale >= 12.0:
+                        acuity_ks.append(k_cand)
+                if acuity_ks:
+                    cand_ks = acuity_ks
+                else:
+                    # Pick smallest k (6 staves) to maximize effective staff-space acuity
+                    cand_ks = [min_k]
+
+            band_staves = int(cand_ks[int(r.randrange(len(cand_ks)))])
+            staff_a = int(r.randint(0, n_staves - band_staves))
+            staff_b = staff_a + band_staves
+
+            raw_r0 = max(sys_y0, int(math.floor(sys_staff_centers[staff_a] - margin_px)))
+            raw_r1 = min(sys_y1, int(math.ceil(sys_staff_centers[staff_b - 1] + margin_px)))
+            r0, r1 = _round_crop_rows_mult16(raw_r0, raw_r1, sys_y0, sys_y1, H)
+            if r1 - r0 < 16:
+                return arr, list(sys_parts), (0.0, 1.0), (0, n_sys), (0, H), prose_gt_boxes
+
+            y0_exact = float(r0) / float(H)
+            y1_exact = float(r1) / float(H)
+
+            band_spec = band_tiler.TwoModeBandSpec(
+                band_idx=(0 if (sys_idx == 0 and staff_a == 0) else 1),
+                y0=r0,
+                y1=r1,
+                mode="mode_a",
+                sys_indices=(sys_idx,),
+                staff_start=staff_a,
+                staff_end=staff_b,
+                is_last=(sys_idx == n_sys - 1 and staff_b == n_staves),
+                y0_norm=y0_exact,
+                y1_norm=y1_exact,
+            )
+            sliced_gt = band_tiler.slice_gt_for_band(full_bekern_str, band_spec).strip()
+            if not sliced_gt:
+                return arr, list(sys_parts), (0.0, 1.0), (0, n_sys), (0, H), prose_gt_boxes
+
+            # Strip leading <schema:*> token so caller joining with schema_tok never duplicates it
+            sp_gt = sliced_gt.split(None, 1)
+            if sp_gt and sp_gt[0] in _GEAR2_SCHEMA_PREFIXES:
+                sliced_body = sp_gt[1].strip() if len(sp_gt) > 1 else ""
+            else:
+                sliced_body = sliced_gt
+            if not sliced_body:
+                return arr, list(sys_parts), (0.0, 1.0), (0, n_sys), (0, H), prose_gt_boxes
+
+            cropped = np.ascontiguousarray(arr[r0:r1, :, :]) if arr.ndim == 3 else np.ascontiguousarray(arr[r0:r1, :])
+            if target_dim is not None:
+                cropped = _resize_gear2_crop_to_budget(
+                    cropped,
+                    int(target_dim),
+                    sp_px=sp_px,
+                    sp_conf=sp_conf,
+                )
+            remapped_boxes = _remap_prose_boxes_y_crop(prose_gt_boxes, y0_exact, y1_exact)
+            return cropped, [sliced_body], (y0_exact, y1_exact), (sys_idx, sys_idx + 1), (r0, r1), remapped_boxes
+        except Exception:
+            return arr, list(sys_parts), (0.0, 1.0), (0, n_sys), (0, H), prose_gt_boxes
+
+    # --- Mode-B: >= 3 systems -> crop 1..2 contiguous systems at native acuity ---
+    k_len = int(r.randint(1, min(2, max(1, n_sys // 2))))
     s_start = int(r.randint(0, n_sys - k_len))
     s_end = s_start + k_len
 
@@ -6833,46 +7304,28 @@ def apply_gear2_system_crop(
     pad = max(0.0, float(pad_frac))
     y0_f = max(0.0, top_y - pad)
     y1_f = min(1.0, bot_y + pad)
-    H = int(arr.shape[0])
     r0 = max(0, min(H - 16, int(round(y0_f * H))))
     r1 = max(r0 + 16, min(H, int(round(y1_f * H))))
     # Keep cropped height a multiple of 16 so collate_uni_batch (_round_mult16) never truncates rows.
-    raw_h = r1 - r0
-    max_mult16_h = max(16, (H // 16) * 16)
-    target_h = min(max_mult16_h, max(16, ((raw_h + 15) // 16) * 16))
-    if target_h != raw_h:
-        extra = target_h - raw_h
-        r0 = max(0, r0 - extra // 2)
-        r1 = r0 + target_h
-        if r1 > H:
-            r1 = H
-            r0 = max(0, r1 - target_h)
+    r0, r1 = _round_crop_rows_mult16(r0, r1, 0, H, H)
     y0_exact = float(r0) / float(H)
     y1_exact = float(r1) / float(H)
     cropped = np.ascontiguousarray(arr[r0:r1, :, :]) if arr.ndim == 3 else np.ascontiguousarray(arr[r0:r1, :])
+    if target_dim is not None:
+        try:
+            import staff_space_norm  # type: ignore
 
-    remapped_boxes: Optional[List[Dict[str, Any]]] = None
-    if prose_gt_boxes is not None:
-        span_y = max(1e-6, y1_exact - y0_exact)
-        remapped_boxes = []
-        for bx in prose_gt_boxes:
-            if not isinstance(bx, dict):
-                continue
-            nb = dict(bx)
-            if "y0" in nb and "y1" in nb:
-                by0, by1 = float(nb["y0"]), float(nb["y1"])
-                if by1 <= y0_exact or by0 >= y1_exact:
-                    continue
-                nb["y0"] = max(0.0, min(1.0, (by0 - y0_exact) / span_y))
-                nb["y1"] = max(0.0, min(1.0, (by1 - y0_exact) / span_y))
-            elif "cy" in nb and "h" in nb:
-                bcy, bh = float(nb["cy"]), float(nb["h"])
-                if (bcy + 0.5 * bh) <= y0_exact or (bcy - 0.5 * bh) >= y1_exact:
-                    continue
-                nb["cy"] = max(0.0, min(1.0, (bcy - y0_exact) / span_y))
-                nb["h"] = max(1e-4, min(1.0, bh / span_y))
-            remapped_boxes.append(nb)
+            sp_b, sp_b_conf = staff_space_norm.estimate_staff_space_px(cropped, min_notation_ink=0.0)
+        except Exception:
+            sp_b, sp_b_conf = 0.0, 0.0
+        cropped = _resize_gear2_crop_to_budget(
+            cropped,
+            int(target_dim),
+            sp_px=sp_b,
+            sp_conf=sp_b_conf,
+        )
 
+    remapped_boxes = _remap_prose_boxes_y_crop(prose_gt_boxes, y0_exact, y1_exact)
     return cropped, list(sys_parts[s_start:s_end]), (y0_exact, y1_exact), (s_start, s_end), (r0, r1), remapped_boxes
 
 
@@ -7222,6 +7675,64 @@ class UniFullPageDataset(Dataset):
         capture_profile = "clean"
         entry_meta = _entry_meta_dict(entry)
         explicit_jit_eligible = entry_meta.get("jit_eligible")
+
+        # Opt-in Two-Gear scale_id=1 crop-first co-training (default 0.0 = 100% disabled)
+        gear2_scale_id: int = 0
+        gear2_y_range: Tuple[float, float] = (0.0, 1.0)
+        gear2_crop_rows: Optional[Tuple[int, int]] = None
+        gear2_sliced_bekern_text: Optional[str] = None
+        _g2_schema_tok: Optional[str] = None
+        _g2_sys_parts: List[str] = []
+        _g2_can_crop: bool = False
+        if (
+            self.gear2_cotrain_prob > 0.0
+            and not _is_neg_control_fullpage_entry(img_path, domain)
+            and row_trust_meta is None
+            and row_soft_meta is None
+            and random.random() < self.gear2_cotrain_prob
+        ):
+            _g2_schema_tok, _g2_sys_parts = _extract_gear2_sys_parts(jit_bekern_text, bekern_paths)
+            _g2_can_crop = (len(_g2_sys_parts) >= 3) or bool(
+                _check_gear2_mode_a_eligibility(_g2_sys_parts, schema_tok=_g2_schema_tok)
+            )
+
+        def _maybe_crop_first_native(native_arr: np.ndarray) -> np.ndarray:
+            nonlocal gear2_scale_id, gear2_y_range, gear2_crop_rows, gear2_sliced_bekern_text, row_prose_gt_boxes
+            _sc_raw = entry_meta.get("staff_centers_y")
+            if _sc_raw is None and entry_meta.get("staff_y_norms") is not None:
+                try:
+                    _h_nat = float(native_arr.shape[0])
+                    _sc_raw = [float(v) * _h_nat for v in entry_meta["staff_y_norms"]]
+                except Exception:
+                    _sc_raw = None
+            _nat_h = int(native_arr.shape[0])
+            _c_arr, _g2_sliced, _cand_yr, _, _cand_rows, _cand_boxes = apply_gear2_system_crop(
+                native_arr,
+                _g2_sys_parts,
+                sys_y_norms=entry_meta.get("sys_y_norms"),
+                rng=random,
+                prose_gt_boxes=row_prose_gt_boxes,
+                schema_tok=_g2_schema_tok,
+                target_dim=target_dim,
+                staff_centers_y=_sc_raw,
+            )
+            _did_crop = (
+                (_cand_yr != (0.0, 1.0))
+                or (_cand_rows != (0, _nat_h))
+                or (_g2_sliced != list(_g2_sys_parts))
+            )
+            if _did_crop:
+                gear2_scale_id = 1
+                gear2_y_range = _cand_yr
+                gear2_crop_rows = _cand_rows
+                row_prose_gt_boxes = _cand_boxes
+                _joined = f" {SYS_TOKEN} ".join(_g2_sliced)
+                gear2_sliced_bekern_text = (
+                    f"{_g2_schema_tok} {_joined}".strip() if _g2_schema_tok is not None else _joined
+                )
+                return _c_arr
+            return _resize_fullpage_rgb_array(native_arr, target_dim)
+
         try:
             if (
                 self.online_rust_degrade
@@ -7279,13 +7790,22 @@ class UniFullPageDataset(Dataset):
                     draw_seed = derive_draw_seed(self.online_rust_degrade_seed, sample_idx, dc)
                     if u_draw < eff_prob:
                         pool = self._get_rust_degrade_pool()
+                        if _g2_can_crop:
+                            with Image.open(clean_source) as _im_sz:
+                                _nw, _nh = _im_sz.size
+                            _req_w = min(4096, max(int(target_dim), int(_nw), int(_nh)))
+                        else:
+                            _req_w = target_dim
                         degraded_arr = pool.degrade(
                             clean_source,
                             seed=draw_seed,
-                            max_width=target_dim,
+                            max_width=_req_w,
                             **degrade_kwargs,
                         )
-                        arr = _resize_fullpage_rgb_array(degraded_arr, target_dim)
+                        if _g2_can_crop:
+                            arr = _maybe_crop_first_native(degraded_arr)
+                        else:
+                            arr = _resize_fullpage_rgb_array(degraded_arr, target_dim)
                         degrade_applied = True
                         capture_profile = str(
                             degrade_kwargs.get("profile")
@@ -7293,7 +7813,10 @@ class UniFullPageDataset(Dataset):
                             or "rust_degrade"
                         )
                     else:
-                        arr = _load_and_resize_fullpage_array(clean_source, target_dim)
+                        if _g2_can_crop:
+                            arr = _maybe_crop_first_native(_load_native_rgb_array(clean_source))
+                        else:
+                            arr = _load_and_resize_fullpage_array(clean_source, target_dim)
                         clean_rng = random.Random(draw_seed)
                         if clean_rng.random() < 0.25:
                             arr = apply_clean_scale_jitter(arr, rng=clean_rng)  # type: ignore[assignment]
@@ -7302,7 +7825,10 @@ class UniFullPageDataset(Dataset):
                     rust_degrade_handled = True
 
             if not rust_degrade_handled:
-                arr = _load_and_resize_fullpage_array(img_path, target_dim)
+                if _g2_can_crop:
+                    arr = _maybe_crop_first_native(_load_native_rgb_array(img_path))
+                else:
+                    arr = _load_and_resize_fullpage_array(img_path, target_dim)
                 # EXP-U02: opt-in online real-archival Beer-Lambert substrate transplanting on clean synth_hw
                 if (
                     self.real_substrate_prob > 0.0
@@ -7455,63 +7981,6 @@ class UniFullPageDataset(Dataset):
                 _rel = getattr(self.online_jit_render_pool, "release_item", None)
                 if callable(_rel):
                     _rel(jit_item)
-        # Opt-in Two-Gear scale_id=1 co-training (default 0.0 = 100% disabled)
-        gear2_scale_id: int = 0
-        gear2_y_range: Tuple[float, float] = (0.0, 1.0)
-        gear2_crop_rows: Optional[Tuple[int, int]] = None
-        gear2_sliced_bekern_text: Optional[str] = None
-        if (
-            self.gear2_cotrain_prob > 0.0
-            and not _is_neg_control_fullpage_entry(img_path, domain)
-            and row_trust_meta is None
-            and row_soft_meta is None
-            and random.random() < self.gear2_cotrain_prob
-        ):
-            _g2_schema_prefixes = frozenset(("<schema:v1>", "<schema:v2>", "<schema:v2a>", "<schema:full>"))
-            _g2_schema_tok: Optional[str] = None
-            _g2_sys_parts: List[str] = []
-            if jit_bekern_text is not None:
-                _txt_g2 = jit_bekern_text.strip()
-                while True:
-                    _sp = _txt_g2.split(None, 1)
-                    if not _sp or _sp[0] not in _g2_schema_prefixes:
-                        break
-                    if _g2_schema_tok is None:
-                        _g2_schema_tok = "<schema:v2a>" if _sp[0] == "<schema:v2>" else _sp[0]
-                    _txt_g2 = _sp[1].strip() if len(_sp) > 1 else ""
-                if _txt_g2:
-                    _g2_sys_parts = [s.strip() for s in _txt_g2.split(SYS_TOKEN) if s.strip()]
-            else:
-                for _bp in bekern_paths:
-                    _pt = Path(_bp).read_text(encoding="utf-8").strip()
-                    if not _pt:
-                        continue
-                    while True:
-                        _sp = _pt.split(None, 1)
-                        if not _sp or _sp[0] not in _g2_schema_prefixes:
-                            break
-                        if _g2_schema_tok is None and not _g2_sys_parts:
-                            _g2_schema_tok = "<schema:v2a>" if _sp[0] == "<schema:v2>" else _sp[0]
-                        _pt = _sp[1].strip() if len(_sp) > 1 else ""
-                    if _pt:
-                        for _sub in _pt.split(SYS_TOKEN):
-                            _sub_s = _sub.strip()
-                            if _sub_s:
-                                _g2_sys_parts.append(_sub_s)
-            if len(_g2_sys_parts) >= 3:
-                arr, _g2_sliced, gear2_y_range, _, gear2_crop_rows, row_prose_gt_boxes = apply_gear2_system_crop(
-                    arr,
-                    _g2_sys_parts,
-                    sys_y_norms=entry_meta.get("sys_y_norms"),
-                    rng=random,
-                    prose_gt_boxes=row_prose_gt_boxes,
-                )
-                gear2_scale_id = 1
-                _joined = f" {SYS_TOKEN} ".join(_g2_sliced)
-                if _g2_schema_tok is not None:
-                    gear2_sliced_bekern_text = f"{_g2_schema_tok} {_joined}".strip()
-                else:
-                    gear2_sliced_bekern_text = _joined
 
         img_t = _hwc_u8_to_chw_tensor(arr, self.return_uint8)
         paired_img_t: Optional[torch.Tensor] = None
@@ -7532,9 +8001,14 @@ class UniFullPageDataset(Dataset):
                 if _cand.is_file():
                     _paired_cand = _cand
             if _paired_cand is not None:
-                _p_arr = _load_and_resize_fullpage_array(_paired_cand, target_dim)
-                if gear2_crop_rows is not None and _p_arr.shape[0] > gear2_crop_rows[1]:
-                    _p_arr = np.ascontiguousarray(_p_arr[gear2_crop_rows[0] : gear2_crop_rows[1], :, :])
+                if gear2_scale_id == 1 and gear2_crop_rows is not None:
+                    _p_arr = _load_native_rgb_array(_paired_cand)
+                    _ph = int(_p_arr.shape[0])
+                    _pr0 = max(0, min(_ph - 1, int(round(float(gear2_y_range[0]) * float(_ph)))))
+                    _pr1 = max(_pr0 + 1, min(_ph, int(round(float(gear2_y_range[1]) * float(_ph)))))
+                    _p_arr = np.ascontiguousarray(_p_arr[_pr0:_pr1, :, :])
+                else:
+                    _p_arr = _load_and_resize_fullpage_array(_paired_cand, target_dim)
                 if _p_arr.shape[:2] != arr.shape[:2]:
                     _p_arr = np.asarray(
                         Image.fromarray(_p_arr, mode="RGB").resize(
@@ -7633,8 +8107,16 @@ class UniFullPageDataset(Dataset):
                         tb_in_list.extend(span[:-1])
                         tb_tgt_list.extend(span[1:])
                 cached_seq = np.asarray(ids, dtype=_SEQ_CACHE_DTYPE)
+                if row_layer_mask is not None:
+                    _inline_lm = int(row_layer_mask) & 0b1111
+                elif gear2_sliced_bekern_text is not None and _g2_schema_tok in _bf.SCHEMA_TOKEN_TO_BITS:
+                    _inline_lm = int(_bf.SCHEMA_TOKEN_TO_BITS[_g2_schema_tok])
+                else:
+                    _inline_lm = 15
+                if gear2_sliced_bekern_text is not None and _g2_schema_tok != "<schema:full>":
+                    _inline_lm = int(_inline_lm) & ~int(_bf.LAYER_BIT_L3)
                 cached_extra = (
-                    int(row_layer_mask if row_layer_mask is not None else 15) & 0b1111,
+                    _inline_lm,
                     np.asarray(tb_in_list, dtype=_SEQ_CACHE_DTYPE),
                     np.asarray(tb_tgt_list, dtype=_SEQ_CACHE_DTYPE),
                 )

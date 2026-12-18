@@ -236,7 +236,7 @@ def test_iter16b_recipe_and_v5_iter16b_24k_preset():
         assert ns.canonicalize_strips is True
         assert ns.use_sys_count_aux is True
         assert ns.cass_start_frac == 0.05
-        assert ns.max_seq_len == 4096
+        assert ns.max_seq_len == (8192 if plat == "colab_h100_highres" else 4096)
         assert ns.kd_hw_scale == 0.0
         if plat == "local":
             assert ns.no_cudnn is True and ns.num_workers == 0 and ns.prefetch_threads == 4

@@ -68,6 +68,11 @@ class PlatformProfile:
     prefetch_factor: Optional[int] = None
     # Single-loader (--curriculum fullpage) worker count when distinct from mixed-curriculum num_workers.
     fullpage_num_workers: Optional[int] = None
+    # Optional high-res platform overrides (e.g. colab_h100_highres: 2048px / 8192 mem & seq / gear2 0.25).
+    target_fullpage_max_dim: Optional[int] = None
+    max_mem_tokens: Optional[int] = None
+    max_seq_len: Optional[int] = None
+    gear2_cotrain_prob: Optional[float] = None
 
 
 PLATFORMS: Dict[str, PlatformProfile] = {
@@ -92,6 +97,16 @@ PLATFORMS: Dict[str, PlatformProfile] = {
         strip_batch_size=12, grad_checkpoint=False,
         pin_memory=True, persistent_workers=True, prefetch_factor=4,
         fullpage_num_workers=12,
+    ),
+    "colab_h100_highres": PlatformProfile(
+        "colab", 2, 8, 2048, 8, 0, False,
+        strip_batch_size=12, grad_checkpoint=True,
+        pin_memory=True, persistent_workers=True, prefetch_factor=4,
+        fullpage_num_workers=12,
+        target_fullpage_max_dim=2048,
+        max_mem_tokens=8192,
+        max_seq_len=8192,
+        gear2_cotrain_prob=0.25,
     ),
     "colab_l4": PlatformProfile(
         "colab", 1, 16, 1536, 2, 0, False,
@@ -1221,11 +1236,21 @@ def apply_platform(
             out["--grad-checkpoint"] = True
         elif prof.grad_checkpoint is False:
             out.pop("--grad-checkpoint", None)
-    if "--fullpage-max-dim" in out:
+    if prof.target_fullpage_max_dim is not None:
+        if out.get("--curriculum") != "strip" and not (is_linux_colab and "--fullpage-max-dim" in ov_keys):
+            out["--fullpage-max-dim"] = int(prof.target_fullpage_max_dim)
+    elif "--fullpage-max-dim" in out:
         cap = prof.fullpage_max_dim
         if int(out["--fullpage-max-dim"]) > cap:
             warns.append(f"clamped --fullpage-max-dim {out['--fullpage-max-dim']} -> {cap} on {platform}")
             out["--fullpage-max-dim"] = cap
+    if prof.max_mem_tokens is not None and not (is_linux_colab and "--max-mem-tokens" in ov_keys):
+        out["--max-mem-tokens"] = int(prof.max_mem_tokens)
+    if prof.max_seq_len is not None and not (is_linux_colab and "--max-seq-len" in ov_keys):
+        out["--max-seq-len"] = int(prof.max_seq_len)
+    if prof.gear2_cotrain_prob is not None and out.get("--curriculum") != "strip":
+        if not (is_linux_colab and "--gear2-cotrain-prob" in ov_keys):
+            out["--gear2-cotrain-prob"] = float(prof.gear2_cotrain_prob)
     if prof.no_cudnn:
         out["--no-cudnn"] = True
     else:

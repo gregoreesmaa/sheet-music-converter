@@ -18,6 +18,10 @@ hw-score-sim) and canonical ``bekern`` extraction remain 100% GT-coupled:
   5. ``atonal_tuplet`` (3-5%, <= 6% cap): isolated 5:4 or 7:4 atonal dense-tuplet
      stress bar injection with valid ``<time-modification>`` + ``<tuplet>`` and
      exact integer ``<divisions>`` scaling.
+  6. ``measure_repeat`` (4-6%): detects identical consecutive bars (or clones
+     safe ostinato/accompaniment bars) and injects GT-coupled
+     ``<measure-style><measure-repeat type="start">1|2|4</measure-repeat></measure-style>``
+     with matching ``<measure-repeat type="stop"/>`` (``mrep-1/2/4``).
 
 Emits ``sym_v7 = {"active": bool, "ops": [...], "actual_beats_errata": bool}``.
 """
@@ -35,6 +39,7 @@ OP_CLEF_REMAP = "clef_remap"
 OP_METER_REBEAM = "meter_rebeam"
 OP_RHYTHMIC_ERRATA = "rhythmic_errata"
 OP_ATONAL_TUPLET = "atonal_tuplet"
+OP_MEASURE_REPEAT = "measure_repeat"
 
 ALL_SYM_OPS: Tuple[str, ...] = (
     OP_TRANSPOSE,
@@ -42,20 +47,23 @@ ALL_SYM_OPS: Tuple[str, ...] = (
     OP_METER_REBEAM,
     OP_RHYTHMIC_ERRATA,
     OP_ATONAL_TUPLET,
+    OP_MEASURE_REPEAT,
 )
 
 # Conditional activation probabilities given active (at p_apply=0.20):
-#   transpose       ~11.2%  (target 8-12%)
-#   clef_remap      ~5.6%   (target 4-6%)
-#   meter_rebeam    ~5.6%   (target 4-6%)
-#   rhythmic_errata ~4.9%   (target 3-6%, <= 8% cap)
-#   atonal_tuplet   ~4.5%   (target 3-5%, <= 6% cap)
+#   transpose       ~10.8%  (target 8-12%)
+#   clef_remap      ~5.4%   (target 4-6%)
+#   meter_rebeam    ~5.4%   (target 4-6%)
+#   rhythmic_errata ~4.7%   (target 3-6%, <= 8% cap)
+#   atonal_tuplet   ~4.3%   (target 3-5%, <= 6% cap)
+#   measure_repeat  ~5.4%   (target >= 3.5% corpus mrep-1/2/4 boost)
 _CONDITIONAL_OP_PROBS: Dict[str, float] = {
     OP_TRANSPOSE: 0.50,
     OP_CLEF_REMAP: 0.25,
     OP_METER_REBEAM: 0.25,
     OP_RHYTHMIC_ERRATA: 0.22,
     OP_ATONAL_TUPLET: 0.20,
+    OP_MEASURE_REPEAT: 0.25,
 }
 
 # Hard live-stream caps (VARIANCE.md G8)
@@ -861,6 +869,277 @@ def _apply_atonal_tuplet(
     return True, m_idx
 
 
+def _measure_part_staves_count(part: ET.Element) -> int:
+    st_max = 1
+    for attr in part.iter():
+        if _local_tag(attr.tag) == "staves" and attr.text:
+            try:
+                st_max = max(st_max, int(attr.text.strip()))
+            except ValueError:
+                pass
+    return st_max
+
+
+def _measure_mrep_info(measure: ET.Element) -> Tuple[Optional[Tuple[str, ...]], bool, bool, bool]:
+    """Return ``(fingerprint, has_sounding, has_attr_or_bar_change, is_spanner_safe)``."""
+    if measure.attrib.get("implicit", "").strip().lower() == "yes":
+        return None, False, True, False
+    if measure.attrib.get("number", "").strip() == "0":
+        return None, False, True, False
+
+    has_attr_change = False
+    for attr in _find_children(measure, "attributes"):
+        for ch in attr:
+            if _local_tag(ch.tag) in (
+                "time",
+                "key",
+                "clef",
+                "transpose",
+                "staves",
+                "staff-details",
+                "measure-style",
+            ):
+                has_attr_change = True
+                break
+
+    for bl in _find_children(measure, "barline"):
+        if _find_child(bl, "repeat") is not None or _find_child(bl, "ending") is not None:
+            has_attr_change = True
+
+    # Check spanners that could cross bar boundaries
+    spanner_safe = True
+    for d in _find_children(measure, "direction"):
+        dt = _find_child(d, "direction-type")
+        if dt is not None:
+            if _find_child(dt, "wedge") is not None or _find_child(dt, "octave-shift") is not None:
+                spanner_safe = False
+
+    fp: List[str] = []
+    has_sounding = False
+    for ch in measure:
+        tag = _local_tag(ch.tag)
+        if tag == "note":
+            if _find_child(ch, "grace") is not None:
+                spanner_safe = False
+                continue
+            if _find_child(ch, "tie") is not None:
+                spanner_safe = False
+            nots = _find_child(ch, "notations")
+            if nots is not None:
+                if _find_child(nots, "tied") is not None or _find_child(nots, "slur") is not None:
+                    spanner_safe = False
+            dur = _child_text(ch, "duration", "0")
+            voice = _child_text(ch, "voice", "1")
+            staff = _child_text(ch, "staff", "1")
+            ntype = _child_text(ch, "type", "")
+            is_chord = "c" if _find_child(ch, "chord") is not None else "n"
+            dots = str(len(_find_children(ch, "dot")))
+            rest_el = _find_child(ch, "rest")
+            if rest_el is not None:
+                fp.append(f"R:{voice}:{staff}:{dur}:{ntype}:{dots}")
+            else:
+                has_sounding = True
+                p_el = _find_child(ch, "pitch")
+                if p_el is not None:
+                    p_str = (
+                        f"{_child_text(p_el, 'step', 'C')}"
+                        f"{_child_text(p_el, 'alter', '0')}"
+                        f"{_child_text(p_el, 'octave', '4')}"
+                    )
+                else:
+                    up_el = _find_child(ch, "unpitched")
+                    if up_el is not None:
+                        p_str = (
+                            f"U{_child_text(up_el, 'display-step', 'B')}"
+                            f"{_child_text(up_el, 'display-octave', '4')}"
+                        )
+                    else:
+                        p_str = "X"
+                tm_el = _find_child(ch, "time-modification")
+                tm_str = (
+                    f"{_child_text(tm_el, 'actual-notes', '')}/{_child_text(tm_el, 'normal-notes', '')}"
+                    if tm_el is not None
+                    else ""
+                )
+                fp.append(f"N:{is_chord}:{voice}:{staff}:{p_str}:{dur}:{ntype}:{dots}:{tm_str}")
+        elif tag == "backup":
+            fp.append(f"B:{_child_text(ch, 'duration', '0')}")
+        elif tag == "forward":
+            fp.append(f"F:{_child_text(ch, 'duration', '0')}")
+
+    return (tuple(fp) if fp else None), has_sounding, has_attr_change, spanner_safe
+
+
+def _inject_measure_style_repeat(
+    measure: ET.Element,
+    ns: str,
+    child_el: ET.Element,
+    *,
+    staff_number: Optional[str] = None,
+) -> None:
+    """Attach ``<measure-style><measure-repeat .../></measure-style>`` into ``measure``."""
+    attrs = _find_child(measure, "attributes")
+    if attrs is None:
+        attrs = ET.Element(f"{ns}attributes")
+        ins_idx = 0
+        for idx, ch in enumerate(list(measure)):
+            if _local_tag(ch.tag) == "print":
+                ins_idx = idx + 1
+            else:
+                break
+        measure.insert(ins_idx, attrs)
+    ms_attrib = {"number": staff_number} if staff_number is not None else {}
+    ms = ET.SubElement(attrs, f"{ns}measure-style", ms_attrib)
+    ms.append(child_el)
+
+
+def _clone_ostinato_content(src_m: ET.Element, dst_m: ET.Element) -> None:
+    """Replace ``dst_m``'s note/backup/forward content with a clean copy of ``src_m``'s content."""
+    keep_tags = {"note", "backup", "forward", "harmony"}
+    for ch in list(dst_m):
+        if _local_tag(ch.tag) in keep_tags or _local_tag(ch.tag) in ("direction", "figured-bass"):
+            dst_m.remove(ch)
+
+    ins_idx = 0
+    for idx, ch in enumerate(list(dst_m)):
+        if _local_tag(ch.tag) in ("print", "attributes"):
+            ins_idx = idx + 1
+        else:
+            break
+
+    offset = 0
+    for ch in src_m:
+        if _local_tag(ch.tag) in keep_tags:
+            dst_m.insert(ins_idx + offset, copy.deepcopy(ch))
+            offset += 1
+
+
+def _apply_measure_repeat(
+    root: ET.Element,
+    rng: random.Random,
+    exclude_measures: Optional[Set[int]] = None,
+) -> Tuple[bool, Set[int]]:
+    """Detect identical consecutive measures or clone ostinato bars to inject ``mrep-1/2/4``."""
+    excluded = exclude_measures or set()
+    ns = _ns_prefix(root.tag)
+    parts = _find_children(root, "part")
+    if not parts:
+        return False, set()
+
+    # Strongly prefer single-staff parts so Verovio/LilyPond/hw-score-sim/mscz-rs agree 100%
+    part_staves = [(p, _measure_part_staves_count(p)) for p in parts]
+    single_parts = [(p, st) for p, st in part_staves if st == 1]
+    candidate_parts = single_parts if single_parts else part_staves
+
+    natural_hits: List[Tuple[ET.Element, int, int, int, int]] = []  # (part, n_st, anchor, rep_start, span)
+    clone_hits: List[Tuple[ET.Element, int, int, int, int]] = []
+
+    for part, n_st in candidate_parts:
+        measures = _find_children(part, "measure")
+        n_m = len(measures)
+        if n_m < 2:
+            continue
+        infos = [_measure_mrep_info(m) for m in measures]
+
+        def _range_ok(a_start: int, r_start: int, span: int) -> bool:
+            if a_start < 0 or (r_start + span) > n_m:
+                return False
+            for idx in range(a_start, r_start + span):
+                if idx in excluded:
+                    return False
+                fp, snd, attr_chg, sp_ok = infos[idx]
+                if fp is None or not snd or not sp_ok:
+                    return False
+                # Repeated bars cannot have header/repeat-barline changes; anchor bar cannot have repeat barline
+                if idx >= r_start and attr_chg:
+                    return False
+                if idx > a_start and idx < r_start and attr_chg:
+                    return False
+            # Also ensure stop bar (if present) isn't excluded
+            if r_start + span < n_m and (r_start + span) in excluded:
+                return False
+            return True
+
+        # Check natural identical consecutive bars (4, 2, 1)
+        for span in (4, 2, 1):
+            if n_m < 2 * span:
+                continue
+            for r_start in range(span, n_m - span + 1):
+                a_start = r_start - span
+                if not _range_ok(a_start, r_start, span):
+                    continue
+                if all(infos[a_start + k][0] == infos[r_start + k][0] for k in range(span)):
+                    natural_hits.append((part, n_st, a_start, r_start, span))
+
+        # Build safe cloneable candidates across spans (1, 2, 4)
+        for span in (1, 2, 4):
+            if n_m < 2 * span:
+                continue
+            for r_start in range(span, n_m - span + 1):
+                a_start = r_start - span
+                if not _range_ok(a_start, r_start, span):
+                    continue
+                # Ensure anchor doesn't end right on an attributes-changing bar in multi-bar clones
+                if any(infos[a_start + k][2] for k in range(1, span)):
+                    continue
+                clone_hits.append((part, n_st, a_start, r_start, span))
+
+    chosen_actions: List[Tuple[ET.Element, int, int, int, int, bool]] = []
+    used_parts: Set[int] = set()
+
+    if natural_hits:
+        # Prefer multi-bar natural repeats ~35% of the time when available
+        multi_nat = [h for h in natural_hits if h[4] in (2, 4)]
+        pick_pool = multi_nat if (multi_nat and rng.random() < 0.35) else natural_hits
+        hit = rng.choice(pick_pool)
+        chosen_actions.append((*hit, False))
+        used_parts.add(id(hit[0]))
+    elif clone_hits:
+        # Choose span weighted ~70% 1-bar, ~20% 2-bar, ~10% 4-bar among available spans
+        by_span: Dict[int, List[Tuple[ET.Element, int, int, int, int]]] = {}
+        for h in clone_hits:
+            by_span.setdefault(h[4], []).append(h)
+        avail_spans = sorted(by_span.keys())
+        span_weights = [{1: 0.70, 2: 0.20, 4: 0.10}[s] for s in avail_spans]
+        chosen_span = rng.choices(avail_spans, weights=span_weights, k=1)[0]
+        hit = rng.choice(by_span[chosen_span])
+        chosen_actions.append((*hit, True))
+        used_parts.add(id(hit[0]))
+
+    if not chosen_actions:
+        return False, set()
+
+    # On multi-part scores (e.g. orchestral), optionally add 1 more independent mrep part (35%)
+    if len(candidate_parts) >= 3 and rng.random() < 0.35:
+        extra_pool = [h for h in (natural_hits or clone_hits) if id(h[0]) not in used_parts]
+        if extra_pool:
+            hit2 = rng.choice(extra_pool)
+            chosen_actions.append((*hit2, not bool(natural_hits)))
+
+    touched_measures: Set[int] = set()
+    for part, n_st, a_start, r_start, span, need_clone in chosen_actions:
+        measures = _find_children(part, "measure")
+        if need_clone:
+            for k in range(span):
+                _clone_ostinato_content(measures[a_start + k], measures[r_start + k])
+
+        staff_num_attr = "1" if n_st > 1 else None
+        mr_start = ET.Element(f"{ns}measure-repeat", {"type": "start"})
+        mr_start.text = str(span)
+        _inject_measure_style_repeat(measures[r_start], ns, mr_start, staff_number=staff_num_attr)
+
+        stop_idx = r_start + span
+        if stop_idx < len(measures):
+            mr_stop = ET.Element(f"{ns}measure-repeat", {"type": "stop"})
+            _inject_measure_style_repeat(measures[stop_idx], ns, mr_stop, staff_number=staff_num_attr)
+            touched_measures.add(stop_idx)
+
+        for idx in range(a_start, r_start + span):
+            touched_measures.add(idx)
+
+    return True, touched_measures
+
+
 def _sample_ops(rng: random.Random, p_apply: float) -> List[str]:
     """Sample G8 symbolic ops obeying live-stream target bands and hard caps."""
     if p_apply <= 0.0 or rng.random() >= p_apply:
@@ -932,7 +1211,8 @@ def perturb_musicxml_symbolic(
     applied_ops: List[str] = []
     used_measures: Set[int] = set()
 
-    # Fixed safe execution order: transpose -> clef_remap -> meter_rebeam -> atonal_tuplet -> rhythmic_errata
+    # Fixed safe execution order:
+    # transpose -> clef_remap -> meter_rebeam -> measure_repeat -> atonal_tuplet -> rhythmic_errata
     if OP_TRANSPOSE in selected_ops:
         if _apply_transpose(root, rng):
             applied_ops.append(OP_TRANSPOSE)
@@ -944,6 +1224,12 @@ def perturb_musicxml_symbolic(
     if OP_METER_REBEAM in selected_ops:
         if _apply_meter_rebeam(root, rng):
             applied_ops.append(OP_METER_REBEAM)
+
+    if OP_MEASURE_REPEAT in selected_ops:
+        ok, m_touched = _apply_measure_repeat(root, rng, exclude_measures=used_measures)
+        if ok:
+            applied_ops.append(OP_MEASURE_REPEAT)
+            used_measures.update(m_touched)
 
     if OP_ATONAL_TUPLET in selected_ops:
         ok, m_idx = _apply_atonal_tuplet(root, rng, exclude_measures=used_measures)

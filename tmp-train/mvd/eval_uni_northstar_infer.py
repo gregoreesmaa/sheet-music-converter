@@ -804,6 +804,23 @@ def prepare_eos_retry_pil(
     return rgb
 
 
+def is_valid_two_gear_cand(cand: Mapping[str, Any]) -> bool:
+    """Return True when a multi-band Gear-2 decode produced valid musical output."""
+    used_tg = bool(cand.get("used_two_gear", False))
+    if not used_tg:
+        tg_meta = cand.get("two_gear_meta")
+        if isinstance(tg_meta, Mapping):
+            used_tg = bool(int(tg_meta.get("n_bands", 1) or 1) > 1)
+    if not used_tg:
+        return False
+    toks = cand.get("toks") or ()
+    if not toks or is_empty_abstention(toks):
+        return False
+    if int(cand.get("emitted_sys", 0) or 0) <= 0:
+        return False
+    return True
+
+
 # TEMPORARY-BAND-AID(root-cause: pre-v6_r2/iter35 early-EOS collapse on multi-system pages, sunset: iter35)
 def should_trigger_eos_retry(
     cand: Mapping[str, Any],
@@ -813,6 +830,8 @@ def should_trigger_eos_retry(
     """Return True when a clean-EOS musical decode dropped >=1 final system vs ``sys_count_pred``.
 
     Strict NC safety invariants (24/24 NC MUST stay 0.0% NMHR):
+      - Never overwrites a valid multi-band Gear-2 decode (``used_two_gear`` /
+        ``n_bands > 1``) with a single-pass ``1536px`` retry.
       - Requires ``hit_eos is True`` (never retry max_len-truncated runs).
       - Requires ``emitted_sys >= 1``, ``not is_empty_abstention(toks)``, and
         ``count_note_tokens(toks) > 0`` (clean NC abstentions or rest-only pages
@@ -826,6 +845,8 @@ def should_trigger_eos_retry(
               and ``floor(sys_count_pred) >= 2`` (dropped final system, e.g.
               ``joplin-maple-leaf`` 2 vs 3.26).
     """
+    if is_valid_two_gear_cand(cand):
+        return False
     if not bool(cand.get("hit_eos", False)):
         return False
     toks = cand.get("toks") or ()
@@ -2782,8 +2803,13 @@ def main() -> int:
                             if _tg_emitted_sys > 0
                             else None
                         )
+                        _tg_meta = tg_res.get("two_gear_meta")
+                        _tg_n_bands = int(_tg_meta.get("n_bands", 1) or 1) if isinstance(_tg_meta, Mapping) else 1
+                        _used_two_gear = bool(_tg_n_bands > 1)
                         pass1_cand = {
                             "view": "two_gear",
+                            "used_two_gear": _used_two_gear,
+                            "two_gear_meta": _tg_meta,
                             "toks": tg_toks_clean,
                             "hyp_toks": tg_hyp_toks,
                             "hit_eos": bool(tg_res["hit_eos"]),
@@ -2825,7 +2851,7 @@ def main() -> int:
                     active_pil = None if two_gear_flag else pil_im
                     selected_work_rgb = page_work_rgb
                     selected_use_pre_dewarp = False
-                    if pre_dewarp_rgb is not None:
+                    if pre_dewarp_rgb is not None and not is_valid_two_gear_cand(selected_cand):
                         _p_sys = pass1_cand.get("sys_count_pred")
                         if _p_sys is None:
                             _p_sys = pf.get("sys_count_pred")
@@ -2931,8 +2957,11 @@ def main() -> int:
                                 pf = dict(_eos_retry_cand["pf"])
                     _mbr_did_trigger = False
                     if use_struct_mbr:
-                        if struct_mbr.should_trigger_struct_mbr(
-                            pass1_cand, rest_bar_excess_unreferenced=True
+                        if (
+                            not is_valid_two_gear_cand(selected_cand)
+                            and struct_mbr.should_trigger_struct_mbr(
+                                pass1_cand, rest_bar_excess_unreferenced=True
+                            )
                         ):
                             _mbr_did_trigger = True
                             _mbr_kwargs: Dict[str, Any] = {
@@ -2982,7 +3011,9 @@ def main() -> int:
                         else:
                             pf["mbr_triggered"] = False
                             pf["mbr_swapped"] = False
-                            pf["mbr_selected_view"] = "orig"
+                            pf["mbr_selected_view"] = (
+                                "two_gear" if is_valid_two_gear_cand(selected_cand) else "orig"
+                            )
                     if pre_meta:
                         pf["pre_meta"] = pre_meta
                     if selected_cand.get("rewind_telemetry") is not None:

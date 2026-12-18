@@ -1724,37 +1724,101 @@ def _split_staff_measure_at_beat(
     return left_toks, right_toks, emitted_map
 
 
+def _normalize_measure_staves(
+    staves_or_toks: Union[Sequence[str], Sequence[Sequence[str]]],
+) -> List[List[str]]:
+    """Normalize a measure descriptor into `List[List[str]]` across overlap staves."""
+    if not staves_or_toks:
+        return [[]]
+    first = staves_or_toks[0]
+    if isinstance(first, str):
+        return [list(staves_or_toks)]  # type: ignore[arg-type]
+    return [list(st) for st in staves_or_toks]  # type: ignore[arg-type]
+
+
+def _estimate_bar_x_step(
+    ref_measures: Sequence[Tuple[Any, Optional[float]]],
+    cand_measures: Sequence[Tuple[Any, Optional[float]]],
+    m: int,
+    n: int,
+) -> float:
+    """Estimate typical normalized bar width for scaling `E[x]` distance."""
+    diffs: List[float] = []
+    for seq in (ref_measures, cand_measures):
+        prev_ex: Optional[float] = None
+        for _, ex in seq:
+            if ex is not None:
+                if prev_ex is not None and ex > prev_ex + 1e-4:
+                    diffs.append(float(ex - prev_ex))
+                prev_ex = float(ex)
+    if diffs:
+        diffs.sort()
+        med = diffs[len(diffs) // 2]
+        return min(0.25, max(0.06, med))
+    return min(0.25, 1.0 / max(4.0, float(max(m, n, 1))))
+
+
 def _align_measures_monotonic_dp(
-    ref_measures: List[Tuple[List[str], Optional[float]]],
-    cand_measures: List[Tuple[List[str], Optional[float]]],
+    ref_measures: List[Tuple[Union[List[str], List[List[str]]], Optional[float]]],
+    cand_measures: List[Tuple[Union[List[str], List[List[str]]], Optional[float]]],
 ) -> List[Tuple[List[int], List[int]]]:
     """Monotonic DP aligning `ref_measures` (0..M-1) and `cand_measures` (0..N-1).
 
     Supports `1 -> 1`, `1 -> 2` (2 ref bars matched to 1 merged cand bar), and
-    `2 -> 1` alignments using overlap-staff token LCS + barline `ca_xy_stats E[x]`.
+    `2 -> 1` alignments. Scores jointly across ALL overlap staves (upweighting
+    staves with non-rest musical content) plus normalized `ca_xy_stats E[x]`
+    barline distance (`0.5` weight when `ca_xy_stats` is present) so `bar-rest`-
+    heavy brass/string staves cannot slide out of phase.
     Returns a list of `(ref_indices, cand_indices)` pairs covering `0..M-1` and `0..N-1`.
     """
     m = len(ref_measures)
     n = len(cand_measures)
     if m == 0 and n == 0:
         return []
-    if m == n:
-        return [([i], [i]) for i in range(m)]
     if m == 0:
         return [([], [j]) for j in range(n)]
     if n == 0:
         return [([i], []) for i in range(m)]
 
-    def pair_score(r_idxs: List[int], c_idxs: List[int]) -> float:
-        r_toks = [t for ri in r_idxs for t in ref_measures[ri][0]]
-        c_toks = [t for ci in c_idxs for t in cand_measures[ci][0]]
-        sim = _token_lcs_similarity(r_toks, c_toks)
+    x_step = _estimate_bar_x_step(ref_measures, cand_measures, m, n)
+    if m == n:
+        has_x_shift = False
+        for i in range(m):
+            rx = ref_measures[i][1]
+            cx = cand_measures[i][1]
+            if rx is not None and cx is not None and abs(rx - cx) > 0.5 * x_step:
+                has_x_shift = True
+                break
+        if not has_x_shift:
+            return [([i], [i]) for i in range(m)]
+
+    ref_staves = [_normalize_measure_staves(item[0]) for item in ref_measures]
+    cand_staves = [_normalize_measure_staves(item[0]) for item in cand_measures]
+    n_ov = max(
+        max((len(s) for s in ref_staves), default=1),
+        max((len(s) for s in cand_staves), default=1),
+        1,
+    )
+
+    def pair_components(r_idxs: List[int], c_idxs: List[int]) -> Tuple[float, float]:
+        weighted_sim = 0.0
+        total_w = 0.0
+        for s in range(n_ov):
+            r_toks = [t for ri in r_idxs for t in (ref_staves[ri][s] if s < len(ref_staves[ri]) else ())]
+            c_toks = [t for ci in c_idxs for t in (cand_staves[ci][s] if s < len(cand_staves[ci]) else ())]
+            sim_s = _token_lcs_similarity(r_toks, c_toks)
+            has_non_rest = any(t != "bar-rest" for t in r_toks) or any(t != "bar-rest" for t in c_toks)
+            w_s = 2.0 if has_non_rest else 1.0
+            weighted_sim += w_s * sim_s
+            total_w += w_s
+        sim = (weighted_sim / total_w) if total_w > 0.0 else 0.0
+
         rx = ref_measures[r_idxs[-1]][1]
         cx = cand_measures[c_idxs[-1]][1]
-        x_bonus = 0.0
+        x_score = 0.0
         if rx is not None and cx is not None:
-            x_bonus = 0.25 * max(0.0, 1.0 - abs(rx - cx) * 4.0)
-        return sim + x_bonus
+            x_score = 0.5 * max(-1.0, 1.0 - abs(rx - cx) / x_step)
+        return sim, x_score
 
     neg_inf = -1e9
     dp = [[neg_inf] * (n + 1) for _ in range(m + 1)]
@@ -1767,30 +1831,39 @@ def _align_measures_monotonic_dp(
                 continue
             # 1 -> 1
             if i + 1 <= m and j + 1 <= n:
-                sc = dp[i][j] + pair_score([i], [j])
+                sim, x_sc = pair_components([i], [j])
+                sc = dp[i][j] + sim + x_sc
                 if sc > dp[i + 1][j + 1]:
                     dp[i + 1][j + 1] = sc
                     back[i + 1][j + 1] = (i, j)
             # 2 ref -> 1 cand (cand merged two bars: 1 -> 2 split needed on cand)
             if i + 2 <= m and j + 1 <= n:
-                sc = dp[i][j] + 1.15 * pair_score([i, i + 1], [j])
+                sim, x_sc = pair_components([i, i + 1], [j])
+                sim_l, _ = pair_components([i], [j])
+                sim_r, _ = pair_components([i + 1], [j])
+                mult = 1.05 if sim > max(sim_l, sim_r) + 1e-6 else 0.90
+                sc = dp[i][j] + mult * sim + x_sc
                 if sc > dp[i + 2][j + 1]:
                     dp[i + 2][j + 1] = sc
                     back[i + 2][j + 1] = (i, j)
             # 1 ref -> 2 cand
             if i + 1 <= m and j + 2 <= n:
-                sc = dp[i][j] + 1.15 * pair_score([i], [j, j + 1])
+                sim, x_sc = pair_components([i], [j, j + 1])
+                sim_l, _ = pair_components([i], [j])
+                sim_r, _ = pair_components([i], [j + 1])
+                mult = 1.05 if sim > max(sim_l, sim_r) + 1e-6 else 0.90
+                sc = dp[i][j] + mult * sim + x_sc
                 if sc > dp[i + 1][j + 2]:
                     dp[i + 1][j + 2] = sc
                     back[i + 1][j + 2] = (i, j)
             # Skip penalties
             if i + 1 <= m:
-                sc = dp[i][j] - 0.5
+                sc = dp[i][j] - 0.25
                 if sc > dp[i + 1][j]:
                     dp[i + 1][j] = sc
                     back[i + 1][j] = (i, j)
             if j + 1 <= n:
-                sc = dp[i][j] - 0.5
+                sc = dp[i][j] - 0.25
                 if sc > dp[i][j + 1]:
                     dp[i][j + 1] = sc
                     back[i][j + 1] = (i, j)
@@ -1892,6 +1965,301 @@ def _parse_l3_span_items(
     return items
 
 
+def _band_consensus_weight(p: dict) -> float:
+    """Quality/content vote weight for a parsed Mode-A band in cross-band consensus."""
+    noteheads = p["noteheads"]
+    measures = p["measures"]
+    has_notes = len(noteheads) > 0
+    non_rest_segs = sum(
+        1 for staves, _ in measures for seg in staves if any(t != "bar-rest" for t in seg)
+    )
+    all_closed = bool(measures) and all(bl is not None for _, bl in measures)
+    return (
+        1.0
+        + (1.0 if (has_notes or non_rest_segs > 0) else 0.0)
+        + (0.15 if all_closed else 0.0)
+    )
+
+
+def _cluster_barline_ex(
+    parsed: Sequence[dict],
+    weights: Sequence[float],
+) -> List[float]:
+    """Cluster `ca_xy_stats` barline `E[x]` centroids across bands with cross-band support."""
+    pts: List[Tuple[float, int, float]] = []
+    bands_with_ex: set[int] = set()
+    diffs: List[float] = []
+    for b_idx, p in enumerate(parsed):
+        prev_ex: Optional[float] = None
+        for ex in p["bar_ex"]:
+            if ex is not None:
+                fex = float(ex)
+                pts.append((fex, b_idx, float(weights[b_idx])))
+                bands_with_ex.add(b_idx)
+                if prev_ex is not None and fex > prev_ex + 1e-4:
+                    diffs.append(fex - prev_ex)
+                prev_ex = fex
+    if len(bands_with_ex) < 2 or not pts:
+        return []
+
+    total_ex_w = sum(float(weights[b]) for b in bands_with_ex)
+    if diffs:
+        diffs.sort()
+        x_step = min(0.25, max(0.06, diffs[len(diffs) // 2]))
+    else:
+        x_step = 0.20
+    tol = max(0.035, min(0.08, 0.4 * x_step))
+
+    pts.sort(key=lambda x: x[0])
+    clusters: List[dict] = []
+    for ex, b_idx, w in pts:
+        if (
+            clusters
+            and (ex - clusters[-1]["exs"][0]) <= tol
+            and b_idx not in clusters[-1]["bands"]
+        ):
+            clusters[-1]["exs"].append(ex)
+            clusters[-1]["bands"].add(b_idx)
+            clusters[-1]["w"] += w
+        else:
+            clusters.append({"exs": [ex], "bands": {b_idx}, "w": w})
+
+    return [
+        sum(c["exs"]) / float(len(c["exs"]))
+        for c in clusters
+        if c["w"] >= 0.45 * total_ex_w
+    ]
+
+
+def _bar_ex_error(bar_ex: Sequence[Optional[float]], cons_bar_ex: Sequence[Optional[float]]) -> float:
+    errs = [
+        abs(float(a) - float(b))
+        for a, b in zip(bar_ex, cons_bar_ex)
+        if a is not None and b is not None
+    ]
+    return (sum(errs) / float(len(errs))) if errs else 0.0
+
+
+def _select_consensus_grid(
+    parsed: Sequence[dict],
+) -> Tuple[int, int, List[Optional[float]]]:
+    """Compute cross-band consensus measure count `m_cons`, anchor band, and `E[x]` grid."""
+    if len(parsed) == 1:
+        return len(parsed[0]["measures"]), 0, list(parsed[0]["bar_ex"])
+
+    weights = [_band_consensus_weight(p) for p in parsed]
+    total_w = sum(weights)
+    vote_w: dict[int, float] = {}
+    non_rest_w: dict[int, float] = {}
+    count_m: dict[int, int] = {}
+    m_weight_pairs: List[Tuple[int, float]] = []
+
+    for b_idx, p in enumerate(parsed):
+        mv = len(p["measures"])
+        w = weights[b_idx]
+        vote_w[mv] = vote_w.get(mv, 0.0) + w
+        non_rest_w[mv] = non_rest_w.get(mv, 0.0) + max(0.0, w - 1.0)
+        count_m[mv] = count_m.get(mv, 0) + 1
+        m_weight_pairs.append((mv, w))
+
+    # Weighted median
+    m_weight_pairs.sort(key=lambda x: x[0])
+    cum_w = 0.0
+    w_median = m_weight_pairs[0][0]
+    for mv, w in m_weight_pairs:
+        cum_w += w
+        if cum_w > 0.5 * total_w + 1e-9:
+            w_median = mv
+            break
+
+    cluster_exs = _cluster_barline_ex(parsed, weights)
+    if cluster_exs:
+        m_ex = len(cluster_exs)
+        unclosed_w = sum(
+            weights[b] for b, p in enumerate(parsed) if p["measures"] and p["measures"][-1][1] is None
+        )
+        m_ex_vote = (m_ex + 1) if unclosed_w > 0.5 * total_w else m_ex
+        ex_bands_w = sum(
+            weights[b] for b, p in enumerate(parsed) if any(x is not None for x in p["bar_ex"])
+        )
+        ex_nr_w = sum(
+            max(0.0, weights[b] - 1.0)
+            for b, p in enumerate(parsed)
+            if any(x is not None for x in p["bar_ex"])
+        )
+        vote_w[m_ex_vote] = vote_w.get(m_ex_vote, 0.0) + 0.75 * ex_bands_w
+        non_rest_w[m_ex_vote] = non_rest_w.get(m_ex_vote, 0.0) + 0.5 * ex_nr_w
+        count_m.setdefault(m_ex_vote, 0)
+
+    m_cons = max(
+        vote_w.keys(),
+        key=lambda mv: (
+            round(vote_w[mv], 6),
+            round(non_rest_w.get(mv, 0.0), 6),
+            count_m.get(mv, 0),
+            1 if mv == w_median else 0,
+            mv,
+        ),
+    )
+
+    cons_bar_ex: List[Optional[float]]
+    if len(cluster_exs) == m_cons:
+        cons_bar_ex = [float(x) for x in cluster_exs]
+    elif len(cluster_exs) == m_cons - 1:
+        cons_bar_ex = [float(x) for x in cluster_exs] + [None]
+    else:
+        cons_bar_ex = [None] * m_cons
+
+    matching = [b for b, p in enumerate(parsed) if len(p["measures"]) == m_cons]
+    if matching:
+        anchor_b = max(
+            matching,
+            key=lambda b: (
+                weights[b],
+                -_bar_ex_error(parsed[b]["bar_ex"], cons_bar_ex),
+                -b,
+            ),
+        )
+        for mc in range(m_cons):
+            if cons_bar_ex[mc] is None and mc < len(parsed[anchor_b]["bar_ex"]):
+                cons_bar_ex[mc] = parsed[anchor_b]["bar_ex"][mc]
+    else:
+        anchor_b = max(range(len(parsed)), key=lambda b: (weights[b], len(parsed[b]["measures"]), -b))
+        if len(cluster_exs) not in (m_cons, m_cons - 1):
+            m_cons = len(parsed[anchor_b]["measures"])
+            cons_bar_ex = list(parsed[anchor_b]["bar_ex"])
+
+    return m_cons, anchor_b, cons_bar_ex
+
+
+def _materialize_band_alignment(
+    curr_p: dict,
+    dp_align: Sequence[Tuple[List[int], List[int]]],
+    m_cons: int,
+    cons_barlen: float,
+    cons_bar_ex: Sequence[Optional[float]],
+) -> Tuple[
+    List[dict[int, Tuple[List[str], List[int]]]],
+    dict[int, int],
+    List[Optional[float]],
+    List[Optional[str]],
+]:
+    """Map all local staves, barline E[x], and closing barlines of `curr_p` onto `0..m_cons-1`."""
+    n_st = len(curr_p["hdr_blocks"])
+    curr_nh_map: dict[Tuple[int, int], List[int]] = {}
+    for nh in curr_p["noteheads"]:
+        curr_nh_map.setdefault((nh["measure_idx"], nh["band_staff_idx"]), []).append(nh["local_idx"])
+
+    b_meas: List[dict[int, Tuple[List[str], List[int]]]] = [
+        {s_loc: (["bar-rest"], []) for s_loc in range(n_st)} for _ in range(m_cons)
+    ]
+    b_m_map: dict[int, int] = {}
+    b_bar_ex: List[Optional[float]] = [
+        cons_bar_ex[mc] if mc < len(cons_bar_ex) else None for mc in range(m_cons)
+    ]
+    b_barlines: List[Optional[str]] = [None] * m_cons
+
+    for r_idxs, c_idxs in dp_align:
+        if len(r_idxs) == 1 and len(c_idxs) == 1:
+            mc, mb = r_idxs[0], c_idxs[0]
+            b_m_map[mb] = mc
+            staves, bl = curr_p["measures"][mb]
+            b_barlines[mc] = bl
+            if curr_p["bar_ex"][mb] is not None:
+                b_bar_ex[mc] = curr_p["bar_ex"][mb]
+            for s_loc in range(n_st):
+                seg = list(staves[s_loc]) if s_loc < len(staves) else ["bar-rest"]
+                b_meas[mc][s_loc] = (seg, list(curr_nh_map.get((mb, s_loc), [])))
+        elif len(r_idxs) == 2 and len(c_idxs) == 1:
+            mc0, mc1 = r_idxs[0], r_idxs[1]
+            mb = c_idxs[0]
+            b_m_map[mb] = mc0
+            staves, bl = curr_p["measures"][mb]
+            b_barlines[mc0] = bl or "bar"
+            b_barlines[mc1] = bl
+            if curr_p["bar_ex"][mb] is not None:
+                b_bar_ex[mc1] = curr_p["bar_ex"][mb]
+            for s_loc in range(n_st):
+                seg = list(staves[s_loc]) if s_loc < len(staves) else ["bar-rest"]
+                orig_idxs = list(curr_nh_map.get((mb, s_loc), []))
+                left_toks, right_toks, emitted_map = _split_staff_measure_at_beat(seg, cons_barlen)
+                left_orig = [
+                    orig_idxs[oid] if 0 <= oid < len(orig_idxs) else -1
+                    for side, oid in emitted_map
+                    if side == 0
+                ]
+                right_orig = [
+                    orig_idxs[oid] if 0 <= oid < len(orig_idxs) else -1
+                    for side, oid in emitted_map
+                    if side == 1
+                ]
+                b_meas[mc0][s_loc] = (left_toks, left_orig)
+                b_meas[mc1][s_loc] = (right_toks, right_orig)
+        elif len(r_idxs) == 1 and len(c_idxs) >= 2:
+            mc = r_idxs[0]
+            for mb in c_idxs:
+                b_m_map[mb] = mc
+            last_mb = c_idxs[-1]
+            b_barlines[mc] = curr_p["measures"][last_mb][1]
+            if curr_p["bar_ex"][last_mb] is not None:
+                b_bar_ex[mc] = curr_p["bar_ex"][last_mb]
+            for s_loc in range(n_st):
+                merged_toks: List[str] = []
+                merged_orig: List[int] = []
+                for mb in c_idxs:
+                    staves = curr_p["measures"][mb][0]
+                    if s_loc < len(staves):
+                        merged_toks.extend(staves[s_loc])
+                    merged_orig.extend(curr_nh_map.get((mb, s_loc), []))
+                b_meas[mc][s_loc] = (merged_toks or ["bar-rest"], merged_orig)
+        elif len(r_idxs) >= 1 and len(c_idxs) == 0:
+            for mc in r_idxs:
+                for s_loc in range(n_st):
+                    b_meas[mc][s_loc] = (["bar-rest"], [])
+
+    return b_meas, b_m_map, b_bar_ex, b_barlines
+
+
+def _align_band_to_neighbor(
+    curr_p: dict,
+    ref_meas: Sequence[dict[int, Tuple[List[str], List[int]]]],
+    ref_bar_ex: Sequence[Optional[float]],
+    ref_ov_staves: Sequence[int],
+    curr_ov_staves: Sequence[int],
+    m_cons: int,
+    cons_barlen: float,
+    cons_bar_ex: Sequence[Optional[float]],
+) -> Tuple[
+    List[dict[int, Tuple[List[str], List[int]]]],
+    dict[int, int],
+    List[Optional[float]],
+    List[Optional[str]],
+]:
+    """Align `curr_p` to an already-aligned neighbor across ALL shared overlap staves + `E[x]`."""
+    ref_desc: List[Tuple[Union[List[str], List[List[str]]], Optional[float]]] = []
+    for m_c in range(m_cons):
+        if ref_ov_staves:
+            st_list = [ref_meas[m_c].get(s_loc, ([], []))[0] for s_loc in ref_ov_staves]
+        else:
+            st_list = [[]]
+        ex_val = ref_bar_ex[m_c] if m_c < len(ref_bar_ex) and ref_bar_ex[m_c] is not None else (
+            cons_bar_ex[m_c] if m_c < len(cons_bar_ex) else None
+        )
+        ref_desc.append((st_list, ex_val))
+
+    cand_desc: List[Tuple[Union[List[str], List[List[str]]], Optional[float]]] = []
+    for m_b in range(len(curr_p["measures"])):
+        staves = curr_p["measures"][m_b][0]
+        if curr_ov_staves:
+            st_list = [list(staves[s_loc]) if s_loc < len(staves) else [] for s_loc in curr_ov_staves]
+        else:
+            st_list = [[]]
+        cand_desc.append((st_list, curr_p["bar_ex"][m_b]))
+
+    dp_align = _align_measures_monotonic_dp(ref_desc, cand_desc)
+    return _materialize_band_alignment(curr_p, dp_align, m_cons, cons_barlen, cons_bar_ex)
+
+
 def stitch_mode_a_bands(
     bands: Sequence[dict],
     *,
@@ -1901,12 +2269,15 @@ def stitch_mode_a_bands(
 
     Deduplicates `1-2` shared overlap staves, prunes Layer-3 `<sys_lyr>`/`<dir>`
     spans owned by discarded overlap staves BEFORE `@i_global` dedup, re-merges
-    bisected braced `<staff-def>`s under one `<part>`, aligns each band's
-    measures via monotonic DP (splitting `1 -> 2` merged bars at beat cursor
-    `barlen(m_j)` with tie-split `@i` tracking), canonicalizes Measure-1 beat-0
-    x-zone `<tempo>`/`<reh>` into standalone unanchored blocks, and deduplicates
-    `<tempo>`/`<reh>` by `(tag, text, resolved_measure_idx, round(onset_beat * 16))`
-    and `<sys_lyr>` by `(verse, @i_global)`.
+    bisected braced `<staff-def>`s under one `<part>`, computes a cross-band
+    consensus measure grid (breaking Band-0 bias via weighted votes, non-rest
+    content tie-breaking, and `ca_xy_stats` barline `E[x]` clustering), aligns
+    ALL bands `0..B-1` via joint multi-overlap-staff + `E[x]` monotonic DP
+    (splitting `1 -> 2` merged bars at beat cursor `barlen(m_j)` with tie-split
+    `@i` tracking), canonicalizes Measure-1 beat-0 x-zone `<tempo>`/`<reh>` into
+    standalone unanchored blocks, and deduplicates `<tempo>`/`<reh>` by
+    `(tag, text, resolved_measure_idx, round(onset_beat * 16))` and `<sys_lyr>`
+    by `(verse, @i_global)`.
     """
     if not bands:
         return ""
@@ -2002,20 +2373,18 @@ def stitch_mode_a_bands(
     n_bands = len(parsed)
     keep_lo = [0] * n_bands
     keep_hi = [len(p["hdr_blocks"]) for p in parsed]
-    overlap_pairs: List[Tuple[int, int]] = []  # (prev_local_st, curr_local_st) for DP alignment
+    overlap_counts: List[int] = []  # overlap staff count between band b-1 and band b
     for b_idx in range(1, n_bands):
         prev = parsed[b_idx - 1]
         curr = parsed[b_idx]
         ov = max(0, prev["staff_end"] - curr["staff_start"])
         ov = min(ov, len(prev["hdr_blocks"]), len(curr["hdr_blocks"]))
+        overlap_counts.append(ov)
         if ov > 0:
             keep_upper = (ov + 1) // 2
             discard_upper = ov - keep_upper
             keep_hi[b_idx - 1] = min(keep_hi[b_idx - 1], len(prev["hdr_blocks"]) - discard_upper)
             keep_lo[b_idx] = max(keep_lo[b_idx], keep_upper)
-            overlap_pairs.append((len(prev["hdr_blocks"]) - ov, 0))
-        else:
-            overlap_pairs.append((-1, -1))
 
     # 3. PRUNE Layer-3 spans owned by DISCARDED overlap staves BEFORE @i_global dedup
     for b_idx, p in enumerate(parsed):
@@ -2051,118 +2420,96 @@ def stitch_mode_a_bands(
                         blk.pop(p_idx)
             stitched_headers.append(blk)
 
-    # 5. Align each band's measures to consensus measures via Monotonic DP
-    #    Use Band 0's measures as initial consensus (length M_cons).
-    m_cons = len(parsed[0]["measures"])
-    cons_barlines: List[Optional[str]] = [m[1] for m in parsed[0]["measures"]]
-    cons_barlen = parsed[0]["barlen"]
+    # 5. Cross-band consensus measure grid + outward multi-overlap-staff Monotonic DP
+    m_cons, anchor_b, cons_bar_ex = _select_consensus_grid(parsed)
+    cons_barlen = parsed[anchor_b]["barlen"]
 
-    # Per band, store aligned staff segments for each consensus measure `m_c in 0..m_cons-1`:
-    # band_aligned[b_idx][m_c][local_staff_idx] = (seg_toks, list_of_orig_note_idxs_or_-1)
-    band_aligned: List[List[dict[int, Tuple[List[str], List[int]]]]] = []
-    # Also map (b_idx, orig_band_measure_idx) -> cons_measure_idx for L3 resolution
-    band_m_to_cons: List[dict[int, int]] = []
+    band_aligned: List[Optional[List[dict[int, Tuple[List[str], List[int]]]]]] = [None] * n_bands
+    band_m_to_cons: List[dict[int, int]] = [{} for _ in range(n_bands)]
+    band_cons_bar_ex: List[List[Optional[float]]] = [[] for _ in range(n_bands)]
+    band_cons_barlines: List[List[Optional[str]]] = [[] for _ in range(n_bands)]
 
-    # Band 0 aligns 1-to-1 with itself
-    b0_meas: List[dict[int, Tuple[List[str], List[int]]]] = []
-    b0_m_map: dict[int, int] = {}
-    b0_note_cursor_by_m_st: dict[Tuple[int, int], List[int]] = {}
-    for nh in parsed[0]["noteheads"]:
-        b0_note_cursor_by_m_st.setdefault((nh["measure_idx"], nh["band_staff_idx"]), []).append(nh["local_idx"])
-    for m_c in range(m_cons):
-        b0_m_map[m_c] = m_c
-        st_map: dict[int, Tuple[List[str], List[int]]] = {}
-        staves = parsed[0]["measures"][m_c][0]
-        for s_loc in range(keep_lo[0], keep_hi[0]):
-            seg = list(staves[s_loc]) if s_loc < len(staves) else ["bar-rest"]
-            orig_idxs = list(b0_note_cursor_by_m_st.get((m_c, s_loc), []))
-            st_map[s_loc] = (seg, orig_idxs)
-        b0_meas.append(st_map)
-    band_aligned.append(b0_meas)
-    band_m_to_cons.append(b0_m_map)
+    anchor_p = parsed[anchor_b]
+    if len(anchor_p["measures"]) == m_cons:
+        anchor_dp = [([mc], [mc]) for mc in range(m_cons)]
+    else:
+        ref_ex_desc: List[Tuple[Union[List[str], List[List[str]]], Optional[float]]] = [
+            ([[]], cons_bar_ex[mc] if mc < len(cons_bar_ex) else None) for mc in range(m_cons)
+        ]
+        cand_ex_desc: List[Tuple[Union[List[str], List[List[str]]], Optional[float]]] = [
+            ([[]], anchor_p["bar_ex"][mb]) for mb in range(len(anchor_p["measures"]))
+        ]
+        anchor_dp = _align_measures_monotonic_dp(ref_ex_desc, cand_ex_desc)
 
-    for b_idx in range(1, n_bands):
-        prev = parsed[b_idx - 1]
-        curr = parsed[b_idx]
-        ov_prev_st, ov_curr_st = overlap_pairs[b_idx - 1]
+    a_meas, a_map, a_ex, a_bl = _materialize_band_alignment(
+        anchor_p, anchor_dp, m_cons, cons_barlen, cons_bar_ex
+    )
+    band_aligned[anchor_b] = a_meas
+    band_m_to_cons[anchor_b] = a_map
+    band_cons_bar_ex[anchor_b] = a_ex
+    band_cons_barlines[anchor_b] = a_bl
 
-        # Build overlap-staff measure descriptors for DP
-        ref_desc: List[Tuple[List[str], Optional[float]]] = []
-        for m_c in range(m_cons):
-            if ov_prev_st >= 0 and m_c < len(prev["measures"]):
-                st_toks = prev["measures"][m_c][0][ov_prev_st] if ov_prev_st < len(prev["measures"][m_c][0]) else []
-                ref_desc.append((st_toks, prev["bar_ex"][m_c]))
-            else:
-                ref_desc.append(([], None))
+    # Align rightward from anchor_b
+    for b_idx in range(anchor_b + 1, n_bands):
+        prev_p = parsed[b_idx - 1]
+        curr_p = parsed[b_idx]
+        ov = overlap_counts[b_idx - 1]
+        prev_n_st = len(prev_p["hdr_blocks"])
+        ref_ov = list(range(prev_n_st - ov, prev_n_st)) if ov > 0 else []
+        curr_ov = list(range(0, ov)) if ov > 0 else []
+        prev_meas = band_aligned[b_idx - 1]
+        assert prev_meas is not None
+        b_meas, b_map, b_ex, b_bl = _align_band_to_neighbor(
+            curr_p,
+            prev_meas,
+            band_cons_bar_ex[b_idx - 1],
+            ref_ov,
+            curr_ov,
+            m_cons,
+            cons_barlen,
+            cons_bar_ex,
+        )
+        band_aligned[b_idx] = b_meas
+        band_m_to_cons[b_idx] = b_map
+        band_cons_bar_ex[b_idx] = b_ex
+        band_cons_barlines[b_idx] = b_bl
 
-        cand_desc: List[Tuple[List[str], Optional[float]]] = []
-        for m_b in range(len(curr["measures"])):
-            if ov_curr_st >= 0:
-                st_toks = curr["measures"][m_b][0][ov_curr_st] if ov_curr_st < len(curr["measures"][m_b][0]) else []
-                cand_desc.append((st_toks, curr["bar_ex"][m_b]))
-            else:
-                cand_desc.append(([], None))
+    # Align leftward from anchor_b
+    for b_idx in range(anchor_b - 1, -1, -1):
+        curr_p = parsed[b_idx]
+        nxt_p = parsed[b_idx + 1]
+        ov = overlap_counts[b_idx]
+        curr_n_st = len(curr_p["hdr_blocks"])
+        ref_ov = list(range(0, ov)) if ov > 0 else []
+        curr_ov = list(range(curr_n_st - ov, curr_n_st)) if ov > 0 else []
+        nxt_meas = band_aligned[b_idx + 1]
+        assert nxt_meas is not None
+        b_meas, b_map, b_ex, b_bl = _align_band_to_neighbor(
+            curr_p,
+            nxt_meas,
+            band_cons_bar_ex[b_idx + 1],
+            ref_ov,
+            curr_ov,
+            m_cons,
+            cons_barlen,
+            cons_bar_ex,
+        )
+        band_aligned[b_idx] = b_meas
+        band_m_to_cons[b_idx] = b_map
+        band_cons_bar_ex[b_idx] = b_ex
+        band_cons_barlines[b_idx] = b_bl
 
-        dp_align = _align_measures_monotonic_dp(ref_desc, cand_desc)
-
-        # Index original local noteheads by (m_b, s_loc)
-        curr_nh_map: dict[Tuple[int, int], List[int]] = {}
-        for nh in curr["noteheads"]:
-            curr_nh_map.setdefault((nh["measure_idx"], nh["band_staff_idx"]), []).append(nh["local_idx"])
-
-        b_meas: List[dict[int, Tuple[List[str], List[int]]]] = [{} for _ in range(m_cons)]
-        b_m_map: dict[int, int] = {}
-
-        for r_idxs, c_idxs in dp_align:
-            if len(r_idxs) == 1 and len(c_idxs) == 1:
-                mc, mb = r_idxs[0], c_idxs[0]
-                b_m_map[mb] = mc
-                staves = curr["measures"][mb][0]
-                for s_loc in range(keep_lo[b_idx], keep_hi[b_idx]):
-                    seg = list(staves[s_loc]) if s_loc < len(staves) else ["bar-rest"]
-                    b_meas[mc][s_loc] = (seg, list(curr_nh_map.get((mb, s_loc), [])))
-            elif len(r_idxs) == 2 and len(c_idxs) == 1:
-                # 1 -> 2 DP bar split at beat cursor `cons_barlen` with tie-split `@i` tracking!
-                mc0, mc1 = r_idxs[0], r_idxs[1]
-                mb = c_idxs[0]
-                b_m_map[mb] = mc0
-                staves = curr["measures"][mb][0]
-                for s_loc in range(keep_lo[b_idx], keep_hi[b_idx]):
-                    seg = list(staves[s_loc]) if s_loc < len(staves) else ["bar-rest"]
-                    orig_idxs = list(curr_nh_map.get((mb, s_loc), []))
-                    left_toks, right_toks, emitted_map = _split_staff_measure_at_beat(seg, cons_barlen)
-                    left_orig = [
-                        orig_idxs[oid] if 0 <= oid < len(orig_idxs) else -1
-                        for side, oid in emitted_map
-                        if side == 0
-                    ]
-                    right_orig = [
-                        orig_idxs[oid] if 0 <= oid < len(orig_idxs) else -1
-                        for side, oid in emitted_map
-                        if side == 1
-                    ]
-                    b_meas[mc0][s_loc] = (left_toks, left_orig)
-                    b_meas[mc1][s_loc] = (right_toks, right_orig)
-            elif len(r_idxs) == 1 and len(c_idxs) >= 2:
-                mc = r_idxs[0]
-                for mb in c_idxs:
-                    b_m_map[mb] = mc
-                for s_loc in range(keep_lo[b_idx], keep_hi[b_idx]):
-                    merged_toks: List[str] = []
-                    merged_orig: List[int] = []
-                    for mb in c_idxs:
-                        staves = curr["measures"][mb][0]
-                        if s_loc < len(staves):
-                            merged_toks.extend(staves[s_loc])
-                        merged_orig.extend(curr_nh_map.get((mb, s_loc), []))
-                    b_meas[mc][s_loc] = (merged_toks or ["bar-rest"], merged_orig)
-            elif len(r_idxs) >= 1 and len(c_idxs) == 0:
-                for mc in r_idxs:
-                    for s_loc in range(keep_lo[b_idx], keep_hi[b_idx]):
-                        b_meas[mc][s_loc] = (["bar-rest"], [])
-
-        band_aligned.append(b_meas)
-        band_m_to_cons.append(b_m_map)
+    # Consensus closing barlines across aligned bands (anchor preferred, fallback majority/non-None)
+    cons_barlines: List[Optional[str]] = []
+    for mc in range(m_cons):
+        bl = band_cons_barlines[anchor_b][mc] if mc < len(band_cons_barlines[anchor_b]) else None
+        if bl is None:
+            for b_idx in range(n_bands):
+                cand_bl = band_cons_barlines[b_idx][mc] if mc < len(band_cons_barlines[b_idx]) else None
+                if cand_bl is not None:
+                    bl = cand_bl
+                    break
+        cons_barlines.append(bl)
 
     # 6. Zip measures `m_c: staff_0 <staff> ... <staff> staff_{K-1} bar` & build global `@i` map
     zipped_body: List[str] = []
@@ -2171,11 +2518,13 @@ def stitch_mode_a_bands(
     for m_c in range(m_cons):
         first_st = True
         for b_idx in range(n_bands):
+            b_meas_arr = band_aligned[b_idx]
+            assert b_meas_arr is not None
             for s_loc in range(keep_lo[b_idx], keep_hi[b_idx]):
                 if not first_st:
                     zipped_body.append("<staff>")
                 first_st = False
-                seg_toks, orig_idxs = band_aligned[b_idx][m_c].get(s_loc, (["bar-rest"], []))
+                seg_toks, orig_idxs = b_meas_arr[m_c].get(s_loc, (["bar-rest"], []))
                 zipped_body.extend(seg_toks)
                 for oid in orig_idxs:
                     if oid >= 0:
