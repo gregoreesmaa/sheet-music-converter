@@ -244,7 +244,7 @@ export function validateBekernSyntax(bekernText) {
 }
 
 /**
- * Stitch an array of per-page `bekern+` token strings into a single `<sys>`-joined
+ * Stitch an array of per-page `bekern+` token strings into a single `<page>`-joined
  * multi-page `bekern+` stream, carrying over active `clef-*`/`key*`/`time-*` headers
  * whenever Page 2+ omits them.
  * @param {string[]} pages

@@ -252,9 +252,10 @@ export function dewarpCanvasVerticalStaff(canvas, opts = {}) {
  * Mirrors `stitch_bekern_full_pages()` in PyTorch:
  * - For `<schema:full>` streams, page 1 is kept intact; pages `2..N` strip
  *   leading `<schema:full>` and any leading `<score_meta>...</score_meta>`
- *   header, splicing cleanly at the first `<sys>` (or prepending `<sys>` when
- *   the page is a single multi-staff full-score system).
- * - For legacy v1/v2a streams, joins non-empty pages with `' <sys> '`.
+ *   header, emitting `<page>` between pages `2..N` (replacing any leading
+ *   `<sys>`/`<page>`) so PDF/input page boundaries flow into `mscz-rs`, while
+ *   preserving intra-page `<sys>` boundaries.
+ * - For legacy v1/v2a streams, joins non-empty pages with `' <page> '`.
  *
  * @param {string[]} pageBekerns
  * @returns {string}
@@ -281,12 +282,10 @@ export function stitchBekernFullPages(pageBekerns) {
         start = nextSys >= 0 ? nextSys : toks.length;
       }
     }
+    if (toks[start] === '<page>') start++;
+    if (toks[start] === '<sys>') start++;
     if (start < toks.length) {
-      if (toks[start] === '<sys>') {
-        combined.push(...toks.slice(start));
-      } else {
-        combined.push('<sys>', ...toks.slice(start));
-      }
+      combined.push('<page>', ...toks.slice(start));
     }
   }
   return combined.join(' ');

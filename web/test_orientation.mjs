@@ -12,12 +12,17 @@ import {
   applyCrossPageHeaderCarryover,
   resolveManifestTextDecoderFile,
   hydrateLayer3TextSpans,
+  sanitizeBekernForMscz,
+  compileBekernWithFallback,
 } from './worker.js';
 import { TEXT_EOS_ID, TEXT_VOCAB_SIZE } from './text_decoder_runtime.js';
 import {
   initMsczWasm,
+  bekernToMscz,
+  bekernToMusicXml,
   bekernToMsczAndMusicXml,
   bekernToMsczAndMusicXmlLenient,
+  validateBekernSyntax,
 } from './wasm/mscz_wasm.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -70,20 +75,20 @@ async function main() {
   console.log('[PASS] Test 3: blank page safely returns isSideways=false');
 
   // 4. stitchBekernFullPages strips duplicate <schema:full> & <score_meta> on pages 2..N
-  //    WITHOUT discarding System 0 of multi-system pages 2..N (RW-23 regression!).
+  //    and emits <page> between pages 2..N (preserving intra-page <sys> and System 0 of multi-system pages 2..N!).
   const p1 = '<schema:full> <group> bracket <part> <staff-def> clef-G-2 key-1 time-4-4 quarter C 4 bar';
   const p2 = '<schema:full> <score_meta> <title> Foo </text_span> </score_meta> quarter D 4 bar <sys> quarter F 4 bar';
   const p3 = '<schema:full> <sys> quarter E 4 bar-light-heavy';
   const stitched = stitchBekernFullPages([p1, p2, p3]);
   assert.equal((stitched.match(/<schema:full>/g) || []).length, 1, 'Must keep only 1 <schema:full>');
   assert.ok(!stitched.includes('<score_meta>'), 'Must strip <score_meta> on page 2');
-  assert.ok(stitched.includes('<sys> quarter D 4 bar <sys> quarter F 4 bar'), 'Must preserve System 0 of multi-system page 2!');
-  assert.ok(stitched.includes('<sys> quarter E 4'), 'Page 3 starting with <sys> splices cleanly');
+  assert.ok(stitched.includes('<page> quarter D 4 bar <sys> quarter F 4 bar'), 'Must preserve System 0 with <page> and intra-page <sys> on multi-system page 2!');
+  assert.ok(stitched.includes('<page> quarter E 4'), 'Page 3 starting with <sys> splices cleanly as <page>');
 
-  // Legacy v1/v2a still joins with <sys>
+  // Legacy v1/v2a also joins pages 2..N with <page>
   const legacy = stitchBekernFullPages(['clef-G-2 quarter C 4 bar', 'clef-G-2 quarter D 4 bar']);
-  assert.equal(legacy, 'clef-G-2 quarter C 4 bar <sys> clef-G-2 quarter D 4 bar');
-  console.log('[PASS] Test 4: stitchBekernFullPages (bekern-full + legacy parity)');
+  assert.equal(legacy, 'clef-G-2 quarter C 4 bar <page> clef-G-2 quarter D 4 bar');
+  console.log('[PASS] Test 4: stitchBekernFullPages (bekern-full + legacy <page> parity)');
 
   // 5. Real mscz_wasm.wasm lenient compilation recovers stray accidental token
   const wasmBytes = fs.readFileSync(path.join(__dirname, 'wasm', 'mscz_wasm.wasm'));
@@ -160,7 +165,7 @@ async function main() {
     const stitched2 = stitchBekernFullPages([page1, page2Carried]);
     assert.equal((stitched2.match(/<schema:full>/g) || []).length, 1);
     assert.equal((stitched2.match(/<score_meta>/g) || []).length, 1);
-    assert.ok(stitched2.includes('<sys> clef-G-2 key+1 time-4-4 quarter A 4 bar'));
+    assert.ok(stitched2.includes('<page> clef-G-2 key+1 time-4-4 quarter A 4 bar'));
     console.log('[PASS] Test 7: <schema:full> Page-1 <score_meta> + clef/key/time carryover & stitch parity');
   }
 
@@ -264,11 +269,46 @@ async function main() {
     const res = stitchBekernFullPages([legacyP1, fullP2, unclosedP3, pureTruncP4]);
     assert.ok(!res.includes('<schema:full>'), 'Page >= 1 <schema:full> must be stripped even when Page 1 lacks it');
     assert.ok(!res.includes('<score_meta>'), 'Both closed and unclosed <score_meta> on pages >= 1 must be stripped');
-    assert.equal(res, 'clef-G-2 key+0 time-4-4 quarter C 4 bar <sys> quarter D 4 bar <sys> quarter E 4 bar');
+    assert.equal(res, 'clef-G-2 key+0 time-4-4 quarter C 4 bar <page> quarter D 4 bar <page> quarter E 4 bar');
     console.log('[PASS] Test 9: stitchBekernFullPages strips page >= 1 headers & handles unclosed <score_meta>');
   }
 
-  console.log('ALL orientation TESTS PASSED (9/9)');
+  // 10. <page> preservation in sanitizeBekernForMscz (bekernFull true/false) and compileBekernWithFallback
+  {
+    const legacyMultiPage = 'clef-G-2 key+0 time-4-4 quarter C 4 bar <page> clef-G-2 key+0 time-4-4 quarter D 4 bar-light-heavy';
+    assert.equal(sanitizeBekernForMscz(legacyMultiPage, { bekernFull: false }), legacyMultiPage);
+
+    const fullMultiPage =
+      '<schema:full> <part> <staff-def> clef-G-2 key+0 time-4-4 quarter C 4 <dir> Allegro <page> <part> <staff-def> clef-G-2 chord bar <page> <part> <staff-def> clef-G-2 quarter D 4 bar-light-heavy';
+    const sanFull = sanitizeBekernForMscz(fullMultiPage, { bekernFull: true });
+    assert.equal((sanFull.match(/<page>/g) || []).length, 2, `must preserve both <page> separators: ${sanFull}`);
+    assert.ok(sanFull.includes('</text_span> <page>'), `must auto-close open text span before <page>: ${sanFull}`);
+    assert.ok(!sanFull.includes('chord bar'), `must strip dangling chord before <page>/bar: ${sanFull}`);
+
+    const fbMulti = compileBekernWithFallback(
+      'clef-G-2 key+0 time-4-4 quarter C 4 bar <page> clef-G-2 key+0 time-4-4 quarter D 4 bar <sys> clef-G-2 key+0 time-4-4 quarter E 4 bar-light-heavy',
+      'Multipage Fallback',
+      {
+        toMscz: (txt, title) => {
+          if (txt.includes('<page>') && txt.includes('quarter D 4')) {
+            throw new Error('simulated error on first pass');
+          }
+          return bekernToMscz(txt.replaceAll('<page>', '<sys>'), title);
+        },
+        toMusicXml: (txt, title) => bekernToMusicXml(txt.replaceAll('<page>', '<sys>'), title),
+        validateSyntax: (probe) => {
+          if (probe.includes('quarter D 4')) return false;
+          return validateBekernSyntax(probe);
+        },
+      },
+    );
+    assert.equal(fbMulti.usedFallback, true);
+    assert.equal(fbMulti.droppedMeasures, 1);
+    assert.ok(fbMulti.bekern.includes('<page>'), `fallback must preserve <page> even if system after <page> was dropped: ${fbMulti.bekern}`);
+    console.log('[PASS] Test 10: <page> preserved across sanitizeBekernForMscz (full & legacy) + compileBekernWithFallback');
+  }
+
+  console.log('ALL orientation TESTS PASSED (10/10)');
 }
 
 main().catch((err) => {

@@ -400,3 +400,68 @@ test('Lyrics-Free Always-OCR: stripSysLyrTextTokens keeps structural markers and
     'bar',
   ]);
 });
+
+test('filterAllRestSystems: expectedSysCount guards Page 2 System 1 ([C] rests + bar-double) while dropping 8th hallucinated tail', () => {
+  const sysRestDouble = [
+    'clef-G-2', 'key+0',
+    'bar-rest', 'bar', 'bar-rest', 'bar', 'bar-rest', 'bar', 'bar-rest', 'bar-double',
+  ];
+  const sysRestSimple = [
+    'clef-G-2', 'key+0',
+    'bar-rest', 'bar', 'bar-rest', 'bar', 'bar-rest', 'bar', 'bar-rest', 'bar',
+  ];
+  const makeMusicSys = (step) => ['clef-G-2', 'key+0', 'quarter', step, '4', 'bar'];
+
+  // Case 1: 7 systems total with expectedSysCount = 7.01 (Page 2 System 1 is all-rest + bar-double).
+  // Even without bar-double exemption, decoded count (7) <= round(7.01) = 7 so NO system is dropped.
+  const sevenSysTokens = [
+    ...sysRestDouble,
+    '<sys>', ...makeMusicSys('C'),
+    '<sys>', ...makeMusicSys('D'),
+    '<sys>', ...makeMusicSys('E'),
+    '<sys>', ...makeMusicSys('F'),
+    '<sys>', ...makeMusicSys('G'),
+    '<sys>', ...makeMusicSys('A'),
+  ];
+  const rKeep7 = filterAllRestSystems(sevenSysTokens, { expectedSysCount: 7.01 });
+  assert.equal(rKeep7.droppedSystems, 0);
+  assert.deepEqual(rKeep7.tokens, sevenSysTokens);
+
+  // Even when System 0 ends with plain `bar` instead of `bar-double`, expectedSysCount=7.01 protects it when 7 systems exist.
+  const sevenSysSimpleTokens = [
+    ...sysRestSimple,
+    '<sys>', ...makeMusicSys('C'),
+    '<sys>', ...makeMusicSys('D'),
+    '<sys>', ...makeMusicSys('E'),
+    '<sys>', ...makeMusicSys('F'),
+    '<sys>', ...makeMusicSys('G'),
+    '<sys>', ...makeMusicSys('A'),
+  ];
+  assert.equal(filterAllRestSystems(sevenSysSimpleTokens, { expectedSysCount: 7.01 }).droppedSystems, 0);
+  assert.equal(filterAllRestSystems(sevenSysSimpleTokens, 7.01).droppedSystems, 0);
+
+  // Case 2: 8 systems total with expectedSysCount = 7.01 -> System 0 (bar-rest x4 + bar-double) MUST be preserved,
+  // while the 8th hallucinated all-rest tail system IS dropped!
+  const hallucinatedTail = ['clef-G-2', 'bar-rest', 'bar', 'bar-rest', 'bar'];
+  const eightSysTokens = [...sevenSysTokens, '<sys>', ...hallucinatedTail];
+  const eightSysEnts = eightSysTokens.map((_, idx) => Number(((idx + 1) * 0.005).toFixed(4)));
+  const rDrop8 = filterAllRestSystems(eightSysTokens, {
+    entropies: eightSysEnts,
+    expectedSysCount: 7.01,
+  });
+  assert.equal(rDrop8.droppedSystems, 1);
+  assert.deepEqual(rDrop8.tokens, sevenSysTokens);
+  assert.equal(rDrop8.entropies.length, rDrop8.tokens.length);
+
+  // Also when System 0 is plain all-rest (no bar-double) AND an 8th trailing all-rest system exists:
+  // backward scan drops only the trailing 8th system and stops once remaining === round(7.01) = 7.
+  const eightSysSimpleTokens = [...sevenSysSimpleTokens, '<sys>', ...hallucinatedTail];
+  const rDrop8Simple = filterAllRestSystems(eightSysSimpleTokens, { expectedSysCount: 7.01 });
+  assert.equal(rDrop8Simple.droppedSystems, 1);
+  assert.deepEqual(rDrop8Simple.tokens, sevenSysSimpleTokens);
+
+  // Case 3: expectedSysCount === null never drops ONLY system on page or bar-double/bar-final all-rest systems
+  assert.equal(filterAllRestSystems(sysRestSimple).droppedSystems, 0, 'must never drop the only system on page');
+  const twoSysWithBarDouble = [...sysRestDouble, '<sys>', ...makeMusicSys('C')];
+  assert.equal(filterAllRestSystems(twoSysWithBarDouble).droppedSystems, 0, 'must preserve bar-double all-rest system when expectedSysCount=null');
+});

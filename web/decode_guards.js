@@ -467,8 +467,14 @@ export function shouldEnterTextMode(textGateProb, thresh = 0.75) {
  * Preserves leading `<schema:*>` and `<score_meta>...</score_meta>` if system 0 is dropped.
  * Mirrors `filter_all_rest_systems()` in `decode_flags.py`.
  *
+ * When `expectedSysCount` is provided (`> 0`), only drops all-rest systems when
+ * the decoded system count exceeds `Math.round(expectedSysCount)`, stopping once
+ * the remaining system count reaches `Math.round(expectedSysCount)` (scanning
+ * from trailing systems backward so legitimate earlier rest systems like `[C]`
+ * 8-bar multirests are preserved).
+ *
  * @param {readonly string[]} tokens
- * @param {{ minRestBars?: number, entropies?: readonly number[]|null }} [opts]
+ * @param {{ minRestBars?: number, entropies?: readonly number[]|null, expectedSysCount?: number|null }|number|null} [optsOrExpected]
  * @returns {{ tokens: string[], droppedSystems: number, entropies?: number[] }}
  */
 function isAllRestExemptToken(t) {
@@ -491,7 +497,11 @@ function isAllRestExemptToken(t) {
 }
 
 // TEMPORARY-BAND-AID(root-cause: pre-iter35 poisoned multirest GT + unweighted EOS CE, sunset: iter35)
-export function filterAllRestSystems(tokens, { minRestBars = 2, entropies = null } = {}) {
+export function filterAllRestSystems(tokens, optsOrExpected = {}) {
+  const opts = typeof optsOrExpected === 'number'
+    ? { expectedSysCount: optsOrExpected }
+    : (optsOrExpected || {});
+  const { minRestBars = 2, entropies = null, expectedSysCount = null } = opts;
   const trackEnts = Array.isArray(entropies);
   if (!tokens || tokens.length === 0) {
     return trackEnts ? { tokens: [], droppedSystems: 0, entropies: [] } : { tokens: [], droppedSystems: 0 };
@@ -514,14 +524,27 @@ export function filterAllRestSystems(tokens, { minRestBars = 2, entropies = null
   }
   systems.push({ toks: cur, ents: curEnts, sepEnt: pendingSepEnt });
 
+  const hasExpected =
+    typeof expectedSysCount === 'number' &&
+    Number.isFinite(expectedSysCount) &&
+    expectedSysCount > 0;
+  const targetSysCount = hasExpected ? Math.round(expectedSysCount) : null;
+
+  if (
+    (hasExpected && systems.length <= targetSysCount) ||
+    (!hasExpected && systems.length <= 1)
+  ) {
+    if (trackEnts) {
+      const outEnts = tokens.map((_, idx) => (idx < entropies.length ? entropies[idx] : 0));
+      return { tokens: Array.from(tokens), droppedSystems: 0, entropies: outEnts };
+    }
+    return { tokens: Array.from(tokens), droppedSystems: 0 };
+  }
+
   const minRests = Math.trunc(minRestBars);
-  const kept = [];
-  let dropped = 0;
-  let droppedSys0Prefix = [];
-  let droppedSys0PrefixEnts = null;
+  const candidates = new Array(systems.length).fill(false);
   for (let s = 0; s < systems.length; s++) {
-    const sysObj = systems[s];
-    const sysToks = sysObj.toks;
+    const sysToks = systems[s].toks;
     let hasNote = false;
     let nRests = 0;
     for (let i = 0; i < sysToks.length; i++) {
@@ -533,16 +556,22 @@ export function filterAllRestSystems(tokens, { minRestBars = 2, entropies = null
       if (REST_TOKENS.has(t)) nRests++;
     }
     if (sysToks.length > 0 && !hasNote && nRests >= minRests) {
-      if (s === 0) {
-        const ext = extractLeadingScorePrefix(sysToks);
-        droppedSys0Prefix = ext.prefix;
-        if (trackEnts && ext.prefixLen > 0) {
-          droppedSys0PrefixEnts = sysObj.ents.slice(0, ext.prefixLen);
-        }
+      const lastTok = lastNonTextSpanToken(sysToks);
+      if (lastTok !== 'bar-double' && lastTok !== 'bar-final') {
+        candidates[s] = true;
       }
+    }
+  }
+
+  const maxToDrop = hasExpected
+    ? Math.max(0, systems.length - targetSysCount)
+    : Math.max(0, systems.length - 1);
+  const dropSet = new Set();
+  let dropped = 0;
+  for (let s = systems.length - 1; s >= 0 && dropped < maxToDrop; s--) {
+    if (candidates[s]) {
+      dropSet.add(s);
       dropped++;
-    } else {
-      kept.push(sysObj);
     }
   }
 
@@ -552,6 +581,23 @@ export function filterAllRestSystems(tokens, { minRestBars = 2, entropies = null
       return { tokens: Array.from(tokens), droppedSystems: 0, entropies: outEnts };
     }
     return { tokens: Array.from(tokens), droppedSystems: 0 };
+  }
+
+  const kept = [];
+  let droppedSys0Prefix = [];
+  let droppedSys0PrefixEnts = null;
+  for (let s = 0; s < systems.length; s++) {
+    if (dropSet.has(s)) {
+      if (s === 0) {
+        const ext = extractLeadingScorePrefix(systems[0].toks);
+        droppedSys0Prefix = ext.prefix;
+        if (trackEnts && ext.prefixLen > 0) {
+          droppedSys0PrefixEnts = systems[0].ents.slice(0, ext.prefixLen);
+        }
+      }
+    } else {
+      kept.push(systems[s]);
+    }
   }
 
   if (droppedSys0Prefix.length > 0 && kept.length > 0) {
@@ -1144,7 +1190,7 @@ export function stripSysLyrTextTokens(tokens) {
       continue;
     }
     if (inSysLyr) {
-      if (tok === TEXT_SPAN_CLOSE || tok === '<sys>') {
+      if (tok === TEXT_SPAN_CLOSE || tok === '<sys>' || tok === '<page>') {
         inSysLyr = false;
         out.push(tok);
       } else if (

@@ -1759,7 +1759,7 @@ const BF_DANGLING_PREFIX_SET = new Set([
   'chord', '<chord>', 'grace', 'grace-slash', 'unpitched', 'rest', 'tup-open',
 ]);
 const BF_BOUNDARY_STOP_SET = new Set([
-  '<staff>', '<sys>', '<partial_bar>', 'bar', 'bar-light-heavy', 'bar-repeat-right', 'bar-double',
+  '<staff>', '<sys>', '<page>', '<partial_bar>', 'bar', 'bar-light-heavy', 'bar-repeat-right', 'bar-double',
 ]);
 const BF_FULL_HEADER_SET = new Set([
   '<schema:full>', '<schema:v1>', '<schema:v2a>',
@@ -1797,8 +1797,8 @@ function sanitizeBekernFullTokens(raw) {
   for (let i = 0; i < n; i++) {
     const t = toks[i];
 
-    // Auto-close any open Layer-3 text span before <sys> (mirrors bekern_full.py:959-961)
-    if (t === '<sys>' && inOpenSpan) {
+    // Auto-close any open Layer-3 text span before <sys> / <page> (mirrors bekern_full.py:959-961)
+    if ((t === '<sys>' || t === '<page>') && inOpenSpan) {
       out.push(BF_TEXT_CLOSE);
       inOpenSpan = false;
     }
@@ -1949,12 +1949,20 @@ export function sanitizeBekernForMscz(rawText, { bekernFull = false } = {}) {
   const allTokens = raw.split(/\s+/);
   const systems = [];
   let cur = [];
+  let nextSep = null;
   for (const tok of allTokens) {
-    if (tok === '<sys>') {
+    if (tok === '<sys>' || tok === '<page>') {
       if (cur.length > 0) {
         const clean = sanitizeSingleSystem(cur);
-        if (clean.length > 0) systems.push(clean.join(' '));
+        if (clean.length > 0) {
+          systems.push({ sep: systems.length === 0 ? null : nextSep, text: clean.join(' ') });
+          nextSep = tok;
+        } else if (nextSep !== '<page>') {
+          nextSep = tok;
+        }
         cur = [];
+      } else if (systems.length > 0 && nextSep !== '<page>') {
+        nextSep = tok;
       }
     } else {
       cur.push(tok);
@@ -1962,9 +1970,16 @@ export function sanitizeBekernForMscz(rawText, { bekernFull = false } = {}) {
   }
   if (cur.length > 0) {
     const clean = sanitizeSingleSystem(cur);
-    if (clean.length > 0) systems.push(clean.join(' '));
+    if (clean.length > 0) {
+      systems.push({ sep: systems.length === 0 ? null : nextSep, text: clean.join(' ') });
+    }
   }
-  return systems.join(' <sys> ');
+  let res = '';
+  for (let i = 0; i < systems.length; i++) {
+    if (i > 0) res += ` ${systems[i].sep || '<sys>'} `;
+    res += systems[i].text;
+  }
+  return res;
 }
 
 // ---------------------------------------------------------------------------
@@ -2994,10 +3009,25 @@ export function compileBekernWithFallback(
         bodyToSplit = toks.slice(pIdx).join(' ');
       }
     }
-    const rawSystems = bodyToSplit.split(/\s*<sys>\s*/).filter(Boolean);
+    const splitPieces = bodyToSplit.split(/\s*(<sys>|<page>)\s*/);
+    const rawSystemEntries = [];
+    let pendingSep = null;
+    for (const piece of splitPieces) {
+      const trimmed = piece.trim();
+      if (!trimmed) continue;
+      if (trimmed === '<sys>' || trimmed === '<page>') {
+        if (rawSystemEntries.length > 0 && pendingSep !== '<page>') {
+          pendingSep = trimmed;
+        }
+      } else {
+        rawSystemEntries.push({ sep: rawSystemEntries.length === 0 ? null : (pendingSep || '<sys>'), text: trimmed });
+        pendingSep = null;
+      }
+    }
     const keptSystems = [];
     let droppedMeasures = 0;
-    for (const sysText of rawSystems) {
+    let carrySep = null;
+    for (const { sep, text: sysText } of rawSystemEntries) {
       const { header, measures } = splitSystemIntoHeaderAndMeasures(sysText, { bekernFull: effBekernFull });
       const keptMeasures = [];
       for (const mToks of measures) {
@@ -3017,13 +3047,22 @@ export function compileBekernWithFallback(
           droppedMeasures += 1;
         }
       }
+      const effSep = carrySep === '<page>' ? '<page>' : (sep || carrySep || '<sys>');
       if (keptMeasures.length > 0) {
-        keptSystems.push([...header, ...keptMeasures].join(' ').trim());
+        keptSystems.push({ sep: effSep, text: [...header, ...keptMeasures].join(' ').trim() });
+        carrySep = null;
       } else if (header.length > 0) {
-        keptSystems.push(header.join(' '));
+        keptSystems.push({ sep: effSep, text: header.join(' ') });
+        carrySep = null;
+      } else if (keptSystems.length > 0 && sep === '<page>') {
+        carrySep = '<page>';
       }
     }
-    const bodyRecovered = keptSystems.join(' <sys> ');
+    let bodyRecovered = '';
+    for (let i = 0; i < keptSystems.length; i++) {
+      if (i > 0) bodyRecovered += ` ${keptSystems[i].sep} `;
+      bodyRecovered += keptSystems[i].text;
+    }
     if (!bodyRecovered) throw firstErr;
     const recovered = scorePrefix ? `${scorePrefix} ${bodyRecovered}` : bodyRecovered;
     const { msczBytes, musicXml } = compileBoth(recovered, title);
@@ -4775,7 +4814,10 @@ async function handleRecognizePage(msg, queuedCancelEpoch = state.cancelEpoch) {
       entropies: rawFinalEntropies,
       expectedSysCount: typeof expectedSysCount === 'number' ? expectedSysCount : null,
     });
-    const restFilterRes = filterAllRestSystems(dedupRes.tokens, { entropies: dedupRes.entropies });
+    const restFilterRes = filterAllRestSystems(dedupRes.tokens, {
+      entropies: dedupRes.entropies,
+      expectedSysCount: typeof expectedSysCount === 'number' ? expectedSysCount : null,
+    });
     const rawGuardedTokens = restFilterRes.tokens;
     const alignedEntropies = Array.isArray(restFilterRes.entropies) ? restFilterRes.entropies : [];
     const confidence = alignedEntropies.length === rawGuardedTokens.length && alignedEntropies.length > 0
