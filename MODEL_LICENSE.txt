@@ -2,7 +2,7 @@ SPDX-License-Identifier: LicenseRef-Proprietary-All-Rights-Reserved
 Copyright © 2026 Gregor Eesmaa. All Rights Reserved.
 
 UNIOMR MODEL ARTIFACTS LICENSE (v3.0 — PROPRIETARY — ALL RIGHTS RESERVED)
-Aligned 1:1 with https://bigband.eesmaa.eu/omr/LICENSE.txt
+Companion to https://bigband.eesmaa.eu/omr/LICENSE.txt
 ========================================================================
 
 1. DEFINITIONS AND SCOPE SEPARATION
@@ -27,21 +27,29 @@ or academic purposes—to:
   - copy, download, extract (including extracting cached files or weights from browser
     OPFS, IndexedDB, or Cache Storage), mirror, redistribute, or re-host any UniOMR
     Model Artifacts;
-  - run off-site inference (local or server-side) on any UniOMR Model Artifacts; or
+  - run off-site inference (local or server-side) on any UniOMR Model Artifacts, or
+    intercept or dump runtime internals (including activations, embeddings, logits, or
+    raw internal token streams); or
   - modify, fine-tune, prune, re-quantize, convert, create derivative weights from,
-    distill, or train any AI/ML model using UniOMR Model Artifacts or their outputs.
+    distill, benchmark, or build AI/ML training datasets or train any AI/ML model
+    using UniOMR Model Artifacts or their outputs (without restricting ordinary
+    musical, educational, publishing, or commercial sheet-music use of converted
+    .mscz/MusicXML outputs under Section 5).
 
 3. NARROW REVOCABLE OFFICIAL-SITE INTERACTIVE BROWSER PERMISSION
-Gregor Eesmaa grants you a strictly personal, non-exclusive, non-transferable,
-non-sublicensable, revocable permission to execute the UniOMR Model Artifacts
-exclusively via human interactive use in a standard web browser directly on the
-official website https://bigband.eesmaa.eu/omr/ (including transient storage in
-browser RAM, OPFS, or Cache Storage solely as technically required for operating
-that webpage).
+Gregor Eesmaa grants you a strictly revocable, non-exclusive, non-transferable,
+non-sublicensable permission to load and execute UniOMR Model Artifacts transiently
+via direct human interactive use in a standard web browser solely while visiting
+https://bigband.eesmaa.eu/omr/ to convert sheet music (for personal or commercial
+musical purposes), including transient storage in browser RAM, OPFS, or Cache
+Storage solely as technically required for operating that webpage.
 
-Automated or headless access, SaaS-wrapping, reverse-proxying, iframing, scraping,
-batch API exploitation, or weight extraction is strictly prohibited and immediately
-terminates this permission.
+Automated, scripted, bulk, or headless/headed browser-automation access (including
+bots, crawlers, Playwright, Puppeteer, or Selenium), SaaS-wrapping, reverse-proxying,
+iframing, scraping, batch API exploitation, or weight extraction is strictly
+prohibited and immediately terminates this permission. Direct fetching of
+/omr/models/ without accepting /omr/TERMS.txt is unauthorized and does not
+constitute lawful access.
 
 4. NO OBLIGATION TO MAINTAIN OR CONTINUE SERVICE
 https://bigband.eesmaa.eu/omr/ and any hosted UniOMR Model Artifacts are provided
@@ -50,31 +58,55 @@ reliability guarantee. Gregor Eesmaa may modify, suspend, revoke access to, or
 permanently discontinue the website or any hosted models at any time without notice
 or liability.
 
-5. 100% UNRESTRICTED CONVERTED OUTPUTS
-You retain 100% unrestricted ownership and usage rights over the musical notation
-files (.mscz and MusicXML) converted from your sheet music via the official tool—
-including commercial distribution and commercial sale, with zero attribution
-required—subject only to any third-party intellectual property rights in the input
-sheet music you submit.
+5. UNRESTRICTED MUSICAL USE OF CONVERTED OUTPUTS
+Gregor Eesmaa claims zero copyright or ownership over converted musical notation files
+(.mscz and MusicXML). You retain 100% ownership and may freely edit, publish,
+distribute, and sell them commercially with zero attribution required—subject only
+to (i) any third-party intellectual property rights in your input sheet music and
+(ii) the contractual AI/ML training, benchmarking, dataset-harvesting, and
+model-distillation prohibition in Section 2 and /omr/TERMS.txt. For clarity, this
+never restricts ordinary musical, educational, publishing, or commercial sheet-music
+use or sale.
 
 6. MANDATORY STATUTORY EXCEPTIONS, TDM/AI-TRAINING OPT-OUT & CMI
-Subject to mandatory statutory exceptions for scientific research (Directive (EU)
-2019/790 [CDSM] Art. 3; Estonian Copyright Act AutÕS § 19¹), all rights against
-text and data mining (TDM), scraping, model distillation, and AI/ML training are
-expressly reserved and opted out under Directive (EU) 2019/790 Art. 4(3),
-AutÕS § 19²(2), and Regulation (EU) 2024/1689 (EU AI Act) Art. 53(1)(c).
+Subject strictly to statutory exceptions that are mandatory and non-waivable by
+contract under applicable law (including, where applicable, scientific-research TDM
+under Directive (EU) 2019/790 [CDSM] Art. 3 and Estonian Copyright Act AutÕS § 19¹
+by eligible research organisations and cultural heritage institutions acting
+not-for-profit or under a public-interest mission without decisive influence or
+preferential access by a commercial undertaking under CDSM Art. 2(1)), all rights
+against text and data mining (TDM), scraping, dataset harvesting, model
+distillation, and AI/ML training are expressly reserved and opted out under Directive
+(EU) 2019/790 Art. 4(3), AutÕS § 19²(2), and Regulation (EU) 2024/1689 (EU AI Act)
+Art. 53(1)(c).
 
 Intentional removal, suppression, or alteration of copyright management information
-(CMI), including embedded ONNX metadata_props, notices, and license identifiers, is
-prohibited under 17 U.S.C. § 1202 and AutÕS § 80⁴.
+(CMI)—including embedded ONNX metadata_props, notices, and license identifiers—knowingly
+providing or distributing false CMI, and distributing, importing for distribution, or
+publicly communicating/hosting artifacts knowing that CMI has been removed, altered,
+or falsified are prohibited under 17 U.S.C. § 1202(a)–(b) and AutÕS § 80⁴.
 
-7. NO WARRANTY AND STATUTORY LIABILITY CAVEAT (EU / ESTONIA)
+7. NO WARRANTY, STATUTORY LIABILITY CAVEAT, GOVERNING LAW & SEVERABILITY
 THE UNIOMR MODEL ARTIFACTS ARE PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND,
 EXPRESS OR IMPLIED. TO THE MAXIMUM EXTENT PERMITTED BY LAW, GREGOR EESMAA SHALL NOT
 BE LIABLE FOR ANY DAMAGES ARISING FROM OR RELATED TO THE UNIOMR MODEL ARTIFACTS OR
 SERVICE. Mandatory statutory liability protections under applicable EU and Estonian
 law (including intent, gross negligence, and personal injury under the Estonian Law
 of Obligations Act, Võlaõigusseadus, VÕS § 42) remain unaffected.
+
+This license and any dispute or claim arising out of or in connection with it
+(including non-contractual disputes or claims) are governed by the laws of the
+Republic of Estonia, without regard to conflict-of-laws rules. Any dispute shall be
+submitted to the exclusive jurisdiction of Harju County Court (Harju Maakohus) in
+Tallinn, Estonia, except that Gregor Eesmaa may seek injunctive or equitable relief,
+intellectual property infringement remedies, or statutory CMI remedies in any court
+of competent jurisdiction. If you are an EU consumer, mandatory consumer-protection
+law of your country of habitual residence (Regulation (EC) No 593/2008 [Rome I]
+Art. 6(2)) and your right to bring or defend proceedings in your local courts
+(Regulation (EU) No 1215/2012 [Brussels Ia] Art. 18) remain unaffected. If any
+provision of this license is held invalid or unenforceable, that provision shall be
+severed to the minimum extent necessary without judicial rewriting, and the remaining
+provisions shall remain in full force and effect.
 
 8. LICENSING INQUIRIES
 Gregor Eesmaa — https://bigband.eesmaa.eu

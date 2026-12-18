@@ -4222,6 +4222,16 @@ def _load_uniomr_license_text() -> str:
 UNIOMR_LICENSE_TEXT: str = _load_uniomr_license_text()
 
 
+_STALE_ONNX_LICENSE_KEYS = frozenset(
+    {
+        "commercial_use",
+        "additional_permissions_url",
+        "attribution_required",
+        "commercial_license_contact",
+    }
+)
+
+
 def stamp_onnx_license_metadata(
     onnx_path: Path,
     props: Optional[Dict[str, str]] = None,
@@ -4238,7 +4248,10 @@ def stamp_onnx_license_metadata(
     kept = [
         (entry.key, entry.value)
         for entry in proto.metadata_props
-        if not (entry.key.startswith("eu.eesmaa.uniomr.") and entry.key not in target_props)
+        if not (
+            (entry.key.startswith("eu.eesmaa.uniomr.") or entry.key in _STALE_ONNX_LICENSE_KEYS)
+            and entry.key not in target_props
+        )
     ]
     del proto.metadata_props[:]
     seen = set()
@@ -4293,6 +4306,30 @@ def _refresh_target_entry_bytes(out_dir: Path, target_entries: Dict[str, Any]) -
                 entry["size_bytes"] = enc_bytes + dec_bytes
 
 
+def _compute_bundle_content_version(out_dir: Path) -> str:
+    """Compute deterministic ``b<sha256[:12]>`` over sorted ``(relpath, sha256)`` of ``*.onnx`` + ``LICENSE.txt``."""
+    import hashlib
+
+    files: List[Path] = sorted(out_dir.rglob("*.onnx"))
+    license_path = out_dir / "LICENSE.txt"
+    if license_path.is_file():
+        files.append(license_path)
+    entries: List[Tuple[str, str]] = []
+    for p in files:
+        if not p.is_file():
+            continue
+        file_hash = hashlib.sha256()
+        with p.open("rb") as fh:
+            for chunk in iter(lambda: fh.read(1024 * 1024), b""):
+                file_hash.update(chunk)
+        entries.append((p.relative_to(out_dir).as_posix(), file_hash.hexdigest()))
+    entries.sort(key=lambda item: item[0])
+    agg = hashlib.sha256()
+    for rel, file_sha in entries:
+        agg.update(f"{rel}:{file_sha}\n".encode("utf-8"))
+    return f"b{agg.hexdigest()[:12]}"
+
+
 def stamp_bundle_license_metadata(
     out_dir: Path,
     *,
@@ -4301,7 +4338,8 @@ def stamp_bundle_license_metadata(
     """Stamp ``metadata_props`` on all ``*.onnx`` files in ``out_dir`` and write ``LICENSE.txt``.
 
     When ``update_manifest=True`` and ``out_dir/manifest.json`` exists, also
-    injects ``UNIOMR_MANIFEST_LICENSE_FIELDS``, prunes stale license keys, and
+    injects ``UNIOMR_MANIFEST_LICENSE_FIELDS``, prunes stale license keys,
+    updates ``manifest["version"]`` with a deterministic content hash, and
     refreshes target byte counts.
     """
     out_dir = Path(out_dir)
@@ -4324,6 +4362,7 @@ def stamp_bundle_license_metadata(
                     manifest.pop(stale_key, None)
                 for k, v in UNIOMR_MANIFEST_LICENSE_FIELDS.items():
                     manifest[k] = v
+                manifest["version"] = _compute_bundle_content_version(out_dir)
                 if isinstance(manifest.get("targets"), dict):
                     _refresh_target_entry_bytes(out_dir, manifest["targets"])
                 _write_json_atomic(manifest_path, manifest)

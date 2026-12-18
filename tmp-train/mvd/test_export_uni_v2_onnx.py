@@ -2651,6 +2651,10 @@ def test_proprietary_license_metadata_stamping_and_manifest_refresh(tmp_path: Pa
             ("model_license", "CC-BY-NC-ND-4.0 (https://creativecommons.org/licenses/by-nc-nd/4.0/legalcode) + CC+"),
             ("eu.eesmaa.uniomr.copyright", "UniOMR © 2026 Gregor Eesmaa"),
             ("eu.eesmaa.uniomr.commercial_contact", "https://bigband.eesmaa.eu"),
+            ("commercial_use", "false"),
+            ("additional_permissions_url", "https://bigband.eesmaa.eu/omr/LICENSE.txt"),
+            ("attribution_required", "true"),
+            ("commercial_license_contact", "https://bigband.eesmaa.eu"),
         ):
             entry = proto.metadata_props.add()
             entry.key = k
@@ -2695,7 +2699,14 @@ def test_proprietary_license_metadata_stamping_and_manifest_refresh(tmp_path: Pa
         proto = onnx.load(str(onnx_p), load_external_data=False)
         props = {m.key: m.value for m in proto.metadata_props}
         assert props["onnx.infer"] == "onnxruntime.quant"
-        assert "eu.eesmaa.uniomr.commercial_contact" not in props
+        for stale_onnx_key in (
+            "eu.eesmaa.uniomr.commercial_contact",
+            "commercial_use",
+            "additional_permissions_url",
+            "attribution_required",
+            "commercial_license_contact",
+        ):
+            assert stale_onnx_key not in props
         for k, v in exp.UNIOMR_ONNX_METADATA_PROPS.items():
             assert props[k] == v
         joined = "\n".join(f"{k}={v}" for k, v in props.items()).lower()
@@ -2729,6 +2740,24 @@ def test_proprietary_license_metadata_stamping_and_manifest_refresh(tmp_path: Pa
     assert wg_entry["decoder_bytes"] == dec_path.stat().st_size
     assert wg_entry["total_bytes"] == enc_path.stat().st_size + dec_path.stat().st_size
     assert wg_entry["size_bytes"] == enc_path.stat().st_size + dec_path.stat().st_size
+    v1 = manifest["version"]
+    assert isinstance(v1, str) and len(v1) == 13 and v1.startswith("b")
+
+    # Deterministic on identical re-run:
+    exp.stamp_bundle_license_metadata(tmp_path, update_manifest=True)
+    v1_repeat = json.loads(manifest_path.read_text(encoding="utf-8"))["version"]
+    assert v1_repeat == v1
+
+    # Rotates even on a same-byte-length ONNX metadata edit:
+    enc_proto = onnx.load(str(enc_path), load_external_data=False)
+    for entry in enc_proto.metadata_props:
+        if entry.key == "onnx.infer":
+            entry.value = "onnxruntime.quant"[:-1] + "X"
+    onnx.save(enc_proto, str(enc_path))
+    exp.stamp_bundle_license_metadata(tmp_path, update_manifest=True)
+    v2 = json.loads(manifest_path.read_text(encoding="utf-8"))["version"]
+    assert isinstance(v2, str) and len(v2) == 13 and v2.startswith("b")
+    assert v2 != v1
 
 
 if __name__ == "__main__":

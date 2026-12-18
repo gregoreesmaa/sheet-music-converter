@@ -5,7 +5,7 @@ PROPRIETARY SOFTWARE LICENSE — ALL RIGHTS RESERVED
 ==================================================
 
 1. DEFINITIONS AND SCOPE SEPARATION
-"Software" means all source code (*.py, *.rs, *.js, *.ts, *.sh, *.toml, *.wgsl),
+"Software" means all source code (including without limitation *.py, *.rs, *.js, *.ts, *.html, *.css, *.json, *.wasm, *.sh, *.toml, *.wgsl),
 neural network architectures (including UniOMR), training and evaluation pipelines,
 recipes, grammars, tokenization and canonicalization rules, web/WASM/ONNX runtimes,
 documentation, and build scripts contained in this repository.
@@ -44,25 +44,32 @@ execution, copy, run, compile, host, deploy, modify, distribute, or train on the
 Software outside those minimum GitHub platform rights.
 
 4. MANDATORY STATUTORY EXCEPTIONS & TDM/AI-TRAINING OPT-OUT
-Nothing in this LICENSE restricts mandatory statutory exceptions to the extent they
-cannot be waived under applicable law, specifically:
-  - scientific research text and data mining (TDM) by eligible research
-    organisations and cultural heritage institutions under Directive (EU) 2019/790
-    (CDSM) Art. 3 and Estonian Copyright Act (Autoriõiguse seadus, AutÕS) § 19¹; and
-  - lawful user interoperability, backup, and error-correction rights under Software
-    Directive 2009/24/EC Arts. 5–6 and AutÕS §§ 24–25, strictly to the extent you
-    hold a separate valid written license to use the Software.
+Subject strictly to statutory exceptions that are mandatory and non-waivable by
+contract under applicable law (including, where applicable, scientific-research TDM
+under Directive (EU) 2019/790 [CDSM] Art. 3 / Estonian Copyright Act
+(Autoriõiguse seadus, AutÕS) § 19¹ and lawful-user rights under Directive 2009/24/EC
+Arts. 5–6 / AutÕS §§ 24–25 strictly to the extent you hold a separate valid written
+license), nothing in this LICENSE restricts statutory rights that cannot be
+contractually waived. For clarity, the scientific-research TDM exception in CDSM
+Art. 3 / AutÕS § 19¹ applies solely to eligible research organisations and cultural
+heritage institutions acting on a not-for-profit basis (or pursuant to a
+public-interest mission recognised by a Member State) without decisive influence or
+preferential access granted to a commercial undertaking within the meaning of CDSM
+Art. 2(1).
 
-Explicit TDM & AI-Training Opt-Out: Subject to the mandatory scientific-research
-exception in CDSM Art. 3 / AutÕS § 19¹, all rights against text and data mining
-(TDM), web scraping, dataset ingestion, model distillation, and AI/ML training or
-fine-tuning are expressly reserved and opted out pursuant to Directive (EU) 2019/790
-Art. 4(3), AutÕS § 19²(2), and Regulation (EU) 2024/1689 (EU AI Act) Art. 53(1)(c).
+Explicit TDM & AI-Training Opt-Out: Subject to mandatory non-waivable statutory
+exceptions under applicable law (including CDSM Art. 3 / AutÕS § 19¹ where
+applicable), all rights against text and data mining (TDM), web scraping, dataset
+ingestion, model distillation, and AI/ML training or fine-tuning are expressly
+reserved and opted out pursuant to Directive (EU) 2019/790 Art. 4(3),
+AutÕS § 19²(2), and Regulation (EU) 2024/1689 (EU AI Act) Art. 53(1)(c).
 
 5. COPYRIGHT MANAGEMENT INFORMATION (CMI) PROTECTION
 Intentional removal, suppression, or alteration of copyright notices, license
-identifiers, or other copyright management information (CMI) is strictly prohibited
-under 17 U.S.C. § 1202 and AutÕS § 80⁴.
+identifiers, or other copyright management information (CMI), knowingly providing
+or distributing false CMI, and distributing, importing for distribution, or publicly
+communicating/hosting copies knowing that CMI has been removed, altered, or
+falsified are strictly prohibited under 17 U.S.C. § 1202(a)–(b) and AutÕS § 80⁴.
 
 6. NO WARRANTY AND LIMITATION OF LIABILITY
 THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED,
@@ -77,5 +84,20 @@ under applicable EU and Estonian law (including liability for intent, gross
 negligence, and death or personal injury under the Estonian Law of Obligations Act,
 Võlaõigusseadus, VÕS § 42) remain unaffected by this Section.
 
-7. LICENSING INQUIRIES
+7. GOVERNING LAW, FORUM, AND SEVERABILITY
+This LICENSE and any dispute or claim arising out of or in connection with it
+(including non-contractual disputes or claims) are governed by the laws of the
+Republic of Estonia, without regard to conflict-of-laws rules. Any dispute shall be
+submitted to the exclusive jurisdiction of Harju County Court (Harju Maakohus) in
+Tallinn, Estonia, except that Gregor Eesmaa may seek injunctive or equitable relief,
+intellectual property infringement remedies, or statutory CMI remedies in any court
+of competent jurisdiction. If you are an EU consumer, mandatory consumer-protection
+law of your country of habitual residence (Regulation (EC) No 593/2008 [Rome I]
+Art. 6(2)) and your right to bring or defend proceedings in your local courts
+(Regulation (EU) No 1215/2012 [Brussels Ia] Art. 18) remain unaffected. If any
+provision of this LICENSE is held invalid or unenforceable, that provision shall be
+severed to the minimum extent necessary without judicial rewriting, and the
+remaining provisions shall remain in full force and effect.
+
+8. LICENSING INQUIRIES
 Gregor Eesmaa — https://bigband.eesmaa.eu

@@ -18,11 +18,14 @@ Copyright © 2026 Gregor Eesmaa (https://bigband.eesmaa.eu). All Rights Reserved
 - Third-Party Dependencies: Upstream open-source dependencies remain governed by
   their own permissive licenses (see THIRD_PARTY_NOTICES.md).
 
-2. 100% Unrestricted Converted Outputs
---------------------------------------
+2. Unrestricted Musical Use of Converted Outputs
+------------------------------------------------
 Converted musical notation outputs (.mscz and MusicXML) produced via the official
-tool are 100% unrestricted—including commercial use and sale with zero attribution
-required—subject only to third-party rights in the input sheet music.
+tool are yours to edit, publish, distribute, and sell commercially with zero
+attribution required—subject only to third-party rights in the input sheet music
+and the contractual AI/ML training, benchmarking, and model-distillation prohibition
+in MODEL_LICENSE.txt §2 and /omr/TERMS.txt §2(c); this never restricts ordinary
+musical or commercial sheet-music use or sale.
 
 3. No Obligation to Maintain or Continue Service
 ------------------------------------------------
@@ -49,8 +52,10 @@ Art. 53(1)(c).
 
 6. Copyright Management Information (CMI)
 -----------------------------------------
-Intentional removal or alteration of copyright management information (CMI) is
-prohibited under 17 U.S.C. § 1202 and AutÕS § 80⁴.
+Intentional removal, suppression, or alteration of copyright management information
+(CMI), knowingly providing false CMI, and distributing or hosting copies with
+removed, altered, or false CMI are prohibited under 17 U.S.C. § 1202(a)–(b) and
+AutÕS § 80⁴.
 
 7. Licensing Contact
 --------------------
