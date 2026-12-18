@@ -130,6 +130,12 @@ HWSIM_ORCH_LANDSCAPE_BASES: Tuple[Tuple[int, int], ...] = (
 DEFAULT_HWSIM_MAX_PARTS: int = 52
 DEFAULT_ORCH_STACK_PROB: float = 0.05
 DEFAULT_ORCH_STACK_PARTS_RANGE: Tuple[int, int] = (20, 52)
+DEFAULT_SYMBOL_SOUP_PROB: float = 0.0
+SYMBOL_SOUP_RENDERER_WEIGHTS: Dict[str, float] = {
+    "hw_sim": 0.45,
+    "verovio": 0.35,
+    "musescore": 0.20,
+}
 
 # 40-slot era cycle: 23 x 20c_21c (57.5%), 10 x 19c (25.0%), 7 x 18c (17.5%)
 _ERA_CYCLE_40: Tuple[str, ...] = (
@@ -1816,6 +1822,214 @@ def _attach_orch_stack_meta(item: Dict[str, Any], stacked_entry: Dict[str, Any])
     return item
 
 
+def _build_symbol_soup_entry(
+    rng: random.Random,
+    tmp_dir: Path,
+    seed: int,
+) -> Optional[Dict[str, Any]]:
+    """Synthesize one grammar-valid ``symbol_soup`` MusicXML score into ``tmp_dir``."""
+    try:
+        import jit_symbol_soup  # type: ignore
+
+        xml_str, meta = jit_symbol_soup.generate_symbol_soup_musicxml(
+            random.Random(int(seed) ^ 0x500F1337),
+            include_jazz_chords=True,
+        )
+    except Exception:
+        return None
+    if not xml_str:
+        return None
+    out_xml = tmp_dir / f"symbol_soup_{int(seed)}_{uuid.uuid4().hex[:8]}.musicxml"
+    try:
+        out_xml.write_text(xml_str, encoding="utf-8")
+    except Exception:
+        return None
+    return {
+        "path": str(out_xml),
+        "format": "musicxml",
+        "source": "jit_symbol_soup",
+        "era": "20c_21c",
+        "n_parts": int(meta.get("n_staves", 1)),
+        "n_staves": int(meta.get("n_staves", 1)),
+        "n_measures": int(meta.get("n_bars", 8)),
+        "symbol_soup_meta": meta,
+    }
+
+
+def _attach_symbol_soup_meta(item: Dict[str, Any], soup_entry: Dict[str, Any]) -> Dict[str, Any]:
+    """Propagate ``jit_symbol_soup`` provenance & sampled feature metadata onto rendered item."""
+    soup_meta = soup_entry.get("symbol_soup_meta")
+    if isinstance(soup_meta, dict):
+        meta = item.setdefault("meta", {})
+        if isinstance(meta, dict):
+            meta["symbol_soup"] = dict(soup_meta)
+            if soup_meta.get("n_staves"):
+                meta["n_staves"] = int(soup_meta["n_staves"])
+                meta["n_parts"] = int(soup_meta["n_staves"])
+    return item
+
+
+def select_symbol_soup_renderer(
+    rng: random.Random,
+    *,
+    allow_hw: bool,
+    allow_verovio: bool,
+    allow_musescore: bool,
+) -> Optional[str]:
+    """Select renderer for a ``symbol_soup`` sample (~45% hw_sim, ~35% verovio, ~20% musescore)."""
+    weights: Dict[str, float] = {}
+    if allow_hw:
+        weights["hw_sim"] = float(SYMBOL_SOUP_RENDERER_WEIGHTS["hw_sim"])
+    if allow_verovio:
+        weights["verovio"] = float(SYMBOL_SOUP_RENDERER_WEIGHTS["verovio"])
+    if allow_musescore:
+        weights["musescore"] = float(SYMBOL_SOUP_RENDERER_WEIGHTS["musescore"])
+    elif allow_verovio:
+        # Shift musescore share into verovio when musescore binary is unavailable
+        weights["verovio"] += float(SYMBOL_SOUP_RENDERER_WEIGHTS["musescore"])
+    if not weights:
+        return None
+    total = sum(weights.values())
+    if total <= 0.0:
+        return next(iter(weights.keys()))
+    u = rng.random() * total
+    acc = 0.0
+    items = list(weights.items())
+    for name, w in items[:-1]:
+        acc += w
+        if u < acc:
+            return name
+    return items[-1][0]
+
+
+def _render_symbol_soup_item(
+    *,
+    rng: random.Random,
+    out_png: Path,
+    draw_seed: int,
+    draw_idx: int,
+    aser_bin: Path,
+    timeout_sec: float,
+    allow_hw: bool,
+    allow_verovio: bool,
+    allow_musescore: bool,
+    era_styles: Optional[Dict[str, List[str]]],
+    modern_preset_names: Optional[Tuple[str, ...]],
+    ms_bin: Optional[Path],
+    var10_weights: Optional[Dict[str, float]] = None,
+    sym_perturb_prob: float = 0.0,
+    enable_v64_perturb: bool = False,
+    hwsim_scorestroke_prob: float = 0.0,
+    hwsim_scorestroke_blend: float = 0.35,
+    hwsim_jazz_leadsheet_prob: float = 0.0,
+    hwsim_max_parts: int = DEFAULT_HWSIM_MAX_PARTS,
+    timeout_events: Optional[List[str]] = None,
+) -> Tuple[Optional[Dict[str, Any]], bool]:
+    """Generate and render one ``symbol_soup`` item across hw_sim (~45%), verovio (~35%), musescore (~20%)."""
+    chosen = select_symbol_soup_renderer(
+        rng,
+        allow_hw=allow_hw,
+        allow_verovio=allow_verovio,
+        allow_musescore=bool(allow_musescore and ms_bin is not None),
+    )
+    if chosen is None:
+        return None, False
+
+    used_fallback = False
+    track_timeouts = timeout_events is not None
+    vrv_kwargs: Dict[str, Any] = {}
+    if float(sym_perturb_prob) > 0.0:
+        vrv_kwargs["sym_perturb_prob"] = float(sym_perturb_prob)
+    if bool(enable_v64_perturb):
+        vrv_kwargs["enable_v64_perturb"] = True
+    if track_timeouts:
+        vrv_kwargs["raise_on_timeout"] = True
+
+    with tempfile.TemporaryDirectory(prefix="symbol_soup_") as soup_td:
+        soup_entry = _build_symbol_soup_entry(rng=rng, tmp_dir=Path(soup_td), seed=draw_seed)
+        if soup_entry is None:
+            return None, False
+
+        item: Optional[Dict[str, Any]] = None
+        if chosen == "hw_sim":
+            try:
+                item = render_hw_sim_page(
+                    score_entry=soup_entry,
+                    out_png=out_png,
+                    seed=draw_seed,
+                    draw_idx=draw_idx,
+                    era_styles=era_styles,
+                    modern_preset_names=modern_preset_names,
+                    aser_bin=aser_bin,
+                    timeout_sec=max(DEFAULT_HWSIM_TIMEOUT_SEC, float(timeout_sec)),
+                    raise_on_timeout=track_timeouts,
+                    var10_weights=var10_weights,
+                    scorestroke_prob=hwsim_scorestroke_prob,
+                    scorestroke_blend=hwsim_scorestroke_blend,
+                    jazz_leadsheet_prob=max(0.25, float(hwsim_jazz_leadsheet_prob)),
+                    hwsim_max_parts=hwsim_max_parts,
+                )
+            except (TimeoutError, subprocess.TimeoutExpired):
+                if timeout_events is not None:
+                    timeout_events.append("hw_sim")
+                item = None
+            except Exception:
+                item = None
+        elif chosen == "musescore" and ms_bin is not None:
+            try:
+                item = render_musescore_page(
+                    score_entry=soup_entry,
+                    out_png=out_png,
+                    seed=draw_seed,
+                    aser_bin=aser_bin,
+                    timeout_sec=max(DEFAULT_MUSESCORE_PAGE_TIMEOUT_SEC, float(timeout_sec)),
+                    musescore_bin=ms_bin,
+                )
+            except (TimeoutError, subprocess.TimeoutExpired):
+                if timeout_events is not None:
+                    timeout_events.append("musescore")
+                item = None
+            except Exception:
+                item = None
+            if item is None and allow_verovio:
+                used_fallback = True
+                try:
+                    item = render_verovio_page(
+                        score_entry=soup_entry,
+                        out_png=out_png,
+                        seed=draw_seed,
+                        aser_bin=aser_bin,
+                        timeout_sec=max(DEFAULT_VEROVIO_TIMEOUT_SEC, float(timeout_sec)),
+                        **vrv_kwargs,
+                    )
+                except (TimeoutError, subprocess.TimeoutExpired):
+                    if timeout_events is not None:
+                        timeout_events.append("verovio")
+                    item = None
+                except Exception:
+                    item = None
+        else:
+            try:
+                item = render_verovio_page(
+                    score_entry=soup_entry,
+                    out_png=out_png,
+                    seed=draw_seed,
+                    aser_bin=aser_bin,
+                    timeout_sec=max(DEFAULT_VEROVIO_TIMEOUT_SEC, float(timeout_sec)),
+                    **vrv_kwargs,
+                )
+            except (TimeoutError, subprocess.TimeoutExpired):
+                if timeout_events is not None:
+                    timeout_events.append("verovio")
+                item = None
+            except Exception:
+                item = None
+
+        if item is not None:
+            item = _attach_symbol_soup_meta(item, soup_entry)
+        return item, used_fallback
+
+
 def _dispatch_printed_item(
     rng: random.Random,
     printed_weights: Dict[str, float],
@@ -2084,6 +2298,8 @@ def _worker_loop(
     hwsim_max_parts: int = DEFAULT_HWSIM_MAX_PARTS,
     orch_stack_prob: float = DEFAULT_ORCH_STACK_PROB,
     orch_stacked_cnt: Any = None,
+    symbol_soup_prob: float = DEFAULT_SYMBOL_SOUP_PROB,
+    symbol_soup_rendered_cnt: Any = None,
 ) -> None:
     os.environ["CUDA_VISIBLE_DEVICES"] = ""
     _lower_process_priority()
@@ -2101,6 +2317,7 @@ def _worker_loop(
     vrv_orch_donors = _build_orch_stack_donor_pools(vrv_pool)
     hw_orch_donors = _build_orch_stack_donor_pools(hw_pool)
     eff_orch_stack_prob = float(max(0.0, min(1.0, orch_stack_prob)))
+    eff_symbol_soup_prob = float(max(0.0, min(1.0, symbol_soup_prob)))
     vrv_cdf = _build_var10_catalog_cdf(vrv_pool, var10_weights)
     hw_cdf = _build_var10_catalog_cdf(hw_pool, var10_weights)
     ms_cdf = _build_var10_catalog_cdf(ms_pool, var10_weights)
@@ -2192,6 +2409,8 @@ def _worker_loop(
                                 )
                             if "orch_stack_prob" in _hw_payload and _hw_payload["orch_stack_prob"] is not None:
                                 eff_orch_stack_prob = float(max(0.0, min(1.0, float(_hw_payload["orch_stack_prob"]))))
+                            if "symbol_soup_prob" in _hw_payload and _hw_payload["symbol_soup_prob"] is not None:
+                                eff_symbol_soup_prob = float(max(0.0, min(1.0, float(_hw_payload["symbol_soup_prob"]))))
                         _hot_weights_mtime = _cur_mt
                 except Exception:
                     pass
@@ -2227,7 +2446,32 @@ def _worker_loop(
 
             timeout_events: List[str] = []
             try:
-                if use_hw:
+                if eff_symbol_soup_prob > 0.0 and rng.random() < eff_symbol_soup_prob:
+                    _allow_hw_soup = bool(want_hw and (not hw_sim_q.full()) and (not is_pinned_lp))
+                    _allow_pr_soup = bool(want_pr and (not printed_q.full()))
+                    item, used_fallback = _render_symbol_soup_item(
+                        rng=rng,
+                        out_png=out_png,
+                        draw_seed=draw_seed,
+                        draw_idx=draw_idx,
+                        aser_bin=aser_bin,
+                        timeout_sec=timeout_sec,
+                        allow_hw=_allow_hw_soup,
+                        allow_verovio=_allow_pr_soup,
+                        allow_musescore=bool(_allow_pr_soup and ("musescore" in renderers) and (ms_bin is not None)),
+                        era_styles=era_styles,
+                        modern_preset_names=modern_preset_names,
+                        ms_bin=ms_bin,
+                        var10_weights=var10_weights,
+                        sym_perturb_prob=eff_sym_perturb_prob,
+                        enable_v64_perturb=eff_enable_v64_perturb,
+                        hwsim_scorestroke_prob=hwsim_scorestroke_prob,
+                        hwsim_scorestroke_blend=hwsim_scorestroke_blend,
+                        hwsim_jazz_leadsheet_prob=hwsim_jazz_leadsheet_prob,
+                        hwsim_max_parts=hwsim_max_parts,
+                        timeout_events=timeout_events,
+                    )
+                elif use_hw:
                     used_orch_stack_hw = False
                     if (
                         eff_orch_stack_prob > 0.0
@@ -2429,6 +2673,9 @@ def _worker_loop(
             if isinstance((item.get("meta") or {}).get("orch_stack"), dict) and orch_stacked_cnt is not None:
                 with orch_stacked_cnt.get_lock():
                     orch_stacked_cnt.value += 1
+            if isinstance((item.get("meta") or {}).get("symbol_soup"), dict) and symbol_soup_rendered_cnt is not None:
+                with symbol_soup_rendered_cnt.get_lock():
+                    symbol_soup_rendered_cnt.value += 1
             with render_ms_sum.get_lock():
                 render_ms_sum.value += float(item.get("render_ms", 0.0))
             rend = str(item.get("renderer", "verovio"))
@@ -2493,6 +2740,7 @@ class AsyncJitRenderPool:
         hwsim_jazz_leadsheet_prob: float = 0.0,
         hwsim_max_parts: int = DEFAULT_HWSIM_MAX_PARTS,
         orch_stack_prob: float = DEFAULT_ORCH_STACK_PROB,
+        symbol_soup_prob: float = DEFAULT_SYMBOL_SOUP_PROB,
     ) -> None:
         self.catalog_path = Path(catalog_path)
         self.n_workers = max(0, int(n_workers))
@@ -2515,6 +2763,7 @@ class AsyncJitRenderPool:
         self.hwsim_jazz_leadsheet_prob = float(max(0.0, min(1.0, hwsim_jazz_leadsheet_prob)))
         self.hwsim_max_parts = max(1, int(hwsim_max_parts))
         self.orch_stack_prob = float(max(0.0, min(1.0, orch_stack_prob)))
+        self.symbol_soup_prob = float(max(0.0, min(1.0, symbol_soup_prob)))
         self.pinned_lilypond_workers = (
             min(max(0, int(pinned_lilypond_workers)), max(0, self.n_workers - 1))
             if (self.n_workers >= 4 and "lilypond" in self.renderers)
@@ -2577,6 +2826,7 @@ class AsyncJitRenderPool:
         self._musescore_timeout_cnt = self._ctx.Value("q", 0)
         self._hwsim_timeout_cnt = self._ctx.Value("q", 0)
         self._orch_stacked_cnt = self._ctx.Value("q", 0)
+        self._symbol_soup_rendered_cnt = self._ctx.Value("q", 0)
 
         self._pop_lock = threading.Lock()
         self._popped_cnt = 0
@@ -2645,6 +2895,8 @@ class AsyncJitRenderPool:
                     "hwsim_max_parts": self.hwsim_max_parts,
                     "orch_stack_prob": self.orch_stack_prob,
                     "orch_stacked_cnt": self._orch_stacked_cnt,
+                    "symbol_soup_prob": self.symbol_soup_prob,
+                    "symbol_soup_rendered_cnt": self._symbol_soup_rendered_cnt,
                 },
                 daemon=True,
                 name=f"AsyncJitRenderWorker-{wid}",
@@ -2718,6 +2970,7 @@ class AsyncJitRenderPool:
         var10_weights: Optional[Dict[str, float]] = None,
         micro_v6_weights: Optional[Dict[str, float]] = None,
         orch_stack_prob: Optional[float] = None,
+        symbol_soup_prob: Optional[float] = None,
     ) -> None:
         """Hot-reload sampling weights on the pool and broadcast atomically to running workers."""
         if printed_weights is not None:
@@ -2732,6 +2985,8 @@ class AsyncJitRenderPool:
             self.micro_v6_weights = dict(micro_v6_weights)
         if orch_stack_prob is not None:
             self.orch_stack_prob = float(max(0.0, min(1.0, float(orch_stack_prob))))
+        if symbol_soup_prob is not None:
+            self.symbol_soup_prob = float(max(0.0, min(1.0, float(symbol_soup_prob))))
         if self._closed:
             return
         payload = {
@@ -2741,6 +2996,7 @@ class AsyncJitRenderPool:
             "var10_weights": self.var10_weights,
             "micro_v6_weights": self.micro_v6_weights,
             "orch_stack_prob": self.orch_stack_prob,
+            "symbol_soup_prob": self.symbol_soup_prob,
         }
         try:
             self._temp_dir.mkdir(parents=True, exist_ok=True)
@@ -2817,6 +3073,8 @@ class AsyncJitRenderPool:
             "hwsim_max_parts": int(self.hwsim_max_parts),
             "orch_stack_prob": float(self.orch_stack_prob),
             "orch_stacked": int(self._orch_stacked_cnt.value),
+            "symbol_soup_prob": float(self.symbol_soup_prob),
+            "symbol_soup_rendered": int(self._symbol_soup_rendered_cnt.value),
         }
 
     def close(self) -> None:

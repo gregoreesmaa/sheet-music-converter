@@ -1067,6 +1067,7 @@ def recipe_iter39() -> Recipe:
             "--gear2-cotrain-prob": 0.25,
             "--use-vertical-spatial-layout-head": True,
             "--auto-post-sft-rlvr": True,
+            "--online-jit-symbol-soup-prob": 0.04,
         }
     )
     return Recipe(

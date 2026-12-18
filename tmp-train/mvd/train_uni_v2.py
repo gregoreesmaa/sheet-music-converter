@@ -11873,6 +11873,7 @@ def _build_datasets_and_iters(
             _jit_hwsim_sc_blend = _jit_hwsim_sc_blend_raw if _jit_hwsim_sc_blend_raw > 0.0 else 0.35
             _jit_hwsim_jazz_prob = float(getattr(args, "online_jit_hwsim_jazz_prob", 0.0) or 0.0)
             _jit_hwsim_max_parts = int(getattr(args, "online_jit_hwsim_max_parts", 52) or 52)
+            _jit_symbol_soup_prob = float(max(0.0, min(1.0, float(getattr(args, "online_jit_symbol_soup_prob", 0.0) or 0.0))))
             _jit_pool_extra: Dict[str, Any] = dict(_deficit_pool_kwargs)
             try:
                 import inspect as _inspect_jit
@@ -11882,8 +11883,13 @@ def _build_datasets_and_iters(
                     _p.kind == _inspect_jit.Parameter.VAR_KEYWORD for _p in _ajr_params.values()
                 ):
                     _jit_pool_extra["hwsim_max_parts"] = _jit_hwsim_max_parts
+                if "symbol_soup_prob" in _ajr_params or any(
+                    _p.kind == _inspect_jit.Parameter.VAR_KEYWORD for _p in _ajr_params.values()
+                ):
+                    _jit_pool_extra["symbol_soup_prob"] = _jit_symbol_soup_prob
             except Exception:
                 _jit_pool_extra["hwsim_max_parts"] = _jit_hwsim_max_parts
+                _jit_pool_extra["symbol_soup_prob"] = _jit_symbol_soup_prob
             jit_render_pool = AsyncJitRenderPool(
                 catalog_path=_jit_cat,
                 n_workers=_jit_workers,
@@ -11902,7 +11908,7 @@ def _build_datasets_and_iters(
                 f"[UniOMRv2 online-jit-render] enabled: workers={_jit_workers} queue_size={_jit_qsize} "
                 f"prob={_jit_prob:.2f} timeout_sec={_jit_timeout_sec:.1f} v64_perturb={_jit_v64_perturb} sym_perturb={_jit_sym_perturb_prob:.2f} "
                 f"cutmix={_jit_cutmix_prob:.2f} hwsim_sc={_jit_hwsim_sc_prob:.2f}/{_jit_hwsim_sc_blend:.2f} "
-                f"hwsim_jazz={_jit_hwsim_jazz_prob:.2f} hwsim_max_parts={_jit_hwsim_max_parts} deficit_json={_jit_deficit_json or 'none'} "
+                f"hwsim_jazz={_jit_hwsim_jazz_prob:.2f} hwsim_max_parts={_jit_hwsim_max_parts} symbol_soup={_jit_symbol_soup_prob:.3f} deficit_json={_jit_deficit_json or 'none'} "
                 f"deficit_loaded={bool(_deficit_pool_kwargs)} catalog={_jit_cat}",
                 flush=True,
             )
@@ -14304,6 +14310,8 @@ def run_train_v2(args: argparse.Namespace) -> Dict[str, Any]:
     )
     save_pre_cooldown = bool(getattr(args, "save_pre_cooldown", True))
     pre_cooldown_saved = False
+    _base_symbol_soup_prob = float(max(0.0, min(1.0, float(getattr(args, "online_jit_symbol_soup_prob", 0.0) or 0.0))))
+    _symbol_soup_cooldown_decayed = False
     dyn_bs_max = int(getattr(args, "dynamic_bs_max", 0) or 0)
     target_fp_eff_bs = max(1, int(args.batch_size)) * grad_accum
     selective_ckpt_req = bool(getattr(args, "selective_grad_checkpoint", False)) and bool(args.grad_checkpoint)
@@ -14525,6 +14533,24 @@ def run_train_v2(args: argparse.Namespace) -> Dict[str, Any]:
                 wsd_decay_frac=float(args.wsd_decay_frac),
                 enabled=aux_cooldown_decay,
             )
+            if (
+                jit_render_pool is not None
+                and _base_symbol_soup_prob > 0.0
+                and (not _symbol_soup_cooldown_decayed)
+                and wsd_decay_steps > 0
+                and wsd_decay_start > 0
+                and step >= wsd_decay_start
+            ):
+                _decayed_soup = round(_base_symbol_soup_prob / 4.0, 6)
+                _upd_soup = getattr(jit_render_pool, "update_weights", None)
+                if callable(_upd_soup):
+                    _upd_soup(symbol_soup_prob=_decayed_soup)
+                _symbol_soup_cooldown_decayed = True
+                print(
+                    f"  [UniOMRv2 symbol-soup cooldown @ step {step}] decayed online_jit_symbol_soup_prob "
+                    f"{_base_symbol_soup_prob:.4f} -> {_decayed_soup:.4f} (4x WSD cooldown calibration)",
+                    flush=True,
+                )
 
             kd_stop_frac = float(getattr(args, "kd_stop_frac", 1.0))
             stop_frac_step = (
@@ -16795,6 +16821,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
         type=str,
         default="",
         help="Optional path to deficits.json loaded via DeficitJitController to set AsyncJitRenderPool printed_weights & hw_sim_prob (default: '')",
+    )
+    p.add_argument(
+        "--online-jit-symbol-soup-prob",
+        type=float,
+        default=0.0,
+        help="Probability of generating a grammar-valid uniform-coverage symbol_soup score (routed across hw_sim ~45%%, Verovio ~35%%, MuseScore ~20%%) inside --online-jit-render; auto-decays 4x during WSD cooldown (default: 0.0)",
     )
     p.add_argument(
         "--real-hw-photo-aug-prob",

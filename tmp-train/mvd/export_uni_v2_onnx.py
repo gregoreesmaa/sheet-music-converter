@@ -2799,27 +2799,45 @@ def _convert_fp16_mixed(
         keep_nodes = list(rope_fp32_nodes)
         if extra_keep_fp32_nodes:
             keep_nodes.extend(extra_keep_fp32_nodes)
-        fp16_proto = float16.convert_float_to_float16(
-            proto,
-            keep_io_types=True,
-            op_block_list=[
-                "Softmax",
-                "ReduceMean",
-                "Pow",
-                "Sqrt",
-                "Rsqrt",
-                "LayerNormalization",
-                "TopK",
-                "DequantizeLinear",
-                "Round",
-                "Floor",
-                "Ceil",
-                "AveragePool",
-                "MaxPool",
-                "CumSum",
-            ],
-            node_block_list=keep_nodes,
-        )
+        _orig_remove_cast = getattr(float16, "remove_unnecessary_cast_node", None)
+
+        def _safe_remove_unnecessary_cast_node(graph_proto):
+            if _orig_remove_cast is None:
+                return
+            try:
+                _orig_remove_cast(graph_proto)
+            except AttributeError:
+                # Upstream onnxconverter_common bug: step 5 assumes downstream_node
+                # is a single NodeProto instead of a list when a Cast fans out to >1 consumer.
+                pass
+
+        if _orig_remove_cast is not None:
+            float16.remove_unnecessary_cast_node = _safe_remove_unnecessary_cast_node
+        try:
+            fp16_proto = float16.convert_float_to_float16(
+                proto,
+                keep_io_types=True,
+                op_block_list=[
+                    "Softmax",
+                    "ReduceMean",
+                    "Pow",
+                    "Sqrt",
+                    "Rsqrt",
+                    "LayerNormalization",
+                    "TopK",
+                    "DequantizeLinear",
+                    "Round",
+                    "Floor",
+                    "Ceil",
+                    "AveragePool",
+                    "MaxPool",
+                    "CumSum",
+                ],
+                node_block_list=keep_nodes,
+            )
+        finally:
+            if _orig_remove_cast is not None:
+                float16.remove_unnecessary_cast_node = _orig_remove_cast
         if fp16_io_names:
             _retype_io_to_fp16(fp16_proto, fp16_io_names)
         _repair_fp16_range_inputs(fp16_proto, proto)
@@ -4117,8 +4135,8 @@ def parse_targets(spec: str) -> List[str]:
         t = item.strip()
         if not t:
             continue
-        if t not in VALID_TARGETS:
-            raise ValueError(f"Unknown target '{t}' (valid: {', '.join(VALID_TARGETS)}, all)")
+        if t not in VALID_TARGETS and t != "webgpu_fp16":
+            raise ValueError(f"Unknown target '{t}' (valid: {', '.join(VALID_TARGETS)}, webgpu_fp16, all)")
         if t not in out:
             out.append(t)
     if not out:
@@ -4328,6 +4346,26 @@ def export_all_targets(
                 export_prose_head=export_prose_head,
                 exclude_encoder_conv_from_int8=exclude_encoder_conv_from_int8,
             )
+        elif target == "webgpu_fp16":
+            wg_chunk_q = int(webgpu_chunked_sdpa_q)
+            use_wg_chunked = wg_chunk_q > 0
+            entry = _export_dynamic_target(
+                model,
+                cfg,
+                out_dir / "webgpu_fp16",
+                target_name="webgpu_fp16",
+                opset=opset,
+                use_chunked_sdpa=use_wg_chunked,
+                attn_chunk_q=wg_chunk_q if use_wg_chunked else attn_chunk_q,
+                quantize=quantize,
+                quant_mode="fp16",
+                block_size=block_size,
+                is_symmetric=is_symmetric,
+                dummy_hw=dummy_hw,
+                export_sys_count_head=export_sys_count_head,
+                export_prose_head=export_prose_head,
+                exclude_encoder_conv_from_int8=exclude_encoder_conv_from_int8,
+            )
         elif target == "npu":
             entry = _export_npu_target(
                 model,
@@ -4398,7 +4436,7 @@ def export_all_targets(
         )
     text_decoder_exported = text_decoder_meta is not None
     for _t_name, _t_entry in target_entries.items():
-        if isinstance(_t_entry, dict) and _t_name in ("webgpu", "cpu"):
+        if isinstance(_t_entry, dict) and _t_name in ("webgpu", "webgpu_fp16", "cpu"):
             _t_entry["has_text_span_decoder"] = bool(text_decoder_exported)
     vocab_meta = build_vocab_json_v2(
         cfg,
@@ -5210,6 +5248,26 @@ def export_v2_bundle(
                 "prose_layout_outputs": list(PROSE_LAYOUT_OUTPUT_NAMES) if has_prose_layout_head_wg else [],
             }
 
+        elif target == "webgpu_fp16":
+            wg_chunk_q = int(webgpu_chunked_sdpa_q)
+            use_wg_chunked = wg_chunk_q > 0
+            entry = _export_dynamic_target(
+                model,
+                cfg,
+                out_dir / "webgpu_fp16",
+                target_name="webgpu_fp16",
+                opset=opset,
+                use_chunked_sdpa=use_wg_chunked,
+                attn_chunk_q=wg_chunk_q if use_wg_chunked else attn_chunk_q,
+                quantize=quantize,
+                quant_mode="fp16",
+                block_size=block_size,
+                is_symmetric=is_symmetric,
+                dummy_hw=dummy_hw,
+                export_sys_count_head=export_sys_count_head,
+                export_prose_head=export_prose_head,
+                exclude_encoder_conv_from_int8=exclude_encoder_conv_from_int8,
+            )
         elif target == "npu":
             npu_dir = out_dir / "npu"
             npu_dir.mkdir(parents=True, exist_ok=True)
