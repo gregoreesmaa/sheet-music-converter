@@ -1975,6 +1975,157 @@ class UniOMRv2DecoderDynamicONNX(nn.Module):
         return (logits, *mtp_logits, *present_ks, *present_vs)
 
 
+class UniOMRv2TextDecoderDynamicONNX(UniOMRv2DecoderDynamicONNX):
+    """Variable-T GQA KV-cached Layer-3 UTF-8 byte text-span decoder.
+
+    Reuses the shared ``dec_layers`` + ``dec_norm`` trunk with
+    ``tok_emb_text`` and ``lm_head_text`` (no MTP heads, no ``text_mode_gate``).
+
+    Inputs:
+      - ``text_tok_id``: int64 ``(1, T)``
+      - ``step_pos``: int64 ``(1,)``
+      - ``past_k_0..L-1``, ``past_v_0..L-1``: float32 ``(1, self_kv_heads, past_len, head_dim)``
+      - ``cross_k_0..L-1``, ``cross_v_0..L-1``: float32
+      - ``mem_y_norm`` (optional, when ``use_query_spatial_bias=True``): float32 ``(1, n_mem)``
+    Outputs:
+      - ``text_logits``: float32 ``(1, T, text_vocab_size)``
+      - ``present_k_0..L-1``, ``present_v_0..L-1``: float32 ``(1, self_kv_heads, step_pos + T, head_dim)``
+    """
+
+    def __init__(self, model: uni_omr_v2.UniOMRv2Net) -> None:
+        if getattr(model, "tok_emb_text", None) is None or getattr(model, "lm_head_text", None) is None:
+            raise ValueError("Model does not have tok_emb_text / lm_head_text for text_decoder export")
+        super().__init__(model)
+        self.tok_emb = model.tok_emb_text
+        self.lm_head = model.lm_head_text
+        self.mtp_heads = nn.ModuleList()
+        self.use_chained_mtp = False
+        self.text_mode_gate = None
+
+
+def export_text_decoder_onnx(
+    model: uni_omr_v2.UniOMRv2Net,
+    cfg: uni_omr_v2.UniOMRv2Config,
+    out_path: Path,
+    *,
+    opset: int = 17,
+    quantize: bool = True,
+    quant_mode: str = "int4",
+    block_size: int = 64,
+    is_symmetric: bool = True,
+) -> Dict[str, Any]:
+    """Export the shared-trunk Layer-3 UTF-8 byte ``text_decoder.onnx``."""
+    out_path = Path(out_path)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    text_wrapper = UniOMRv2TextDecoderDynamicONNX(model).eval()
+
+    n_dec = int(cfg.n_dec_layers)
+    n_heads = int(cfg.n_heads)
+    head_dim = int(cfg.d_model) // n_heads
+    self_kv_heads = _yoco_self_kv_heads(cfg)
+    cross_kv_heads = _yoco_cross_kv_heads(cfg)
+    cross_k_pack_heads, cross_k_pack_width = _cross_k_pack_dims(cfg)
+    has_query_spatial_bias = bool(text_wrapper.use_query_spatial_bias)
+
+    # Trace with past_len=3, step_pos=2, T=2 so seq_len, past_len, and total_len all stay dynamic.
+    text_bos_id = min(256, int(text_wrapper.lm_head.out_features) - 1)
+    dummy_toks = torch.full((1, 2), text_bos_id, dtype=torch.long)
+    dummy_pos = torch.tensor([2], dtype=torch.long)
+    dummy_past_ks = [torch.zeros(1, self_kv_heads, 3, head_dim, dtype=torch.float32) for _ in range(n_dec)]
+    dummy_past_vs = [torch.zeros(1, self_kv_heads, 3, head_dim, dtype=torch.float32) for _ in range(n_dec)]
+    dummy_cross_ks = [torch.zeros(1, cross_k_pack_heads, 16, cross_k_pack_width, dtype=torch.float32) for _ in range(n_dec)]
+    dummy_cross_vs = [torch.zeros(1, cross_kv_heads, 16, head_dim, dtype=torch.float32) for _ in range(n_dec)]
+
+    in_names = (
+        ["text_tok_id", "step_pos"]
+        + [f"past_k_{i}" for i in range(n_dec)]
+        + [f"past_v_{i}" for i in range(n_dec)]
+        + [f"cross_k_{i}" for i in range(n_dec)]
+        + [f"cross_v_{i}" for i in range(n_dec)]
+        + (["mem_y_norm"] if has_query_spatial_bias else [])
+    )
+    out_names = (
+        ["text_logits"]
+        + [f"present_k_{i}" for i in range(n_dec)]
+        + [f"present_v_{i}" for i in range(n_dec)]
+    )
+    dyn_axes: Dict[str, Dict[int, str]] = {
+        "text_tok_id": {1: "seq_len"},
+        "text_logits": {1: "seq_len"},
+    }
+    if has_query_spatial_bias:
+        dyn_axes["mem_y_norm"] = {1: "n_mem"}
+    for i in range(n_dec):
+        dyn_axes[f"past_k_{i}"] = {2: "past_len"}
+        dyn_axes[f"past_v_{i}"] = {2: "past_len"}
+        dyn_axes[f"cross_k_{i}"] = {2: "n_mem"}
+        dyn_axes[f"cross_v_{i}"] = {2: "n_mem"}
+        dyn_axes[f"present_k_{i}"] = {2: "total_len"}
+        dyn_axes[f"present_v_{i}"] = {2: "total_len"}
+
+    fp32_path = out_path.with_name(f".{out_path.stem}_fp32.onnx")
+    tmp_path = out_path.with_name(f".{out_path.stem}.onnx.tmp")
+    quant_format = "fp32"
+    try:
+        args_dyn: Tuple[torch.Tensor, ...] = (
+            dummy_toks,
+            dummy_pos,
+            *dummy_past_ks,
+            *dummy_past_vs,
+            *dummy_cross_ks,
+            *dummy_cross_vs,
+            *([torch.zeros(1, 16, dtype=torch.float32)] if has_query_spatial_bias else []),
+        )
+        with torch.no_grad():
+            torch.onnx.export(
+                text_wrapper,
+                args_dyn,
+                str(fp32_path),
+                input_names=in_names,
+                output_names=out_names,
+                dynamic_axes=dyn_axes,
+                opset_version=opset,
+                do_constant_folding=True,
+                dynamo=False,
+            )
+        if quantize:
+            if quant_mode == "int4":
+                _quantize_webgpu_int4(
+                    fp32_path,
+                    tmp_path,
+                    block_size=block_size,
+                    is_symmetric=is_symmetric,
+                    compress_conv_int8=False,
+                )
+                os.replace(tmp_path, out_path)
+                quant_format = f"int4_sym_b{block_size}" if is_symmetric else f"int4_matmul_nbits_b{block_size}"
+            elif quant_mode == "fp16":
+                if _convert_fp16_mixed(fp32_path, tmp_path):
+                    os.replace(tmp_path, out_path)
+                    quant_format = "fp16_mixed"
+                else:
+                    os.replace(fp32_path, out_path)
+            elif quant_mode == "int8_dynamic":
+                _quantize_cpu_dynamic_int8(fp32_path, tmp_path, op_types=("MatMul", "Gemm"))
+                os.replace(tmp_path, out_path)
+                quant_format = "int8_dynamic_quint8"
+            else:
+                os.replace(fp32_path, out_path)
+        else:
+            os.replace(fp32_path, out_path)
+    finally:
+        fp32_path.unlink(missing_ok=True)
+        tmp_path.unlink(missing_ok=True)
+
+    return {
+        "file": out_path.name,
+        "bytes": int(out_path.stat().st_size),
+        "quant_format": quant_format,
+        "text_vocab_size": int(text_wrapper.lm_head.out_features),
+        "use_query_spatial_bias": has_query_spatial_bias,
+    }
+
+
 # ---------------------------------------------------------------------------
 # 3. Static Ring-Buffer KV Decoder Wrapper (NPU: 100% Constant Shapes)
 # ---------------------------------------------------------------------------
@@ -4148,6 +4299,7 @@ def export_all_targets(
     export_prose_head: bool = True,
     exclude_encoder_conv_from_int8: bool = False,
     export_tag_insert_editor: bool = True,
+    export_text_decoder: bool = True,
 ) -> Dict[str, Any]:
     _assert_no_unsupported_iter15_flags(cfg, model=model)
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -4219,7 +4371,35 @@ def export_all_targets(
         )
         target_entries[target] = entry
 
-    text_decoder_exported = False
+    text_decoder_meta: Optional[Dict[str, Any]] = None
+    if (
+        bool(export_text_decoder)
+        and bool(getattr(cfg, "bekern_full", False))
+        and getattr(model, "tok_emb_text", None) is not None
+        and getattr(model, "lm_head_text", None) is not None
+    ):
+        t_td0 = time.perf_counter()
+        td_quant_mode = "fp16" if fp16 else ("int4" if quantize else "fp32")
+        text_decoder_meta = export_text_decoder_onnx(
+            model,
+            cfg,
+            out_dir / "text_decoder.onnx",
+            opset=int(opset),
+            quantize=bool(quantize),
+            quant_mode=td_quant_mode,
+            block_size=int(block_size),
+            is_symmetric=bool(is_symmetric),
+        )
+        dt_td = time.perf_counter() - t_td0
+        print(
+            f"[export-v2] text_decoder quant={text_decoder_meta['quant_format']} "
+            f"size={text_decoder_meta['bytes'] / (1024 * 1024):.2f}MB ({dt_td:.1f}s)",
+            flush=True,
+        )
+    text_decoder_exported = text_decoder_meta is not None
+    for _t_name, _t_entry in target_entries.items():
+        if isinstance(_t_entry, dict) and _t_name in ("webgpu", "cpu"):
+            _t_entry["has_text_span_decoder"] = bool(text_decoder_exported)
     vocab_meta = build_vocab_json_v2(
         cfg,
         ckpt_vocab=ckpt_vocab,
@@ -4277,6 +4457,7 @@ def export_all_targets(
             "has_text_mode_gate": bool(getattr(cfg, "bekern_full", False))
             and (getattr(model, "text_mode_gate", None) is not None),
             "has_text_span_decoder": bool(text_decoder_exported),
+            "text_decoder_file": "text_decoder.onnx" if text_decoder_exported else None,
             "has_sys_count_head": has_sys_count_head,
             "has_upgear_head": has_upgear_head,
             "has_system_ribbon_head": has_system_ribbon_head,

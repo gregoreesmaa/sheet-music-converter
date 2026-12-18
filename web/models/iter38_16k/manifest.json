@@ -22,7 +22,7 @@
     "vocab_size": 760,
     "bekern_full": true,
     "has_text_mode_gate": true,
-    "has_text_span_decoder": false,
+    "has_text_span_decoder": true,
     "has_sys_count_head": true,
     "has_upgear_head": false,
     "has_system_ribbon_head": false,
@@ -58,7 +58,8 @@
     "text_vocab_size": 259,
     "mtp_k": 4,
     "max_mem_tokens": 4096,
-    "aniso_patch_merger": true
+    "aniso_patch_merger": true,
+    "text_decoder_file": "text_decoder.onnx"
   },
   "targets": {
     "webgpu": {
@@ -91,7 +92,7 @@
       "is_symmetric": true,
       "chunked_sdpa_q": 256,
       "has_text_mode_gate": true,
-      "has_text_span_decoder": false,
+      "has_text_span_decoder": true,
       "has_sys_count_head": true,
       "has_prose_layout_head": true,
       "prose_layout_outputs": [
@@ -131,7 +132,7 @@
       "is_symmetric": false,
       "chunked_sdpa_q": 256,
       "has_text_mode_gate": true,
-      "has_text_span_decoder": false,
+      "has_text_span_decoder": true,
       "has_sys_count_head": true,
       "has_prose_layout_head": true,
       "prose_layout_outputs": [

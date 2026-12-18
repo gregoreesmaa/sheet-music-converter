@@ -780,6 +780,7 @@ export async function runTextSpanDecodeLoop({
   pastV,
   crossK,
   crossV,
+  memYNorm = null,
   stepPos,
   maxLen = null,
   enableUtf8Mask = true,
@@ -828,6 +829,9 @@ export async function runTextSpanDecodeLoop({
         feeds[`past_v_${i}`] = curV[i];
         feeds[`cross_k_${i}`] = crossK[i];
         feeds[`cross_v_${i}`] = crossV[i];
+      }
+      if (memYNorm && (!Array.isArray(textDecoderSession?.inputNames) || textDecoderSession.inputNames.includes('mem_y_norm'))) {
+        feeds.mem_y_norm = memYNorm;
       }
 
       let out = null;

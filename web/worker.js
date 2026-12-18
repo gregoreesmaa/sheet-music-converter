@@ -3174,7 +3174,7 @@ async function ensureTextDecoderSession() {
   const extraOpts = {};
   if (provider === 'webgpu') {
     const nLayers = state.vocab?.nDecLayers || 12;
-    const outLoc = { text_logits: 'cpu', next_text_emb: 'gpu-buffer' };
+    const outLoc = { text_logits: 'cpu' };
     for (let i = 0; i < nLayers; i++) {
       outLoc[`present_k_${i}`] = 'gpu-buffer';
       outLoc[`present_v_${i}`] = 'gpu-buffer';
@@ -3301,6 +3301,9 @@ export async function hydrateLayer3TextSpans({
             feeds[`cross_k_${i}`] = crossK[i];
             feeds[`cross_v_${i}`] = crossV[i];
           }
+          if (encOutputs?.mem_y_norm && (!Array.isArray(decoderSession?.inputNames) || decoderSession.inputNames.includes('mem_y_norm'))) {
+            feeds.mem_y_norm = encOutputs.mem_y_norm;
+          }
           try {
             const out = await decoderSession.run(feeds);
             const nextK = new Array(nLayers);
@@ -3337,6 +3340,7 @@ export async function hydrateLayer3TextSpans({
         pastV: prefillV,
         crossK,
         crossV,
+        memYNorm: encOutputs?.mem_y_norm ?? null,
         stepPos: prefillPos,
         shouldCancel,
       });
@@ -4167,7 +4171,7 @@ async function handleInit(msg = {}) {
         state.useMtp = state.mtpK >= 2 && (selected.kvMode !== 'static_ring_buffer' || selected.staticDecT === 4);
       }
 
-      state.textDecoderFile = null;
+      state.textDecoderFile = resolveManifestTextDecoderFile(v2Manifest, state.v2Target);
       state.modelsReady = true;
       const requestedMaxDim = Math.max(Number(state.vocab.maxDim || state.modelIo.max_dim || 1536), 1536);
       const safeDimInfo = computeSafeWebGpuMaxDim({
@@ -4430,13 +4434,39 @@ async function encodeAndDecodeCanvasBand(bandRgba, bandW, bandH, opts = {}) {
       }
     }
 
-    const finalTokens = stoppedByLoop ? trimToCleanBoundary(generatedTokens) : generatedTokens;
-    const finalEntropies = generatedEntropies.slice(0, finalTokens.length);
+    let finalTokens = stoppedByLoop ? trimToCleanBoundary(generatedTokens) : generatedTokens;
+    const finalIds = generatedIds.slice(0, finalTokens.length);
+    let finalEntropies = generatedEntropies.slice(0, finalTokens.length);
+
+    if (state.textDecoderFile && finalTokens.length > 0 && !isCancelled()) {
+      const hydRes = await hydrateLayer3TextSpans({
+        tokens: finalTokens,
+        tokenIds: finalIds,
+        entropies: finalEntropies,
+        bosId,
+        ort,
+        decoderSession: state.decoderSession,
+        getTextDecoderSession: ensureTextDecoderSession,
+        encOutputs,
+        nLayers,
+        nKvHeads,
+        headDim,
+        kvMode: state.v2Target?.kvMode || 'dynamic_slice',
+        staticDecT: state.v2Target?.staticDecT || null,
+        shouldCancel: isCancelled,
+      });
+      if (hydRes && Array.isArray(hydRes.tokens) && hydRes.hydratedSpans > 0) {
+        finalTokens = hydRes.tokens;
+        if (Array.isArray(hydRes.entropies)) {
+          finalEntropies = hydRes.entropies;
+        }
+      }
+    }
 
     return {
       cancelled: false,
       tokens: finalTokens,
-      ids: generatedIds.slice(0, finalTokens.length),
+      ids: finalIds,
       entropies: finalEntropies,
       prose_boxes: Array.isArray(v2Res.prose_boxes) ? v2Res.prose_boxes : [],
       stoppedByLoop,

@@ -768,7 +768,7 @@
   "sys_id": 264,
   "vocab_size": 760,
   "bekern_full": true,
-  "has_text_span_decoder": false,
+  "has_text_span_decoder": true,
   "music_vocab_end": 471,
   "mode_gate_conf_thresh": 0.75,
   "max_dim": 1536,
