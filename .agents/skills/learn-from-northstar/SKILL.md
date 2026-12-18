@@ -76,6 +76,13 @@ Spawn **6 parallel read-only CPU subagents** (`typeName: "self"`, explicit const
    - Run/read `omr_northstar.compare` piece-by-piece differentials against every evaluated competitor (`homr`, `Audiveris`, `oemer`, etc.).
    - Isolate the exact pieces, domains, and axes where competitors still beat UniOMR — and diagnose **why** (layout/staff-count stability, archival contrast robustness, expressive symbols, MusicXML validity, or negative-control rejection).
 
+## Step 2b — Absolute Weakest-Works Visual Eyeball Swarm (MANDATORY, Up to 3 Subagents)
+
+In addition to comparing regressions against previous iterations, **ALWAYS** pick out the **absolute weakest-scoring works across all 4 domains** (`CDR`, `RWP`, `ALS`, `HWM` — regardless of whether they regressed vs the prior iter!) and spawn **up to 3 parallel read-only CPU subagents** (partitioned cleanly by work/domain so each subagent inspects unique works with zero overlap):
+- Visually **eyeball the actual input PNGs (`read_file`)** alongside GT MusicXML, predicted `beKern`, and exported MusicXML.
+- Diagnose **why** each weakest work scores poorly in absolute terms (e.g., dense 20–52 staff layout, handwriting ink/spacing, unusual notation/clefs/tuplets/repeats, OCR/layout misses, compiler/schema gaps).
+- Propose concrete, non-whack-a-mole **next-iteration improvements** (data, architecture, representation, inference, or compiler) ranked by expected Q/NS lift.
+
 ---
 
 ## Anti-Whack-a-Mole & Recurrence Escalation Protocol (MANDATORY)
