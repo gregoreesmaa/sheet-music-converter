@@ -46,7 +46,7 @@ The following external tools are used **strictly offline** during synthetic trai
 
 For our full commercial-clean provenance policy, institutional allowlist, quarantine register, and EU AI Act Art. 53(1)(d) ledger format, see [`docs/DATA_PROVENANCE_AND_LEGALITY.md`](docs/DATA_PROVENANCE_AND_LEGALITY.md).
 
-### CC-BY-4.0 (Attribution Required)
+### CC-BY-4.0 (Attribution Required — [License Text](https://creativecommons.org/licenses/by/4.0/))
 - **Fryderyk Chopin Institute (Narodowy Instytut Fryderyka Chopina / NIFC):**
   - `chopinscores.org` (`nifc-chopin-repo`) — NIFC Chopin digital score repository, licensed under Creative Commons Attribution 4.0 International (CC-BY-4.0).
   - `polishscores.org` (`pl-wnifc/humdrum-polish-scores`) — Humdrum Polish Scores corpus, licensed under Creative Commons Attribution 4.0 International (CC-BY-4.0).
