@@ -2095,4 +2095,176 @@ def test_render_lilypond_page_lifts_staves_cap_to_52_with_staff_size_scaling(tmp
     assert captured_styles == []
 
 
+def _write_test_multipart_musicxml(path: Path, n_parts: int = 12, n_bars: int = 4) -> Path:
+    pl = "\n".join(
+        f'    <score-part id="P{i + 1}"><part-name>Inst{i + 1}</part-name></score-part>'
+        for i in range(n_parts)
+    )
+    parts_xml = []
+    for p_i in range(n_parts):
+        ms = []
+        for m_i in range(1, n_bars + 1):
+            attrs = (
+                "<attributes><divisions>4</divisions><key><fifths>0</fifths></key>"
+                "<time><beats>4</beats><beat-type>4</beat-type></time>"
+                "<clef><sign>G</sign><line>2</line></clef></attributes>"
+                if m_i == 1
+                else ""
+            )
+            ms.append(
+                f'    <measure number="{m_i}">{attrs}'
+                "<note><pitch><step>C</step><octave>4</octave></pitch><duration>16</duration><voice>1</voice><type>whole</type></note>"
+                "</measure>"
+            )
+        parts_xml.append(f'  <part id="P{p_i + 1}">\n' + "\n".join(ms) + "\n  </part>")
+    path.write_text(
+        '<?xml version="1.0" encoding="UTF-8"?>\n'
+        '<score-partwise version="3.1">\n'
+        f'  <part-list>\n{pl}\n  </part-list>\n'
+        + "\n".join(parts_xml)
+        + "\n</score-partwise>\n",
+        encoding="utf-8",
+    )
+    return path
+
+
+def test_orch_stacker_wired_into_async_jit_renderer_with_safe_fallback(tmp_path: Path) -> None:
+    """AsyncJitRenderPool & _dispatch_printed_item wire jit_orch_stacker deterministically with safe fallback."""
+    # 1. Default orch_stack_prob=0.05, custom override, worker kwarg forwarding, hot-reload, stats
+    cat_path = tmp_path / "cat_orch.jsonl"
+    cat_path.write_text("", encoding="utf-8")
+
+    pool_def = ajr.AsyncJitRenderPool(catalog_path=cat_path, n_workers=0, max_queue_size=8, seed=11)
+    try:
+        assert pool_def.orch_stack_prob == pytest.approx(0.05)
+        st = pool_def.stats()
+        assert st["orch_stack_prob"] == pytest.approx(0.05)
+        assert st["orch_stacked"] == 0
+    finally:
+        pool_def.close()
+
+    captured_kwargs: List[Dict[str, Any]] = []
+
+    class _DummyProc:
+        def __init__(self, *args: Any, **kwargs: Any) -> None:
+            captured_kwargs.append(dict(kwargs.get("kwargs") or {}))
+
+        def start(self) -> None:
+            return None
+
+        def is_alive(self) -> bool:
+            return False
+
+        def join(self, timeout: float = 0.0) -> None:
+            return None
+
+    pool_custom = ajr.AsyncJitRenderPool(
+        catalog_path=cat_path,
+        n_workers=2,
+        max_queue_size=8,
+        seed=22,
+        orch_stack_prob=0.18,
+        temp_dir=tmp_path / "pool_orch",
+    )
+    try:
+        assert pool_custom.orch_stack_prob == pytest.approx(0.18)
+        with mock.patch.object(pool_custom._ctx, "Process", side_effect=_DummyProc):
+            pool_custom.start()
+        assert len(captured_kwargs) == 2
+        assert all(kw["orch_stack_prob"] == pytest.approx(0.18) for kw in captured_kwargs)
+        assert all(kw["orch_stacked_cnt"] is pool_custom._orch_stacked_cnt for kw in captured_kwargs)
+        pool_custom.update_weights(orch_stack_prob=0.25)
+        assert pool_custom.orch_stack_prob == pytest.approx(0.25)
+        hot_payload = json.loads((pool_custom._temp_dir / "_hot_weights.json").read_text(encoding="utf-8"))
+        assert hot_payload["orch_stack_prob"] == pytest.approx(0.25)
+    finally:
+        pool_custom.close()
+
+    # 2. _build_orch_stack_donor_pools + _maybe_build_orch_stacked_entry (deterministic 20-52st XML)
+    d1 = _write_test_multipart_musicxml(tmp_path / "donor1.musicxml", n_parts=12, n_bars=4)
+    d2 = _write_test_multipart_musicxml(tmp_path / "donor2.musicxml", n_parts=14, n_bars=4)
+    donor_rows = [
+        {"path": str(d1), "format": "musicxml", "work_id": "d1", "source": "openscore_orchestra", "era": "19c", "n_staves": 12},
+        {"path": str(d2), "format": "musicxml", "work_id": "d2", "source": "openscore_orchestra", "era": "20c_21c", "n_staves": 14},
+    ]
+    pools = ajr._build_orch_stack_donor_pools(donor_rows)
+    assert len(pools[0]) == 2 and len(pools[1]) == 2
+
+    e1 = ajr._maybe_build_orch_stacked_entry(random.Random(101), pools, tmp_path / "st1", seed=909, target_parts_range=(20, 52))
+    e2 = ajr._maybe_build_orch_stacked_entry(random.Random(101), pools, tmp_path / "st2", seed=909, target_parts_range=(20, 52))
+    assert e1 is not None and e2 is not None
+    assert 20 <= e1["n_staves"] <= 52
+    assert Path(e1["path"]).read_text(encoding="utf-8") == Path(e2["path"]).read_text(encoding="utf-8")
+
+    # Safe fallback returns None when donors are absent on disk or < 2 candidates
+    empty_pools = ajr._build_orch_stack_donor_pools([{"path": str(tmp_path / "missing.musicxml"), "format": "musicxml", "n_staves": 12}])
+    assert ajr._maybe_build_orch_stacked_entry(random.Random(1), empty_pools, tmp_path / "st_empty", seed=1) is None
+
+    # 3. _dispatch_printed_item with orch_stack_prob=1.0 routes stacked 20-52st score and classifies to printed_orch_8plus
+    seen_entries: List[Dict[str, Any]] = []
+
+    def _fake_vrv_capture(score_entry: Dict[str, Any], out_png: Path, seed: int, **kwargs: Any) -> Dict[str, Any]:
+        seen_entries.append(dict(score_entry))
+        _make_clean_sheet().save(out_png)
+        return ajr._attach_micro_v6(
+            {
+                "image_path": str(out_png),
+                "bekern": "<schema:full> <sys> " + " ".join(["<staff> clef-G-2 quarter C 4 bar"] * int(score_entry.get("n_staves", 1))),
+                "domain": "printed",
+                "renderer": "verovio",
+                "work_id": str(score_entry.get("work_id", "w")),
+                "render_ms": 10.0,
+                "meta": {"engraver": "verovio_v2"},
+            }
+        )
+
+    with mock.patch.object(ajr, "render_verovio_page", side_effect=_fake_vrv_capture):
+        item, fb = ajr._dispatch_printed_item(
+            rng=random.Random(7),
+            printed_weights={"verovio": 1.0},
+            vrv_pool=donor_rows,
+            ms_pool=donor_rows,
+            ms_buffer=[],
+            temp_dir=tmp_path,
+            out_png=tmp_path / "stacked_pr.png",
+            draw_seed=777,
+            aser_bin=ajr.DEFAULT_ASER_BIN,
+            timeout_sec=20.0,
+            orch_stack_prob=1.0,
+            orch_donor_pools=pools,
+        )
+    assert item is not None
+    assert fb is False
+    assert seen_entries[0]["source"] == "jit_orch_stacker"
+    assert 20 <= item["meta"]["n_staves"] <= 52
+    assert isinstance(item["meta"].get("orch_stack"), dict)
+    assert ajr._classify_rendered_tail_subqueue(item) == "printed_orch_8plus"
+
+    # 4. Safe fallback to normal catalog entry when stacking yields None
+    seen_entries.clear()
+    missing_pools = (
+        [{"path": str(tmp_path / "nonexistent.musicxml"), "format": "musicxml", "n_staves": 12}],
+        [{"path": str(tmp_path / "nonexistent.musicxml"), "format": "musicxml", "n_staves": 12}],
+    )
+    with mock.patch.object(ajr, "render_verovio_page", side_effect=_fake_vrv_capture):
+        fallback_item, _ = ajr._dispatch_printed_item(
+            rng=random.Random(8),
+            printed_weights={"verovio": 1.0},
+            vrv_pool=donor_rows,
+            ms_pool=donor_rows,
+            ms_buffer=[],
+            temp_dir=tmp_path,
+            out_png=tmp_path / "fallback_pr.png",
+            draw_seed=778,
+            aser_bin=ajr.DEFAULT_ASER_BIN,
+            timeout_sec=20.0,
+            orch_stack_prob=1.0,
+            orch_donor_pools=missing_pools,
+        )
+    assert fallback_item is not None
+    assert seen_entries[0]["work_id"] in ("d1", "d2")
+    assert "orch_stack" not in fallback_item["meta"]
+
+
+
 

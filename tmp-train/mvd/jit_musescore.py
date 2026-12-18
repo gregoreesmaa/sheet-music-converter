@@ -122,6 +122,7 @@ UTILITY_FONT_KEYS: Tuple[str, ...] = (
     "romanNumeralFontFace",
     "stickingFontFace",
     "stringNumberFontFace",
+    "tabFretNumberFontFace",
     "tupletFontFace",
     "user1FontFace",
     "user2FontFace",

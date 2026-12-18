@@ -115,6 +115,7 @@ VALID_MS470_TAGS = (
     "tempoMinDistance",
     "tempoAlignRightOfRehearsalMark",
     "tabFretPadding",
+    "tabFretNumberFontFace",
     "tabFretNumberFontSize",
     "tabFretNumberFontStyle",
     "showRhythmic",
@@ -178,9 +179,11 @@ def test_all_seven_publisher_archetypes_emit_valid_ms470_mss():
         assert style.findtext("musicalTextFont") == f"{m_font} Text"
 
         # Role-split text fonts present
+        assert "tabFretNumberFontFace" in jms.UTILITY_FONT_KEYS
         assert style.findtext("titleFontFace") == spec1["title_font"]
         assert style.findtext("lyricsOddFontFace") == spec1["body_font"]
         assert style.findtext("chordSymbolAFontFace") == spec1["utility_font"]
+        assert style.findtext("tabFretNumberFontFace") == spec1["utility_font"]
 
         # Valid pedalLineStyle value
         assert style.findtext("pedalLineStyle") in ("solid", "dashed", "dotted")
@@ -578,3 +581,13 @@ def test_min_empty_measures_guard_g1_manifold_and_concert_10x13():
     assert abs(mode_counts["uncoupled"] / n - 0.10) < 0.03
     assert 0.18 <= crowded_count / n <= 0.30
     assert seen_concert_10x13 is True
+
+
+def test_tab_fret_number_font_face_inherits_utility_font():
+    spec = jms.sample_publisher_style(seed=42, archetype="modern_jazz_realbook")
+    spec = dict(spec)
+    spec["utility_font"] = "MuseJazz Text"
+    root = ET.fromstring(jms.build_style_mss_xml(spec))
+    style = root.find("Style")
+    assert style is not None
+    assert style.findtext("tabFretNumberFontFace") == "MuseJazz Text"

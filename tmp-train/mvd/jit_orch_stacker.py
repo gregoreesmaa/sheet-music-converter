@@ -147,9 +147,14 @@ class _DonorWork:
     def total_staves(self) -> int:
         return sum(p.n_staves for p in self.parts)
 
-    def valid_windows(self, n_bars: int) -> List[Tuple[int, Tuple[int, int]]]:
-        """Return ``(start_idx, time_sig)`` for all contiguous ``n_bars`` windows with uniform meter."""
-        out: List[Tuple[int, Tuple[int, int]]] = []
+    def valid_windows(
+        self,
+        n_bars: int,
+        *,
+        allow_mixed_meter: bool = True,
+    ) -> List[Tuple[int, Tuple[Tuple[int, int], ...]]]:
+        """Return ``(start_idx, ts_seq)`` for contiguous ``n_bars`` windows with consistent meter/durations."""
+        out: List[Tuple[int, Tuple[Tuple[int, int], ...]]] = []
         n_m = len(self.measure_time_sigs)
         if n_m < n_bars:
             return out
@@ -158,17 +163,84 @@ class _DonorWork:
             if ts0[0] <= 0 or ts0[1] <= 0:
                 continue
             ok = True
+            seq: List[Tuple[int, int]] = []
             for off in range(n_bars):
                 idx = start + off
                 if idx in self.invalid_measure_indices:
                     ok = False
                     break
-                if self.measure_time_sigs[idx] != ts0:
+                ts_cur = self.measure_time_sigs[idx]
+                if ts_cur[0] <= 0 or ts_cur[1] <= 0:
                     ok = False
                     break
+                if (not allow_mixed_meter) and ts_cur != ts0:
+                    ok = False
+                    break
+                seq.append(ts_cur)
             if ok:
-                out.append((start, ts0))
+                out.append((start, tuple(seq)))
         return out
+
+
+def _measure_duration_ok(m_el: ET.Element, divisions: int, time_sig: Tuple[int, int]) -> bool:
+    """Verify measure musical duration matches ``time_sig`` under ``divisions``."""
+    beats, beat_type = time_sig
+    if divisions <= 0 or beats <= 0 or beat_type <= 0:
+        return False
+    expected_float = (float(divisions) * float(beats) * 4.0) / float(beat_type)
+    if expected_float <= 0.0:
+        return False
+
+    cursor = 0
+    max_cursor = 0
+    for ch in m_el:
+        tag = _local_tag(ch.tag)
+        if tag == "note":
+            if _find_child(ch, "grace") is not None:
+                continue
+            if _find_child(ch, "chord") is not None:
+                continue
+            rest_el = _find_child(ch, "rest")
+            dur_txt = _child_text(ch, "duration", "")
+            if rest_el is not None and (rest_el.attrib.get("measure") or "").strip().lower() == "yes":
+                if dur_txt:
+                    try:
+                        d = int(dur_txt)
+                    except ValueError:
+                        return False
+                else:
+                    d = int(round(expected_float))
+            else:
+                if not dur_txt:
+                    return False
+                try:
+                    d = int(dur_txt)
+                except ValueError:
+                    return False
+            if d < 0:
+                return False
+            cursor += d
+            if cursor > max_cursor:
+                max_cursor = cursor
+        elif tag == "backup":
+            try:
+                d = int(_child_text(ch, "duration", "0"))
+            except ValueError:
+                return False
+            cursor = max(0, cursor - max(0, d))
+        elif tag == "forward":
+            try:
+                d = int(_child_text(ch, "duration", "0"))
+            except ValueError:
+                return False
+            cursor += max(0, d)
+            if cursor > max_cursor:
+                max_cursor = cursor
+
+    if max_cursor <= 0:
+        return False
+    tol = 1 if (divisions >= 12 or abs(expected_float - round(expected_float)) > 1e-6) else 0
+    return abs(float(max_cursor) - expected_float) <= tol
 
 
 def _is_pickup_measure(m_el: ET.Element) -> bool:
@@ -223,10 +295,12 @@ def _parse_donor_work(root: ET.Element, work_id: str) -> Optional[_DonorWork]:
     if min_len < 2:
         return None
 
-    # Compute per-measure time signature and detect multirest / mid-bar time changes
+    # Compute per-measure time signature, detect multirest / polymeter / mid-bar changes,
+    # and enforce per-part bar duration consistency against each bar's meter.
     measure_time_sigs: List[Tuple[int, int]] = []
     invalid_bars: Set[int] = set()
     cur_ts: Tuple[int, int] = (4, 4)
+    part_divisions: Dict[str, int] = {pid: 1 for pid in ordered_pids}
 
     for m_idx in range(min_len):
         found_ts: Optional[Tuple[int, int]] = None
@@ -234,24 +308,44 @@ def _parse_donor_work(root: ET.Element, work_id: str) -> Optional[_DonorWork]:
         for pid in ordered_pids:
             m_el = part_measures_map[pid][m_idx]
             for attr in _find_children(m_el, "attributes"):
+                d_txt = _child_text(attr, "divisions", "")
+                if d_txt:
+                    try:
+                        part_divisions[pid] = max(1, int(d_txt))
+                    except ValueError:
+                        is_invalid = True
                 for ms in _find_children(attr, "measure-style"):
                     mr = _find_child(ms, "multiple-rest")
                     if mr is not None:
                         is_invalid = True
                 t_el = _find_child(attr, "time")
                 if t_el is not None:
-                    try:
-                        b = int(_child_text(t_el, "beats", "0"))
-                        bt = int(_child_text(t_el, "beat-type", "0"))
-                        if b > 0 and bt > 0:
-                            if found_ts is None:
-                                found_ts = (b, bt)
-                            elif found_ts != (b, bt):
-                                is_invalid = True
-                    except ValueError:
+                    if _find_child(t_el, "senza-misura") is not None:
                         is_invalid = True
+                    beats_els = _find_children(t_el, "beats")
+                    bt_els = _find_children(t_el, "beat-type")
+                    if len(beats_els) != 1 or len(bt_els) != 1:
+                        is_invalid = True
+                    else:
+                        try:
+                            b = int((beats_els[0].text or "0").strip())
+                            bt = int((bt_els[0].text or "0").strip())
+                            if b > 0 and bt > 0:
+                                if found_ts is None:
+                                    found_ts = (b, bt)
+                                elif found_ts != (b, bt):
+                                    is_invalid = True
+                            else:
+                                is_invalid = True
+                        except ValueError:
+                            is_invalid = True
         if found_ts is not None:
             cur_ts = found_ts
+        if not is_invalid:
+            for pid in ordered_pids:
+                if not _measure_duration_ok(part_measures_map[pid][m_idx], part_divisions[pid], cur_ts):
+                    is_invalid = True
+                    break
         if is_invalid:
             invalid_bars.add(m_idx)
         measure_time_sigs.append(cur_ts)
@@ -391,13 +485,70 @@ def _prune_dangling_spanners(measures: List[ET.Element]) -> None:
                 m_owner.remove(d)
 
 
+SPARSE_ENTRY_PATTERNS: Tuple[str, ...] = (
+    "full_tacet",
+    "late_entry",
+    "early_exit",
+    "island",
+    "gap",
+)
+PARTIAL_SPARSE_PATTERNS: Tuple[str, ...] = (
+    "late_entry",
+    "early_exit",
+    "island",
+    "gap",
+)
+
+
+def _normalize_ts_seq(
+    expected_ts: Union[Tuple[int, int], Sequence[Tuple[int, int]]],
+    n_bars: int,
+) -> List[Tuple[int, int]]:
+    if (
+        isinstance(expected_ts, tuple)
+        and len(expected_ts) == 2
+        and isinstance(expected_ts[0], int)
+        and isinstance(expected_ts[1], int)
+    ):
+        return [(int(expected_ts[0]), int(expected_ts[1])) for _ in range(n_bars)]
+    seq = [(int(ts[0]), int(ts[1])) for ts in expected_ts]  # type: ignore[index]
+    if len(seq) != n_bars:
+        raise ValueError(f"Expected {n_bars} time signatures, got {len(seq)}")
+    return seq
+
+
+def _ensure_measure_time_element(m_el: ET.Element, target_ts: Tuple[int, int]) -> None:
+    """Ensure ``m_el`` contains an ``<attributes><time>`` matching ``target_ts``."""
+    attr = _find_child(m_el, "attributes")
+    if attr is None:
+        attr = ET.Element("attributes")
+        m_el.insert(0, attr)
+    t_el = _find_child(attr, "time")
+    if t_el is not None:
+        b_txt = _child_text(t_el, "beats", "")
+        bt_txt = _child_text(t_el, "beat-type", "")
+        if b_txt == str(target_ts[0]) and bt_txt == str(target_ts[1]):
+            return
+        attr.remove(t_el)
+    new_t = ET.Element("time")
+    ET.SubElement(new_t, "beats").text = str(target_ts[0])
+    ET.SubElement(new_t, "beat-type").text = str(target_ts[1])
+    # Insert after <key> if present, else after <divisions> or at start
+    insert_pos = 0
+    for idx, ch in enumerate(list(attr)):
+        if _local_tag(ch.tag) in ("divisions", "key"):
+            insert_pos = idx + 1
+    attr.insert(insert_pos, new_t)
+
+
 def _slice_donor_part_measures(
     donor_part: _DonorPart,
     m_start: int,
     n_bars: int,
-    expected_ts: Tuple[int, int],
-) -> Tuple[List[ET.Element], int, Tuple[int, int]]:
+    expected_ts: Union[Tuple[int, int], Sequence[Tuple[int, int]]],
+) -> Tuple[List[ET.Element], int, Tuple[Tuple[int, int], ...]]:
     """Extract ``n_bars`` measures starting at ``m_start``, synthesizing exact Measure 1 ``<attributes>``."""
+    ts_seq = _normalize_ts_seq(expected_ts, n_bars)
     divisions = 1
     key_el: Optional[ET.Element] = None
     time_el: Optional[ET.Element] = None
@@ -470,12 +621,17 @@ def _slice_donor_part_measures(
             else:
                 k_def = ET.SubElement(new_attr, "key")
                 ET.SubElement(k_def, "fifths").text = "0"
-            if time_el is not None:
+            t0 = ts_seq[0]
+            if (
+                time_el is not None
+                and _child_text(time_el, "beats", "") == str(t0[0])
+                and _child_text(time_el, "beat-type", "") == str(t0[1])
+            ):
                 new_attr.append(copy.deepcopy(time_el))
             else:
                 t_def = ET.SubElement(new_attr, "time")
-                ET.SubElement(t_def, "beats").text = str(expected_ts[0])
-                ET.SubElement(t_def, "beat-type").text = str(expected_ts[1])
+                ET.SubElement(t_def, "beats").text = str(t0[0])
+                ET.SubElement(t_def, "beat-type").text = str(t0[1])
             if staves_val > 1:
                 ET.SubElement(new_attr, "staves").text = str(staves_val)
             for snum in sorted(staff_details.keys()):
@@ -493,6 +649,9 @@ def _slice_donor_part_measures(
             for tnum in sorted(transpose_els.keys()):
                 new_attr.append(copy.deepcopy(transpose_els[tnum]))
             m_copy.insert(0, new_attr)
+        elif ts_seq[out_idx] != ts_seq[out_idx - 1]:
+            # Ensure every part emits the aligned mixed-meter <time> change at this bar
+            _ensure_measure_time_element(m_copy, ts_seq[out_idx])
 
         if out_idx == n_bars - 1:
             has_final_bar = any(
@@ -509,43 +668,142 @@ def _slice_donor_part_measures(
         sliced.append(m_copy)
 
     _prune_dangling_spanners(sliced)
-    return sliced, divisions, expected_ts
+    return sliced, divisions, tuple(ts_seq)
+
+
+def _sample_sparse_rest_mask(
+    n_bars: int,
+    pattern: str,
+    rng: random.Random,
+) -> List[bool]:
+    """Build a per-bar boolean rest mask (True = whole-measure rest) for ``pattern``."""
+    if n_bars <= 1 or pattern == "full_tacet":
+        return [True] * max(1, n_bars)
+
+    if pattern == "late_entry":
+        k_rest = rng.randint(1, n_bars - 1)
+        return [True] * k_rest + [False] * (n_bars - k_rest)
+
+    if pattern == "early_exit":
+        k_play = rng.randint(1, n_bars - 1)
+        return [False] * k_play + [True] * (n_bars - k_play)
+
+    if pattern == "island":
+        if n_bars == 2:
+            return [True, False] if rng.random() < 0.5 else [False, True]
+        active_idx = rng.randint(1, n_bars - 2) if rng.random() < 0.7 else rng.randrange(n_bars)
+        mask = [True] * n_bars
+        mask[active_idx] = False
+        return mask
+
+    # "gap" / intermittent rests
+    if n_bars == 2:
+        return [False, True] if rng.random() < 0.5 else [True, False]
+    if n_bars >= 4 and rng.random() < 0.35:
+        start_odd = rng.random() < 0.5
+        return [((i % 2) == (0 if start_odd else 1)) for i in range(n_bars)]
+    rest_idx = rng.randint(1, n_bars - 2)
+    mask = [False] * n_bars
+    mask[rest_idx] = True
+    return mask
+
+
+def _apply_part_rest_mask(
+    measures: List[ET.Element],
+    divisions: int,
+    time_sigs: Union[Tuple[int, int], Sequence[Tuple[int, int]]],
+    rest_mask: Sequence[bool],
+    *,
+    mark_staff_hidden: bool = False,
+    n_staves: int = 1,
+) -> None:
+    """Replace selected bars (where ``rest_mask[m_idx]`` is True) with aligned whole-measure rests."""
+    n_bars = len(measures)
+    if n_bars == 0:
+        return
+    ts_seq = _normalize_ts_seq(time_sigs, n_bars)
+    if len(rest_mask) != n_bars:
+        raise ValueError(f"rest_mask length {len(rest_mask)} != {n_bars}")
+
+    eff_divisions = divisions
+    all_rest = all(bool(r) for r in rest_mask)
+    eff_staves = max(1, int(n_staves))
+
+    for m_idx, m_el in enumerate(measures):
+        # Track running divisions across bars before deciding bar_dur
+        for attr in _find_children(m_el, "attributes"):
+            d_txt = _child_text(attr, "divisions", "")
+            if d_txt:
+                try:
+                    eff_divisions = max(1, int(d_txt))
+                except ValueError:
+                    pass
+        if not rest_mask[m_idx]:
+            continue
+
+        beats, beat_type = ts_seq[m_idx]
+        bar_dur = max(1, int(round(eff_divisions * float(beats) * (4.0 / max(1, beat_type)))))
+        # Preserve ALL <attributes> (Measure 1 setup + mid-slice <time>/<clef>/<key> changes) and <barline>
+        keep_attrs = _find_children(m_el, "attributes")
+        keep_bars = _find_children(m_el, "barline")
+        for ch in list(m_el):
+            m_el.remove(ch)
+
+        for a in keep_attrs:
+            if mark_staff_hidden and all_rest:
+                sd = _find_child(a, "staff-details")
+                if sd is None:
+                    ET.SubElement(a, "staff-details", {"print-object": "no"})
+                else:
+                    sd.attrib["print-object"] = "no"
+            m_el.append(a)
+
+        if m_idx > 0 and mark_staff_hidden and all_rest and not keep_attrs:
+            a = ET.SubElement(m_el, "attributes")
+            ET.SubElement(a, "staff-details", {"print-object": "no"})
+
+        for st_i in range(1, eff_staves + 1):
+            if st_i > 1:
+                bk = ET.SubElement(m_el, "backup")
+                ET.SubElement(bk, "duration").text = str(bar_dur)
+            note = ET.SubElement(m_el, "note")
+            ET.SubElement(note, "rest", {"measure": "yes"})
+            ET.SubElement(note, "duration").text = str(bar_dur)
+            ET.SubElement(note, "voice").text = str((st_i - 1) * 4 + 1)
+            if eff_staves > 1:
+                ET.SubElement(note, "staff").text = str(st_i)
+
+        for b in keep_bars:
+            m_el.append(b)
+
+    if not all_rest:
+        _prune_dangling_spanners(measures)
 
 
 def _make_part_tacet_cutaway(
     measures: List[ET.Element],
     divisions: int,
-    time_sig: Tuple[int, int],
+    time_sig: Union[Tuple[int, int], Sequence[Tuple[int, int]]],
     *,
     mark_staff_hidden: bool = False,
 ) -> None:
-    """Convert all bars of a single-staff part to whole-measure rests for cutaway choirs."""
-    beats, beat_type = time_sig
-    bar_dur = max(1, int(round(divisions * float(beats) * (4.0 / max(1, beat_type)))))
-    for m_idx, m_el in enumerate(measures):
-        # Preserve <attributes> on Measure 1 and final <barline>
-        keep_attrs = _find_children(m_el, "attributes") if m_idx == 0 else []
-        keep_bars = _find_children(m_el, "barline")
-        for ch in list(m_el):
-            m_el.remove(ch)
-        for a in keep_attrs:
-            if mark_staff_hidden:
-                if _find_child(a, "staff-details") is None:
-                    ET.SubElement(a, "staff-details", {"print-object": "no"})
-                else:
-                    sd = _find_child(a, "staff-details")
-                    if sd is not None:
-                        sd.attrib["print-object"] = "no"
-            m_el.append(a)
-        if m_idx > 0 and mark_staff_hidden:
-            a = ET.SubElement(m_el, "attributes")
-            ET.SubElement(a, "staff-details", {"print-object": "no"})
-        note = ET.SubElement(m_el, "note")
-        ET.SubElement(note, "rest", {"measure": "yes"})
-        ET.SubElement(note, "duration").text = str(bar_dur)
-        ET.SubElement(note, "voice").text = "1"
-        for b in keep_bars:
-            m_el.append(b)
+    """Convert all bars of a part to whole-measure rests for cutaway choirs."""
+    _apply_part_rest_mask(
+        measures,
+        divisions=divisions,
+        time_sigs=time_sig,
+        rest_mask=[True] * len(measures),
+        mark_staff_hidden=mark_staff_hidden,
+        n_staves=1,
+    )
+
+
+def _resolve_frac(val: Union[float, Tuple[float, float]], rng: random.Random, lo: float, hi: float) -> float:
+    if isinstance(val, (tuple, list)):
+        a = max(lo, min(hi, float(val[0])))
+        b = max(a, min(hi, float(val[1])))
+        return rng.uniform(a, b)
+    return max(lo, min(hi, float(val)))
 
 
 def stack_orchestral_musicxml(
@@ -555,12 +813,21 @@ def stack_orchestral_musicxml(
     target_parts_range: Tuple[int, int] = (33, 52),
     n_bars: Optional[int] = None,
     cutaway_prob: float = 0.20,
-    cutaway_staff_frac: float = 0.20,
+    cutaway_staff_frac: Union[float, Tuple[float, float]] = 0.20,
     force_cutaway: Optional[bool] = None,
     cutaway_mark_staff_hidden: bool = False,
+    sparse_entry_prob: float = 0.35,
+    sparse_entry_frac: Union[float, Tuple[float, float]] = (0.10, 0.30),
+    allow_mixed_meter: bool = True,
+    prefer_mixed_meter: bool = False,
 ) -> Tuple[str, Dict[str, Any]]:
-    """Deterministically stack 2-3 bar-aligned Tier-1 12-27-part MusicXML works into a
-    valid 33-52-part single-system conductor MusicXML (2-4 bars).
+    """Deterministically stack 2+ bar-aligned MusicXML works into a
+    valid 20-52-part single-system conductor MusicXML (2-4 bars).
+
+    Supports:
+      - variable sparse-entry rest patterns (``full_tacet``, ``late_entry``,
+        ``early_exit``, ``island``, ``gap``) across cutaway & choir/orchestral parts
+      - aligned mixed-meter windows where part bar counts and durations stay consistent.
 
     Returns ``(xml_str, meta_dict)``.
     """
@@ -584,46 +851,55 @@ def stack_orchestral_musicxml(
         root, label = loaded
         work_id = f"{label}_{idx}" if label == "<memory>" else label
         dw = _parse_donor_work(root, work_id)
-        if dw is not None and dw.valid_windows(eff_bars):
+        if dw is not None and dw.valid_windows(eff_bars, allow_mixed_meter=allow_mixed_meter):
             donors.append(dw)
 
     if not donors:
-        raise ValueError("No valid MusicXML donors with >= {eff_bars} uniform-meter bars")
+        raise ValueError(f"No valid MusicXML donors with >= {eff_bars} aligned bars")
 
-    # Prefer Tier-1 12-27-part donors when available
+    def _index_by_ts_seq(
+        cand_donors: Sequence[_DonorWork],
+    ) -> Dict[Tuple[Tuple[int, int], ...], List[Tuple[_DonorWork, List[int]]]]:
+        idx_map: Dict[Tuple[Tuple[int, int], ...], List[Tuple[_DonorWork, List[int]]]] = {}
+        for dw in cand_donors:
+            wins = dw.valid_windows(eff_bars, allow_mixed_meter=allow_mixed_meter)
+            seq_starts: Dict[Tuple[Tuple[int, int], ...], List[int]] = {}
+            for st_idx, ts_seq in wins:
+                seq_starts.setdefault(ts_seq, []).append(st_idx)
+            for ts_seq, starts in seq_starts.items():
+                idx_map.setdefault(ts_seq, []).append((dw, starts))
+        return idx_map
+
+    # Prefer Tier-1 12-27-part donors when >=2 share at least one aligned meter sequence
     tier1_donors = [d for d in donors if 12 <= d.n_parts <= 27]
-    pool = tier1_donors if len(tier1_donors) >= 2 else donors
+    by_ts_seq = _index_by_ts_seq(tier1_donors) if len(tier1_donors) >= 2 else {}
+    if not any(len(lst) >= 2 for lst in by_ts_seq.values()):
+        by_ts_seq = _index_by_ts_seq(donors)
 
-    # Index valid (donor, start_bar) by time signature
-    by_ts: Dict[Tuple[int, int], List[Tuple[_DonorWork, List[int]]]] = {}
-    for dw in pool:
-        wins = dw.valid_windows(eff_bars)
-        ts_starts: Dict[Tuple[int, int], List[int]] = {}
-        for st_idx, ts in wins:
-            ts_starts.setdefault(ts, []).append(st_idx)
-        for ts, starts in ts_starts.items():
-            by_ts.setdefault(ts, []).append((dw, starts))
-
-    # Pick a time signature whose distinct donors can reach >= min_p (prefer >= 2 donors)
+    # Pick a meter sequence whose distinct donors can reach >= min_p (prefer >= 2 donors)
     eligible_ts = [
-        ts
-        for ts, lst in by_ts.items()
+        ts_seq
+        for ts_seq, lst in by_ts_seq.items()
         if len(lst) >= 2 and sum(d.n_parts for d, _ in lst) >= min_p
     ]
     if not eligible_ts:
         eligible_ts = [
-            ts for ts, lst in by_ts.items() if sum(d.n_parts for d, _ in lst) >= min_p
+            ts_seq for ts_seq, lst in by_ts_seq.items() if sum(d.n_parts for d, _ in lst) >= min_p
         ]
     if not eligible_ts:
-        # Fallback: pick largest total-part time signature (may repeat a donor if pool is tiny)
-        chosen_ts = max(by_ts.keys(), key=lambda ts: sum(d.n_parts for d, _ in by_ts[ts]))
+        # Fallback: pick largest total-part meter sequence (may repeat a donor if pool is tiny)
+        chosen_ts_seq = max(by_ts_seq.keys(), key=lambda ts_seq: sum(d.n_parts for d, _ in by_ts_seq[ts_seq]))
     else:
-        chosen_ts = rng.choice(sorted(eligible_ts))
+        if prefer_mixed_meter:
+            mixed_eligible = [ts_seq for ts_seq in eligible_ts if len(set(ts_seq)) > 1]
+            if mixed_eligible:
+                eligible_ts = mixed_eligible
+        chosen_ts_seq = rng.choice(sorted(eligible_ts))
 
-    ts_candidates = list(by_ts[chosen_ts])
+    ts_candidates = list(by_ts_seq[chosen_ts_seq])
     rng.shuffle(ts_candidates)
 
-    # Select 2-3 donors whose combined part count hits [min_p, max_p]
+    # Select 2+ donors whose combined part count hits [min_p, max_p]
     target_parts = rng.randint(min_p, max_p)
     chosen_donors: List[Tuple[_DonorWork, int]] = []
     acc_parts = 0
@@ -637,9 +913,9 @@ def stack_orchestral_musicxml(
         if len(chosen_donors) >= 2 and acc_parts >= target_parts:
             break
 
-    # If pool had too few distinct works to reach min_p, cycle deterministically up to 3 donors
+    # If pool had too few distinct works to reach min_p, cycle deterministically up to 16 donors
     cycle_idx = 0
-    while acc_parts < min_p and ts_candidates and len(chosen_donors) < 6:
+    while acc_parts < min_p and ts_candidates and len(chosen_donors) < 16:
         dw, starts = ts_candidates[cycle_idx % len(ts_candidates)]
         start_idx = rng.choice(starts)
         chosen_donors.append((dw, start_idx))
@@ -729,7 +1005,7 @@ def stack_orchestral_musicxml(
                 out_part_list.append(sp_copy)
 
                 sliced_ms, div_val, _ = _slice_donor_part_measures(
-                    dp, m_start=m_start, n_bars=eff_bars, expected_ts=chosen_ts
+                    dp, m_start=m_start, n_bars=eff_bars, expected_ts=chosen_ts_seq
                 )
                 p_el = ET.Element("part", {"id": new_pid})
                 for m_el in sliced_ms:
@@ -747,31 +1023,70 @@ def stack_orchestral_musicxml(
         for _, mapped in reversed(open_groups):
             out_part_list.append(ET.Element("part-group", {"type": "stop", "number": mapped}))
 
-    # Optional ~20% cutaway staves
+    # Optional cutaway staves with variable sparse-entry patterns
     cutaway_active = (
         bool(force_cutaway)
         if force_cutaway is not None
         else (rng.random() < float(max(0.0, min(1.0, cutaway_prob))))
     )
     cutaway_parts: List[int] = []
+    cutaway_patterns: Dict[int, str] = {}
     if cutaway_active and len(out_parts_els) >= 4:
         single_staff_idxs = [i for i, nst in enumerate(part_n_staves) if nst == 1]
-        k_cut = max(1, int(round(len(out_parts_els) * float(max(0.05, min(0.40, cutaway_staff_frac))))))
+        eff_cut_frac = _resolve_frac(cutaway_staff_frac, rng, 0.05, 0.40)
+        k_cut = max(1, int(round(len(out_parts_els) * eff_cut_frac)))
         k_cut = min(k_cut, max(1, len(single_staff_idxs) - 1))
         if single_staff_idxs:
             cutaway_parts = sorted(rng.sample(single_staff_idxs, k=k_cut))
-            for idx in cutaway_parts:
-                _make_part_tacet_cutaway(
+            # Ensure >=1 full_tacet cutaway staff and mix in variable sparse-entry patterns
+            for pos_i, idx in enumerate(cutaway_parts):
+                if pos_i == 0:
+                    pat = "full_tacet"
+                elif rng.random() < 0.45:
+                    pat = "full_tacet"
+                else:
+                    pat = rng.choice(PARTIAL_SPARSE_PATTERNS)
+                mask = _sample_sparse_rest_mask(eff_bars, pat, rng)
+                _apply_part_rest_mask(
                     part_measures_list[idx],
                     divisions=part_divisions[idx],
-                    time_sig=chosen_ts,
+                    time_sigs=chosen_ts_seq,
+                    rest_mask=mask,
                     mark_staff_hidden=cutaway_mark_staff_hidden,
+                    n_staves=part_n_staves[idx],
                 )
+                cutaway_patterns[idx] = pat
             ident = ET.Element("identification")
             misc = ET.SubElement(ident, "miscellaneous")
             mf = ET.SubElement(misc, "miscellaneous-field", {"name": "hideEmptyStaves"})
             mf.text = "1"
             out_root.insert(1, ident)
+
+    # Independent variable sparse-entry patterns across additional choir/orchestral parts
+    sparse_entry_parts: List[int] = []
+    sparse_entry_patterns: Dict[int, str] = {}
+    if len(out_parts_els) >= 4 and rng.random() < float(max(0.0, min(1.0, sparse_entry_prob))):
+        already_cut = set(cutaway_parts)
+        avail_idxs = [i for i in range(len(out_parts_els)) if i not in already_cut]
+        # Keep >=2 dense non-rest parts intact
+        max_sparse = max(0, len(avail_idxs) - 2)
+        if max_sparse > 0:
+            eff_sp_frac = _resolve_frac(sparse_entry_frac, rng, 0.05, 0.45)
+            k_sp = max(1, int(round(len(out_parts_els) * eff_sp_frac)))
+            k_sp = min(k_sp, max_sparse)
+            sparse_entry_parts = sorted(rng.sample(avail_idxs, k=k_sp))
+            for idx in sparse_entry_parts:
+                pat = rng.choice(PARTIAL_SPARSE_PATTERNS)
+                mask = _sample_sparse_rest_mask(eff_bars, pat, rng)
+                _apply_part_rest_mask(
+                    part_measures_list[idx],
+                    divisions=part_divisions[idx],
+                    time_sigs=chosen_ts_seq,
+                    rest_mask=mask,
+                    mark_staff_hidden=False,
+                    n_staves=part_n_staves[idx],
+                )
+                sparse_entry_patterns[idx] = pat
 
     for p_el in out_parts_els:
         out_root.append(p_el)
@@ -779,11 +1094,14 @@ def stack_orchestral_musicxml(
     xml_str = ET.tostring(out_root, encoding="unicode", xml_declaration=True)
     n_parts_out = len(out_parts_els)
     n_staves_out = sum(part_n_staves)
+    all_sparse = set(cutaway_parts) | set(sparse_entry_parts)
     meta: Dict[str, Any] = {
         "n_parts": n_parts_out,
         "n_staves": n_staves_out,
         "n_bars": eff_bars,
-        "time_sig": list(chosen_ts),
+        "time_sig": list(chosen_ts_seq[0]),
+        "time_sigs": [list(ts) for ts in chosen_ts_seq],
+        "is_mixed_meter": len(set(chosen_ts_seq)) > 1,
         "donor_count": len(donor_part_counts),
         "donor_work_ids": [dw.work_id for dw, _ in chosen_donors[: len(donor_part_counts)]],
         "donor_part_counts": donor_part_counts,
@@ -792,6 +1110,10 @@ def stack_orchestral_musicxml(
         "has_percussion_clef": has_percussion_clef,
         "cutaway_active": cutaway_active,
         "cutaway_parts": cutaway_parts,
+        "cutaway_patterns": cutaway_patterns,
         "cutaway_frac": round(len(cutaway_parts) / max(1, n_parts_out), 4),
+        "sparse_entry_parts": sparse_entry_parts,
+        "sparse_entry_patterns": sparse_entry_patterns,
+        "sparse_total_frac": round(len(all_sparse) / max(1, n_parts_out), 4),
     }
     return xml_str, meta

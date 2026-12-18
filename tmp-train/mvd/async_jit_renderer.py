@@ -128,6 +128,8 @@ HWSIM_ORCH_LANDSCAPE_BASES: Tuple[Tuple[int, int], ...] = (
     (3168, 2240),  # A3 landscape (bounded to avoid OOM)
 )
 DEFAULT_HWSIM_MAX_PARTS: int = 52
+DEFAULT_ORCH_STACK_PROB: float = 0.05
+DEFAULT_ORCH_STACK_PARTS_RANGE: Tuple[int, int] = (20, 52)
 
 # 40-slot era cycle: 23 x 20c_21c (57.5%), 10 x 19c (25.0%), 7 x 18c (17.5%)
 _ERA_CYCLE_40: Tuple[str, ...] = (
@@ -1693,6 +1695,127 @@ def _load_stratified_catalog(
     return _flatten_capped(vrv_by_src), _flatten_capped(hw_by_src)
 
 
+ORCH_STACK_COMPAT_FORMATS = frozenset(("musicxml", "mxl", "xml"))
+
+
+def _build_orch_stack_donor_pools(
+    pool: Sequence[Dict[str, Any]],
+) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
+    """Partition MusicXML/MXL pool rows into ``(orch_priority_donors, poly_donors)``."""
+    xml_rows: List[Dict[str, Any]] = []
+    orch_priority: List[Dict[str, Any]] = []
+    poly_donors: List[Dict[str, Any]] = []
+    for row in pool:
+        fmt = str(row.get("format", "")).lower()
+        if fmt not in ORCH_STACK_COMPAT_FORMATS:
+            continue
+        xml_rows.append(row)
+        n_st = int(row.get("n_staves") or row.get("n_parts") or 0)
+        src_lo = str(row.get("source", "")).lower()
+        tier_lo = str(row.get("tier", "")).lower()
+        is_orch = (
+            n_st >= 6
+            or any(k in src_lo for k in ("orch", "symph", "band", "choir"))
+            or ("orch" in tier_lo or "band" in tier_lo)
+        )
+        if is_orch:
+            orch_priority.append(row)
+        if is_orch or n_st >= 4:
+            poly_donors.append(row)
+    if len(poly_donors) < 2 and len(xml_rows) >= 2:
+        poly_donors = xml_rows
+    return orch_priority, poly_donors
+
+
+def _maybe_build_orch_stacked_entry(
+    rng: random.Random,
+    donor_pools: Tuple[Sequence[Dict[str, Any]], Sequence[Dict[str, Any]]],
+    tmp_dir: Path,
+    seed: int,
+    target_parts_range: Tuple[int, int] = DEFAULT_ORCH_STACK_PARTS_RANGE,
+    max_candidates: int = 8,
+) -> Optional[Dict[str, Any]]:
+    """Deterministically stack 2+ MusicXML donors into a 20-52-staff temporary MusicXML entry.
+
+    Returns ``None`` on any missing/incompatible donor pool so callers fall back safely.
+    """
+    orch_priority, poly_donors = donor_pools
+    if len(poly_donors) < 2 and len(orch_priority) < 2:
+        return None
+
+    cand_rows: List[Dict[str, Any]] = []
+    seen_paths: set[str] = set()
+
+    def _draw_from(src_pool: Sequence[Dict[str, Any]], k_goal: int) -> None:
+        if not src_pool or k_goal <= 0:
+            return
+        max_tries = min(len(src_pool) * 2, k_goal * 4)
+        for _ in range(max_tries):
+            if len(cand_rows) >= max_candidates:
+                break
+            row = src_pool[rng.randrange(len(src_pool))]
+            p_str = str(row.get("path", ""))
+            if not p_str or p_str in seen_paths:
+                continue
+            p = Path(p_str)
+            if not p.is_file():
+                continue
+            seen_paths.add(p_str)
+            cand_rows.append(row)
+            if len(cand_rows) >= k_goal:
+                break
+
+    if orch_priority:
+        _draw_from(orch_priority, min(max_candidates, max(4, max_candidates - 2)))
+    if len(cand_rows) < max_candidates and poly_donors:
+        _draw_from(poly_donors, max_candidates)
+    if len(cand_rows) < 2:
+        return None
+
+    min_p = max(1, int(target_parts_range[0]))
+    max_p = max(min_p, int(target_parts_range[1]))
+    try:
+        import jit_orch_stacker  # type: ignore
+
+        xml_str, meta = jit_orch_stacker.stack_orchestral_musicxml(
+            [r["path"] for r in cand_rows],
+            seed=int(seed),
+            target_parts_range=(min_p, max_p),
+        )
+    except Exception:
+        return None
+
+    tmp_dir.mkdir(parents=True, exist_ok=True)
+    out_xml = tmp_dir / f"orch_stack_{int(seed)}_{uuid.uuid4().hex[:8]}.musicxml"
+    out_xml.write_text(xml_str, encoding="utf-8")
+
+    eras = [str(r.get("era", "")).strip() for r in cand_rows if str(r.get("era", "")).strip() not in ("", "unknown")]
+    eff_era = eras[0] if eras else "unknown"
+    return {
+        "path": str(out_xml),
+        "format": "musicxml",
+        "work_id": f"orchstack_{int(seed)}",
+        "source": "jit_orch_stacker",
+        "era": eff_era,
+        "n_staves": int(meta.get("n_staves", 0)),
+        "n_parts": int(meta.get("n_parts", 0)),
+        "tier": "T6_large_band_orch",
+        "orch_stack_meta": meta,
+    }
+
+
+def _attach_orch_stack_meta(item: Dict[str, Any], stacked_entry: Dict[str, Any]) -> Dict[str, Any]:
+    """Propagate ``jit_orch_stacker`` provenance and stave counts onto rendered item metadata."""
+    stack_meta = stacked_entry.get("orch_stack_meta")
+    if isinstance(stack_meta, dict):
+        meta = item.setdefault("meta", {})
+        if isinstance(meta, dict):
+            meta["orch_stack"] = dict(stack_meta)
+            meta["n_staves"] = int(stack_meta.get("n_staves") or stacked_entry.get("n_staves") or 0)
+            meta["n_parts"] = int(stack_meta.get("n_parts") or stacked_entry.get("n_parts") or 0)
+    return item
+
+
 def _dispatch_printed_item(
     rng: random.Random,
     printed_weights: Dict[str, float],
@@ -1715,6 +1838,9 @@ def _dispatch_printed_item(
     timeout_events: Optional[List[str]] = None,
     vrv_cdf: Optional[List[float]] = None,
     ms_cdf: Optional[List[float]] = None,
+    orch_stack_prob: float = 0.0,
+    orch_donor_pools: Optional[Tuple[Sequence[Dict[str, Any]], Sequence[Dict[str, Any]]]] = None,
+    orch_stack_parts_range: Tuple[int, int] = DEFAULT_ORCH_STACK_PARTS_RANGE,
 ) -> Tuple[Optional[Dict[str, Any]], bool]:
     """Dispatch one printed JIT render across verovio/lilypond/musescore with graceful fallback to verovio.
 
@@ -1734,6 +1860,63 @@ def _dispatch_printed_item(
         vrv_kwargs["raise_on_timeout"] = True
 
     vrv_timeout = max(DEFAULT_VEROVIO_TIMEOUT_SEC, float(timeout_sec))
+
+    if (
+        float(orch_stack_prob) > 0.0
+        and orch_donor_pools is not None
+        and rng.random() < float(max(0.0, min(1.0, orch_stack_prob)))
+    ):
+        with tempfile.TemporaryDirectory(prefix="orch_stack_pr_") as stack_td:
+            stacked_entry = _maybe_build_orch_stacked_entry(
+                rng=rng,
+                donor_pools=orch_donor_pools,
+                tmp_dir=Path(stack_td),
+                seed=draw_seed,
+                target_parts_range=orch_stack_parts_range,
+            )
+            if stacked_entry is not None:
+                if chosen == "lilypond" and lp_tools is not None:
+                    lp_kwargs_s: Dict[str, Any] = {}
+                    if track_timeouts:
+                        lp_kwargs_s["raise_on_timeout"] = True
+                    if lp_fonts is not None:
+                        lp_kwargs_s["fonts"] = lp_fonts
+                    try:
+                        item = render_lilypond_page(
+                            score_entry=stacked_entry,
+                            out_png=out_png,
+                            seed=draw_seed,
+                            aser_bin=aser_bin,
+                            timeout_sec=max(35.0, float(timeout_sec)),
+                            tools=lp_tools,
+                            **lp_kwargs_s,
+                        )
+                    except (TimeoutError, subprocess.TimeoutExpired):
+                        if timeout_events is not None:
+                            timeout_events.append("lilypond")
+                        item = None
+                    except Exception:
+                        item = None
+                    if item is None:
+                        used_fallback = True
+                if item is None:
+                    try:
+                        item = render_verovio_page(
+                            score_entry=stacked_entry,
+                            out_png=out_png,
+                            seed=draw_seed,
+                            aser_bin=aser_bin,
+                            timeout_sec=vrv_timeout,
+                            **vrv_kwargs,
+                        )
+                    except (TimeoutError, subprocess.TimeoutExpired):
+                        if timeout_events is not None:
+                            timeout_events.append("verovio")
+                        item = None
+                    except Exception:
+                        item = None
+                if item is not None:
+                    return _attach_orch_stack_meta(item, stacked_entry), used_fallback
 
     if chosen == "lilypond":
         entry = _sample_pool_entry(rng, vrv_pool, vrv_cdf)
@@ -1899,6 +2082,8 @@ def _worker_loop(
     hwsim_scorestroke_blend: float = 0.35,
     hwsim_jazz_leadsheet_prob: float = 0.0,
     hwsim_max_parts: int = DEFAULT_HWSIM_MAX_PARTS,
+    orch_stack_prob: float = DEFAULT_ORCH_STACK_PROB,
+    orch_stacked_cnt: Any = None,
 ) -> None:
     os.environ["CUDA_VISIBLE_DEVICES"] = ""
     _lower_process_priority()
@@ -1913,6 +2098,9 @@ def _worker_loop(
 
     vrv_pool, hw_pool = _load_stratified_catalog(catalog_path)
     ms_pool = hw_pool if hw_pool else vrv_pool
+    vrv_orch_donors = _build_orch_stack_donor_pools(vrv_pool)
+    hw_orch_donors = _build_orch_stack_donor_pools(hw_pool)
+    eff_orch_stack_prob = float(max(0.0, min(1.0, orch_stack_prob)))
     vrv_cdf = _build_var10_catalog_cdf(vrv_pool, var10_weights)
     hw_cdf = _build_var10_catalog_cdf(hw_pool, var10_weights)
     ms_cdf = _build_var10_catalog_cdf(ms_pool, var10_weights)
@@ -2002,6 +2190,8 @@ def _worker_loop(
                                     base_sym_perturb_prob=float(sym_perturb_prob),
                                     base_enable_v64_perturb=bool(enable_v64_perturb),
                                 )
+                            if "orch_stack_prob" in _hw_payload and _hw_payload["orch_stack_prob"] is not None:
+                                eff_orch_stack_prob = float(max(0.0, min(1.0, float(_hw_payload["orch_stack_prob"]))))
                         _hot_weights_mtime = _cur_mt
                 except Exception:
                     pass
@@ -2038,27 +2228,67 @@ def _worker_loop(
             timeout_events: List[str] = []
             try:
                 if use_hw:
-                    entry = _sample_pool_entry(rng, hw_pool, hw_cdf)
-                    try:
-                        item = render_hw_sim_page(
-                            score_entry=entry,
-                            out_png=out_png,
-                            seed=draw_seed,
-                            draw_idx=draw_idx,
-                            era_styles=era_styles,
-                            modern_preset_names=modern_preset_names,
-                            aser_bin=aser_bin,
-                            timeout_sec=max(DEFAULT_HWSIM_TIMEOUT_SEC, float(timeout_sec)),
-                            raise_on_timeout=True,
-                            var10_weights=var10_weights,
-                            scorestroke_prob=hwsim_scorestroke_prob,
-                            scorestroke_blend=hwsim_scorestroke_blend,
-                            jazz_leadsheet_prob=hwsim_jazz_leadsheet_prob,
-                            hwsim_max_parts=hwsim_max_parts,
-                        )
-                    except (TimeoutError, subprocess.TimeoutExpired):
-                        timeout_events.append("hw_sim")
-                        item = None
+                    used_orch_stack_hw = False
+                    if (
+                        eff_orch_stack_prob > 0.0
+                        and int(hwsim_max_parts) >= 20
+                        and rng.random() < eff_orch_stack_prob
+                    ):
+                        hw_max_st = min(52, int(hwsim_max_parts))
+                        with tempfile.TemporaryDirectory(prefix="orch_stack_hw_") as hw_stack_td:
+                            stacked_hw_entry = _maybe_build_orch_stacked_entry(
+                                rng=rng,
+                                donor_pools=hw_orch_donors,
+                                tmp_dir=Path(hw_stack_td),
+                                seed=draw_seed,
+                                target_parts_range=(20, hw_max_st),
+                            )
+                            if stacked_hw_entry is not None:
+                                try:
+                                    item = render_hw_sim_page(
+                                        score_entry=stacked_hw_entry,
+                                        out_png=out_png,
+                                        seed=draw_seed,
+                                        draw_idx=draw_idx,
+                                        era_styles=era_styles,
+                                        modern_preset_names=modern_preset_names,
+                                        aser_bin=aser_bin,
+                                        timeout_sec=max(DEFAULT_HWSIM_TIMEOUT_SEC, float(timeout_sec)),
+                                        raise_on_timeout=True,
+                                        var10_weights=var10_weights,
+                                        scorestroke_prob=hwsim_scorestroke_prob,
+                                        scorestroke_blend=hwsim_scorestroke_blend,
+                                        jazz_leadsheet_prob=hwsim_jazz_leadsheet_prob,
+                                        hwsim_max_parts=hwsim_max_parts,
+                                    )
+                                except (TimeoutError, subprocess.TimeoutExpired):
+                                    timeout_events.append("hw_sim")
+                                    item = None
+                                if item is not None:
+                                    item = _attach_orch_stack_meta(item, stacked_hw_entry)
+                                    used_orch_stack_hw = True
+                    if not used_orch_stack_hw:
+                        entry = _sample_pool_entry(rng, hw_pool, hw_cdf)
+                        try:
+                            item = render_hw_sim_page(
+                                score_entry=entry,
+                                out_png=out_png,
+                                seed=draw_seed,
+                                draw_idx=draw_idx,
+                                era_styles=era_styles,
+                                modern_preset_names=modern_preset_names,
+                                aser_bin=aser_bin,
+                                timeout_sec=max(DEFAULT_HWSIM_TIMEOUT_SEC, float(timeout_sec)),
+                                raise_on_timeout=True,
+                                var10_weights=var10_weights,
+                                scorestroke_prob=hwsim_scorestroke_prob,
+                                scorestroke_blend=hwsim_scorestroke_blend,
+                                jazz_leadsheet_prob=hwsim_jazz_leadsheet_prob,
+                                hwsim_max_parts=hwsim_max_parts,
+                            )
+                        except (TimeoutError, subprocess.TimeoutExpired):
+                            timeout_events.append("hw_sim")
+                            item = None
                 else:
                     item, used_fallback = _dispatch_printed_item(
                         rng=rng,
@@ -2081,6 +2311,8 @@ def _worker_loop(
                         timeout_events=timeout_events,
                         vrv_cdf=vrv_cdf,
                         ms_cdf=ms_cdf,
+                        orch_stack_prob=eff_orch_stack_prob,
+                        orch_donor_pools=vrv_orch_donors,
                     )
             except Exception:
                 item = None
@@ -2194,6 +2426,9 @@ def _worker_loop(
 
             with produced_cnt.get_lock():
                 produced_cnt.value += 1
+            if isinstance((item.get("meta") or {}).get("orch_stack"), dict) and orch_stacked_cnt is not None:
+                with orch_stacked_cnt.get_lock():
+                    orch_stacked_cnt.value += 1
             with render_ms_sum.get_lock():
                 render_ms_sum.value += float(item.get("render_ms", 0.0))
             rend = str(item.get("renderer", "verovio"))
@@ -2257,6 +2492,7 @@ class AsyncJitRenderPool:
         hwsim_scorestroke_blend: float = 0.35,
         hwsim_jazz_leadsheet_prob: float = 0.0,
         hwsim_max_parts: int = DEFAULT_HWSIM_MAX_PARTS,
+        orch_stack_prob: float = DEFAULT_ORCH_STACK_PROB,
     ) -> None:
         self.catalog_path = Path(catalog_path)
         self.n_workers = max(0, int(n_workers))
@@ -2278,6 +2514,7 @@ class AsyncJitRenderPool:
         self.hwsim_scorestroke_blend = float(max(0.0, min(1.0, hwsim_scorestroke_blend)))
         self.hwsim_jazz_leadsheet_prob = float(max(0.0, min(1.0, hwsim_jazz_leadsheet_prob)))
         self.hwsim_max_parts = max(1, int(hwsim_max_parts))
+        self.orch_stack_prob = float(max(0.0, min(1.0, orch_stack_prob)))
         self.pinned_lilypond_workers = (
             min(max(0, int(pinned_lilypond_workers)), max(0, self.n_workers - 1))
             if (self.n_workers >= 4 and "lilypond" in self.renderers)
@@ -2339,6 +2576,7 @@ class AsyncJitRenderPool:
         self._lilypond_timeout_cnt = self._ctx.Value("q", 0)
         self._musescore_timeout_cnt = self._ctx.Value("q", 0)
         self._hwsim_timeout_cnt = self._ctx.Value("q", 0)
+        self._orch_stacked_cnt = self._ctx.Value("q", 0)
 
         self._pop_lock = threading.Lock()
         self._popped_cnt = 0
@@ -2405,6 +2643,8 @@ class AsyncJitRenderPool:
                     "hwsim_scorestroke_blend": self.hwsim_scorestroke_blend,
                     "hwsim_jazz_leadsheet_prob": self.hwsim_jazz_leadsheet_prob,
                     "hwsim_max_parts": self.hwsim_max_parts,
+                    "orch_stack_prob": self.orch_stack_prob,
+                    "orch_stacked_cnt": self._orch_stacked_cnt,
                 },
                 daemon=True,
                 name=f"AsyncJitRenderWorker-{wid}",
@@ -2477,6 +2717,7 @@ class AsyncJitRenderPool:
         renderer_weights: Optional[Dict[str, float]] = None,
         var10_weights: Optional[Dict[str, float]] = None,
         micro_v6_weights: Optional[Dict[str, float]] = None,
+        orch_stack_prob: Optional[float] = None,
     ) -> None:
         """Hot-reload sampling weights on the pool and broadcast atomically to running workers."""
         if printed_weights is not None:
@@ -2489,6 +2730,8 @@ class AsyncJitRenderPool:
             self.var10_weights = dict(var10_weights)
         if micro_v6_weights is not None:
             self.micro_v6_weights = dict(micro_v6_weights)
+        if orch_stack_prob is not None:
+            self.orch_stack_prob = float(max(0.0, min(1.0, float(orch_stack_prob))))
         if self._closed:
             return
         payload = {
@@ -2497,6 +2740,7 @@ class AsyncJitRenderPool:
             "renderer_weights": self.renderer_weights,
             "var10_weights": self.var10_weights,
             "micro_v6_weights": self.micro_v6_weights,
+            "orch_stack_prob": self.orch_stack_prob,
         }
         try:
             self._temp_dir.mkdir(parents=True, exist_ok=True)
@@ -2571,6 +2815,8 @@ class AsyncJitRenderPool:
             },
             "timeout_sec": float(self.timeout_sec),
             "hwsim_max_parts": int(self.hwsim_max_parts),
+            "orch_stack_prob": float(self.orch_stack_prob),
+            "orch_stacked": int(self._orch_stacked_cnt.value),
         }
 
     def close(self) -> None:

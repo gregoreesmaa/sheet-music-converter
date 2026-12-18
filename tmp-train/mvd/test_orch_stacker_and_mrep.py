@@ -296,6 +296,182 @@ def test_jit_orch_stacker_33_to_52_parts_features_and_cutaway(tmp_path: Path) ->
         assert "<brest>" in canon or "bar-rest" in canon
 
 
+def _make_mixed_meter_donor_xml(
+    title: str,
+    n_parts: int,
+    bar_meters: list[tuple[int, int]],
+    *,
+    divisions: int = 4,
+    time_only_in_first_part: bool = False,
+    corrupt_bar_idx: int | None = None,
+) -> str:
+    """Build a multi-part MusicXML with bar-by-bar meter sequence and optional corrupt duration."""
+    pl_lines = [f'    <score-part id="P{i + 1}"><part-name>{title}_{i + 1}</part-name></score-part>' for i in range(n_parts)]
+    parts_xml = []
+    steps = ("C", "D", "E", "F", "G", "A", "B")
+    for p_i in range(n_parts):
+        ms = []
+        prev_ts = None
+        for m_idx, (beats, beat_type) in enumerate(bar_meters):
+            m_num = m_idx + 1
+            bar_dur = divisions * beats * 4 // beat_type
+            if corrupt_bar_idx is not None and m_idx == corrupt_bar_idx and p_i == n_parts - 1:
+                bar_dur = max(1, bar_dur - divisions)
+            emit_time = (m_idx == 0) or ((beats, beat_type) != prev_ts and (not time_only_in_first_part or p_i == 0))
+            prev_ts = (beats, beat_type)
+            if m_idx == 0:
+                attrs = (
+                    f"<attributes><divisions>{divisions}</divisions><key><fifths>0</fifths></key>"
+                    f"<time><beats>{beats}</beats><beat-type>{beat_type}</beat-type></time>"
+                    "<clef><sign>G</sign><line>2</line></clef></attributes>"
+                )
+            elif emit_time:
+                attrs = f"<attributes><time><beats>{beats}</beats><beat-type>{beat_type}</beat-type></time></attributes>"
+            else:
+                attrs = ""
+            # Add cross-bar slurs on consecutive bars to verify spanner pruning across sparse rest boundaries
+            slur_open = '<notations><slur type="start" number="1"/></notations>' if m_idx == 0 else ""
+            slur_close = '<notations><slur type="stop" number="1"/></notations>' if m_idx == 1 else ""
+            st = steps[(p_i + m_idx) % len(steps)]
+            note_xml = (
+                f"<note><pitch><step>{st}</step><octave>4</octave></pitch>"
+                f"<duration>{bar_dur}</duration><voice>1</voice>{slur_open}{slur_close}</note>"
+            )
+            ms.append(f'    <measure number="{m_num}">{attrs}{note_xml}</measure>')
+        parts_xml.append(f'  <part id="P{p_i + 1}">\n' + "\n".join(ms) + "\n  </part>")
+    return (
+        '<?xml version="1.0" encoding="UTF-8"?>\n'
+        '<score-partwise version="3.1">\n'
+        '  <part-list>\n' + "\n".join(pl_lines) + "\n  </part-list>\n"
+        + "\n".join(parts_xml)
+        + "\n</score-partwise>\n"
+    )
+
+
+def test_jit_orch_stacker_variable_sparse_entry_patterns() -> None:
+    d1 = _make_tier1_donor_xml("WW", n_parts=14, n_bars=6)
+    d2 = _make_tier1_donor_xml("Brass", n_parts=14, n_bars=6)
+    d3 = _make_tier1_donor_xml("Strings", n_parts=14, n_bars=6)
+
+    seen_patterns: set[str] = set()
+    seen_masks: set[tuple[bool, ...]] = set()
+    for s in range(10, 26):
+        xml_s, meta = jos.stack_orchestral_musicxml(
+            [d1, d2, d3],
+            seed=s,
+            n_bars=4,
+            target_parts_range=(24, 36),
+            force_cutaway=True,
+            sparse_entry_prob=1.0,
+            sparse_entry_frac=(0.15, 0.25),
+        )
+        assert meta["cutaway_active"] is True
+        assert meta["n_bars"] == 4
+        assert "full_tacet" in meta["cutaway_patterns"].values()
+        seen_patterns.update(meta["cutaway_patterns"].values())
+        seen_patterns.update(meta["sparse_entry_patterns"].values())
+        assert len(meta["sparse_entry_parts"]) >= 1
+
+        root = ET.fromstring(xml_s)
+        for p in root.findall("part"):
+            ms = p.findall("measure")
+            mask = tuple(m.find(".//rest[@measure='yes']") is not None for m in ms)
+            if any(mask):
+                seen_masks.add(mask)
+            # Measure 1 must always retain <attributes>
+            assert ms[0].find("attributes") is not None
+
+    # Variable sparse-entry patterns produce multiple distinct patterns & per-part bar masks
+    assert len(seen_patterns) >= 4
+    assert any(p != "full_tacet" for p in seen_patterns)
+    assert len(seen_masks) >= 4
+
+    # Non-cutaway mode can still carry partial sparse-entry rests without hideEmptyStaves=1
+    xml_nc, meta_nc = jos.stack_orchestral_musicxml(
+        [d1, d2, d3],
+        seed=42,
+        n_bars=4,
+        target_parts_range=(24, 32),
+        force_cutaway=False,
+        sparse_entry_prob=1.0,
+    )
+    assert meta_nc["cutaway_active"] is False
+    assert meta_nc["cutaway_parts"] == []
+    assert len(meta_nc["sparse_entry_parts"]) >= 1
+    assert all(pat != "full_tacet" for pat in meta_nc["sparse_entry_patterns"].values())
+    assert ET.fromstring(xml_nc).find(".//miscellaneous-field[@name='hideEmptyStaves']") is None
+
+
+def test_jit_orch_stacker_aligned_mixed_meter_and_duration_consistency(tmp_path: Path) -> None:
+    meters_ok = [(4, 4), (3, 4), (2, 4), (4, 4)]
+    d1 = _make_mixed_meter_donor_xml("M1", n_parts=14, bar_meters=meters_ok, divisions=4, time_only_in_first_part=False)
+    d2 = _make_mixed_meter_donor_xml("M2", n_parts=14, bar_meters=meters_ok, divisions=8, time_only_in_first_part=True)
+    # Donor with mismatched bar duration in bar index 1 MUST be rejected on that window
+    d_bad = _make_mixed_meter_donor_xml("BadDur", n_parts=14, bar_meters=meters_ok, divisions=4, corrupt_bar_idx=1)
+
+    # Confirm d_bad alone has no valid mixed-meter window touching bar 1
+    with pytest.raises(ValueError):
+        jos.stack_orchestral_musicxml([d_bad], seed=7, n_bars=4, target_parts_range=(12, 14), allow_mixed_meter=True)
+
+    xml_mm, meta_mm = jos.stack_orchestral_musicxml(
+        [d1, d2, d_bad],
+        seed=55,
+        n_bars=4,
+        target_parts_range=(20, 28),
+        force_cutaway=True,
+        sparse_entry_prob=1.0,
+        allow_mixed_meter=True,
+        prefer_mixed_meter=True,
+    )
+    assert meta_mm["is_mixed_meter"] is True
+    assert meta_mm["time_sigs"] == [[4, 4], [3, 4], [2, 4], [4, 4]]
+    assert "BadDur" not in " ".join(meta_mm["donor_work_ids"])
+
+    root = ET.fromstring(xml_mm)
+    parts = root.findall("part")
+    assert 20 <= len(parts) <= 28
+    expected_beats = ["4", "3", "2", "4"]
+    for p in parts:
+        ms = p.findall("measure")
+        assert len(ms) == 4
+        # Every part emits aligned <time> changes across all 4 bars (even d2 where only P1 had it)
+        for m_idx, m_el in enumerate(ms):
+            t_el = m_el.find("./attributes/time")
+            assert t_el is not None, f"Missing <time> on part {p.attrib['id']} bar {m_idx + 1}"
+            assert t_el.findtext("beats") == expected_beats[m_idx]
+            assert t_el.findtext("beat-type") == "4"
+        # Balanced spanners after partial rest replacement
+        slurs = p.findall(".//slur")
+        starts = sum(1 for s in slurs if s.attrib.get("type") == "start")
+        stops = sum(1 for s in slurs if s.attrib.get("type") == "stop")
+        assert starts == stops
+
+    # Verify Verovio + assembly-serialize accept the mixed-meter stacked score cleanly
+    import verovio  # type: ignore
+
+    tk = verovio.toolkit()
+    opts, _ = jv.sample_verovio_options(random.Random(12), font_registry=jv.FontRegistry(None), n_staves=len(parts))
+    assert tk.setOptions(opts) is True
+    assert tk.loadData(xml_mm) is True
+    svg = tk.renderToSVG(1)
+    assert svg.count('class="measure"') == 4
+
+    if ASER_BIN.is_file():
+        xp = tmp_path / "mixed_meter.musicxml"
+        xp.write_text(xml_mm, encoding="utf-8")
+        out_dir = tmp_path / "bek_mm"
+        out_dir.mkdir(parents=True, exist_ok=True)
+        proc = subprocess.run(
+            [str(ASER_BIN), "bekern", "--full", "--input", str(xp), "--out", str(out_dir), "--stem", "mm", "--measures", "1..4"],
+            capture_output=True,
+            text=True,
+            timeout=20,
+        )
+        assert proc.returncode == 0, f"assembly-serialize failed on mixed-meter: {proc.stderr}"
+        bk = (out_dir / "mm-bekern.txt").read_text(encoding="utf-8").strip()
+        assert "time-4-4" in bk and "time-3-4" in bk and "time-2-4" in bk
+
+
 # ---------------------------------------------------------------------------
 # 3. OP_MEASURE_REPEAT (natural detection, ostinato cloning, rate >= 3.5%, GT parity)
 # ---------------------------------------------------------------------------
