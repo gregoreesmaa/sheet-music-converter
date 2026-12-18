@@ -76,7 +76,8 @@ def test_symbol_soup_determinism() -> None:
     xml2, meta2 = jss.generate_symbol_soup_musicxml(random.Random(12345))
     assert xml1 == xml2
     assert meta1 == meta2
-    assert 10 <= len(meta1["features"]) <= 15
+    assert 12 <= len(meta1["features"]) <= 18
+    assert len(jss.FEATURE_FAMILIES) == 11
 
 
 def test_symbol_soup_sparse_and_dense_regimes() -> None:
@@ -85,14 +86,14 @@ def test_symbol_soup_sparse_and_dense_regimes() -> None:
     _assert_exact_measure_beat_sums(xml_sp)
     assert meta_sp["n_bars"] == 6
     assert meta_sp["length_regime"] == "sparse"
-    assert len(meta_sp["families"]) == 8
+    assert len(meta_sp["families"]) == len(jss.FEATURE_FAMILIES)
 
     # Explicit dense (multi-page: 32-64 bars)
     xml_dn, meta_dn = jss.generate_symbol_soup_musicxml(random.Random(88), n_bars=48, n_staves=2)
     _assert_exact_measure_beat_sums(xml_dn)
     assert meta_dn["n_bars"] == 48
     assert meta_dn["length_regime"] == "dense"
-    assert len(meta_dn["families"]) == 8
+    assert len(meta_dn["families"]) == len(jss.FEATURE_FAMILIES)
 
     # Unconstrained random sampling naturally hits sparse, medium, AND dense regimes
     regimes_seen = set()
@@ -106,18 +107,20 @@ def test_symbol_soup_sparse_and_dense_regimes() -> None:
     assert max(bar_counts) >= 32
 
 
-def test_symbol_soup_20_pages_assembly_serialize_bekern_full(tmp_path: Path) -> None:
+def test_symbol_soup_40_pages_assembly_serialize_bekern_full(tmp_path: Path) -> None:
     assert ASER_BIN.is_file(), f"assembly-serialize binary not found at {ASER_BIN}"
 
     all_tokens = set()
     seen_families = set()
     seen_regimes = set()
+    all_xml_blobs: list[str] = []
 
-    for idx in range(20):
+    for idx in range(40):
         xml_str, meta = jss.generate_symbol_soup_musicxml(random.Random(1000 + idx))
         _assert_exact_measure_beat_sums(xml_str)
-        assert 10 <= len(meta["features"]) <= 15
+        assert 12 <= len(meta["features"]) <= 18
         seen_regimes.add(meta["length_regime"])
+        all_xml_blobs.append(xml_str)
         for fam, feats in meta["families"].items():
             if feats:
                 seen_families.add(fam)
@@ -150,11 +153,65 @@ def test_symbol_soup_20_pages_assembly_serialize_bekern_full(tmp_path: Path) -> 
         assert len(toks) > 20
         all_tokens.update(toks)
 
-    # All 8 feature families covered across 20 pages
+    # All 11 feature families covered across 40 pages
     assert seen_families == set(jss.FEATURE_FAMILIES.keys())
     assert {"sparse", "dense"}.issubset(seen_regimes)
 
-    # Verify real rare bekern_full tokens emitted across all 8 families
+    joined_xml = "\n".join(all_xml_blobs)
+    # Verify all new BigBand / Jazz Quirks XML constructs appear
+    for snippet in (
+        "<falloff/>",
+        "<doit/>",
+        "<scoop/>",
+        "<plop/>",
+        '<rehearsal enclosure="square">',
+        '<rehearsal enclosure="diamond">',
+        '<kind text="N.C.">none</kind>',
+        '<notehead parentheses="yes">x</notehead>',
+        '<ending number="1, 2" type="start">',
+        '<ending number="1, 2" type="stop"/>',
+        '<ending number="2" type="discontinue"/>',
+        "<breath-mark/>",
+    ):
+        assert snippet in joined_xml, f"Missing BigBand/Jazz XML snippet: {snippet}"
+
+    # Verify all new Micro-Engraving & Publisher Quirks XML constructs appear
+    for snippet in (
+        "<attributes><clef><sign>",
+        "<bar-style>dotted</bar-style>",
+        "<bar-style>dashed</bar-style>",
+        'line-type="dashed"',
+        '<tied type="let-ring"/>',
+        "<cue/>",
+        '<tremolo type="start">2</tremolo>',
+        '<tremolo type="stop">2</tremolo>',
+        '<tremolo type="single">1</tremolo>',
+        '<tremolo type="single">2</tremolo>',
+        '<tremolo type="single">3</tremolo>',
+        'cautionary="yes" parentheses="yes"',
+        'cautionary="yes" bracket="yes"',
+        "<words>a 2</words>",
+        "<words>div.</words>",
+        "<words>unis.</words>",
+    ):
+        assert snippet in joined_xml, f"Missing Micro-Engraving XML snippet: {snippet}"
+
+    # Verify all new Instrument Coverage XML constructs appear
+    for snippet in (
+        "<staff-lines>1</staff-lines>",
+        "<staff-lines>3</staff-lines>",
+        "<sign>TAB</sign>",
+        "<staff-tuning ",
+        "<hammer-on ",
+        "<pull-off ",
+        "<bend><bend-alter>2</bend-alter></bend>",
+        "<up-bow/>",
+        "<down-bow/>",
+        "<harmonic/>",
+    ):
+        assert snippet in joined_xml, f"Missing Instrument Coverage XML snippet: {snippet}"
+
+    # Verify real rare bekern_full tokens emitted across original 8 + new 3 families
     assert any(t.startswith("mrep-") for t in all_tokens), "missing mrep-* token"
     assert "<harm>" in all_tokens, "missing <harm> token"
     assert "<slash-start>" in all_tokens, "missing <slash-start> token"
@@ -168,11 +225,47 @@ def test_symbol_soup_20_pages_assembly_serialize_bekern_full(tmp_path: Path) -> 
     assert "dyn-sffz" in all_tokens or "dyn-rfz" in all_tokens, "missing rare dynamic sffz/rfz"
     assert any(t in all_tokens for t in ("q#", "qb", "3q#", "3qb")), "missing microtone accidental"
 
+    # New Tier-1/Tier-2 bekern_full tokens
+    assert "<reh>" in all_tokens, "missing <reh> token"
+    assert "nh-x" in all_tokens, "missing nh-x token"
+    assert "volta-1" in all_tokens, "missing volta-1 token"
+    assert "volta-2" in all_tokens, "missing volta-2 token"
+    assert "breath" in all_tokens, "missing breath token"
+    assert "cue" in all_tokens, "missing cue token"
+    assert "tremolo-2n" in all_tokens, "missing tremolo-2n token"
+    assert "tremolo-1" in all_tokens, "missing tremolo-1 token"
+    assert "tremolo-2" in all_tokens, "missing tremolo-2 token"
+    assert "tremolo-3" in all_tokens, "missing tremolo-3 token"
+    assert "acc-caut" in all_tokens, "missing acc-caut token"
+    assert "acc-paren" in all_tokens, "missing acc-paren token"
+    assert "lines-1" in all_tokens, "missing lines-1 token"
+    assert "lines-3" in all_tokens, "missing lines-3 token"
+    assert "lines-6" in all_tokens, "missing lines-6 token"
+    assert any(t.startswith("clef-T") for t in all_tokens), "missing TAB clef token"
+    assert "tuning-guitar-std" in all_tokens, "missing tuning-guitar-std token"
+    assert any(t.startswith("str-") for t in all_tokens), "missing str-* TAB token"
+    assert any(t.startswith("fret-") for t in all_tokens), "missing fret-* TAB token"
+    assert "hopo" in all_tokens, "missing hopo TAB token"
+    assert "bend" in all_tokens, "missing bend TAB token"
+    assert "art-up-bow" in all_tokens, "missing art-up-bow token"
+    assert "art-down-bow" in all_tokens, "missing art-down-bow token"
+    assert "harmonics" in all_tokens, "missing harmonics token"
+    assert "slur-1-open" in all_tokens and "slur-1-close" in all_tokens, "missing slur tokens"
+
 
 def test_symbol_soup_hw_score_sim_render(tmp_path: Path) -> None:
-    xml_str, meta = jss.generate_symbol_soup_musicxml(random.Random(2026), n_staves=2, n_bars=8)
+    # Find a seed that exercises a special staff (TAB or 1/3-line percussion) + new quirks
+    chosen_xml = None
+    chosen_meta = None
+    for s in range(2026, 2060):
+        xml_str, meta = jss.generate_symbol_soup_musicxml(random.Random(s), n_staves=2, n_bars=8)
+        if any(c in jss.SPECIAL_STAFF_FEATURES for c in meta["clefs"]):
+            chosen_xml, chosen_meta = xml_str, meta
+            break
+    assert chosen_xml is not None and chosen_meta is not None
+
     xml_path = tmp_path / "soup_hw.musicxml"
-    xml_path.write_text(xml_str, encoding="utf-8")
+    xml_path.write_text(chosen_xml, encoding="utf-8")
     out_png = tmp_path / "soup_hw.png"
 
     score_entry = {
@@ -180,10 +273,10 @@ def test_symbol_soup_hw_score_sim_render(tmp_path: Path) -> None:
         "format": "musicxml",
         "source": "jit_symbol_soup",
         "era": "20c_21c",
-        "n_parts": meta["n_staves"],
-        "n_staves": meta["n_staves"],
-        "n_measures": meta["n_bars"],
-        "symbol_soup_meta": meta,
+        "n_parts": chosen_meta["n_staves"],
+        "n_staves": chosen_meta["n_staves"],
+        "n_measures": chosen_meta["n_bars"],
+        "symbol_soup_meta": chosen_meta,
     }
     item = ajr.render_hw_sim_page(
         score_entry=score_entry,
