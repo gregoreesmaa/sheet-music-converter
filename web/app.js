@@ -116,6 +116,7 @@ const els = {
   btnRotateCw: document.getElementById('btn-rotate-cw'),
   chkAutoRotate: document.getElementById('chk-auto-rotate'),
   chkDewarp: document.getElementById('chk-dewarp'),
+  chkBrowserOcr: document.getElementById('chk-browser-ocr'),
   rotationPill: document.getElementById('rotation-pill'),
   dropZone: document.getElementById('drop-zone'),
   dropPlaceholder: document.getElementById('drop-placeholder'),
@@ -135,6 +136,7 @@ const els = {
   statSystems: document.getElementById('stat-systems'),
   statSpeed: document.getElementById('stat-speed'),
   statElapsed: document.getElementById('stat-elapsed'),
+  statOcr: document.getElementById('stat-ocr'),
   btnDownloadMscz: document.getElementById('btn-download-mscz'),
   btnDownloadXml: document.getElementById('btn-download-xml'),
   btnDownloadOcrJson: document.getElementById('btn-download-ocr-json'),
@@ -177,6 +179,8 @@ const state = {
   previewBakedDeg: 0, // Rotation already baked into els.previewImg.src
   autoRotate: true,
   dewarpEnabled: false, // Opt-in lightweight vertical staff-line dewarp (WebUI-P2)
+  browserOcrEnabled: true, // Offline client-side PP-OCR ONNX (default ON)
+  lastOcrStats: null,
   inputKind: null, // 'image' | 'pdf'
   loadedImage: null,
   previewObjectUrl: null,
@@ -212,7 +216,10 @@ window.__smcGetResult = () => ({
     : [],
   musicXmlLength: state.lastMusicXml ? state.lastMusicXml.length : 0,
   musicXmlHead: state.lastMusicXml ? state.lastMusicXml.slice(0, 120) : '',
+  musicXml: state.lastMusicXml || '',
   bekern: els.bekernText.value,
+  browserOcrEnabled: state.browserOcrEnabled,
+  ocrStats: state.lastOcrStats || null,
   ocrRegionsCount: Array.isArray(state.lastOcrRegions) ? state.lastOcrRegions.length : 0,
   ocrRegions: state.lastOcrRegions || [],
   proseBoxesCount: Array.isArray(state.lastProseBoxes) ? state.lastProseBoxes.length : 0,
@@ -541,6 +548,7 @@ function workerRecognizePage(
   pageCount,
   onProgress,
   prevTailState = null,
+  enableBrowserOcr = state.browserOcrEnabled,
 ) {
   const requestId = state.nextRequestId++;
   return new Promise((resolve, reject) => {
@@ -555,6 +563,7 @@ function workerRecognizePage(
         pageIndex,
         pageCount,
         prevTailState,
+        enableBrowserOcr: Boolean(enableBrowserOcr),
       },
       [nchwFloat32.buffer],
     );
@@ -1077,6 +1086,12 @@ async function runConversion() {
     let totalSystems = 0;
     let totalDecodeMs = 0;
     let anyLoopStopped = false;
+    const aggOcrStats = { ocrDetBoxes: 0, ocrRecBoxes: 0, spansFilled: 0, spansTotal: 0, lyricSpansOmitted: 0, ocrMs: 0 };
+    let hasOcrStats = false;
+    state.lastOcrStats = null;
+    if (els.statOcr) {
+      els.statOcr.textContent = state.browserOcrEnabled ? '…' : 'Off';
+    }
     renderConfidenceOverlay(null);
     updateOcrRegionsUi([], [], null);
 
@@ -1152,6 +1167,12 @@ async function runConversion() {
               `${pagePrefix}Encoding (${state.backend.toUpperCase()} worker)…`,
               pageCount > 1 ? `Page ${pageIdx}/${pageCount}` : 'Encoding',
             );
+          } else if (prog.stage === 'ocr') {
+            setProgress(
+              overallPct,
+              `${pagePrefix}Running Browser OCR (PP-OCR)…`,
+              pageCount > 1 ? `Page ${pageIdx}/${pageCount}` : 'OCR',
+            );
           } else {
             setProgress(
               overallPct,
@@ -1186,6 +1207,15 @@ async function runConversion() {
       totalTokens += pageRes.tokens || 0;
       totalSystems += pageRes.systems || 0;
       totalDecodeMs += pageRes.decodeMs || 0;
+      if (pageRes.ocrStats) {
+        hasOcrStats = true;
+        aggOcrStats.ocrDetBoxes += Number(pageRes.ocrStats.ocrDetBoxes || 0);
+        aggOcrStats.ocrRecBoxes += Number(pageRes.ocrStats.ocrRecBoxes || 0);
+        aggOcrStats.spansFilled += Number(pageRes.ocrStats.spansFilled || 0);
+        aggOcrStats.spansTotal += Number(pageRes.ocrStats.spansTotal || 0);
+        aggOcrStats.lyricSpansOmitted += Number(pageRes.ocrStats.lyricSpansOmitted || 0);
+        aggOcrStats.ocrMs += Number(pageRes.ocrStats.ocrMs || 0);
+      }
       if (pageRes.stoppedByLoop) anyLoopStopped = true;
 
       if (state.inputKind === 'pdf') {
@@ -1246,6 +1276,16 @@ async function runConversion() {
     const decS = Math.max(0.001, totalDecodeMs / 1000);
     els.statElapsed.textContent = `${totalS.toFixed(1)} s`;
     els.statSpeed.textContent = `${(totalTokens / decS).toFixed(1)} tok/s`;
+    state.lastOcrStats = hasOcrStats ? aggOcrStats : null;
+    if (els.statOcr) {
+      if (!state.browserOcrEnabled) {
+        els.statOcr.textContent = 'Off';
+      } else if (hasOcrStats) {
+        els.statOcr.textContent = `OCR: ${aggOcrStats.spansFilled} spans / ${aggOcrStats.ocrMs} ms`;
+      } else {
+        els.statOcr.textContent = '—';
+      }
+    }
 
     const pageNote = pageCount > 1 ? ` across ${pageCount} PDF pages` : '';
     if (ok === 'empty') {
@@ -1698,6 +1738,16 @@ async function runCombinePartsConversion() {
     const decS = Math.max(0.001, totalDecodeMs / 1000);
     els.statElapsed.textContent = `${totalS.toFixed(1)} s`;
     els.statSpeed.textContent = `${(totalTokens / decS).toFixed(1)} tok/s`;
+    state.lastOcrStats = hasOcrStats ? aggOcrStats : null;
+    if (els.statOcr) {
+      if (!state.browserOcrEnabled) {
+        els.statOcr.textContent = 'Off';
+      } else if (hasOcrStats) {
+        els.statOcr.textContent = `OCR: ${aggOcrStats.spansFilled} spans / ${aggOcrStats.ocrMs} ms`;
+      } else {
+        els.statOcr.textContent = '—';
+      }
+    }
 
     setProgress(
       100,
@@ -2036,6 +2086,34 @@ if (els.chkAutoRotate) {
       state.dewarpEnabled = Boolean(chk.checked);
       try {
         localStorage.setItem('omr_dewarp', state.dewarpEnabled ? '1' : '0');
+      } catch (_) {}
+    });
+  }
+})();
+
+// Offline Browser OCR (PP-OCR ONNX) toggle (default ON; ?ocr=0 disables for A/B testing)
+(() => {
+  try {
+    const params = new URLSearchParams(location.search);
+    const urlOcr = params.get('ocr');
+    if (urlOcr !== null) {
+      state.browserOcrEnabled = !(urlOcr === '0' || urlOcr.toLowerCase() === 'false');
+    } else {
+      const saved = localStorage.getItem('omr_browser_ocr');
+      if (saved !== null) state.browserOcrEnabled = saved !== '0';
+    }
+  } catch (_) {}
+
+  const chk = els.chkBrowserOcr;
+  if (chk) {
+    chk.checked = state.browserOcrEnabled;
+    chk.addEventListener('change', () => {
+      state.browserOcrEnabled = Boolean(chk.checked);
+      if (els.statOcr && !state.running) {
+        els.statOcr.textContent = state.browserOcrEnabled ? '—' : 'Off';
+      }
+      try {
+        localStorage.setItem('omr_browser_ocr', state.browserOcrEnabled ? '1' : '0');
       } catch (_) {}
     });
   }

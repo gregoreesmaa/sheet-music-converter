@@ -133,6 +133,10 @@
               <input id="chk-dewarp" type="checkbox" />
               <span>Dewarp curved pages</span>
             </label>
+            <label class="auto-rotate-label" title="Run offline client-side PP-OCR ONNX to fill lyrics, part names, titles, and text directions">
+              <input id="chk-browser-ocr" type="checkbox" checked />
+              <span>Browser OCR (PP-OCR)</span>
+            </label>
           </div>
           <span id="rotation-pill" class="meta-pill">0&deg;</span>
         </div>
@@ -173,6 +177,10 @@
           <div class="stat-box">
             <span class="stat-label">Elapsed</span>
             <strong id="stat-elapsed" class="stat-value">0.0 s</strong>
+          </div>
+          <div class="stat-box">
+            <span class="stat-label">OCR</span>
+            <strong id="stat-ocr" class="stat-value">—</strong>
           </div>
         </div>
 

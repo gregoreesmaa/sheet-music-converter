@@ -48,6 +48,7 @@ import {
 import { aggregateMeasureConfidence, computeTokenEntropy } from './confidence_overlay.js';
 import { BarAnchorMonitor, runBarKvRewind, remainingBeatForbiddenIds } from './bar_kv_rewind.js';
 import { decodeProseLayoutOutputs, emitOcrRegions, extractCleanOcrCrop } from './ocr_regions.js';
+import { buildCtcDict, runPageOcr, refineBekernWithOcrJs } from './ocr_engine.js';
 import { splitAndStitchPacketPages } from './packet_splitter.js';
 import {
   planTwoModeBands,
@@ -3126,6 +3127,12 @@ const state = {
   textDecoderSession: null,
   textDecoderFile: null,
   textDecoderPromise: null,
+  ocrDetSession: null,
+  ocrRecSession: null,
+  ocrCharList: null,
+  ocrManifest: null,
+  ocrLoadPromise: null,
+  ocrUnavailable: false,
   cancelRequested: false,
   cancelEpoch: 0,
 };
@@ -3659,6 +3666,52 @@ async function createOrtSessionTimed(ort, url, provider, extraOpts = {}, tag = '
   }
 }
 
+async function ensureBrowserOcrLoaded(ort) {
+  if (state.ocrDetSession && state.ocrRecSession && state.ocrCharList) {
+    return true;
+  }
+  if (state.ocrUnavailable || !ort) return false;
+  if (state.ocrLoadPromise) return state.ocrLoadPromise;
+
+  state.ocrLoadPromise = (async () => {
+    try {
+      const ocrBase = './models/ocr';
+      const manifest = await fetchJsonOptional(`${ocrBase}/manifest.json`);
+      if (!manifest || !manifest.det?.file || !manifest.rec?.file) {
+        state.ocrUnavailable = true;
+        return false;
+      }
+      const dictUrl = `${ocrBase}/${manifest.rec.dict_file || 'dict.txt'}`;
+      const dictRes = await fetch(dictUrl);
+      if (!dictRes.ok) {
+        state.ocrUnavailable = true;
+        return false;
+      }
+      const dictText = await dictRes.text();
+      const charList = buildCtcDict(dictText);
+      const detUrl = `${ocrBase}/${manifest.det.file}`;
+      const recUrl = `${ocrBase}/${manifest.rec.file}`;
+      const [detSess, recSess] = await Promise.all([
+        createOrtSessionTimed(ort, detUrl, 'wasm', {}, 'ocr-det'),
+        createOrtSessionTimed(ort, recUrl, 'wasm', {}, 'ocr-rec'),
+      ]);
+      state.ocrManifest = manifest;
+      state.ocrCharList = charList;
+      state.ocrDetSession = detSess;
+      state.ocrRecSession = recSess;
+      return true;
+    } catch (err) {
+      state.ocrUnavailable = true;
+      sendWorkerLog('warn', `Browser OCR (PP-OCR) unavailable, falling back to OMR-only: ${err?.message || err}`);
+      return false;
+    } finally {
+      state.ocrLoadPromise = null;
+    }
+  })();
+
+  return state.ocrLoadPromise;
+}
+
 function postTargetSelection(selected, caps) {
   const maxStorageBufferBindingSize = caps?.limits?.maxStorageBufferBindingSize || 0;
   const maxBufferSize = caps?.limits?.maxBufferSize || 0;
@@ -4181,6 +4234,7 @@ async function handleRecognizePage(msg, queuedCancelEpoch = state.cancelEpoch) {
     prevStateIds = null,
     prevTailState = null,
     scaleId = 0,
+    enableBrowserOcr = true,
   } = msg;
   if (!state.modelsReady || !state.ort) {
     self.postMessage({ type: 'error', requestId, message: 'UniOMR models are not loaded yet.' });
@@ -4203,6 +4257,7 @@ async function handleRecognizePage(msg, queuedCancelEpoch = state.cancelEpoch) {
 
   const t0 = performance.now();
   let imgTensor = null;
+  let pageNchw = null;
   let scaleIdTensor = null;
   let encOutputs = null;
   let pastK = [];
@@ -4214,8 +4269,8 @@ async function handleRecognizePage(msg, queuedCancelEpoch = state.cancelEpoch) {
   try {
     const maxStorageBufferBindingSize = state.capabilities.limits?.maxStorageBufferBindingSize || 0;
     {
-      const nchw = new Float32Array(nchwBuffer);
-      imgTensor = new ort.Tensor('float32', nchw, [1, 3, height, width]);
+      pageNchw = new Float32Array(nchwBuffer);
+      imgTensor = new ort.Tensor('float32', pageNchw, [1, 3, height, width]);
     }
     msg.nchwBuffer = null;
 
@@ -4462,7 +4517,45 @@ async function handleRecognizePage(msg, queuedCancelEpoch = state.cancelEpoch) {
       ? aggregateMeasureConfidence(rawGuardedTokens, alignedEntropies, { pageIndex })
       : null;
     const guardedFinalTokens = stripSysLyrTextTokens(rawGuardedTokens);
-    const sanitizedRaw = sanitizeBekernForMscz(guardedFinalTokens.join(' '), { bekernFull: isBekernFull });
+    let postOcrTokens = guardedFinalTokens;
+    let ocrStats = null;
+    if (enableBrowserOcr && guardedFinalTokens.length > 0 && pageNchw && !isCancelled()) {
+      stage = 'ocr';
+      self.postMessage({
+        type: 'progress',
+        requestId,
+        stage: 'ocr',
+        tokens: guardedFinalTokens.length,
+        systems: systemCount,
+        tokPerSec: 0,
+        elapsedMs: performance.now() - t0,
+        pct: 93,
+        pageIndex,
+        pageCount,
+      });
+      try {
+        const ocrReady = await ensureBrowserOcrLoaded(ort);
+        if (ocrReady && !isCancelled()) {
+          const ocrRes = await runPageOcr(
+            ort,
+            state.ocrDetSession,
+            state.ocrRecSession,
+            state.ocrCharList,
+            { format: 'nchw', data: pageNchw, width, height },
+            state.ocrManifest || {},
+          );
+          const refined = refineBekernWithOcrJs(guardedFinalTokens, ocrRes.detections, {
+            detCount: ocrRes.detCount,
+            ocrMs: ocrRes.ocrMs,
+          });
+          postOcrTokens = refined.tokens;
+          ocrStats = refined.stats;
+        }
+      } catch (ocrErr) {
+        sendWorkerLog('warn', `Browser OCR pass failed, continuing with OMR-only tokens: ${ocrErr?.message || ocrErr}`);
+      }
+    }
+    const sanitizedRaw = sanitizeBekernForMscz(postOcrTokens.join(' '), { bekernFull: isBekernFull });
     const sanitizedBekern = prevTailState
       ? applyCrossPageHeaderCarryover(sanitizedRaw, prevTailState)
       : sanitizedRaw;
@@ -4508,6 +4601,7 @@ async function handleRecognizePage(msg, queuedCancelEpoch = state.cancelEpoch) {
       confidence,
       prose_boxes: decodedProseBoxes,
       ocr_regions: ocrRegions,
+      ocrStats,
       stoppedByLoop,
       tokPerSec,
       encodeMs,
@@ -4541,6 +4635,7 @@ async function handleRecognizePage(msg, queuedCancelEpoch = state.cancelEpoch) {
   } finally {
     disposeTensorSafeWorker(imgTensor);
     imgTensor = null;
+    pageNchw = null;
     disposeTensorSafeWorker(scaleIdTensor);
     scaleIdTensor = null;
     for (const t of pastK) disposeTensorSafeWorker(t);
