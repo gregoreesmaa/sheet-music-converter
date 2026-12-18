@@ -99,6 +99,9 @@ class BarRewindConfig:
     max_consec_identical_text_spans: int = 8
     max_consec_same_tag_text_spans: int = 16
     max_consec_total_text_spans: int = 24
+    max_prior_sys_history: int = 8
+    max_consec_identical_dir_spans: int = 6
+    max_text_span_anchors_min: int = 32
 
 
 def _init_rewind_out_extra(
@@ -241,31 +244,34 @@ def apply_selective_vcd_logits(
     return vcd_logits.to(dtype=img_logits.dtype)
 
 
-def _compute_sys_band_visual_cos(
+def _compute_sys_band_visual_cos_pair(
     images: torch.Tensor,
-    sys_idx: int,
+    prev_sys_idx: int,
+    cur_sys_idx: int,
     total_sys_est: Optional[float] = None,
 ) -> Optional[float]:
-    """Compute lightweight cosine similarity between current and previous system image bands.
-
-    Returns ``None`` if ``sys_idx < 1`` or if the input image has near-zero spatial variance
-    (e.g. synthetic blank/constant test tensors).
-    """
-    if sys_idx < 1 or images.ndim != 4 or int(images.shape[2]) < 16 or int(images.shape[3]) < 8:
+    """Compute lightweight cosine similarity between two system image bands."""
+    if (
+        prev_sys_idx < 0
+        or cur_sys_idx <= prev_sys_idx
+        or images.ndim != 4
+        or int(images.shape[2]) < 16
+        or int(images.shape[3]) < 8
+    ):
         return None
     gray = images[0].float().mean(dim=0)  # [H, W]
     if float(gray.std().item()) < 1e-4:
         return None
     h_px = int(gray.shape[0])
     n_bands = max(
-        int(sys_idx) + 1,
-        int(round(float(total_sys_est))) if (total_sys_est is not None and float(total_sys_est) >= 2.0) else (int(sys_idx) + 1),
+        int(cur_sys_idx) + 1,
+        int(round(float(total_sys_est))) if (total_sys_est is not None and float(total_sys_est) >= 2.0) else (int(cur_sys_idx) + 1),
     )
     band_h = max(4, h_px // n_bands)
-    y0_prev = max(0, min(h_px - 4, (int(sys_idx) - 1) * band_h))
-    y1_prev = max(y0_prev + 4, min(h_px, int(sys_idx) * band_h))
-    y0_cur = max(0, min(h_px - 4, int(sys_idx) * band_h))
-    y1_cur = max(y0_cur + 4, min(h_px, (int(sys_idx) + 1) * band_h))
+    y0_prev = max(0, min(h_px - 4, int(prev_sys_idx) * band_h))
+    y1_prev = max(y0_prev + 4, min(h_px, (int(prev_sys_idx) + 1) * band_h))
+    y0_cur = max(0, min(h_px - 4, int(cur_sys_idx) * band_h))
+    y1_cur = max(y0_cur + 4, min(h_px, (int(cur_sys_idx) + 1) * band_h))
 
     b_prev = (1.0 - gray[y0_prev:y1_prev, :]).unsqueeze(0).unsqueeze(0)
     b_cur = (1.0 - gray[y0_cur:y1_cur, :]).unsqueeze(0).unsqueeze(0)
@@ -277,6 +283,21 @@ def _compute_sys_band_visual_cos(
         return None
     cos = float(torch.dot(v_prev, v_cur).item()) / (n_prev * n_cur)
     return max(-1.0, min(1.0, cos))
+
+
+def _compute_sys_band_visual_cos(
+    images: torch.Tensor,
+    sys_idx: int,
+    total_sys_est: Optional[float] = None,
+) -> Optional[float]:
+    """Compute lightweight cosine similarity between current and previous system image bands.
+
+    Returns ``None`` if ``sys_idx < 1`` or if the input image has near-zero spatial variance
+    (e.g. synthetic blank/constant test tensors).
+    """
+    if sys_idx < 1:
+        return None
+    return _compute_sys_band_visual_cos_pair(images, int(sys_idx) - 1, int(sys_idx), total_sys_est=total_sys_est)
 
 
 def effective_max_bar_toks(base_max_bar_toks: int, n_staves: int) -> int:
@@ -350,6 +371,123 @@ def _is_musical_header_tok(tok: str) -> bool:
     )
 
 
+def _is_non_header_musical_tok(tok: str) -> bool:
+    """Return True iff ``tok`` is a musical body token (never part of a Layer-0 header)."""
+    if not tok:
+        return False
+    return (
+        tok in _DUR_BASE_BEATS
+        or tok in _STEP_TO_SEMITONE
+        or tok in (
+            "rest",
+            "bar-rest",
+            "chord",
+            "<chord>",
+            "unpitched",
+            "grace",
+            "grace-slash",
+            "cue",
+            "<pickup>",
+            "<multirest>",
+            "<staff>",
+            "tup-open",
+        )
+        or tok.endswith("-rest")
+        or tok.startswith("voice-")
+        or tok.startswith("nh-")
+        or tok.startswith("multirest-")
+        or tok.startswith("tuplet-start")
+    )
+
+
+_SYS_NORM_STRIP_EXACT: Set[str] = {
+    "<part>",
+    "<staff-def>",
+    "<group>",
+    "<staff-hidden>",
+    "tuning-guitar-std",
+    "tuning-lute-ren",
+    "brace",
+    "bracket",
+    "barline",
+    "square",
+    "line",
+    "none",
+} | set(bekern_full.TEXT_SPAN_OPEN_TOKENS) | {bekern_full.TEXT_SPAN_CLOSE_TOKEN}
+
+
+def _normalize_sys_bar_note_toks(toks: Sequence[str]) -> List[str]:
+    """Normalize a system token sequence to its bar/note musical body for cross-system loop matching."""
+    out: List[str] = []
+    skip_n = 0
+    after_staff_def = False
+    for tok in toks:
+        if skip_n > 0:
+            skip_n -= 1
+            continue
+        if tok == "<transpose>":
+            skip_n = 2
+            after_staff_def = False
+            continue
+        if tok == "<staff-def>":
+            after_staff_def = True
+            continue
+        if after_staff_def and (tok.startswith("lines-") or tok in ("tuning-guitar-std", "tuning-lute-ren")):
+            after_staff_def = False
+            continue
+        after_staff_def = False
+        if (
+            tok in _SYS_NORM_STRIP_EXACT
+            or tok.startswith("<schema:")
+            or tok.startswith("clef-")
+            or tok.startswith("key")
+            or tok.startswith("time-")
+            or tok.startswith("lines-")
+        ):
+            continue
+        if tok in _BAR_CLOSE_TOKENS:
+            out.append("bar")
+        else:
+            out.append(tok)
+    return out
+
+
+def _trim_excess_text_span_anchors(
+    span_bytes: List[int],
+    max_anchors: int,
+) -> Tuple[List[int], bool]:
+    """Trim UTF-8 text-span bytes if sequential ``@N`` anchors exceed ``max_anchors``."""
+    cap = max(1, int(max_anchors))
+    has_bos = bool(span_bytes and int(span_bytes[0]) == bekern_full.TEXT_BOS_ID)
+    has_eos = bool(span_bytes and int(span_bytes[-1]) == bekern_full.TEXT_EOS_ID)
+    raw = [int(b) for b in span_bytes if 0 <= int(b) < 256]
+    if not raw:
+        return span_bytes, False
+    body_str = bytes(raw).decode("utf-8", errors="ignore")
+    words = body_str.split()
+    anchor_cnt = 0
+    keep_words: List[str] = []
+    trimmed = False
+    for w in words:
+        if w.startswith("@") and len(w) >= 2 and w[1:].isdigit():
+            n_val = int(w[1:])
+            if anchor_cnt >= cap or n_val >= cap:
+                trimmed = True
+                break
+            anchor_cnt += 1
+        keep_words.append(w)
+    if not trimmed:
+        return span_bytes, False
+    new_raw = list(" ".join(keep_words).encode("utf-8"))
+    out: List[int] = []
+    if has_bos:
+        out.append(bekern_full.TEXT_BOS_ID)
+    out.extend(new_raw)
+    if has_eos:
+        out.append(bekern_full.TEXT_EOS_ID)
+    return out, True
+
+
 @dataclass
 class BarAnchor:
     """Lightweight O(1) snapshot at a ``bar`` / ``<sys>`` / ``<bos>`` boundary."""
@@ -377,6 +515,19 @@ class BarAnchor:
     consec_text_spans_total: int = 0
     consec_identical_span_count: int = 0
     last_text_span_sig: Optional[Tuple[int, bytes]] = None
+    prior_sys_toks: List[List[str]] = field(default_factory=list)
+    prior_sys_norm_toks: List[List[str]] = field(default_factory=list)
+    prior_sys_indices: List[int] = field(default_factory=list)
+    in_part_name_span: bool = False
+    emitted_barline_count: int = 0
+    cur_sys_note_count: int = 0
+    consec_identical_dir_count: int = 0
+    last_closed_dir_payload: Optional[bytes] = None
+    cur_text_span_anchor_count: int = 0
+    cur_text_span_max_onset: int = -1
+    active_text_tag: Optional[str] = None
+    active_text_payload_toks: List[str] = field(default_factory=list)
+    active_dual_text_payload: Optional[bytes] = None
 
 
 def _extract_staff_vcurs_tsig(gs: Any) -> Tuple[List[float], Optional[float]]:
@@ -461,7 +612,12 @@ class BarAnchorMonitor:
         self.recent_bars_toks: List[List[str]] = []
         self.cur_sys_toks: List[str] = []
         self.prev_sys_toks: Optional[List[str]] = None
+        self.prior_sys_toks: List[List[str]] = []
+        self.prior_sys_norm_toks: List[List[str]] = []
+        self.prior_sys_indices: List[int] = []
         self.header_tok_count: int = 0
+        self.emitted_barline_count: int = 0
+        self.cur_sys_note_count: int = 0
         self.last_sys_loop_flagged: bool = False
         self.last_sys_loop_dice: float = 0.0
         self.tab_staves: Set[int] = set()
@@ -469,6 +625,13 @@ class BarAnchorMonitor:
         self.consec_text_spans_total: int = 0
         self.consec_identical_span_count: int = 0
         self.last_text_span_sig: Optional[Tuple[int, bytes]] = None
+        self.consec_identical_dir_count: int = 0
+        self.last_closed_dir_payload: Optional[bytes] = None
+        self.cur_text_span_anchor_count: int = 0
+        self.cur_text_span_max_onset: int = -1
+        self._active_text_tag: Optional[str] = None
+        self._active_text_payload_toks: List[str] = []
+        self._active_dual_text_payload: Optional[bytes] = None
 
         # Leading Layer-0 bar header tracking (set True at <bos>/<sys>, cleared permanently on any non-header token)
         self.in_leading_bar_header: bool = True
@@ -500,7 +663,10 @@ class BarAnchorMonitor:
         return self.id_to_tok.get(int(tok_id), "")
 
     def in_text_span(self) -> bool:
-        return bool(getattr(self.grammar_state, "in_text_span", False))
+        return bool(
+            getattr(self.grammar_state, "in_text_span", False)
+            or self._active_text_tag is not None
+        )
 
     def current_staff_idx(self) -> int:
         ms = getattr(self.grammar_state, "music_state", self.grammar_state)
@@ -561,6 +727,19 @@ class BarAnchorMonitor:
             consec_text_spans_total=int(self.consec_text_spans_total),
             consec_identical_span_count=int(self.consec_identical_span_count),
             last_text_span_sig=self.last_text_span_sig,
+            prior_sys_toks=[list(s) for s in self.prior_sys_toks],
+            prior_sys_norm_toks=[list(s) for s in self.prior_sys_norm_toks],
+            prior_sys_indices=list(self.prior_sys_indices),
+            in_part_name_span=bool(self._in_part_name_span),
+            emitted_barline_count=int(self.emitted_barline_count),
+            cur_sys_note_count=int(self.cur_sys_note_count),
+            consec_identical_dir_count=int(self.consec_identical_dir_count),
+            last_closed_dir_payload=self.last_closed_dir_payload,
+            cur_text_span_anchor_count=int(self.cur_text_span_anchor_count),
+            cur_text_span_max_onset=int(self.cur_text_span_max_onset),
+            active_text_tag=self._active_text_tag,
+            active_text_payload_toks=list(self._active_text_payload_toks),
+            active_dual_text_payload=self._active_dual_text_payload,
         )
 
     def restore_anchor(self, anchor: BarAnchor) -> Optional[Any]:
@@ -574,13 +753,26 @@ class BarAnchorMonitor:
         self.recent_bars_toks = [list(b) for b in anchor.recent_bars_toks]
         self.cur_sys_toks = list(anchor.cur_sys_toks)
         self.prev_sys_toks = list(anchor.prev_sys_toks) if anchor.prev_sys_toks is not None else None
+        self.prior_sys_toks = [list(s) for s in anchor.prior_sys_toks]
+        self.prior_sys_norm_toks = [list(s) for s in anchor.prior_sys_norm_toks]
+        self.prior_sys_indices = list(anchor.prior_sys_indices)
         self.header_tok_count = int(anchor.header_tok_count)
         self.tab_staves = set(anchor.tab_staves)
         self.in_leading_bar_header = bool(anchor.in_leading_bar_header)
+        self._in_part_name_span = bool(anchor.in_part_name_span)
+        self.emitted_barline_count = int(anchor.emitted_barline_count)
+        self.cur_sys_note_count = int(anchor.cur_sys_note_count)
         self.consec_text_spans_by_tag = dict(anchor.consec_text_spans_by_tag)
         self.consec_text_spans_total = int(anchor.consec_text_spans_total)
         self.consec_identical_span_count = int(anchor.consec_identical_span_count)
         self.last_text_span_sig = anchor.last_text_span_sig
+        self.consec_identical_dir_count = int(anchor.consec_identical_dir_count)
+        self.last_closed_dir_payload = anchor.last_closed_dir_payload
+        self.cur_text_span_anchor_count = int(anchor.cur_text_span_anchor_count)
+        self.cur_text_span_max_onset = int(anchor.cur_text_span_max_onset)
+        self._active_text_tag = anchor.active_text_tag
+        self._active_text_payload_toks = list(anchor.active_text_payload_toks)
+        self._active_dual_text_payload = anchor.active_dual_text_payload
         self.reset_bar_buffers()
         return copy.deepcopy(anchor.guard_state) if anchor.guard_state is not None else None
 
@@ -595,11 +787,22 @@ class BarAnchorMonitor:
         self.consec_text_spans_by_tag[tid] = self.consec_text_spans_by_tag.get(tid, 0) + 1
         self.consec_text_spans_total += 1
         sig = (tid, bytes(payload))
+        self._active_dual_text_payload = bytes(payload)
         if self.last_text_span_sig == sig:
             self.consec_identical_span_count += 1
         else:
             self.last_text_span_sig = sig
             self.consec_identical_span_count = 1
+
+    def text_span_anchor_cap(self) -> int:
+        base = max(1, int(self.cfg.max_text_span_anchors_min))
+        return max(base, 2 * int(self.cur_sys_note_count))
+
+    def should_force_close_text_span(self) -> bool:
+        if not self.in_text_span():
+            return False
+        cap = self.text_span_anchor_cap()
+        return self.cur_text_span_anchor_count >= cap or self.cur_text_span_max_onset >= cap
 
     def suppressed_text_span_open_ids(self) -> Set[int]:
         """Return text-span open token IDs to suppress due to consecutive no-music text-span loops."""
@@ -627,6 +830,15 @@ class BarAnchorMonitor:
             tid = int(self.last_text_span_sig[0])
             if 0 <= tid < self.vocab_size:
                 out.add(tid)
+        dir_tid = self.tok_to_id.get("<dir>")
+        max_ident_dir = int(self.cfg.max_consec_identical_dir_spans)
+        if (
+            dir_tid is not None
+            and 0 <= int(dir_tid) < self.vocab_size
+            and max_ident_dir > 0
+            and self.consec_identical_dir_count >= max_ident_dir
+        ):
+            out.add(int(dir_tid))
         return out
 
     def compute_bar_errors(
@@ -728,32 +940,68 @@ class BarAnchorMonitor:
     def evaluate_sys_loop(
         self,
         sys_visual_cos: Optional[float] = None,
+        sys_visual_cos_pair_fn: Optional[Any] = None,
     ) -> Tuple[bool, float]:
-        """Check whether current ``<sys>`` block has token-sequence Dice >= ``loop_dice_thr`` with previous ``<sys>``.
+        """Check whether current ``<sys>`` block has token-sequence Dice >= ``loop_dice_thr`` with any prior ``<sys>``.
 
-        When ``sys_visual_cos`` is provided, applies the visual-band cosine gate
+        Compares both raw and normalized bar/note token sequences against up to
+        ``cfg.max_prior_sys_history`` prior systems. When ``sys_visual_cos`` (or
+        ``sys_visual_cos_pair_fn``) is provided, applies the visual-band cosine gate
         (``cfg.sys_visual_cos_thr``, default ``0.85``): visually identical system bands
-        (``sys_visual_cos >= 0.85``, real musical repeats) are NOT flagged as copy-loops,
-        while visually distinct bands (``sys_visual_cos < 0.85``) emitting identical tokens
-        ARE flagged.
+        (``cos >= 0.85``, real musical repeats) are NOT flagged as copy-loops, while
+        visually distinct bands emitting identical tokens ARE flagged.
         """
         if not self.cfg.cross_sys_loop_enabled:
             return False, 0.0
         min_toks = max(1, int(self.cfg.loop_min_toks))
-        if (
-            self.prev_sys_toks is None
-            or len(self.cur_sys_toks) < min_toks
-            or len(self.prev_sys_toks) < min_toks
-            or not _has_note_content(self.cur_sys_toks)
-        ):
+        cur_raw = self.cur_sys_toks
+        if not _has_note_content(cur_raw):
             return False, 0.0
-        dice = _token_sequence_dice(self.cur_sys_toks, self.prev_sys_toks)
-        if dice < float(self.cfg.loop_dice_thr):
-            return False, float(dice)
-        if sys_visual_cos is not None and math.isfinite(float(sys_visual_cos)):
-            if float(sys_visual_cos) >= float(self.cfg.sys_visual_cos_thr):
-                return False, float(dice)
-        return True, float(dice)
+        cur_norm = _normalize_sys_bar_note_toks(cur_raw)
+
+        if self.prior_sys_toks:
+            priors = list(zip(self.prior_sys_toks, self.prior_sys_norm_toks, self.prior_sys_indices))
+        elif self.prev_sys_toks is not None:
+            priors = [
+                (
+                    self.prev_sys_toks,
+                    _normalize_sys_bar_note_toks(self.prev_sys_toks),
+                    max(0, int(self.sys_idx) - 1),
+                )
+            ]
+        else:
+            return False, 0.0
+
+        thr = float(self.cfg.loop_dice_thr)
+        best_dice = 0.0
+        n_priors = len(priors)
+        for idx in range(n_priors - 1, -1, -1):
+            prev_raw, prev_norm, prev_sys_idx = priors[idx]
+            dice_raw = (
+                _token_sequence_dice(cur_raw, prev_raw)
+                if (len(cur_raw) >= min_toks and len(prev_raw) >= min_toks)
+                else 0.0
+            )
+            dice_norm = (
+                _token_sequence_dice(cur_norm, prev_norm)
+                if (len(cur_norm) >= min_toks and len(prev_norm) >= min_toks)
+                else 0.0
+            )
+            dice = max(dice_raw, dice_norm)
+            if dice > best_dice:
+                best_dice = dice
+            if dice < thr:
+                continue
+            pair_cos: Optional[float] = None
+            if idx == n_priors - 1 and sys_visual_cos is not None:
+                pair_cos = sys_visual_cos
+            elif sys_visual_cos_pair_fn is not None:
+                pair_cos = sys_visual_cos_pair_fn(int(prev_sys_idx), int(self.sys_idx))
+            if pair_cos is not None and math.isfinite(float(pair_cos)):
+                if float(pair_cos) >= float(self.cfg.sys_visual_cos_thr):
+                    continue
+            return True, float(dice)
+        return False, float(best_dice)
 
     def evaluate_bar_loop(self) -> Tuple[Optional[str], float]:
         """Check 2-bar verbatim loop or 4-bar unpitched percussion cycle (period=4 repeated >=3x)."""
@@ -794,6 +1042,7 @@ class BarAnchorMonitor:
     def evaluate_loop_trigger(
         self,
         sys_visual_cos: Optional[float] = None,
+        sys_visual_cos_pair_fn: Optional[Any] = None,
     ) -> Tuple[Optional[str], float]:
         """Check 2-bar/4-bar verbatim loop or cross-system verbatim loop (Dice >= ``loop_dice_thr``)."""
         if not self.cfg.cross_sys_loop_enabled:
@@ -801,22 +1050,36 @@ class BarAnchorMonitor:
         bar_reason, bar_dice = self.evaluate_bar_loop()
         if bar_reason is not None:
             return bar_reason, bar_dice
-        # (a2) Current <sys> block vs immediately preceding <sys> block
-        sys_flagged, dice_sys = self.evaluate_sys_loop(sys_visual_cos=sys_visual_cos)
+        # (a2) Current <sys> block vs prior <sys> blocks
+        sys_flagged, dice_sys = self.evaluate_sys_loop(
+            sys_visual_cos=sys_visual_cos,
+            sys_visual_cos_pair_fn=sys_visual_cos_pair_fn,
+        )
         if sys_flagged:
             return "cross_sys_loop", float(dice_sys)
         return None, 0.0
 
-    def evaluate_zero_bar_eos(self) -> bool:
+    def evaluate_zero_bar_eos(self, decoded_toks: Optional[Sequence[str]] = None) -> bool:
         """Return True when ``<eos>`` is proposed with 0 emitted bars after a non-empty musical header."""
         if not self.cfg.zero_bar_eos_enabled:
             return False
-        return self.total_bars == 0 and self.header_tok_count > 0
+        if self.total_bars > 0 or self.emitted_barline_count > 0:
+            return False
+        if any(t in _BAR_CLOSE_TOKENS for t in self.cur_sys_toks):
+            return False
+        if any(t in _BAR_CLOSE_TOKENS for t in self.cur_bar_toks):
+            return False
+        if any(t in _BAR_CLOSE_TOKENS for s in self.prior_sys_toks for t in s):
+            return False
+        if decoded_toks is not None and any(t in _BAR_CLOSE_TOKENS for t in decoded_toks):
+            return False
+        return self.header_tok_count > 0
 
     def evaluate_trigger_a(
         self,
         bar_tok: str = "bar",
         sys_visual_cos: Optional[float] = None,
+        sys_visual_cos_pair_fn: Optional[Any] = None,
     ) -> Tuple[Optional[str], Dict[str, float]]:
         errs = self.compute_bar_errors(bar_tok=bar_tok)
         if errs["meter_err"] > 1e-3:
@@ -825,7 +1088,10 @@ class BarAnchorMonitor:
             return "staff", errs
         if errs["max_reg_jump"] >= float(self.cfg.register_jump_semitones):
             return "register", errs
-        loop_reason, loop_dice = self.evaluate_loop_trigger(sys_visual_cos=sys_visual_cos)
+        loop_reason, loop_dice = self.evaluate_loop_trigger(
+            sys_visual_cos=sys_visual_cos,
+            sys_visual_cos_pair_fn=sys_visual_cos_pair_fn,
+        )
         if loop_reason is not None:
             errs["loop_dice"] = float(loop_dice)
             return loop_reason, errs
@@ -849,7 +1115,7 @@ class BarAnchorMonitor:
             return True
         return False
 
-    def _advance_leading_header_state(self, tok: str) -> bool:
+    def _advance_leading_header_state(self, tok: str, *, in_txt: Optional[bool] = None) -> bool:
         """Advance leading Layer-0 header tracking on ``tok``; return True if a header unit completed."""
         should_snapshot_hdr = False
         if not self.in_leading_bar_header:
@@ -857,6 +1123,14 @@ class BarAnchorMonitor:
         if tok in ("<bos>", "<pad>", "<eos>"):
             return False
         if tok in _BAR_CLOSE_TOKENS:
+            return False
+        eff_in_txt = self.in_text_span() if in_txt is None else bool(in_txt)
+        if not eff_in_txt and _is_non_header_musical_tok(tok):
+            self.in_leading_bar_header = False
+            self._in_part_name_span = False
+            self._pending_transpose_args = 0
+            self._after_staff_def = False
+            self._after_group = False
             return False
         if self._in_part_name_span:
             if tok == "</text_span>":
@@ -908,6 +1182,7 @@ class BarAnchorMonitor:
         logprob: float = 0.0,
         step_logits: Optional[torch.Tensor] = None,
         sys_visual_cos: Optional[float] = None,
+        sys_visual_cos_pair_fn: Optional[Any] = None,
         _header_already_advanced: bool = False,
     ) -> str:
         """Advance monitor & grammar state on one emitted token.
@@ -926,11 +1201,50 @@ class BarAnchorMonitor:
                     pass
             return "normal"
 
-        if not _header_already_advanced and not in_txt and tok != "<sys>":
-            self._advance_leading_header_state(tok)
+        if (
+            not _header_already_advanced
+            and tok != "<sys>"
+            and (not in_txt or (self._in_part_name_span and tok == "</text_span>"))
+        ):
+            self._advance_leading_header_state(tok, in_txt=in_txt)
+        elif not in_txt and _is_non_header_musical_tok(tok):
+            self.in_leading_bar_header = False
+            self._in_part_name_span = False
+            self._pending_transpose_args = 0
+            self._after_staff_def = False
+            self._after_group = False
 
-        # Track bar-level metadata before stepping
-        if not in_txt:
+        # Track bar-level & text-span metadata before stepping
+        if in_txt:
+            if tok == "</text_span>":
+                if self._active_text_tag == "<dir>":
+                    if self._active_text_payload_toks:
+                        dir_payload = " ".join(self._active_text_payload_toks).encode("utf-8")
+                    else:
+                        dir_payload = self._active_dual_text_payload or b""
+                    if self.last_closed_dir_payload == dir_payload:
+                        self.consec_identical_dir_count += 1
+                    else:
+                        self.last_closed_dir_payload = dir_payload
+                        self.consec_identical_dir_count = 1
+                self._active_text_tag = None
+                self._active_text_payload_toks = []
+                self._active_dual_text_payload = None
+                self.cur_text_span_anchor_count = 0
+                self.cur_text_span_max_onset = -1
+            elif tok:
+                self._active_text_payload_toks.append(tok)
+                if tok.startswith("@") and len(tok) >= 2 and tok[1:].isdigit():
+                    self.cur_text_span_anchor_count += 1
+                    self.cur_text_span_max_onset = max(self.cur_text_span_max_onset, int(tok[1:]))
+        else:
+            if self.is_full and tok in bekern_full.TEXT_SPAN_OPEN_TOKENS:
+                self._active_text_tag = tok
+                self._active_text_payload_toks = []
+                self.cur_text_span_anchor_count = 0
+                self.cur_text_span_max_onset = -1
+            if tok in _STEP_TO_SEMITONE or tok == "unpitched":
+                self.cur_sys_note_count += 1
             if (
                 tok in _BAR_CLOSE_TOKENS
                 or tok == "<sys>"
@@ -998,14 +1312,34 @@ class BarAnchorMonitor:
 
         if not in_txt and tok in _BAR_CLOSE_TOKENS:
             self.cur_sys_toks.append(tok)
+            self.emitted_barline_count += 1
             return "bar_close"
         if not in_txt and tok == "<sys>":
             self.last_sys_loop_flagged, self.last_sys_loop_dice = self.evaluate_sys_loop(
-                sys_visual_cos=sys_visual_cos
+                sys_visual_cos=sys_visual_cos,
+                sys_visual_cos_pair_fn=sys_visual_cos_pair_fn,
             )
             if self.cur_sys_toks:
-                self.prev_sys_toks = list(self.cur_sys_toks)
+                raw_sys = list(self.cur_sys_toks)
+                norm_sys = _normalize_sys_bar_note_toks(raw_sys)
+                self.prev_sys_toks = raw_sys
+                max_hist = max(1, int(self.cfg.max_prior_sys_history))
+                self.prior_sys_toks.append(raw_sys)
+                self.prior_sys_norm_toks.append(norm_sys)
+                self.prior_sys_indices.append(int(self.sys_idx))
+                if len(self.prior_sys_toks) > max_hist:
+                    self.prior_sys_toks = self.prior_sys_toks[-max_hist:]
+                    self.prior_sys_norm_toks = self.prior_sys_norm_toks[-max_hist:]
+                    self.prior_sys_indices = self.prior_sys_indices[-max_hist:]
             self.cur_sys_toks = []
+            self.cur_sys_note_count = 0
+            self.consec_identical_dir_count = 0
+            self.last_closed_dir_payload = None
+            self.cur_text_span_anchor_count = 0
+            self.cur_text_span_max_onset = -1
+            self._active_text_tag = None
+            self._active_text_payload_toks = []
+            self._active_dual_text_payload = None
             self.grammar_state.reset_system()
             self.sys_idx += 1
             self.bar_idx = 0
@@ -1052,6 +1386,7 @@ class BarAnchorMonitor:
         cleared False permanently on any non-Layer-0-header token until the next ``<sys>``).
         """
         tok = tok_str if tok_str is not None else self.tok_str(tok_id)
+        in_txt = self.in_text_span()
         eff_kv = int(kv_len) if kv_len is not None else 0
         eff_out = int(out_len) if out_len is not None else eff_kv
 
@@ -1072,7 +1407,11 @@ class BarAnchorMonitor:
                 )
             return "normal"
 
-        should_snapshot_hdr = self._advance_leading_header_state(tok)
+        should_snapshot_hdr = False
+        if not in_txt and tok in _BAR_CLOSE_TOKENS and self.in_leading_bar_header:
+            should_snapshot_hdr = False
+        elif tok != "<sys>" and (not in_txt or (self._in_part_name_span and tok == "</text_span>")):
+            should_snapshot_hdr = self._advance_leading_header_state(tok, in_txt=in_txt)
 
         ev = self.observe_token(
             int(tok_id),
@@ -1963,6 +2302,16 @@ def generate_with_bar_kv_rewind(
                 pending_close = False
                 tok_prob = 1.0
                 tok_lp = 0.0
+            elif (
+                rw_cfg.enabled
+                and monitor.is_full
+                and monitor.in_text_span()
+                and monitor.should_force_close_text_span()
+            ):
+                next_id = int(bekern_full.TEXT_SPAN_CLOSE_TOKEN_ID)
+                tok_prob = 1.0
+                tok_lp = 0.0
+                trigger_reasons["text_span_loop"] = trigger_reasons.get("text_span_loop", 0) + 1
             else:
                 if use_grammar:
                     allowed = _allowed_id_set(monitor.grammar_state, eos_id=eos_id)
@@ -2037,6 +2386,13 @@ def generate_with_bar_kv_rewind(
                     open_tok_id=next_id,
                     disable_cycle_guard=disable_cycle_guard,
                 )
+                if rw_cfg.enabled:
+                    span_bytes, _trimmed_anchors = _trim_excess_text_span_anchors(
+                        span_bytes,
+                        max_anchors=monitor.text_span_anchor_cap(),
+                    )
+                    if _trimmed_anchors:
+                        trigger_reasons["text_span_loop"] = trigger_reasons.get("text_span_loop", 0) + 1
                 text_spans.append(span_bytes)
                 _span_payload_bytes = bytes(int(b) for b in span_bytes if 0 <= int(b) < 256)
                 pending_close = True
@@ -2058,7 +2414,9 @@ def generate_with_bar_kv_rewind(
                     rw_cfg.enabled
                     and n_triggered < int(rw_cfg.max_rewinds_per_page) - _reserved_csl_eos
                     and len(out_ids) >= 2
-                    and monitor.evaluate_zero_bar_eos()
+                    and monitor.evaluate_zero_bar_eos(
+                        decoded_toks=[monitor.tok_str(tid) for tid in out_ids[:-1]]
+                    )
                 ):
                     t_rw = time.perf_counter()
                     n_triggered += 1
@@ -2168,12 +2526,18 @@ def generate_with_bar_kv_rewind(
                 if monitor.sys_idx >= 1 and monitor.tok_str(next_id) in ("<sys>", *_BAR_CLOSE_TOKENS)
                 else None
             )
+            _sys_cos_pair_fn = (
+                (lambda p_idx, c_idx: _compute_sys_band_visual_cos_pair(images, p_idx, c_idx, _sys_cnt_pred))
+                if monitor.sys_idx >= 1
+                else None
+            )
             ev = monitor.observe_token(
                 next_id,
                 prob=tok_prob,
                 logprob=tok_lp,
                 step_logits=step_logits if rw_cfg.visual_kl_enabled else None,
                 sys_visual_cos=_cur_sys_cos,
+                sys_visual_cos_pair_fn=_sys_cos_pair_fn,
             )
             if guard_state is not None:
                 guard_state.update(monitor.tok_str(next_id))
@@ -2217,6 +2581,7 @@ def generate_with_bar_kv_rewind(
                     trig_reason, failed_errs = monitor.evaluate_trigger_a(
                         bar_tok=bar_tok,
                         sys_visual_cos=_cur_sys_cos,
+                        sys_visual_cos_pair_fn=_sys_cos_pair_fn,
                     )
                     if trig_reason is not None and trig_reason != "cross_sys_loop" and n_triggered >= _non_csl_budget:
                         trig_reason = None

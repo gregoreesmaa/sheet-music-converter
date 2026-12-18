@@ -1488,7 +1488,7 @@ def build_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
         default=False,
         help=(
             "Zero-heuristic eval mode: disables ALL DecodeGuardConfig logit overrides, "
-            "truncate_duplicate_trailing_systems, oemer dewarp, min_max_dim upscaling, "
+            "oemer dewarp, min_max_dim upscaling, "
             "struct_mbr, mode_gate_thresh (sets 0.0), and UTF-8 text cycle breakers, leaving pure model + syntactic FSA only."
         ),
     )
@@ -1846,8 +1846,8 @@ def _decode_view_candidate(
     dec_args: Any,
     device: torch.device,
     eos_id: int,
-    all_rest_gate: bool,
-    compute_logprob: bool,
+    all_rest_gate: bool = False,
+    compute_logprob: bool = False,
     mem_blank: Optional[Any] = None,
     amp_dtype: Optional[torch.dtype] = None,
     beam_size: int = 1,
@@ -1912,26 +1912,11 @@ def _decode_view_candidate(
     hit_eos = eos_id in seq_ids[1:]
     if not hit_eos:
         toks = E.trim_truncated_tokens(toks, vocab_size=int(cfg.vocab_size))
-    if all_rest_gate:
-        toks, _ = decode_flags.filter_all_rest_systems(toks)
-    skip_dup_trunc = bool(getattr(dec_args, "raw_decode", False))
-    toks_clean = (
-        list(toks)
-        if skip_dup_trunc
-        else E.truncate_duplicate_trailing_systems(
-            toks, expected_sys_count=aux_out.get("sys_count_pred")
-        )
-    )
-    tail_loop_trimmed_bars = 0
-    if not skip_dup_trunc and not hit_eos:
-        toks_clean, tail_loop_trimmed_bars = decode_flags.trim_verbatim_tail_measure_loop(
-            toks_clean, truncated=True
-        )
+    del all_rest_gate
+    toks_clean = list(toks)
     hyp_toks, _ = E.stitch_uni_tokens(toks_clean, skip_dup_sys_trunc=True)
     # No reference bekern on NorthStar: only no_eos/rest-bar are measurable.
     pf = decode_flags.decode_flags(hit_eos=hit_eos, hyp_toks=hyp_toks)
-    if tail_loop_trimmed_bars > 0:
-        pf["tail_loop_trimmed_bars"] = int(tail_loop_trimmed_bars)
     pf["rest_bar_hyp_unreferenced"] = int(pf.get("rest_bar_hyp", 0) or 0)
     pf["rest_bar_excess_unreferenced"] = True
     mtp_acc = (
@@ -2759,26 +2744,10 @@ def main() -> int:
                             )
                         pre_meta["two_gear"] = tg_res.get("two_gear_meta")
                         tg_toks = list(tg_res["tokens"])
-                        if bool(args.all_rest_gate):
-                            tg_toks, _ = decode_flags.filter_all_rest_systems(tg_toks)
-                        skip_dup_trunc = bool(getattr(page_dec_args, "raw_decode", False))
                         tg_aux = tg_res.get("aux_out") or {}
-                        tg_toks_clean = (
-                            list(tg_toks)
-                            if skip_dup_trunc
-                            else E.truncate_duplicate_trailing_systems(
-                                tg_toks, expected_sys_count=tg_aux.get("sys_count_pred")
-                            )
-                        )
-                        tg_tail_loop_trimmed_bars = 0
-                        if not skip_dup_trunc and not bool(tg_res["hit_eos"]):
-                            tg_toks_clean, tg_tail_loop_trimmed_bars = decode_flags.trim_verbatim_tail_measure_loop(
-                                tg_toks_clean, truncated=True
-                            )
+                        tg_toks_clean = tg_toks
                         tg_hyp_toks, _ = E.stitch_uni_tokens(tg_toks_clean, skip_dup_sys_trunc=True)
                         tg_pf = decode_flags.decode_flags(hit_eos=bool(tg_res["hit_eos"]), hyp_toks=tg_hyp_toks)
-                        if tg_tail_loop_trimmed_bars > 0:
-                            tg_pf["tail_loop_trimmed_bars"] = int(tg_tail_loop_trimmed_bars)
                         tg_pf["rest_bar_hyp_unreferenced"] = int(tg_pf.get("rest_bar_hyp", 0) or 0)
                         tg_pf["rest_bar_excess_unreferenced"] = True
                         tg_mtp = tg_res.get("mtp_stats")

@@ -1175,7 +1175,7 @@ def apply_raw_decode_overrides(args: Any, model: Optional[Any] = None) -> bool:
       1. Disables all DecodeGuardConfig logit overrides (`suppress_early_eos`, `all_rest_gate`,
          `max_consec_rest_bars=0`, `max_sys_overrun=None`, `soft_sys_overrun_penalty=0.0`,
          `max_staves_per_measure=None`, `max_in_sys_measure_repeat=0`).
-      2. Disables `truncate_duplicate_trailing_systems` (`skip_dup_sys_trunc=True`).
+      2. Sets ``skip_dup_sys_trunc=True`` (deprecated backward-compat flag).
       3. Disables `oemer_dewarp`, `unitsize_norm`, `archival_autocrop`, `sepia_contrast_boost`,
          `two_pass_crop`, `struct_mbr`, and `measure_beam_size` (sets 1).
       4. Disables `min_max_dim` upscaling (`min_max_dim=0`).
@@ -3280,167 +3280,6 @@ def resolve_manifest_pieces(manifest_path: str | Path) -> Tuple[Path, List[Dict[
     return base_dir, resolved
 
 
-def _system_canonical_body(sys_toks: Sequence[str]) -> List[str]:
-    """Strip leading header tokens (including <schema:full> ... <staff-def> ... up to first voice-)
-    and cosmetic dyn/slur/Layer-3 text-span tokens so hallucinated headers (e.g. Cyrillic <part_name>)
-    never defeat duplicate-system detection.
-    """
-    n = len(sys_toks)
-    # 1. If any voice-* token is present, strip everything before the first voice-* (covers
-    #    <schema:full>, <part>, <part_name>...</text_span>, <staff-def>, clef/key/time headers).
-    start = 0
-    for idx, tok in enumerate(sys_toks):
-        if tok.startswith("voice-"):
-            start = idx
-            break
-    else:
-        while start < n and (
-            sys_toks[start] in grammar.CLEFS
-            or sys_toks[start] in grammar.KEYS
-            or sys_toks[start] in grammar.TIMES
-            or sys_toks[start] in ("<schema:full>", "<part>", "<staff-def>")
-        ):
-            start += 1
-
-    # 2. Drop cosmetic tokens and inline Layer-3 text spans (<part_name>/<sys_lyr>/... </text_span>)
-    body: List[str] = []
-    in_span = False
-    for t in sys_toks[start:]:
-        if t in bekern_full.TEXT_SPAN_OPEN_TOKENS:
-            in_span = True
-            continue
-        if in_span:
-            if t == bekern_full.TEXT_SPAN_CLOSE_TOKEN:
-                in_span = False
-            continue
-        if t not in grammar._COSMETIC_SYS_TOKENS:
-            body.append(t)
-    return body
-
-
-def _last_music_token(sys_toks: Sequence[str]) -> Optional[str]:
-    """Return the last token outside Layer-3 text spans (``<text_open>...</text_span>``)."""
-    last_tok: Optional[str] = None
-    in_span = False
-    for t in sys_toks:
-        if t in bekern_full.TEXT_SPAN_OPEN_TOKENS:
-            in_span = True
-            continue
-        if in_span:
-            if t == bekern_full.TEXT_SPAN_CLOSE_TOKEN:
-                in_span = False
-            continue
-        last_tok = t
-    return last_tok
-
-
-# TEMPORARY-BAND-AID(root-cause: pre-v6_r2/iter35 trailing-system duplication under weak/missing EOS, sunset: iter35)
-def truncate_duplicate_trailing_systems(
-    pred_toks: Sequence[str],
-    sim_threshold: float = 0.90,
-    prefix_sim_threshold: float = 0.80,
-    expected_sys_count: Optional[float] = None,
-) -> List[str]:
-    """Truncate adjacent verbatim/near-verbatim (>=sim_threshold) OR prefix/containment
-    (>=prefix_sim_threshold) trailing ``<sys>`` repetitions.
-
-    Preserves legitimate A-B-A / da capo reprises:
-      * When ``expected_sys_count`` is provided (``>= 0.5``) and
-        ``emitted_systems <= max(1, round(expected_sys_count))``, never truncates.
-      * Only compares against the immediately adjacent earlier system
-        (``idx == len(chunks) - 2``), so non-adjacent reprises never drop trailing systems.
-
-    Handles three adjacent cases:
-      1. Near-exact trailing repeat (``SequenceMatcher.ratio() >= sim_threshold``) -> drop trailing.
-      2. Truncated trailing repeat (e.g. ``sim50_42`` S8 cut off mid-bar): ``last_body`` is shorter
-         than ``earlier_body`` and matches ``earlier_body[:len(last_body)]`` at ``>= prefix_sim_threshold``
-         -> drop trailing.
-      3. Longer/more-complete trailing repeat (e.g. ``sim50_36`` where S2 is a fuller repeat of S1):
-         ``last_body`` is longer than ``earlier_body`` (``len(prev_body) >= 16``) and
-         ``last_body[:len(earlier_body)]`` matches ``earlier_body`` at ``>= prefix_sim_threshold``
-         -> keep the longer ``last`` and drop the shorter ``earlier`` (preserving any leading
-         ``<schema:full>`` token on chunk 0).
-    """
-    chunks: List[List[str]] = []
-    cur: List[str] = []
-    for t in pred_toks:
-        if t == uni_omr.SYS_TOKEN:
-            if cur:
-                chunks.append(cur)
-                cur = []
-        else:
-            cur.append(t)
-    if cur:
-        chunks.append(cur)
-
-    if len(chunks) < 2:
-        return list(pred_toks)
-
-    while len(chunks) >= 2:
-        if expected_sys_count is not None and float(expected_sys_count) >= 0.5:
-            if len(chunks) <= max(1, int(round(float(expected_sys_count)))):
-                break
-        prev = chunks[-2]
-        last = chunks[-1]
-        last_prev_tok = _last_music_token(prev)
-        if last_prev_tok is None or last_prev_tok not in grammar.BAR_LIKES:
-            break
-        last_body = _system_canonical_body(last)
-        if len(last_body) < 8 or not any(t in grammar.STEPS for t in last_body):
-            break
-        idx = len(chunks) - 2
-        earlier = chunks[idx]
-        prev_body = _system_canonical_body(earlier)
-        action: Optional[Tuple[str, int]] = None
-        if len(prev_body) >= 8:
-            hi = max(len(last_body), len(prev_body))
-            lo = min(len(last_body), len(prev_body))
-            # Case 1: full-length near-verbatim adjacent match
-            if (float(lo) / float(hi)) >= float(sim_threshold):
-                if (
-                    difflib.SequenceMatcher(None, prev_body, last_body, autojunk=False).ratio()
-                    >= float(sim_threshold)
-                ):
-                    action = ("drop_last", idx)
-            # Case 2: last is a truncated trailing repeat of adjacent earlier
-            if action is None and len(last_body) <= len(prev_body):
-                pref_ratio = difflib.SequenceMatcher(
-                    None, prev_body[: len(last_body)], last_body, autojunk=False
-                ).ratio()
-                if pref_ratio >= float(prefix_sim_threshold):
-                    action = ("drop_last", idx)
-            # Case 3: last is a MORE-COMPLETE repeat of adjacent earlier -> drop the shorter earlier copy
-            elif action is None and len(prev_body) >= 16:
-                pref_ratio = difflib.SequenceMatcher(
-                    None, last_body[: len(prev_body)], prev_body, autojunk=False
-                ).ratio()
-                if pref_ratio >= float(prefix_sim_threshold):
-                    action = ("drop_earlier", idx)
-        if action is None:
-            break
-        kind, match_idx = action
-        if kind == "drop_last":
-            chunks.pop()
-        else:
-            # Preserve leading <schema:full> if dropping chunk 0
-            had_schema = (
-                match_idx == 0
-                and bool(chunks[0])
-                and chunks[0][0] in bekern_full.SCHEMA_TOKENS
-            )
-            schema_tok = chunks[0][0] if had_schema else None
-            chunks.pop(match_idx)
-            if had_schema and chunks and (not chunks[0] or chunks[0][0] not in bekern_full.SCHEMA_TOKENS):
-                chunks[0] = [schema_tok] + list(chunks[0])  # type: ignore[list-item]
-
-    out: List[str] = []
-    for idx, ch in enumerate(chunks):
-        if idx > 0:
-            out.append(uni_omr.SYS_TOKEN)
-        out.extend(ch)
-    return out
-
-
 def stitch_uni_tokens(
     pred_toks: Sequence[str],
     *,
@@ -3449,19 +3288,14 @@ def stitch_uni_tokens(
 ) -> Tuple[List[str], int]:
     """Split UniOMR full-page tokens on ``<sys>`` and stitch into page bekern.
 
-    First strips any adjacent verbatim/near-verbatim (``>= 0.90``) trailing ``<sys>``
-    repetitions after a barline (unless ``skip_dup_sys_trunc=True`` under ``--raw-decode``
-    or ``emitted_systems <= round(expected_sys_count)``),
-    then uses ``eval_sys_gate.stitch_page_toks`` so header deduplication and canonical
-    tail ordering match the 2-stage ``suite31_hw`` evaluator. Returns ``(stitched_tokens, n_systems)``.
+    Uses ``eval_sys_gate.stitch_page_toks`` so header deduplication and canonical
+    tail ordering match the 2-stage ``suite31_hw`` evaluator. ``skip_dup_sys_trunc``
+    and ``expected_sys_count`` are retained as no-op backward-compatible kwargs
+    (post-decode trailing-system truncation is superseded by ``bar_kv_rewind``).
+    Returns ``(stitched_tokens, n_systems)``.
     """
-    cleaned_toks = (
-        list(pred_toks)
-        if skip_dup_sys_trunc
-        else truncate_duplicate_trailing_systems(
-            pred_toks, expected_sys_count=expected_sys_count
-        )
-    )
+    del skip_dup_sys_trunc, expected_sys_count
+    cleaned_toks = list(pred_toks)
     chunks: List[List[str]] = []
     cur: List[str] = []
     for t in cleaned_toks:
@@ -4972,8 +4806,6 @@ def evaluate_suite31(args: argparse.Namespace) -> Dict[str, Any]:
                         _r_eos = eos_id in _r_ids[1:]
                         if not _r_eos:
                             _r_toks = trim_truncated_tokens(_r_toks, vocab_size=int(cfg.vocab_size))
-                        if bool(getattr(args, "all_rest_gate", False)):
-                            _r_toks, _ = _dflags.filter_all_rest_systems(_r_toks)
                         _r_hyp, _r_nsys = stitch_uni_tokens(
                             _r_toks,
                             skip_dup_sys_trunc=bool(getattr(args, "skip_dup_sys_trunc", False)),
@@ -5031,8 +4863,6 @@ def evaluate_suite31(args: argparse.Namespace) -> Dict[str, Any]:
                     elapsed = float(tg_res["elapsed"])
                     decode_aux_out.update(tg_res.get("aux_out") or {})
                     pre_meta["two_gear"] = tg_res.get("two_gear_meta")
-                    if bool(getattr(args, "all_rest_gate", False)):
-                        pred_raw_toks, _ = _dflags.filter_all_rest_systems(pred_raw_toks)
                     hyp_page_toks, n_sys = stitch_uni_tokens(
                         pred_raw_toks,
                         skip_dup_sys_trunc=bool(getattr(args, "skip_dup_sys_trunc", False)),
@@ -5129,8 +4959,6 @@ def evaluate_suite31(args: argparse.Namespace) -> Dict[str, Any]:
                         pred_raw_toks = trim_truncated_tokens(
                             pred_raw_toks, vocab_size=int(cfg.vocab_size)
                         )
-                    if bool(getattr(args, "all_rest_gate", False)):
-                        pred_raw_toks, _ = _dflags.filter_all_rest_systems(pred_raw_toks)
                     hyp_page_toks, n_sys = stitch_uni_tokens(
                         pred_raw_toks,
                         skip_dup_sys_trunc=bool(getattr(args, "skip_dup_sys_trunc", False)),
@@ -5184,8 +5012,6 @@ def evaluate_suite31(args: argparse.Namespace) -> Dict[str, Any]:
                         _r_eos = eos_id in _r_ids[1:]
                         if not _r_eos:
                             _r_toks = trim_truncated_tokens(_r_toks, vocab_size=int(cfg.vocab_size))
-                        if bool(getattr(args, "all_rest_gate", False)):
-                            _r_toks, _ = _dflags.filter_all_rest_systems(_r_toks)
                         _r_hyp, _r_nsys = stitch_uni_tokens(
                             _r_toks,
                             skip_dup_sys_trunc=bool(getattr(args, "skip_dup_sys_trunc", False)),
@@ -5263,8 +5089,6 @@ def evaluate_suite31(args: argparse.Namespace) -> Dict[str, Any]:
                             v_pred_raw = trim_truncated_tokens(
                                 v_pred_raw, vocab_size=int(cfg.vocab_size)
                             )
-                        if bool(getattr(args, "all_rest_gate", False)):
-                            v_pred_raw, _ = _dflags.filter_all_rest_systems(v_pred_raw)
                         v_hyp_page_toks, v_n_sys = stitch_uni_tokens(
                             v_pred_raw,
                             skip_dup_sys_trunc=bool(getattr(args, "skip_dup_sys_trunc", False)),
@@ -5867,7 +5691,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
         default=False,
         help=(
             "Opt-in D1-04 all-rest hallucination guard: penalize repeated bar-rest/rest in "
-            "note-less systems and consecutive bar-rest runs during decode, and filter pure all-rest margin systems (default: False)."
+            "note-less systems and consecutive bar-rest runs during decode (default: False)."
         ),
     )
     ap.add_argument(
@@ -5946,7 +5770,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
         default=False,
         help=(
             "Zero-heuristic eval mode: disables ALL DecodeGuardConfig logit overrides, "
-            "truncate_duplicate_trailing_systems, oemer dewarp, min_max_dim upscaling, "
+            "oemer dewarp, min_max_dim upscaling, "
             "mode_gate_conf_thresh (sets 0.0), and UTF-8 text cycle breakers, leaving pure model + syntactic FSA only."
         ),
     )

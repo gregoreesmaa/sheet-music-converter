@@ -532,7 +532,13 @@ def estimate_span_bboxes_from_sys_y(
                 x1 = _clamp01(min(0.98, x_anchor + 0.09))
             y0 = _clamp01(max(above_limit, y_top - margin_above))
             y1 = _clamp01(min(y_bot, y_top + min(0.015, 0.10 * h_sys)))
-            if y1 - y0 < 0.015:
+            if open_tok == "<tempo>" and s == 0 and y_top < 0.03:
+                # Uniform/collapsed system-0 bands starting near y=0 would otherwise
+                # produce a 0.015-tall desk-border sliver [y0=0.0, y1=0.015]; expand
+                # downward into the top margin above system 0.
+                y0 = _clamp01(max(0.0, y_top - 0.04))
+                y1 = _clamp01(min(1.0, max(y_top + 0.08, 0.18)))
+            elif y1 - y0 < 0.015:
                 y0 = _clamp01(max(0.0, y1 - 0.025))
             bbox = [x0, y0, x1, y1]
 

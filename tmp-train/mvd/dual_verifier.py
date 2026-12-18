@@ -308,12 +308,8 @@ def _prepare_bekern_and_breaks(
     raw_toks = rlvr_grpo._as_tokens(bekern)
     if not raw_toks:
         return [], []
-    # TEMPORARY-BAND-AID(root-cause: pre-v6_r2/iter35 trailing-system duplication under weak/missing EOS, sunset: iter35)
-    cleaned_toks = (
-        list(raw_toks)
-        if skip_dup_sys_trunc
-        else eval_s31.truncate_duplicate_trailing_systems(raw_toks)
-    )
+    del skip_dup_sys_trunc
+    cleaned_toks = list(raw_toks)
 
     chunks: List[List[str]] = []
     cur: List[str] = []

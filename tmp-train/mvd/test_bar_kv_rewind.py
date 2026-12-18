@@ -451,7 +451,6 @@ def test_bar_anchor_leading_header_and_conflicting_staff_only_bar_rest_ban():
 
 def test_alt_meter_and_prev_state_staff_delimiter():
     import data
-    import decode_flags
     import grammar
 
     # 1. Alternating dual meter in grammar.PrefixState: time-3-4 time-2-4 alternates 3.0 -> 2.0 -> 3.0
@@ -493,13 +492,7 @@ def test_alt_meter_and_prev_state_staff_delimiter():
     inner = prefix[1:-1]
     assert not (inner and inner[0] == "<staff>") and not (inner and inner[-1] == "<staff>")
 
-    # 6. decode_flags: exempt <multirest>, unpitched, <reh>, <tempo>, volta-*, bar-repeat-* from all-rest filter
-    mr_sys = ["clef-G-2", "<multirest>", "multirest-8", "bar", "bar-rest", "bar", "bar-rest", "bar"]
-    assert decode_flags.is_pure_all_rest_system(mr_sys) is False
-    unp_sys = ["clef-perc", "unpitched", "quarter", "bar-rest", "bar", "bar-rest", "bar"]
-    assert decode_flags.is_pure_all_rest_system(unp_sys) is False
-
-    # 7. eval CLI flags: --gated-no-dewarp present in both suite31 & northstar
+    # 6. eval CLI flags: --gated-no-dewarp present in both suite31 & northstar
     ns_args = eval_uni_northstar_infer.build_args(
         ["--ckpt", "x.pt", "--manifest", "m.json", "--pred-dir", "out", "--gated-no-dewarp"]
     )
@@ -1619,6 +1612,454 @@ def test_bar_kv_rewind_strips_text_bos_eos_in_span_payload():
     assert sum(1 for t in ids if t == sys_lyr_id) == 3
     assert len(stats["text_spans"]) == 3
     assert stats["text_spans"][0] == [bekern_full.TEXT_BOS_ID, ord("l"), ord("a"), bekern_full.TEXT_EOS_ID]
+
+
+def test_part_name_span_clears_leading_header_and_hardens_zero_bar_eos():
+    """P0 deadlock fix: <part_name> ... </text_span> must clear _in_part_name_span and in_leading_bar_header."""
+    import types
+
+    t2i = bekern_full.FULL_TOKEN_TO_ID
+    vs = bekern_full.FULL_VOCAB_SIZE
+    cfg = bar_kv_rewind.BarRewindConfig(enabled=True, beam_k=4, max_rewinds_per_page=2)
+
+    # 1. Monitor unit test via observe_token() (both with empty dual-head payload and with body tokens)
+    mon = bar_kv_rewind.BarAnchorMonitor(vocab_size=vs, cfg=cfg)
+    for tok in ("<schema:full>", "<part>", "<staff-def>", "lines-5", "<part_name>"):
+        assert mon.observe_token(t2i[tok]) == "normal"
+    assert mon._in_part_name_span is True
+    assert mon.in_leading_bar_header is True
+    assert mon.in_text_span() is True
+
+    # Closing </text_span> while in_txt=True MUST clear _in_part_name_span
+    assert mon.observe_token(t2i["</text_span>"]) == "normal"
+    assert mon._in_part_name_span is False
+    assert mon.in_text_span() is False
+    assert mon.in_leading_bar_header is True
+
+    for tok in ("clef-G-2", "key+0", "time-4-4"):
+        assert mon.observe_token(t2i[tok]) == "normal"
+    assert mon.in_leading_bar_header is True
+
+    # First musical note clears in_leading_bar_header -> barline MUST be counted (NOT swallowed!)
+    assert mon.observe_token(t2i["quarter"]) == "normal"
+    assert mon.in_leading_bar_header is False
+    for tok in ("C", "4", "quarter", "D", "4", "half", "E", "4"):
+        assert mon.observe_token(t2i[tok]) == "normal"
+    assert mon.observe_token(t2i["bar"]) == "bar_close"
+    mon.commit_bar_close("bar")
+    assert mon.total_bars == 1
+    assert mon.evaluate_zero_bar_eos() is False
+
+    # Belt-and-suspenders: evaluate_zero_bar_eos() never fires if a barline token is in cur_sys_toks or decoded_toks
+    mon_b = bar_kv_rewind.BarAnchorMonitor(vocab_size=vs, cfg=cfg)
+    for tok in ("<schema:full>", "clef-G-2", "time-4-4"):
+        mon_b.observe_token(t2i[tok])
+    assert mon_b.evaluate_zero_bar_eos() is True
+    assert mon_b.evaluate_zero_bar_eos(decoded_toks=["clef-G-2", "time-4-4", "whole", "C", "4", "bar"]) is False
+    mon_b.cur_sys_toks.append("bar")
+    assert mon_b.evaluate_zero_bar_eos() is False
+
+    # 2. Non-header musical tokens (rest, bar-rest, voice-1, <chord>) clear in_leading_bar_header outside text span
+    for mtok in ("rest", "bar-rest", "voice-1", "<chord>"):
+        mon_m = bar_kv_rewind.BarAnchorMonitor(vocab_size=vs, cfg=cfg)
+        for tok in ("<schema:full>", "<part_name>", "</text_span>", "clef-G-2", "time-4-4"):
+            mon_m.observe_token(t2i[tok])
+        assert mon_m.in_leading_bar_header is True
+        mon_m.observe_token(t2i[mtok])
+        assert mon_m.in_leading_bar_header is False, f"{mtok} failed to clear in_leading_bar_header"
+
+    # 3. End-to-end generate_with_bar_kv_rewind with `<part_name> Piano </text_span>`
+    part_name_id = t2i["<part_name>"]
+    close_id = int(bekern_full.TEXT_SPAN_CLOSE_TOKEN_ID)
+    seq_toks = [
+        "<schema:full>",
+        "<part>",
+        "<staff-def>",
+        "lines-5",
+        "<part_name>",
+        # `</text_span>` is injected automatically by pending_close when can_decode_text=True
+        "clef-G-2",
+        "key+0",
+        "time-4-4",
+        "quarter",
+        "C",
+        "4",
+        "quarter",
+        "D",
+        "4",
+        "half",
+        "E",
+        "4",
+        "bar",
+        "whole",
+        "F",
+        "4",
+        "bar-light-heavy",
+    ]
+    seq_ids = [t2i[t] for t in seq_toks] + [bekern_full.EOS_ID]
+
+    class _PartNamePianoModel:
+        def __init__(self):
+            self.cfg = types.SimpleNamespace(
+                vocab_size=vs,
+                bekern_full=True,
+                mode_gate_conf_thresh=0.5,
+                resolved_bos_id=lambda: bekern_full.BOS_ID,
+                resolved_eos_id=lambda: bekern_full.EOS_ID,
+            )
+            self.mtp_heads = None
+            self.tok_emb_text = object()
+            self.lm_head_text = object()
+            self.text_mode_gate = None
+
+        def encode_image(self, images, **kwargs):
+            return torch.zeros((1, 4, 8)), {}, {}
+
+        def precompute_cross_kv(self, mem, coord_feat=None):
+            return []
+
+        def _slice_mem_batch(self, mem, b):
+            return mem[b : b + 1]
+
+        def _slice_past_kvs_batch(self, past_kvs, b):
+            return list(past_kvs)
+
+        def _slice_music_prefix_kvs(self, past_kvs, start, end):
+            return list(past_kvs[start:end])
+
+        def _decode_utf8_text_span(self, mem_b, coord_b, past_kvs_b=None, open_tok_id=None, disable_cycle_guard=False):
+            return [bekern_full.TEXT_BOS_ID, *b"Piano", bekern_full.TEXT_EOS_ID]
+
+        def _decode_tokens_impl(
+            self, tok_ids, memory=None, return_mtp=False, return_aux=False,
+            past_kvs=None, use_cache=True, apply_tok_dropout=False, out_extra=None,
+        ):
+            hist = list(past_kvs or [])
+            seq = tok_ids[0].tolist()
+            logits = torch.full((1, len(seq), vs), -20.0)
+            for i, tid in enumerate(seq):
+                hist.append(tid)
+                # Count emitted tokens ignoring injected </text_span>
+                n_emitted = sum(1 for x in hist[1:] if x != close_id)
+                if n_emitted < len(seq_ids):
+                    logits[0, i, seq_ids[n_emitted]] = 10.0
+                else:
+                    logits[0, i, bekern_full.EOS_ID] = 10.0
+            return logits, None, None, None, hist
+
+    img = torch.zeros((1, 3, 32, 32), dtype=torch.float32)
+    out_seq, stats = bar_kv_rewind.generate_with_bar_kv_rewind(
+        _PartNamePianoModel(),
+        img,
+        max_len=64,
+        cfg=cfg,
+        use_grammar=True,
+        use_mtp_spec=False,
+    )
+    tel = stats["rewind_telemetry"]
+    out_toks = [bekern_full.FULL_ID_TO_TOKEN[int(i)] for i in out_seq[0].tolist()]
+    assert out_toks.count("bar") == 1 and out_toks.count("bar-light-heavy") == 1
+    assert part_name_id in out_seq[0].tolist() and close_id in out_seq[0].tolist()
+    assert tel["bars_checked"] == 2
+    assert tel["trigger_reasons"]["zero_bar_eos"] == 0
+    assert tel["n_triggered"] == 0
+
+
+def test_cross_sys_loop_catches_non_adjacent_sys0_copy_after_bar_light_heavy():
+    """als03-fiddle-strathspey: sys[3] copying sys[0] after bar-light-heavy + bar-rests must trigger cross_sys_loop."""
+    t2i = bekern_full.FULL_TOKEN_TO_ID
+    cfg = bar_kv_rewind.BarRewindConfig(
+        enabled=True,
+        loop_dice_thr=0.90,
+        loop_min_toks=8,
+        max_prior_sys_history=8,
+    )
+    mon = bar_kv_rewind.BarAnchorMonitor(vocab_size=bekern_full.FULL_VOCAB_SIZE, cfg=cfg)
+
+    def _emit(toks):
+        ev = "normal"
+        for t in toks:
+            ev = mon.observe_token(t2i[t])
+        return ev
+
+    # sys[0]: Full Layer-0 header + 2 bars of notes
+    sys0_body = [
+        "quarter", "C", "4", "quarter", "D", "4", "quarter", "E", "4", "quarter", "F", "4", "bar",
+        "quarter", "G", "4", "quarter", "A", "4", "quarter", "B", "4", "quarter", "C", "5", "bar",
+    ]
+    _emit(["<schema:full>", "<part>", "<staff-def>", "lines-5", "<part_name>", "</text_span>", "clef-G-2", "key+0", "time-4-4"])
+    _emit(sys0_body[:13])
+    mon.commit_bar_close("bar")
+    _emit(sys0_body[13:])
+    mon.commit_bar_close("bar")
+    assert _emit(["<sys>"]) == "sys"
+    assert mon.last_sys_loop_flagged is False
+
+    # sys[1]: Different music
+    _emit(["clef-G-2", "key+0", "half", "D", "4", "half", "E", "4", "bar", "half", "F", "4", "half", "G", "4", "bar"])
+    mon.commit_bar_close("bar")
+    assert _emit(["<sys>"]) == "sys"
+    assert mon.last_sys_loop_flagged is False
+
+    # sys[2]: Ends with bar-light-heavy + bar-rests (totally different from sys[0])
+    _emit(["clef-G-2", "key+0", "half", "A", "4", "half", "B", "4", "bar-light-heavy"])
+    mon.commit_bar_close("bar-light-heavy")
+    _emit(["bar-rest", "bar"])
+    mon.commit_bar_close("bar")
+    _emit(["bar-rest", "bar"])
+    mon.commit_bar_close("bar")
+    assert _emit(["<sys>"]) == "sys"
+    assert mon.last_sys_loop_flagged is False
+
+    # sys[3]: Copies sys[0] (shorter header + bar-light-heavy) -> MUST catch non-adjacent sys[0] copy!
+    _emit(["clef-G-2", "key+0"])
+    _emit(sys0_body[:13])
+    mon.commit_bar_close("bar")
+    assert _emit(sys0_body[13:-1]) == "normal"
+    assert mon.observe_token(t2i["bar-light-heavy"]) == "bar_close"
+
+    reason, errs = mon.evaluate_trigger_a("bar-light-heavy")
+    assert reason == "cross_sys_loop"
+    assert errs["loop_dice"] >= 0.90
+
+    # Visual cosine gate for non-adjacent pair (0, 3): >= 0.85 exempts, < 0.85 flags
+    flagged_hi, _ = mon.evaluate_sys_loop(sys_visual_cos_pair_fn=lambda a, b: 0.91 if (a, b) == (0, 3) else 0.10)
+    assert flagged_hi is False
+    flagged_lo, dice_lo = mon.evaluate_sys_loop(sys_visual_cos_pair_fn=lambda a, b: 0.35 if (a, b) == (0, 3) else 0.95)
+    assert flagged_lo is True and dice_lo >= 0.90
+
+    # At <sys>, monitor records last_sys_loop_flagged
+    assert mon.observe_token(t2i["<sys>"]) == "sys"
+    assert mon.last_sys_loop_flagged is True
+    assert mon.last_sys_loop_dice >= 0.90
+
+
+def test_anchor_spam_cap_and_repeated_dir_span_guard():
+    """@N anchor spam (> max(32, 2*n_notes)) & consecutive identical <dir> spans (percussion-01/aloha-oe)."""
+    import types
+
+    t2i = bekern_full.FULL_TOKEN_TO_ID
+    vs = bekern_full.FULL_VOCAB_SIZE
+    close_id = int(bekern_full.TEXT_SPAN_CLOSE_TOKEN_ID)
+    sys_lyr_id = t2i["<sys_lyr>"]
+    dir_id = t2i["<dir>"]
+
+    # 1. Single-head @N anchor runaway (@25..@69 on a 4-note system -> cap = max(32, 8) = 32)
+    class _AnchorSpamModel:
+        def __init__(self, anchors):
+            self.cfg = types.SimpleNamespace(
+                vocab_size=vs,
+                bekern_full=True,
+                mode_gate_conf_thresh=0.5,
+                resolved_bos_id=lambda: bekern_full.BOS_ID,
+                resolved_eos_id=lambda: bekern_full.EOS_ID,
+            )
+            self.mtp_heads = None
+            self.tok_emb_text = None
+            self.lm_head_text = None
+            self.text_mode_gate = None
+            self.prefix = [
+                t2i["<schema:full>"], t2i["clef-G-2"], t2i["key+0"], t2i["time-4-4"],
+                t2i["quarter"], t2i["C"], t2i["4"],
+                t2i["quarter"], t2i["D"], t2i["4"],
+                t2i["quarter"], t2i["E"], t2i["4"],
+                t2i["quarter"], t2i["F"], t2i["4"],
+                t2i["bar"], sys_lyr_id,
+            ]
+            self.anchors = [t2i[a] for a in anchors]
+
+        def encode_image(self, images, **kwargs):
+            return torch.zeros((1, 4, 8)), {}, {}
+
+        def precompute_cross_kv(self, mem, coord_feat=None):
+            return []
+
+        def _slice_music_prefix_kvs(self, past_kvs, start, end):
+            return list(past_kvs[start:end])
+
+        def _decode_tokens_impl(
+            self, tok_ids, memory=None, return_mtp=False, return_aux=False,
+            past_kvs=None, use_cache=True, apply_tok_dropout=False, out_extra=None,
+        ):
+            hist = list(past_kvs or [])
+            seq = tok_ids[0].tolist()
+            logits = torch.full((1, len(seq), vs), -20.0)
+            for i, tid in enumerate(seq):
+                hist.append(tid)
+                n_emitted = len(hist) - 1
+                if close_id in hist[1:]:
+                    logits[0, i, bekern_full.EOS_ID] = 10.0
+                elif n_emitted < len(self.prefix):
+                    logits[0, i, self.prefix[n_emitted]] = 10.0
+                else:
+                    a_idx = n_emitted - len(self.prefix)
+                    if a_idx < len(self.anchors):
+                        logits[0, i, self.anchors[a_idx]] = 10.0
+                    else:
+                        logits[0, i, close_id] = 10.0
+            return logits, None, None, None, hist
+
+    img = torch.zeros((1, 3, 32, 32), dtype=torch.float32)
+    cfg = bar_kv_rewind.BarRewindConfig(enabled=True, max_text_span_anchors_min=32)
+
+    # Case 1a: @25..@69 runaway -> must force </text_span> at @32, stopping @33..@69
+    spam_seq1, spam_stats1 = bar_kv_rewind.generate_with_bar_kv_rewind(
+        _AnchorSpamModel([f"@{i}" for i in range(25, 70)]),
+        img,
+        max_len=120,
+        cfg=cfg,
+        use_grammar=True,
+        use_mtp_spec=False,
+    )
+    toks1 = [bekern_full.FULL_ID_TO_TOKEN[int(i)] for i in spam_seq1[0].tolist()]
+    assert "</text_span>" in toks1
+    assert "@33" not in toks1 and "@69" not in toks1
+    assert spam_stats1["rewind_telemetry"]["trigger_reasons"]["text_span_loop"] >= 1
+
+    # Case 1b: @132..@148 runaway -> must stop immediately after @132
+    spam_seq2, spam_stats2 = bar_kv_rewind.generate_with_bar_kv_rewind(
+        _AnchorSpamModel([f"@{i}" for i in range(132, 149)]),
+        img,
+        max_len=80,
+        cfg=cfg,
+        use_grammar=False,
+        use_mtp_spec=False,
+    )
+    toks2 = [bekern_full.FULL_ID_TO_TOKEN[int(i)] for i in spam_seq2[0].tolist()]
+    assert "</text_span>" in toks2
+    assert "@133" not in toks2 and "@148" not in toks2
+    assert spam_stats2["rewind_telemetry"]["trigger_reasons"]["text_span_loop"] >= 1
+
+    # Case 1c: Dual-head @N anchor trim helper respects cap=32
+    raw_dual = [bekern_full.TEXT_BOS_ID, *(" ".join(f"@{i}" for i in range(25, 70))).encode("utf-8"), bekern_full.TEXT_EOS_ID]
+    trimmed_dual, did_trim = bar_kv_rewind._trim_excess_text_span_anchors(raw_dual, max_anchors=32)
+    assert did_trim is True
+    assert "@32" not in bekern_full.decode_text_span_utf8(trimmed_dual)
+    assert "@31" in bekern_full.decode_text_span_utf8(trimmed_dual)
+
+    # Case 1d: 20-note system scales cap to max(32, 2*20) = 40 -> @0..@39 preserved, @40+ stopped
+    class _TwentyNoteAnchorModel(_AnchorSpamModel):
+        def __init__(self, anchors):
+            super().__init__(anchors)
+            self.prefix = [
+                t2i["<schema:full>"], t2i["clef-G-2"], t2i["key+0"], t2i["time-4-4"],
+                *([t2i["16th"], t2i["C"], t2i["4"]] * 20),
+                t2i["bar"], sys_lyr_id,
+            ]
+
+    seq_20, stats_20 = bar_kv_rewind.generate_with_bar_kv_rewind(
+        _TwentyNoteAnchorModel([f"@{i}" for i in range(0, 50)]),
+        img,
+        max_len=160,
+        cfg=cfg,
+        use_grammar=True,
+        use_mtp_spec=False,
+    )
+    toks_20 = [bekern_full.FULL_ID_TO_TOKEN[int(i)] for i in seq_20[0].tolist()]
+    assert "@39" in toks_20
+    assert "@40" not in toks_20 and "@49" not in toks_20
+    assert stats_20["rewind_telemetry"]["trigger_reasons"]["text_span_loop"] >= 1
+
+    # 2. Repeated identical closed <dir> spans (e.g. "R" repeated 10x with notes between) vs alternating R/L
+    class _DirRepeatModel:
+        def __init__(self, payloads):
+            self.cfg = types.SimpleNamespace(
+                vocab_size=vs,
+                bekern_full=True,
+                mode_gate_conf_thresh=0.5,
+                resolved_bos_id=lambda: bekern_full.BOS_ID,
+                resolved_eos_id=lambda: bekern_full.EOS_ID,
+            )
+            self.mtp_heads = None
+            self.tok_emb_text = object()
+            self.lm_head_text = object()
+            self.text_mode_gate = None
+            self.payloads = list(payloads)
+            self._dir_idx = 0
+            self.header = [t2i["<schema:full>"], t2i["clef-p-2"], t2i["key+0"], t2i["time-4-4"]]
+            # Each note unit emits: unpitched quarter nh-x [<dir> (suppressed after 6 identical)]
+            self.note_unit = [t2i["unpitched"], t2i["quarter"], t2i["nh-x"]]
+
+        def encode_image(self, images, **kwargs):
+            return torch.zeros((1, 4, 8)), {}, {}
+
+        def precompute_cross_kv(self, mem, coord_feat=None):
+            return []
+
+        def _slice_mem_batch(self, mem, b):
+            return mem[b : b + 1]
+
+        def _slice_past_kvs_batch(self, past_kvs, b):
+            return list(past_kvs)
+
+        def _slice_music_prefix_kvs(self, past_kvs, start, end):
+            return list(past_kvs[start:end])
+
+        def _decode_utf8_text_span(self, mem_b, coord_b, past_kvs_b=None, open_tok_id=None, disable_cycle_guard=False):
+            p = self.payloads[min(self._dir_idx, len(self.payloads) - 1)]
+            self._dir_idx += 1
+            return [bekern_full.TEXT_BOS_ID, *p.encode("utf-8"), bekern_full.TEXT_EOS_ID]
+
+        def _decode_tokens_impl(
+            self, tok_ids, memory=None, return_mtp=False, return_aux=False,
+            past_kvs=None, use_cache=True, apply_tok_dropout=False, out_extra=None,
+        ):
+            hist = list(past_kvs or [])
+            seq = tok_ids[0].tolist()
+            logits = torch.full((1, len(seq), vs), -20.0)
+            for i, tid in enumerate(seq):
+                hist.append(tid)
+                body = hist[1:]
+                if len(body) < len(self.header):
+                    logits[0, i, self.header[len(body)]] = 10.0
+                else:
+                    # Count notes started so far
+                    n_notes = sum(1 for x in body if x == t2i["unpitched"])
+                    last_tok = body[-1]
+                    if last_tok == t2i["nh-x"]:
+                        # Propose <dir> with bar-close / next-note fallback if <dir> is masked
+                        logits[0, i, dir_id] = 10.0
+                        if n_notes < len(self.payloads):
+                            logits[0, i, t2i["unpitched"]] = 5.0
+                        else:
+                            logits[0, i, t2i["bar"]] = 5.0
+                    elif last_tok == t2i["unpitched"]:
+                        logits[0, i, t2i["quarter"]] = 10.0
+                    elif last_tok == t2i["quarter"]:
+                        logits[0, i, t2i["nh-x"]] = 10.0
+                    elif last_tok == t2i["bar"]:
+                        logits[0, i, bekern_full.EOS_ID] = 10.0
+                    elif n_notes < len(self.payloads):
+                        logits[0, i, t2i["unpitched"]] = 10.0
+                    else:
+                        logits[0, i, t2i["bar"]] = 10.0
+            return logits, None, None, None, hist
+
+    dir_cfg = bar_kv_rewind.BarRewindConfig(enabled=True, max_consec_identical_dir_spans=6)
+    # 2a: 10 identical <dir> R </text_span> interleaved with notes -> capped at 6!
+    rep_seq, rep_stats = bar_kv_rewind.generate_with_bar_kv_rewind(
+        _DirRepeatModel(["R"] * 10),
+        img,
+        max_len=120,
+        cfg=dir_cfg,
+        use_grammar=False,
+        use_mtp_spec=False,
+    )
+    assert sum(1 for t in rep_seq[0].tolist() if t == dir_id) == 6
+    assert rep_stats["rewind_telemetry"]["trigger_reasons"]["text_span_loop"] >= 1
+
+    # 2b: Alternating R / L sticking (12 spans) -> ALL 12 preserved!
+    alt_seq, alt_stats = bar_kv_rewind.generate_with_bar_kv_rewind(
+        _DirRepeatModel(["R", "L"] * 6),
+        img,
+        max_len=150,
+        cfg=dir_cfg,
+        use_grammar=False,
+        use_mtp_spec=False,
+    )
+    assert sum(1 for t in alt_seq[0].tolist() if t == dir_id) == 12
+    assert alt_stats["rewind_telemetry"]["trigger_reasons"]["text_span_loop"] == 0
+
 
 
 

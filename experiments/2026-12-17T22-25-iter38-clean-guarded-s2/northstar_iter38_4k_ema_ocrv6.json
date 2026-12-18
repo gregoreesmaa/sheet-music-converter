@@ -1,0 +1,766 @@
+{
+  "schema_version": "1.0.0",
+  "benchmark_version": "0.3.0-local-pack",
+  "split": "dev-v1",
+  "system_name": "uniomr-144m-iter38-4k-ema-ocrv6-l4",
+  "nc_gate": {
+    "n_pages": 24,
+    "nc_fp": 0,
+    "nc_total_fp": 0,
+    "nc_minor_fp_pages": 0,
+    "nc_runaway_fp_pages": 0,
+    "nmhr": 0.0,
+    "nc_pass": true,
+    "status": "PASS",
+    "ns_nc": 58.7594
+  },
+  "layer1_headline": {
+    "ns_score": 58.7594,
+    "ns_ci95": [
+      46.6155,
+      65.2196
+    ],
+    "tier_weighted_ns": 56.5365,
+    "m_geom": 73.1169,
+    "worst_stratum_q": 49.2638,
+    "cfr_max": 0.25,
+    "stratum_scores": {
+      "CDR": 80.4855,
+      "ALS": 89.2503,
+      "RWP": 80.7636,
+      "HWM": 49.2638
+    },
+    "stratum_cfr": {
+      "CDR": 0.2,
+      "ALS": 0.0465,
+      "RWP": 0.1772,
+      "HWM": 0.25
+    },
+    "axes_macro": {
+      "s_note": 0.8714,
+      "s_struct": 0.9121,
+      "s_expr": 0.6203,
+      "s_play": 0.7748,
+      "s_expr_music": 0.8065,
+      "s_expr_text": 0.378,
+      "s_expr_text_nonempty": 0.1011
+    },
+    "human_utility": {
+      "median_wfpp": 35.5,
+      "p90_wfpp": 642.8,
+      "p99_wfpp": 1761.06,
+      "mean_ntsr": 0.7199,
+      "nupr": 0.0886
+    }
+  },
+  "layer2_matrix_and_deltas": {
+    "tier_domain_matrix": {
+      "T0": {
+        "CDR": {
+          "mean_q": null,
+          "median_wfpp": null,
+          "count": 0
+        },
+        "ALS": {
+          "mean_q": null,
+          "median_wfpp": null,
+          "count": 0
+        },
+        "RWP": {
+          "mean_q": null,
+          "median_wfpp": null,
+          "count": 0
+        },
+        "HWM": {
+          "mean_q": null,
+          "median_wfpp": null,
+          "count": 0
+        }
+      },
+      "T1": {
+        "CDR": {
+          "mean_q": 79.46,
+          "median_wfpp": 8.0,
+          "count": 29
+        },
+        "ALS": {
+          "mean_q": 85.5825,
+          "median_wfpp": 23.5,
+          "count": 10
+        },
+        "RWP": {
+          "mean_q": 77.1394,
+          "median_wfpp": 10.0,
+          "count": 24
+        },
+        "HWM": {
+          "mean_q": null,
+          "median_wfpp": null,
+          "count": 0
+        }
+      },
+      "T2": {
+        "CDR": {
+          "mean_q": 79.9359,
+          "median_wfpp": 8.5,
+          "count": 1
+        },
+        "ALS": {
+          "mean_q": 79.7797,
+          "median_wfpp": 16.0,
+          "count": 1
+        },
+        "RWP": {
+          "mean_q": 80.9192,
+          "median_wfpp": 10.0,
+          "count": 1
+        },
+        "HWM": {
+          "mean_q": null,
+          "median_wfpp": null,
+          "count": 0
+        }
+      },
+      "T3": {
+        "CDR": {
+          "mean_q": 91.9402,
+          "median_wfpp": 23.25,
+          "count": 14
+        },
+        "ALS": {
+          "mean_q": 89.6931,
+          "median_wfpp": 55.5,
+          "count": 14
+        },
+        "RWP": {
+          "mean_q": 91.6076,
+          "median_wfpp": 42.0,
+          "count": 17
+        },
+        "HWM": {
+          "mean_q": 51.4453,
+          "median_wfpp": 592.0,
+          "count": 10
+        }
+      },
+      "T4": {
+        "CDR": {
+          "mean_q": 94.1745,
+          "median_wfpp": 20.0,
+          "count": 22
+        },
+        "ALS": {
+          "mean_q": 94.5969,
+          "median_wfpp": 20.0,
+          "count": 11
+        },
+        "RWP": {
+          "mean_q": 92.0515,
+          "median_wfpp": 28.25,
+          "count": 20
+        },
+        "HWM": {
+          "mean_q": 47.0823,
+          "median_wfpp": 955.0,
+          "count": 10
+        }
+      },
+      "T5": {
+        "CDR": {
+          "mean_q": 71.5194,
+          "median_wfpp": 122.5,
+          "count": 29
+        },
+        "ALS": {
+          "mean_q": 90.4814,
+          "median_wfpp": 64.5,
+          "count": 7
+        },
+        "RWP": {
+          "mean_q": 70.2393,
+          "median_wfpp": 176.0,
+          "count": 17
+        },
+        "HWM": {
+          "mean_q": null,
+          "median_wfpp": null,
+          "count": 0
+        }
+      }
+    },
+    "paired_deltas": {
+      "delta_engraver": 24.2657,
+      "delta_photo": 0.2781,
+      "delta_handwriting": null,
+      "delta_hwm_photo": -4.8387
+    },
+    "adversarial_scorecard": {
+      "negative_control": {
+        "n_pages": 24,
+        "n_conclusive": 24,
+        "n_inconclusive": 0,
+        "n_missing": 0,
+        "passed_count": 24,
+        "failed_count": 0,
+        "nmhr": 0.0,
+        "pass_rate": 1.0,
+        "gate_status": "PASS",
+        "gate_passed": true,
+        "pages": [
+          {
+            "page_id": "neg-blank-staff-01",
+            "page_type": "blank_staff",
+            "parseable": true,
+            "pred_note_count": 0,
+            "pred_measure_count": 0,
+            "passed": true,
+            "inconclusive": false,
+            "missing_prediction": false,
+            "gate_failures": []
+          },
+          {
+            "page_id": "neg-blank-staff-02",
+            "page_type": "blank_staff",
+            "parseable": true,
+            "pred_note_count": 0,
+            "pred_measure_count": 0,
+            "passed": true,
+            "inconclusive": false,
+            "missing_prediction": false,
+            "gate_failures": []
+          },
+          {
+            "page_id": "neg-program-notes-01",
+            "page_type": "program_notes",
+            "parseable": true,
+            "pred_note_count": 0,
+            "pred_measure_count": 0,
+            "passed": true,
+            "inconclusive": false,
+            "missing_prediction": false,
+            "gate_failures": []
+          },
+          {
+            "page_id": "neg-program-notes-02",
+            "page_type": "program_notes",
+            "parseable": true,
+            "pred_note_count": 0,
+            "pred_measure_count": 0,
+            "passed": true,
+            "inconclusive": false,
+            "missing_prediction": false,
+            "gate_failures": []
+          },
+          {
+            "page_id": "nc03-blank-staff-01",
+            "page_type": "blank_staff",
+            "parseable": true,
+            "pred_note_count": 0,
+            "pred_measure_count": 0,
+            "passed": true,
+            "inconclusive": false,
+            "missing_prediction": false,
+            "gate_failures": []
+          },
+          {
+            "page_id": "nc03-blank-staff-02",
+            "page_type": "blank_staff",
+            "parseable": true,
+            "pred_note_count": 0,
+            "pred_measure_count": 0,
+            "passed": true,
+            "inconclusive": false,
+            "missing_prediction": false,
+            "gate_failures": []
+          },
+          {
+            "page_id": "nc03-blank-staff-03",
+            "page_type": "blank_staff",
+            "parseable": true,
+            "pred_note_count": 0,
+            "pred_measure_count": 0,
+            "passed": true,
+            "inconclusive": false,
+            "missing_prediction": false,
+            "gate_failures": []
+          },
+          {
+            "page_id": "nc03-blank-staff-04",
+            "page_type": "blank_staff",
+            "parseable": true,
+            "pred_note_count": 0,
+            "pred_measure_count": 0,
+            "passed": true,
+            "inconclusive": false,
+            "missing_prediction": false,
+            "gate_failures": []
+          },
+          {
+            "page_id": "nc03-blank-staff-05",
+            "page_type": "blank_staff",
+            "parseable": true,
+            "pred_note_count": 0,
+            "pred_measure_count": 0,
+            "passed": true,
+            "inconclusive": false,
+            "missing_prediction": false,
+            "gate_failures": []
+          },
+          {
+            "page_id": "nc03-blank-staff-06",
+            "page_type": "blank_staff",
+            "parseable": true,
+            "pred_note_count": 0,
+            "pred_measure_count": 0,
+            "passed": true,
+            "inconclusive": false,
+            "missing_prediction": false,
+            "gate_failures": []
+          },
+          {
+            "page_id": "nc03-prose-01",
+            "page_type": "program_notes",
+            "parseable": true,
+            "pred_note_count": 0,
+            "pred_measure_count": 0,
+            "passed": true,
+            "inconclusive": false,
+            "missing_prediction": false,
+            "gate_failures": []
+          },
+          {
+            "page_id": "nc03-prose-02",
+            "page_type": "program_notes",
+            "parseable": true,
+            "pred_note_count": 0,
+            "pred_measure_count": 0,
+            "passed": true,
+            "inconclusive": false,
+            "missing_prediction": false,
+            "gate_failures": []
+          },
+          {
+            "page_id": "nc03-prose-03",
+            "page_type": "program_notes",
+            "parseable": true,
+            "pred_note_count": 0,
+            "pred_measure_count": 0,
+            "passed": true,
+            "inconclusive": false,
+            "missing_prediction": false,
+            "gate_failures": []
+          },
+          {
+            "page_id": "nc03-prose-04",
+            "page_type": "program_notes",
+            "parseable": true,
+            "pred_note_count": 0,
+            "pred_measure_count": 0,
+            "passed": true,
+            "inconclusive": false,
+            "missing_prediction": false,
+            "gate_failures": []
+          },
+          {
+            "page_id": "nc03-prose-05",
+            "page_type": "program_notes",
+            "parseable": true,
+            "pred_note_count": 0,
+            "pred_measure_count": 0,
+            "passed": true,
+            "inconclusive": false,
+            "missing_prediction": false,
+            "gate_failures": []
+          },
+          {
+            "page_id": "nc03-prose-06",
+            "page_type": "program_notes",
+            "parseable": true,
+            "pred_note_count": 0,
+            "pred_measure_count": 0,
+            "passed": true,
+            "inconclusive": false,
+            "missing_prediction": false,
+            "gate_failures": []
+          },
+          {
+            "page_id": "nc03-hard-lined-01",
+            "page_type": "hard_confounder_lined_grid",
+            "parseable": true,
+            "pred_note_count": 0,
+            "pred_measure_count": 0,
+            "passed": true,
+            "inconclusive": false,
+            "missing_prediction": false,
+            "gate_failures": []
+          },
+          {
+            "page_id": "nc03-hard-grid-02",
+            "page_type": "hard_confounder_lined_grid",
+            "parseable": true,
+            "pred_note_count": 0,
+            "pred_measure_count": 0,
+            "passed": true,
+            "inconclusive": false,
+            "missing_prediction": false,
+            "gate_failures": []
+          },
+          {
+            "page_id": "nc03-hard-chord-lyric-01",
+            "page_type": "hard_confounder_chord_lyric",
+            "parseable": true,
+            "pred_note_count": 0,
+            "pred_measure_count": 0,
+            "passed": true,
+            "inconclusive": false,
+            "missing_prediction": false,
+            "gate_failures": []
+          },
+          {
+            "page_id": "nc03-hard-chord-lyric-02",
+            "page_type": "hard_confounder_chord_lyric",
+            "parseable": true,
+            "pred_note_count": 0,
+            "pred_measure_count": 0,
+            "passed": true,
+            "inconclusive": false,
+            "missing_prediction": false,
+            "gate_failures": []
+          },
+          {
+            "page_id": "nc03-hard-table-01",
+            "page_type": "hard_confounder_table_diagram",
+            "parseable": true,
+            "pred_note_count": 0,
+            "pred_measure_count": 0,
+            "passed": true,
+            "inconclusive": false,
+            "missing_prediction": false,
+            "gate_failures": []
+          },
+          {
+            "page_id": "nc03-hard-table-02",
+            "page_type": "hard_confounder_table_diagram",
+            "parseable": true,
+            "pred_note_count": 0,
+            "pred_measure_count": 0,
+            "passed": true,
+            "inconclusive": false,
+            "missing_prediction": false,
+            "gate_failures": []
+          },
+          {
+            "page_id": "nc03-hard-handruled-01",
+            "page_type": "hard_confounder_hand_ruled_blank",
+            "parseable": true,
+            "pred_note_count": 0,
+            "pred_measure_count": 0,
+            "passed": true,
+            "inconclusive": false,
+            "missing_prediction": false,
+            "gate_failures": []
+          },
+          {
+            "page_id": "nc03-hard-glareblur-01",
+            "page_type": "hard_confounder_unreadable_glare_blur",
+            "parseable": true,
+            "pred_note_count": 0,
+            "pred_measure_count": 0,
+            "passed": true,
+            "inconclusive": false,
+            "missing_prediction": false,
+            "gate_failures": []
+          }
+        ]
+      },
+      "non_music_fp_count": 0
+    }
+  },
+  "layer3_error_taxonomy": {
+    "layout_segmentation_pct": 6.652,
+    "global_context_drift_pct": 7.2305,
+    "pitch_accidental_pct": 15.2213,
+    "rhythm_meter_pct": 8.2544,
+    "polyphony_routing_pct": 0.289,
+    "engraving_expressive_pct": 39.9343,
+    "hallucination_truncation_pct": 22.4186,
+    "annotation_contamination_pct": 0.0
+  },
+  "layer4_forensic_pack": {
+    "worst_pages": [
+      {
+        "page_id": "cdr-v03-rep-percussion-01-snare-right-above-left-b",
+        "domain": "CDR",
+        "q_score": 3.0547,
+        "wfpp": 362.0,
+        "catastrophic_failure": true
+      },
+      {
+        "page_id": "rwp-v03-rep-cond-inst-change-01-tableaux-d-une-expositio",
+        "domain": "RWP",
+        "q_score": 7.3574,
+        "wfpp": 760.5,
+        "catastrophic_failure": true
+      },
+      {
+        "page_id": "cdr-v03-rep-cond-inst-change-01-tableaux-d-une-expositio",
+        "domain": "CDR",
+        "q_score": 7.4417,
+        "wfpp": 754.5,
+        "catastrophic_failure": true
+      },
+      {
+        "page_id": "rwp-v03-rep-percussion-01-snare-right-above-left-b",
+        "domain": "RWP",
+        "q_score": 8.9523,
+        "wfpp": 289.0,
+        "catastrophic_failure": true
+      },
+      {
+        "page_id": "cdr-lilypond-aloha-oe",
+        "domain": "CDR",
+        "q_score": 9.6759,
+        "wfpp": 567.5,
+        "catastrophic_failure": true
+      },
+      {
+        "page_id": "hwm-clean-hw-debussy-lindaraja",
+        "domain": "HWM",
+        "q_score": 13.1074,
+        "wfpp": 2451.5,
+        "catastrophic_failure": true
+      },
+      {
+        "page_id": "hwm-photo-hw-debussy-lindaraja",
+        "domain": "HWM",
+        "q_score": 13.9097,
+        "wfpp": 2457.5,
+        "catastrophic_failure": true
+      },
+      {
+        "page_id": "rwp-v03-rep-tab-03-dowland-can-she-excuse-m",
+        "domain": "RWP",
+        "q_score": 19.5186,
+        "wfpp": 389.5,
+        "catastrophic_failure": true
+      },
+      {
+        "page_id": "cdr-v03-rep-tab-03-dowland-can-she-excuse-m",
+        "domain": "CDR",
+        "q_score": 20.2067,
+        "wfpp": 404.5,
+        "catastrophic_failure": true
+      },
+      {
+        "page_id": "hwm-photo-hw-mozart-k387",
+        "domain": "HWM",
+        "q_score": 21.0349,
+        "wfpp": 1320.0,
+        "catastrophic_failure": true
+      }
+    ],
+    "best_pages": [
+      {
+        "page_id": "rwp-v03-rep-figured-bass-03-chamber-aria-continuo-ii",
+        "domain": "RWP",
+        "q_score": 100.0,
+        "wfpp": 0.0,
+        "catastrophic_failure": false
+      },
+      {
+        "page_id": "cdr-musescore4-leland-bach-bwv66.6",
+        "domain": "CDR",
+        "q_score": 100.0,
+        "wfpp": 0.0,
+        "catastrophic_failure": false
+      },
+      {
+        "page_id": "cdr-musescore4-bravura-bach-bwv66.6",
+        "domain": "CDR",
+        "q_score": 100.0,
+        "wfpp": 0.0,
+        "catastrophic_failure": false
+      },
+      {
+        "page_id": "rwp-ryans-jig",
+        "domain": "RWP",
+        "q_score": 98.9875,
+        "wfpp": 5.0,
+        "catastrophic_failure": false
+      },
+      {
+        "page_id": "cdr-ryans-jig",
+        "domain": "CDR",
+        "q_score": 98.9875,
+        "wfpp": 5.0,
+        "catastrophic_failure": false
+      },
+      {
+        "page_id": "rwp-repeats-melody",
+        "domain": "RWP",
+        "q_score": 98.8298,
+        "wfpp": 5.0,
+        "catastrophic_failure": false
+      },
+      {
+        "page_id": "als-repeats-melody",
+        "domain": "ALS",
+        "q_score": 98.8298,
+        "wfpp": 5.0,
+        "catastrophic_failure": false
+      },
+      {
+        "page_id": "als03-bach-bwv66.6",
+        "domain": "ALS",
+        "q_score": 98.634,
+        "wfpp": 26.5,
+        "catastrophic_failure": false
+      },
+      {
+        "page_id": "cdr-lilypond-bach-bwv66.6",
+        "domain": "CDR",
+        "q_score": 98.4245,
+        "wfpp": 29.0,
+        "catastrophic_failure": false
+      },
+      {
+        "page_id": "als-ryans-jig",
+        "domain": "ALS",
+        "q_score": 98.2966,
+        "wfpp": 5.5,
+        "catastrophic_failure": false
+      }
+    ],
+    "cfr_by_reason": {
+      "unparseable": 0.0,
+      "empty_output": 0.0,
+      "dropped_system": 0.0591,
+      "hallucination_loop": 0.0211,
+      "structural_collapse": 0.1266
+    },
+    "efficiency_telemetry": {
+      "median_latency_s": null,
+      "p95_latency_s": null,
+      "peak_memory_gb": null,
+      "parameter_count": null
+    },
+    "metadata_slices": {
+      "by_era": {
+        "<=18c": {
+          "count": 38,
+          "mean_q": 84.5616,
+          "mean_s_note": 0.8621,
+          "mean_s_struct": 0.9084,
+          "mean_s_expr": 0.8102,
+          "cfr": 0.1842
+        },
+        "19c": {
+          "count": 46,
+          "mean_q": 83.6834,
+          "mean_s_note": 0.9151,
+          "mean_s_struct": 0.925,
+          "mean_s_expr": 0.6417,
+          "cfr": 0.1957
+        },
+        "20c_21c": {
+          "count": 40,
+          "mean_q": 68.4915,
+          "mean_s_note": 0.767,
+          "mean_s_struct": 0.8496,
+          "mean_s_expr": 0.4396,
+          "cfr": 0.35
+        }
+      },
+      "by_capture_artifact": {
+        "blur": {
+          "count": 32,
+          "mean_q": 75.7921,
+          "mean_s_note": 0.8122,
+          "mean_s_struct": 0.8683,
+          "mean_s_expr": 0.6134,
+          "cfr": 0.25
+        },
+        "desk_border": {
+          "count": 58,
+          "mean_q": 80.0625,
+          "mean_s_note": 0.8653,
+          "mean_s_struct": 0.8967,
+          "mean_s_expr": 0.6234,
+          "cfr": 0.2069
+        },
+        "edge_occluder": {
+          "count": 5,
+          "mean_q": 73.481,
+          "mean_s_note": 0.7283,
+          "mean_s_struct": 0.8161,
+          "mean_s_expr": 0.7319,
+          "cfr": 0.2
+        },
+        "foxing": {
+          "count": 57,
+          "mean_q": 79.0671,
+          "mean_s_note": 0.8539,
+          "mean_s_struct": 0.8915,
+          "mean_s_expr": 0.6169,
+          "cfr": 0.2281
+        },
+        "glare": {
+          "count": 42,
+          "mean_q": 75.7196,
+          "mean_s_note": 0.8126,
+          "mean_s_struct": 0.8769,
+          "mean_s_expr": 0.6058,
+          "cfr": 0.2857
+        },
+        "gutter": {
+          "count": 45,
+          "mean_q": 78.9143,
+          "mean_s_note": 0.8436,
+          "mean_s_struct": 0.877,
+          "mean_s_expr": 0.6396,
+          "cfr": 0.2444
+        },
+        "jpeg_low_q": {
+          "count": 24,
+          "mean_q": 81.8059,
+          "mean_s_note": 0.8803,
+          "mean_s_struct": 0.922,
+          "mean_s_expr": 0.6619,
+          "cfr": 0.1667
+        },
+        "keystone": {
+          "count": 57,
+          "mean_q": 80.3589,
+          "mean_s_note": 0.865,
+          "mean_s_struct": 0.8988,
+          "mean_s_expr": 0.6366,
+          "cfr": 0.2105
+        },
+        "low_dpi": {
+          "count": 22,
+          "mean_q": 79.7223,
+          "mean_s_note": 0.8725,
+          "mean_s_struct": 0.8871,
+          "mean_s_expr": 0.5766,
+          "cfr": 0.1818
+        },
+        "shadows": {
+          "count": 46,
+          "mean_q": 78.0176,
+          "mean_s_note": 0.8359,
+          "mean_s_struct": 0.8839,
+          "mean_s_expr": 0.5993,
+          "cfr": 0.2391
+        },
+        "xerox": {
+          "count": 3,
+          "mean_q": 93.5461,
+          "mean_s_note": 0.9885,
+          "mean_s_struct": 0.9925,
+          "mean_s_expr": 0.7361,
+          "cfr": 0.0
+        }
+      }
+    }
+  }
+}

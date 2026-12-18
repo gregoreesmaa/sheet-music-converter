@@ -109,49 +109,12 @@ def test_c2_2_bar_kv_rewind_instantiates_decode_guard_state_cleanly():
 
 
 # ---------------------------------------------------------------------------
-# C2.3: truncate_duplicate_trailing_systems (Layer-3 trailing text + Case 3)
+# C2.4(d): inline-clef 3+-staff Bar 1 must not be amputated
 # ---------------------------------------------------------------------------
 
 
 def _make_bar(step: str) -> list[str]:
     return ["voice-1", "quarter", step, "4", "quarter", step, "4", "half", step, "4", "bar"]
-
-
-def test_c2_3_truncate_dup_trailing_skips_trailing_layer3_text_span():
-    sys_body = ["clef-G-2", "key+0", "time-4-4"] + _make_bar("C") + _make_bar("D")
-    sys1 = sys_body + ["<sys_lyr>", "H", "e", "l", "l", "o", "</text_span>"]
-    sys2 = list(sys_body)
-    toks = sys1 + ["<sys>"] + sys2
-    cleaned = E.truncate_duplicate_trailing_systems(toks)
-    assert cleaned == sys1
-
-
-def test_c2_3_case3_restricted_to_adjacent_and_len_ge_16():
-    # Non-adjacent earlier short motif (idx=0) must NOT be deleted when last (idx=2)
-    # starts with the same motif and is longer.
-    sys0 = ["clef-G-2", "key+0", "time-4-4"] + _make_bar("C") + _make_bar("D")  # body len=22
-    sys1 = ["clef-G-2", "key+0", "time-4-4"] + _make_bar("E") + _make_bar("F")  # distinct middle
-    sys2 = sys0 + _make_bar("G") + _make_bar("A")  # longer continuation of sys0
-    toks_non_adj = sys0 + ["<sys>"] + sys1 + ["<sys>"] + sys2
-    assert E.truncate_duplicate_trailing_systems(toks_non_adj) == toks_non_adj
-
-    # Adjacent short chunk (len(prev_body) < 16) must NOT be deleted by Case 3.
-    short_prev = ["clef-G-2", "key+0", "time-4-4"] + _make_bar("C")  # body len=11 < 16
-    longer_last = short_prev + _make_bar("D")
-    toks_short = short_prev + ["<sys>"] + longer_last
-    assert E.truncate_duplicate_trailing_systems(toks_short) == toks_short
-
-    # Adjacent longer repeat with len(prev_body) >= 16 DOES drop earlier & preserve <schema:full>.
-    prev_long = ["<schema:full>", "clef-G-2", "key+0", "time-4-4"] + _make_bar("C") + _make_bar("D")
-    last_longer = ["clef-G-2", "key+0", "time-4-4"] + _make_bar("C") + _make_bar("D") + _make_bar("E")
-    toks_adj = prev_long + ["<sys>"] + last_longer
-    cleaned = E.truncate_duplicate_trailing_systems(toks_adj)
-    assert cleaned == ["<schema:full>"] + last_longer
-
-
-# ---------------------------------------------------------------------------
-# C2.4(d): inline-clef 3+-staff Bar 1 must not be amputated
-# ---------------------------------------------------------------------------
 
 
 def test_c2_4d_inline_clef_multistaff_bar1_not_amputated():
@@ -307,20 +270,12 @@ def test_bucket_c1_clara_aba_reprise_not_truncated():
     )
     s5_reprise = list(s2)  # Non-adjacent reprise of S2 (M17-M19 == M5-M7)
 
-    # 1. Even with expected_sys_count=None, non-adjacent S5 matching S2 must NOT be dropped.
+    # 1. stitch_uni_tokens preserves all 5 systems including non-adjacent reprise S5.
     toks_5 = s1 + ["<sys>"] + s2 + ["<sys>"] + s3 + ["<sys>"] + s4 + ["<sys>"] + s5_reprise
-    assert E.truncate_duplicate_trailing_systems(toks_5) == toks_5
+    _, n_sys = E.stitch_uni_tokens(toks_5)
+    assert n_sys == 5
 
-    # 2. When expected_sys_count=6.03, emitted_systems (6) <= round(6.03) NEVER truncates,
-    #    even if S6 were an adjacent duplicate of S5.
-    toks_6_adj = toks_5 + ["<sys>"] + list(s5_reprise)
-    assert E.truncate_duplicate_trailing_systems(toks_6_adj, expected_sys_count=6.03) == toks_6_adj
-
-    # 3. When expected_sys_count=5.0 and emitted_systems=6 > 5, adjacent duplicate S6 IS dropped,
-    #    stopping cleanly at 5 systems (keeping non-adjacent reprise S5).
-    assert E.truncate_duplicate_trailing_systems(toks_6_adj, expected_sys_count=5.0) == toks_5
-
-    # 4. PrefixState.can_emit_sys() allows non-adjacent A-B-A reprise [A, B, A],
+    # 2. PrefixState.can_emit_sys() allows non-adjacent A-B-A reprise [A, B, A],
     #    while still blocking immediate adjacent duplicate [A, A] and 3rd cyclic repeat.
     st = grammar.PrefixState(strict=False)
     for tok in s1:

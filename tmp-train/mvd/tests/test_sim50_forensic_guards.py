@@ -10,38 +10,7 @@ if str(MVD_DIR) not in sys.path:
     sys.path.insert(0, str(MVD_DIR))
 
 import bekern_full as bf  # noqa: E402
-import eval_uni_suite31 as ev  # noqa: E402
 import grammar  # noqa: E402
-
-
-def test_truncate_duplicate_trailing_systems_sim50_42_cyrillic_header_and_truncated_tail():
-    """sim50_42: hallucinated Cyrillic <part_name> header + truncated trailing loop S8 must be stripped."""
-    body = [
-        "voice-1", "quarter", "C", "4", "quarter", "D", "4", "quarter", "E", "4", "quarter", "F", "4", "bar",
-        "voice-1", "quarter", "G", "4", "quarter", "A", "4", "quarter", "B", "4", "quarter", "C", "5", "bar",
-    ]
-    sys1 = ["<schema:full>", "<part>", "<staff-def>", "clef-G-2", "key+0", "time-4-4"] + body
-    # Trailing duplicate S2 has hallucinated Cyrillic <part_name> header AND is truncated after bar 1!
-    sys2 = [
-        "<part>", "<part_name>", "b0xd0", "b0x9f", "</text_span>", "<staff-def>", "clef-G-2", "key+0", "time-4-4",
-    ] + body[:14]
-    pred = sys1 + ["<sys>"] + sys2
-    out = ev.truncate_duplicate_trailing_systems(pred)
-    assert "<sys>" not in out
-    assert out == sys1
-
-
-def test_truncate_duplicate_trailing_systems_sim50_36_keeps_longer_more_complete_s2():
-    """sim50_36: when S2 is a longer/more-complete repeat of S1, keep S2 and preserve <schema:full>."""
-    bar1 = ["voice-1", "quarter", "C", "4", "quarter", "D", "4", "quarter", "E", "4", "quarter", "F", "4", "bar"]
-    bar2 = ["voice-1", "quarter", "G", "4", "quarter", "A", "4", "quarter", "B", "4", "quarter", "C", "5", "bar"]
-    sys1 = ["<schema:full>", "<part>", "<staff-def>", "clef-G-2", "key+0", "time-4-4"] + bar1
-    sys2 = ["<part>", "<staff-def>", "clef-G-2", "key+0", "time-4-4"] + bar1 + bar2
-    pred = sys1 + ["<sys>"] + sys2
-    out = ev.truncate_duplicate_trailing_systems(pred)
-    assert "<sys>" not in out
-    assert out[0] == "<schema:full>"
-    assert out[1:] == sys2
 
 
 def test_bekern_full_sys_lyr_ngram_repeat_cap_forces_close():

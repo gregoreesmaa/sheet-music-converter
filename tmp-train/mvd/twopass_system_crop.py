@@ -548,7 +548,6 @@ def decode_twopass_crops(
             raw_toks, hit_eos_k, mtp_k = decode_crop_fn(crop_pil)
             toks_k = list(raw_toks)
         else:
-            import decode_flags as _dflags  # noqa: PLC0415
             import eval_uni_suite31 as eus  # noqa: PLC0415
             import uni_omr  # noqa: PLC0415
 
@@ -600,8 +599,7 @@ def decode_twopass_crops(
             )
             if not hit_eos_k:
                 toks_k = eus.trim_truncated_tokens(toks_k)
-            if all_rest_gate:
-                toks_k, _ = _dflags.filter_all_rest_systems(toks_k)
+            del all_rest_gate
 
         if not hit_eos_k:
             all_hit_eos = False

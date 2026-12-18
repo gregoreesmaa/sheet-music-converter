@@ -2315,6 +2315,7 @@ def _match_page_det_for_span(
     part_n_staves: int = 1,
     sibling_part_bboxes: Sequence[Sequence[float]] = (),
     lyric_corridor_bboxes: Sequence[Sequence[float]] = (),
+    sys_y_band: Optional[Tuple[float, float]] = None,
 ) -> Optional[Tuple[str, float, List[int]]]:
     """Match a Layer-3 span region against full-page RapidOCR detections.
 
@@ -2406,23 +2407,91 @@ def _match_page_det_for_span(
                 continue
             cands.append((d_idx, dcx, dcy, txt, conf))
 
-        if not cands:
+        if cands:
+            # Cluster by vertical y_center so chords from an adjacent system cannot cross-talk
+            row_tol = max(0.022, 0.35 * strip_h)
+            cands.sort(key=lambda item: item[2])
+            rows: List[List[Tuple[int, float, float, str, float]]] = []
+            for item in cands:
+                if not rows or abs(item[2] - rows[-1][-1][2]) > row_tol:
+                    rows.append([item])
+                else:
+                    rows[-1].append(item)
+
+            best_row = min(
+                rows,
+                key=lambda r: abs((sum(x[2] for x in r) / len(r)) - strip_cy),
+            )
+        elif sys_y_band is not None:
+            # Expanded fallback across the full system y-band (+-0.05) using already-computed
+            # page_dets so tilted/shifted vocal lyric lines inside the system band are captured.
+            sb_y0 = _clamp01(float(sys_y_band[0]))
+            sb_y1 = max(sb_y0 + 0.02, _clamp01(float(sys_y_band[1])))
+            exp_y_lo = _clamp01(min(ry0, sb_y0) - 0.05)
+            exp_y_hi = _clamp01(max(ry1, sb_y1) + 0.05)
+
+            exp_cands: List[Tuple[int, float, float, str, float, float, float]] = []
+            for d_idx, det in enumerate(page_dets):
+                if d_idx in used_det_indices:
+                    continue
+                conf = float(det.get("conf", 0.0))
+                if conf < conf_thresh:
+                    continue
+                txt = str(det.get("text", ""))
+                if not validate_ocr_text_for_tag(canon_tag, txt):
+                    continue
+                db = det["bbox"]
+                if _is_in_page_top_header_zone(db, open_tok, reg, sys_idx):
+                    continue
+                # Exclude left part-name margin boxes
+                if float(db[0]) < 0.08 and float(db[2]) < 0.16:
+                    continue
+                bx0, bx1 = float(db[0]), float(db[2])
+                dcx = 0.5 * (bx0 + bx1)
+                dcy = 0.5 * (float(db[1]) + float(db[3]))
+                if not (exp_y_lo <= dcy <= exp_y_hi):
+                    continue
+                if bx1 < x_lo or bx0 > x_hi:
+                    continue
+                exp_cands.append((d_idx, dcx, dcy, txt, conf, bx0, bx1))
+
+            if not exp_cands:
+                return None
+
+            exp_cands.sort(key=lambda item: item[2])
+            exp_rows: List[List[Tuple[int, float, float, str, float, float, float]]] = []
+            for item in exp_cands:
+                _, dcx, dcy, _, _, bx0, bx1 = item
+                best_r_idx = -1
+                best_r_dy = float("inf")
+                for r_i, r in enumerate(exp_rows):
+                    # Stacked verses overlap horizontally; words on one tilted line are x-disjoint.
+                    if any(min(bx1, p[6]) - max(bx0, p[5]) > 0.02 for p in r):
+                        continue
+                    nearest_p = min(r, key=lambda p: abs(dcx - p[1]))
+                    dy = abs(dcy - nearest_p[2])
+                    dx = abs(dcx - nearest_p[1])
+                    slope_tol = max(0.025, 0.12 * dx)
+                    if dy <= slope_tol and dy < best_r_dy:
+                        best_r_dy = dy
+                        best_r_idx = r_i
+                if best_r_idx >= 0:
+                    exp_rows[best_r_idx].append(item)
+                else:
+                    exp_rows.append([item])
+
+            best_exp_row = max(
+                exp_rows,
+                key=lambda r: (
+                    min(len(r), 4) * 0.25
+                    + (max(x[6] for x in r) - min(x[5] for x in r))
+                    - 0.30 * abs((sum(x[2] for x in r) / len(r)) - strip_cy)
+                ),
+            )
+            best_row = [item[:5] for item in best_exp_row]
+        else:
             return None
 
-        # Cluster by vertical y_center so chords from an adjacent system cannot cross-talk
-        row_tol = max(0.022, 0.35 * strip_h)
-        cands.sort(key=lambda item: item[2])
-        rows: List[List[Tuple[int, float, float, str, float]]] = []
-        for item in cands:
-            if not rows or abs(item[2] - rows[-1][-1][2]) > row_tol:
-                rows.append([item])
-            else:
-                rows[-1].append(item)
-
-        best_row = min(
-            rows,
-            key=lambda r: abs((sum(x[2] for x in r) / len(r)) - strip_cy),
-        )
         best_row.sort(key=lambda item: item[1])  # left-to-right by x_center
         joined_text = _sanitize_ocr_text(" ".join(item[3] for item in best_row))
         avg_conf = float(sum(item[4] for item in best_row) / len(best_row))
@@ -2433,6 +2502,16 @@ def _match_page_det_for_span(
 
     # 3. <tempo>, <dir>, <reh>, <harm>: exclude page-top header + tightest overlapping box
     is_dir_or_tempo = canon_tag in ("<dir>", "<tempo>")
+    if (
+        canon_tag == "<tempo>"
+        and sys_idx <= 1
+        and ry0 < 0.03
+        and (ry1 - ry0) < 0.05
+        and not bool(reg.get("from_prose_head"))
+        and str(reg.get("source", "")).lower() != "prose_layout_head"
+    ):
+        ry0 = _clamp01(max(0.0, ry0 - 0.04))
+        ry1 = _clamp01(min(1.0, max(ry0 + 0.08, 0.18)))
     pad_x = 0.025 if (canon_tag == "<reh>" or is_dir_or_tempo) else 0.03
     pad_y = 0.015 if is_dir_or_tempo else 0.02
     exp_box = [
@@ -3803,6 +3882,22 @@ def refine_bekern_with_ocr(
                             staff_idx_raw = r_anchor.get("staff_index")
                             part_staff_idx = int(staff_idx_raw) if staff_idx_raw is not None else part_ord
                             sib_boxes = part_bboxes_by_sys.get(eff_sys) or part_bboxes_by_sys.get(0, ())
+                            if 0 <= span_sys < len(inferred_sys_bands):
+                                span_sys_band: Optional[Tuple[float, float]] = inferred_sys_bands[span_sys]
+                            elif (
+                                inferred_sys_bands
+                                and span_sys == len(inferred_sys_bands)
+                                and 0 in sys_geoms
+                                and not sys_geoms[0].notes
+                            ):
+                                span_sys_band = inferred_sys_bands[-1]
+                            elif n_total_sys > 0:
+                                span_sys_band = (
+                                    _clamp01(float(span_sys) / float(n_total_sys)),
+                                    _clamp01(float(span_sys + 1) / float(n_total_sys)),
+                                )
+                            else:
+                                span_sys_band = None
 
                             det_match = _match_page_det_for_span(
                                 open_tok,
@@ -3815,6 +3910,7 @@ def refine_bekern_with_ocr(
                                 part_n_staves=part_n_staves,
                                 sibling_part_bboxes=sib_boxes,
                                 lyric_corridor_bboxes=lyric_corridor_bboxes,
+                                sys_y_band=span_sys_band,
                             )
                             if det_match is not None:
                                 clean_text, ocr_conf, claimed_dets = det_match

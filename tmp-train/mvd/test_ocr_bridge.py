@@ -2327,5 +2327,165 @@ def test_intra_bar_and_staff_routing_edge_cases():
     assert [t for t in reanchored if not t.startswith("@") and t != "v=1"] == ["Am", "Bru", "nnen"]
 
 
+def test_tempo_corridor_y0_zero_fallback_recovers_top_margin_tempo():
+    """Scout 4 Finding #2(b): When sys_y_norms falls back to uniform [[0.0, 0.245], ...],
+    synthetic tempo_prose must expand downward into the top margin above system 0 (never
+    collapsing to a 0.015 desk-border sliver), and collapsed [0.06, 0.0, 0.40, 0.015]
+    regions passed directly into refine_bekern_with_ocr still recover the tempo at y~=0.14
+    while excluding page-top titles at y < 0.10.
+    """
+    import ocr_regions
+
+    uniform_bands = [[0.0, 0.245], [0.245, 0.49], [0.49, 0.735], [0.735, 0.98]]
+    tokens = [
+        "<schema:full>",
+        "<sys>",
+        "clef-G-2", "quarter", "C", "4", "quarter", "D", "4", "bar",
+        "<tempo>", "@0", "Moderato", "</text_span>",
+    ]
+
+    # 1. ocr_regions synthetic corridor generation avoids [0.06, 0.0, 0.40, 0.015] collapse
+    synth_regions = ocr_regions.emit_ocr_regions(
+        [], tokens=tokens, ca_xy_stats=None, sys_y_norms=uniform_bands
+    )
+    tempo_reg = next(r for r in synth_regions if r["cls"] == "tempo_prose")
+    assert tempo_reg["bbox"][1] == pytest.approx(0.0)
+    assert tempo_reg["bbox"][3] >= 0.18
+
+    # 2. Both synthesized regions AND legacy collapsed [0.06, 0.0, 0.40, 0.015] recover "Allegro"
+    class _TopMarginPageDetBackend:
+        name = "mock_top_margin_pagedet"
+
+        def detect_and_recognize_page(self, _img):
+            return [
+                # Page-top title inside y < 0.10 -> MUST stay excluded!
+                {"bbox": [0.18, 0.03, 0.55, 0.07], "text": "Der Lindenbaum", "conf": 0.99},
+                # Actual tempo marking at y ~= 0.14 -> MUST match!
+                {"bbox": [0.14, 0.13, 0.30, 0.16], "text": "Allegro", "conf": 0.95},
+            ]
+
+        def recognize_crop(self, _crop):
+            return "", 0.0
+
+        def recognize_batch(self, crops):
+            return [("", 0.0) for _ in crops]
+
+    img = np.full((400, 400, 3), 255, dtype=np.uint8)
+    for regions_in in (
+        synth_regions,
+        [
+            {
+                "cls": "tempo_prose",
+                "bbox": [0.06, 0.0, 0.40, 0.015],
+                "conf": 0.90,
+                "is_dummy_bbox": False,
+                "musical_anchor": {"span_index": 0, "system_index": 0, "tag": "<tempo>"},
+            }
+        ],
+    ):
+        refined, stats = ob.refine_bekern_with_ocr(
+            tokens,
+            img,
+            regions_in,
+            _TopMarginPageDetBackend(),
+            conf_thresh=0.65,
+            use_page_det=True,
+            sys_y_norms=uniform_bands,
+        )
+        assert stats["ocr_spans_replaced"] == 1
+        assert stats["ocr_spans_kept_omr"] == 0
+        assert "<tempo>" in refined
+        assert refined[refined.index("<tempo>") + 2] == "Allegro"
+        assert "Der Lindenbaum" not in refined
+
+
+def test_lyric_corridor_expanded_sys_band_recovers_tilted_shifted_lyrics():
+    """Scout 4 Finding #2(a): When a synthetic lyric_block box ([0.05, 0.537, 0.96, 0.595]
+    from uniform sys_y_norms) yields 0 OCR hits, ocr_bridge expands against the system
+    band [y0, y1] +- 0.05 using already-computed page_dets to recover tilted/shifted
+    vocal lyrics while ignoring left part labels, page titles, and stray dynamics.
+    """
+    uniform_bands = [[0.0, 0.245], [0.245, 0.49], [0.49, 0.735], [0.735, 0.98]]
+    tokens = [
+        "<schema:full>",
+        "<sys>", "clef-G-2", "quarter", "C", "4", "bar",
+        "<sys>", "clef-G-2", "quarter", "D", "4", "bar",
+        "<sys>",
+        "clef-G-2", "quarter", "E", "4", "quarter", "F", "4", "quarter", "G", "4", "quarter", "A", "4",
+        "<staff>", "clef-G-2", "quarter", "C", "4",
+        "<staff>", "clef-F-4", "quarter", "C", "3",
+        "bar",
+        "<sys_lyr>", "v=1", "@0", "@1", "@2", "@3", "</text_span>",
+        "<sys>", "clef-G-2", "quarter", "B", "4", "bar",
+    ]
+    regions = [
+        {
+            "cls": "lyric_block",
+            "bbox": [0.05, 0.537, 0.96, 0.595],
+            "conf": 0.90,
+            "is_dummy_bbox": False,
+            "musical_anchor": {
+                "span_index": 0,
+                "system_index": 2,
+                "staff_index": 0,
+                "verse": 1,
+                "syllables": [
+                    {"note_index": 0, "x_norm": 0.20, "syllable_affix": "single"},
+                    {"note_index": 1, "x_norm": 0.40, "syllable_affix": "begin"},
+                    {"note_index": 2, "x_norm": 0.60, "syllable_affix": "end"},
+                    {"note_index": 3, "x_norm": 0.80, "syllable_affix": "single"},
+                ],
+            },
+        }
+    ]
+
+    det_calls = 0
+
+    class _TiltedLyricPageDetBackend:
+        name = "mock_tilted_lyric_pagedet"
+
+        def detect_and_recognize_page(self, _img):
+            nonlocal det_calls
+            det_calls += 1
+            return [
+                # Left-margin part label inside sys 2 band -> MUST NOT be absorbed as lyrics
+                {"bbox": [0.02, 0.46, 0.12, 0.49], "text": "Singstimme", "conf": 0.98},
+                # Tilted vocal lyric line shifted upward to y ~= 0.44..0.52 (outside [0.537, 0.595])
+                {"bbox": [0.16, 0.445, 0.24, 0.465], "text": "Am", "conf": 0.95},
+                {"bbox": [0.34, 0.465, 0.52, 0.485], "text": "Brun-nen", "conf": 0.94},
+                {"bbox": [0.74, 0.495, 0.84, 0.515], "text": "vor", "conf": 0.95},
+                # Stray dynamic inside expanded sys 2 band (outside tight [0.537, 0.595]) -> MUST lose to full lyric row
+                {"bbox": [0.22, 0.615, 0.25, 0.635], "text": "pp", "conf": 0.97},
+            ]
+
+        def recognize_crop(self, _crop):
+            return "", 0.0
+
+        def recognize_batch(self, crops):
+            return [("", 0.0) for _ in crops]
+
+    img = np.full((400, 400, 3), 255, dtype=np.uint8)
+    refined, stats = ob.refine_bekern_with_ocr(
+        tokens,
+        img,
+        regions,
+        _TiltedLyricPageDetBackend(),
+        conf_thresh=0.65,
+        use_page_det=True,
+        sys_y_norms=uniform_bands,
+    )
+    assert det_calls == 1
+    assert stats["ocr_spans_replaced"] == 1
+    assert stats["ocr_lyric_spans_omitted"] == 0
+    lyr_idx = refined.index("<sys_lyr>")
+    lyr_end = refined.index("</text_span>", lyr_idx)
+    lyr_body = refined[lyr_idx + 1 : lyr_end]
+    assert "Singstimme" not in lyr_body
+    assert "pp" not in lyr_body
+    assert "Am" in lyr_body and "Brun" in lyr_body and "nen" in lyr_body and "vor" in lyr_body
+    assert [t for t in lyr_body if t.startswith("@")] == ["@0", "@1", "@2", "@3"]
+
+
+
 
 

@@ -14,17 +14,6 @@ REST_BAR = "bar-rest"
 REST_TOKENS = frozenset({"bar-rest", "rest"})
 PITCH_STEPS = frozenset({"C", "D", "E", "F", "G", "A", "B"})
 NOTEHEAD_TOKENS = PITCH_STEPS | frozenset({"unpitched"})
-_HEADER_STRIP_EXACT = frozenset(
-    {
-        "<staff-def>",
-        "<part>",
-        "<group>",
-        "<transpose>",
-        "<inst-change>",
-        "<pickup>",
-        "<partial_bar>",
-    }
-)
 # Structural angle-bracket tokens that do NOT open a Layer-3 </text_span> block.
 _NON_TEXT_STRUCT_TAGS = frozenset(
     {
@@ -82,31 +71,6 @@ def _measures_near_equal(
     return (2.0 * float(overlap) / float(la + lb)) >= min_dice
 
 
-def _normalize_measure_for_loop(toks: Sequence[str]) -> Tuple[str, ...]:
-    """Strip system-header / structural declaration tokens so Bar 1 of System k+1
-    compares cleanly against Bar N of System k."""
-    out: List[str] = []
-    for t in toks:
-        if not t:
-            continue
-        if t in _HEADER_STRIP_EXACT:
-            continue
-        if (
-            t.startswith("<schema:")
-            or t.startswith("clef-")
-            or t.startswith("key")
-            or t.startswith("time-")
-        ):
-            continue
-        out.append(t)
-    return tuple(out)
-
-
-def _measure_note_count(toks: Sequence[str]) -> int:
-    """Count pitched + unpitched notehead tokens in a measure."""
-    return sum(1 for t in toks if t in NOTEHEAD_TOKENS)
-
-
 def _is_substantive_measure_token(tok: str) -> bool:
     """Return True iff ``tok`` is a genuine non-rest musical/structural event inside a bar."""
     if not tok:
@@ -135,8 +99,7 @@ class DecodeGuardConfig:
       safety token cap (``eos_safety_max_tokens`` or ``max_len - 128``); otherwise
       emitted tokens must also be below ``round(expected_sys_count) * eos_min_tokens_per_sys``.
     * ``all_rest_gate``: penalize ``bar-rest`` / ``rest`` in systems that have
-      emitted >= ``all_rest_max_bars`` rest events with zero pitched notes, and
-      drop pure all-rest hallucinated systems post-decode.
+      emitted >= ``all_rest_max_bars`` rest events with zero pitched notes.
     * ``max_sys_overrun``: when set (e.g. ``0`` or ``1``) and ``expected_sys_count``
       is available, suppress ``<sys>`` once ``emitted_systems >= max(1, round(expected_sys_count)) + max_sys_overrun``
       and favor ``<eos>`` at the next barline.
@@ -864,184 +827,6 @@ class DecodeGuardState:
                 self.in_header = False
             self.cur_measure_toks.append(tok_str)
             self.last_tok_is_barline = False
-
-
-def _is_all_rest_exempt_token(tok: str) -> bool:
-    if not tok:
-        return False
-    if tok in ("<multirest>", "nh-slash", "unpitched", "<reh>", "<tempo>"):
-        return True
-    return (
-        tok.startswith("multirest-")
-        or tok.startswith("mrep-")
-        or tok.startswith("volta-")
-        or tok.startswith("bar-repeat-")
-    )
-
-
-# TEMPORARY-BAND-AID(root-cause: pre-v6_r2/iter35 pure all-rest hallucinated systems, sunset: iter35)
-def is_pure_all_rest_system(
-    sys_tokens: Sequence[str],
-    *,
-    min_rest_bars: int = 2,
-) -> bool:
-    """Return True iff a system has zero pitched notes, zero exempt structural/percussion/repeat tokens,
-    and >= ``min_rest_bars`` rest events."""
-    if not sys_tokens:
-        return False
-    has_note = False
-    n_rests = 0
-    for tok in sys_tokens:
-        if tok in PITCH_STEPS or _is_all_rest_exempt_token(tok):
-            has_note = True
-            break
-        if tok in REST_TOKENS:
-            n_rests += 1
-    return (not has_note) and (n_rests >= int(min_rest_bars))
-
-
-# TEMPORARY-BAND-AID(root-cause: pre-v6_r2/iter35 pure all-rest hallucinated systems, sunset: iter35)
-def filter_all_rest_systems(
-    tokens: Sequence[str],
-    *,
-    min_rest_bars: int = 2,
-) -> Tuple[List[str], int]:
-    """Drop pure all-rest hallucinated systems while preserving all real music systems.
-
-    Splits ``tokens`` on ``<sys>``; any system with zero pitched note steps
-    (``C..B``) and >= ``min_rest_bars`` rest tokens (``bar-rest`` / ``rest``) is
-    removed. Systems containing any pitched note are never modified.
-    Returns ``(filtered_tokens, n_dropped_systems)``.
-    """
-    if not tokens:
-        return [], 0
-
-    systems: List[List[str]] = []
-    cur: List[str] = []
-    for tok in tokens:
-        if tok == "<sys>":
-            systems.append(cur)
-            cur = []
-        else:
-            cur.append(tok)
-    systems.append(cur)
-
-    kept: List[List[str]] = []
-    dropped = 0
-    for sys_toks in systems:
-        if is_pure_all_rest_system(sys_toks, min_rest_bars=min_rest_bars):
-            dropped += 1
-        else:
-            kept.append(sys_toks)
-
-    if dropped == 0:
-        return list(tokens), 0
-
-    out: List[str] = []
-    for idx, sys_toks in enumerate(kept):
-        if idx > 0:
-            out.append("<sys>")
-        out.extend(sys_toks)
-    return out, dropped
-
-
-# TEMPORARY-BAND-AID(root-cause: pre-v6_r2/iter35 truncated verbatim tail measure repetition loops, sunset: iter35)
-def trim_verbatim_tail_measure_loop(
-    tokens: Sequence[str],
-    *,
-    truncated: bool = False,
-    min_repeat_bars: int = 5,
-    max_period_bars: int = 24,
-    require_truncated: bool = True,
-) -> Tuple[List[str], int]:
-    """Trim a verbatim multi-measure tail repeat loop (e.g. ``m26-m31 == m19-m24`` before ``max_len``).
-
-    Conservative by design so legitimate musical repeats (2-4 bar ostinatos) are NEVER pruned:
-      * Requires ``truncated=True`` (i.e. ``no_eos`` / hit ``max_len``) when ``require_truncated=True``.
-      * Requires at least ``min_repeat_bars`` (default ``5``) consecutive trailing complete measures
-        to match an immediately preceding block of period ``P >= min_repeat_bars`` **token-for-token**
-        (after stripping only system-header declarations so cross-system tail copies also match).
-      * Requires the repeated tail block to contain at least one notehead token (not empty).
-      * Trims cleanly at the measure boundary (and drops any preceding ``<sys>`` separator if the
-        trimmed tail begins at the start of a system, plus any dangling partial-bar tail after
-        the final barline).
-
-    Returns ``(trimmed_tokens, n_trimmed_bars)``.
-    """
-    tok_list = list(tokens)
-    if not tok_list:
-        return [], 0
-    if require_truncated and not truncated:
-        return tok_list, 0
-    min_bars = max(1, int(min_repeat_bars))
-    max_period = max(min_bars, int(max_period_bars))
-
-    # Parse complete measures while tracking text spans and <sys> separators.
-    # Each entry: (start_tok_idx, preceding_sys_sep_idx_or_None, normalized_measure_tuple)
-    measures: List[Tuple[int, Optional[int], Tuple[str, ...]]] = []
-    in_text_span = False
-    cur_start = 0
-    pending_sys_sep: Optional[int] = None
-    cur_body: List[str] = []
-
-    for idx, tok in enumerate(tok_list):
-        if in_text_span:
-            cur_body.append(tok)
-            if tok in ("</text_span>", "</txt>"):
-                in_text_span = False
-            continue
-        if (
-            tok.startswith("<")
-            and tok.endswith(">")
-            and tok not in _NON_TEXT_STRUCT_TAGS
-            and not tok.startswith("<schema:")
-        ):
-            in_text_span = True
-            cur_body.append(tok)
-            continue
-        if tok == "<sys>":
-            pending_sys_sep = idx
-            cur_start = idx + 1
-            cur_body = []
-            continue
-        if is_barline_token(tok):
-            norm = _normalize_measure_for_loop(cur_body)
-            measures.append((cur_start, pending_sys_sep, norm))
-            pending_sys_sep = None
-            cur_start = idx + 1
-            cur_body = []
-        else:
-            cur_body.append(tok)
-
-    n_meas = len(measures)
-    if n_meas < 2 * min_bars:
-        return tok_list, 0
-
-    best_trim_len = 0
-    best_period = 0
-    upper_p = min(max_period, n_meas - min_bars)
-    for period in range(min_bars, upper_p + 1):
-        matched = 0
-        while matched < n_meas - period:
-            a = measures[n_meas - 1 - matched][2]
-            b = measures[n_meas - 1 - matched - period][2]
-            if not a or a != b:
-                break
-            matched += 1
-        if matched >= min_bars and matched > best_trim_len:
-            # Verify the repeated tail actually contains musical notehead content.
-            tail_slice = measures[n_meas - matched :]
-            if any(_measure_note_count(m[2]) > 0 for m in tail_slice):
-                best_trim_len = matched
-                best_period = period
-
-    if best_trim_len < min_bars or best_period < min_bars:
-        return tok_list, 0
-
-    cut_meas_idx = n_meas - best_trim_len
-    start_idx, sys_sep_idx, _ = measures[cut_meas_idx]
-    cut_tok_idx = sys_sep_idx if sys_sep_idx is not None else start_idx
-    return tok_list[:cut_tok_idx], best_trim_len
 
 
 def decode_flags(

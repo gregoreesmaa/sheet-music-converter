@@ -244,40 +244,19 @@ class TestBucketCInferenceFixes(unittest.TestCase):
     # Fix 3: Duplicate <sys> & Consecutive Multi-Voice Bar-Hash Guard
     # ------------------------------------------------------------------
 
-    def test_fix3_truncate_duplicate_trailing_systems(self) -> None:
-        """Truncate verbatim/near-verbatim (>=0.90) trailing <sys> when prev system ended on a barline."""
+    def test_fix3_duplicate_sys_prefix_state_guard(self) -> None:
+        """PrefixState.can_emit_sys() rejects verbatim duplicate system during decoding; stitch preserves systems."""
         sys1 = [
             "clef-G-2", "key+0", "time-6-8",
             "eighth", "D", "4", "eighth", "F", "4", "eighth", "A", "4", "bar",
             "eighth", "G", "4", "eighth", "B", "4", "eighth", "D", "5", "bar",
             "eighth", "A", "4", "eighth", "F", "4", "eighth", "D", "4", "bar-light-heavy",
         ]
-        # Near-verbatim duplicate (1 pitch altered -> ~95% token similarity)
-        sys2_near_dup = list(sys1)
-        sys2_near_dup[-3] = "E"
-        raw = sys1 + ["<sys>"] + sys2_near_dup
-        trunc = ev.truncate_duplicate_trailing_systems(raw, sim_threshold=0.90)
-        self.assertEqual(trunc, sys1)
-
-        # Stitch also truncates and reports n_sys=1
+        raw = sys1 + ["<sys>"] + list(sys1)
         _, n_sys = ev.stitch_uni_tokens(raw)
-        self.assertEqual(n_sys, 1)
+        self.assertEqual(n_sys, 2)
 
-        # Distinct second system is preserved
-        sys2_distinct = [
-            "clef-G-2", "key+0", "time-6-8",
-            "quarter", "C", "5", "eighth", "B", "4", "bar",
-            "quarter", "A", "4", "eighth", "G", "4", "bar-light-heavy",
-        ]
-        raw_ok = sys1 + ["<sys>"] + sys2_distinct
-        self.assertEqual(ev.truncate_duplicate_trailing_systems(raw_ok, sim_threshold=0.90), raw_ok)
-
-        # Previous system NOT ending on a barline is NOT truncated
-        sys1_nobar = sys1[:-1]
-        raw_nobar = sys1_nobar + ["<sys>"] + sys2_near_dup
-        self.assertEqual(ev.truncate_duplicate_trailing_systems(raw_nobar, sim_threshold=0.90), raw_nobar)
-
-        # PrefixState.can_emit_sys() also rejects verbatim duplicate system during decoding
+        # PrefixState.can_emit_sys() rejects verbatim duplicate system during decoding
         st = grammar.PrefixState(strict=False)
         for tok in sys1:
             st.step(tok)

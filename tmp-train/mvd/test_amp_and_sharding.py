@@ -159,7 +159,6 @@ def test_decode_view_candidate_fp16_vs_bf16_autocast_dispatch(monkeypatch: pytes
     monkeypatch.setattr(torch, "autocast", _fake_autocast)
     monkeypatch.setattr(nsi.E, "_decode_single_view", _fake_decode_single_view)
     monkeypatch.setattr(nsi.E, "decode_uni_compat", lambda *_a, **_k: [])
-    monkeypatch.setattr(nsi.E, "truncate_duplicate_trailing_systems", lambda t: list(t))
     monkeypatch.setattr(nsi.E, "stitch_uni_tokens", lambda t, **_k: (list(t), {}))
     monkeypatch.setattr(
         nsi.uni_omr,

@@ -199,34 +199,6 @@ def test_all_rest_decode_guard_triggers_only_on_noteless_systems() -> None:
     assert st.should_suppress_rest() is False
 
 
-def test_filter_all_rest_systems_drops_margin_hallucinations_preserves_real_music() -> None:
-    # Real music system (has pitched note + rest bar) + hallucinated margin system (pure all-rest)
-    real_sys = (
-        "clef-G-2 key+0 time-4-4 voice-1 quarter C 4 quarter D 4 bar "
-        "bar-rest bar bar-rest bar"
-    ).split()
-    halluc_sys = (
-        "clef-G-2 key+0 time-4-4 bar-rest bar bar-rest bar bar-rest bar"
-    ).split()
-    stream = real_sys + ["<sys>"] + halluc_sys
-
-    filtered, n_dropped = df.filter_all_rest_systems(stream, min_rest_bars=2)
-    assert n_dropped == 1
-    assert filtered == real_sys
-
-    # Real music with 2 pitched systems -> 0 dropped, exact identity
-    two_real = real_sys + ["<sys>"] + real_sys
-    filtered_real, n_dropped_real = df.filter_all_rest_systems(two_real, min_rest_bars=2)
-    assert n_dropped_real == 0
-    assert filtered_real == two_real
-
-    # Blank / non-music page with ONLY pure all-rest systems -> empty output
-    only_rest = halluc_sys + ["<sys>"] + halluc_sys
-    filtered_blank, n_dropped_blank = df.filter_all_rest_systems(only_rest, min_rest_bars=2)
-    assert n_dropped_blank == 2
-    assert filtered_blank == []
-
-
 # ---------------------------------------------------------------------------
 # 3. End-to-end decoder integration & default-OFF bit-identity tests
 # ---------------------------------------------------------------------------
