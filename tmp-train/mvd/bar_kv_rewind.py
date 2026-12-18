@@ -2038,7 +2038,7 @@ def generate_with_bar_kv_rewind(
                     disable_cycle_guard=disable_cycle_guard,
                 )
                 text_spans.append(span_bytes)
-                _span_payload_bytes = bytes(span_bytes)
+                _span_payload_bytes = bytes(int(b) for b in span_bytes if 0 <= int(b) < 256)
                 pending_close = True
                 opened_text_span = True
             if monitor.is_full and next_id in bekern_full.TEXT_SPAN_OPEN_TOKEN_IDS:

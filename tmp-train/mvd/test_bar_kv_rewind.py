@@ -1549,6 +1549,79 @@ def test_load_uni_checkpoint_autodetects_heads_and_warns_unexpected(tmp_path, ca
     assert "stray_unexpected_module.weight" in captured.out
 
 
+def test_bar_kv_rewind_strips_text_bos_eos_in_span_payload():
+    """generate_with_bar_kv_rewind must strip TEXT_BOS_ID (256) / TEXT_EOS_ID (257) before bytes()."""
+    import types
+
+    vs = bekern_full.FULL_VOCAB_SIZE
+    sys_lyr_id = int(bekern_full.FULL_TOKEN_TO_ID["<sys_lyr>"])
+    close_id = int(bekern_full.TEXT_SPAN_CLOSE_TOKEN_ID)
+
+    class _DualTextSpanModel:
+        def __init__(self):
+            self.cfg = types.SimpleNamespace(
+                vocab_size=vs,
+                bekern_full=True,
+                mode_gate_conf_thresh=0.5,
+                resolved_bos_id=lambda: bekern_full.BOS_ID,
+                resolved_eos_id=lambda: bekern_full.EOS_ID,
+            )
+            self.mtp_heads = None
+            self.tok_emb_text = object()
+            self.lm_head_text = object()
+            self.text_mode_gate = None
+
+        def encode_image(self, images, **kwargs):
+            return torch.zeros((1, 4, 8)), {}, {}
+
+        def precompute_cross_kv(self, mem, coord_feat=None):
+            return []
+
+        def _slice_mem_batch(self, mem, b):
+            return mem[b : b + 1]
+
+        def _slice_past_kvs_batch(self, past_kvs, b):
+            return list(past_kvs)
+
+        def _slice_music_prefix_kvs(self, past_kvs, start, end):
+            return list(past_kvs[start:end])
+
+        def _decode_utf8_text_span(self, mem_b, coord_b, past_kvs_b=None, open_tok_id=None, disable_cycle_guard=False):
+            return [bekern_full.TEXT_BOS_ID, ord("l"), ord("a"), bekern_full.TEXT_EOS_ID]
+
+        def _decode_tokens_impl(
+            self, tok_ids, memory=None, return_mtp=False, return_aux=False,
+            past_kvs=None, use_cache=True, apply_tok_dropout=False, out_extra=None,
+        ):
+            hist = list(past_kvs or [])
+            seq = tok_ids[0].tolist()
+            logits = torch.full((1, len(seq), vs), -20.0)
+            for i, tid in enumerate(seq):
+                hist.append(tid)
+                if tid == sys_lyr_id:
+                    logits[0, i, close_id] = 10.0
+                else:
+                    logits[0, i, sys_lyr_id] = 10.0
+                    logits[0, i, bekern_full.EOS_ID] = 5.0
+            return logits, None, None, None, hist
+
+    img = torch.zeros((1, 3, 32, 32), dtype=torch.float32)
+    cfg = bar_kv_rewind.BarRewindConfig(
+        enabled=True,
+        max_consec_identical_text_spans=3,
+        max_consec_same_tag_text_spans=16,
+    )
+    seq, stats = bar_kv_rewind.generate_with_bar_kv_rewind(
+        _DualTextSpanModel(), img, max_len=40, cfg=cfg, use_grammar=False, use_mtp_spec=False
+    )
+    ids = seq[0].tolist()
+    assert ids[-1] == bekern_full.EOS_ID
+    assert sum(1 for t in ids if t == sys_lyr_id) == 3
+    assert len(stats["text_spans"]) == 3
+    assert stats["text_spans"][0] == [bekern_full.TEXT_BOS_ID, ord("l"), ord("a"), bekern_full.TEXT_EOS_ID]
+
+
+
 
 
 
