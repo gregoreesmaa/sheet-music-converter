@@ -69,13 +69,31 @@ resolves to the WSL stub and fails. Each crate also runs standalone —
 - **Deps:** `converter/pipeline-orchestrator` stays std-only; `data-gen/pipeline-orchestrator` keeps config/RNG/hashing/CLI std-only with `image 0.25` (`jpeg`) for JPEG output. Stage crates may use crates.io
   (`image 0.25` with `png`+`jpeg`, `clap 4` derive, `zip 2` for `.mscz`,
   `kamadak-exif`, `rand`/`rand_chacha`, `serde`, `sha2`, `walkdir`).
-- **Licenses:** keep all third-party dependencies and training inputs
-  permissive (`MIT/BSD/Apache/CC0/PDM-1.0/CC-BY-4.0`; no AGPL/GPL tools in the
-  path, no Ghostscript, no MuseScore binary dependency). Outbound repository
-  code (`LICENSE` + `NOTICE`) and UniOMR trained weights/ONNX artifacts
-  (`MODEL_LICENSE.txt`) are **Proprietary — All Rights Reserved** (no
-  commercial or non-commercial license granted outside narrow revocable
-  interactive use at `https://bigband.eesmaa.eu/omr/`).
+- **Licenses & Owner's Legal Intent (Plain-Language Mindset):** keep all
+  third-party dependencies and training inputs permissive
+  (`MIT/BSD/Apache/CC0/PDM-1.0/CC-BY-4.0`; no AGPL/GPL tools in the path, no
+  Ghostscript, no MuseScore binary dependency). Outbound repository code
+  (`LICENSE` + `NOTICE`) and UniOMR trained weights/ONNX artifacts
+  (`MODEL_LICENSE.txt`) are **Proprietary — All Rights Reserved**.
+  Gregor's plain-language legal intent (preserve this exact balance in all
+  future UI/legal edits):
+  1. **Use on `bigband.eesmaa.eu/omr/` is free & easy:** Anyone can convert
+     sheet music on the official site for free — personal or commercial.
+  2. **Converted `.mscz` / MusicXML outputs are 100% the user's:** Zero
+     restrictions, zero attribution required — users may edit, sell, publish,
+     or even train AI on their own converted `.mscz` files (subject only to
+     third-party copyright in the input sheet music).
+  3. **Nobody may copy or re-host the tool, model, weights, or code:** Disallow
+     *all* copying, extraction, redistribution, re-hosting, automated scraping,
+     or AI-training/distillation on the model/weights/runtime/code — **neither
+     commercial NOR non-commercial/hobbyist** — to protect any future business.
+  4. **No obligation to keep the site up:** The free webpage is provided
+     "as-is" and can be modified or shut down at any time with zero liability.
+  5. **Keep legal UI minimal, Estonian-friendly, and enforceable in Estonia:**
+     English legal docs (`TERMS.txt`, `LICENSE.txt`) + Estonian `PRIVACY.txt`
+     (contact `gregoreesmaa1@gmail.com`), minimal uncluttered clickwrap gate,
+     Estonian law (`VÕS` / `AutÕS` / Harju Maakohus) as home base, and
+     permanent origin-IP model-download logging (`model_downloads.jsonl`).
 - **Notation:** MusicXML 3.1 is the default emit; 4.0 is opt-in with an
   explicit loss table. `assembly-serialize pack` is the reference for
   `.mscz` output. Fixes-per-page vs manual-entry time is the correction-UX
