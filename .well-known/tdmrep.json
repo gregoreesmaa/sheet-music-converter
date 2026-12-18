@@ -1,6 +1,6 @@
 [
   {
-    "location": "/",
+    "location": "/*",
     "tdm-reservation": 1,
     "tdm-policy": "https://bigband.eesmaa.eu/omr/TERMS.txt"
   }

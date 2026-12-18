@@ -1,24 +1,51 @@
 SPDX-License-Identifier: CC-BY-NC-ND-4.0
-Copyright (c) 2026 Gregor Eesmaa
+Copyright (c) 2026 Gregor Eesmaa (https://bigband.eesmaa.eu)
 
-This UniOMR ONNX model bundle and its associated weights, metadata, and
-configuration files are licensed under the Creative Commons
-Attribution-NonCommercial-NoDerivatives 4.0 International License
-(CC BY-NC-ND 4.0).
+UNIOMR ASSETS LICENSE — CC BY-NC-ND 4.0 + CC+ ADDITIONAL PERMISSIONS
+====================================================================
 
-Full license text:
+1. DEFINITIONS
+"UniOMR Assets" means:
+  (a) the Model: trained weights, checkpoints, ONNX computation graphs,
+      architecture definitions, vocabulary files, and model configs; and
+  (b) the First-Party Runtime: the official browser/WASM/ONNX inference
+      runtime hosted at https://bigband.eesmaa.eu/omr/.
+
+2. BASE LICENSE (UNMODIFIED CC BY-NC-ND 4.0)
+The UniOMR Assets are licensed under the unmodified Creative Commons
+Attribution-NonCommercial-NoDerivatives 4.0 International Public License:
   https://creativecommons.org/licenses/by-nc-nd/4.0/legalcode
-Human-readable summary:
-  https://creativecommons.org/licenses/by-nc-nd/4.0/
 
-Under the following terms:
-  - Attribution (BY): You must give appropriate credit to Gregor Eesmaa,
-    provide a link to the license, and preserve all copyright and
-    Copyright Management Information (CMI) notices.
-  - NonCommercial (NC): You may not use this model or its weights for
-    commercial purposes.
-  - NoDerivatives (ND): If you remix, transform, fine-tune, or build upon
-    this model, you may not distribute the modified material.
+Outside the Additional Permissions below, you must:
+  - Attribution (BY): give credit using the exact string
+    "UniOMR © 2026 Gregor Eesmaa — CC BY-NC-ND 4.0", link to the license,
+    and preserve all embedded notices (including ONNX metadata_props);
+  - NonCommercial (NC): not copy, extract, host, or use UniOMR Assets for
+    commercial purposes without a separate written commercial license;
+  - NoDerivatives (ND): not distribute modified, fine-tuned, pruned,
+    re-quantized, or distilled derivatives of the Model.
 
-Commercial licensing inquiries:
-  https://bigband.eesmaa.eu
+3. CC+ ADDITIONAL PERMISSIONS (SEPARATE GRANT)
+As a separate grant that does not modify CC BY-NC-ND 4.0, Gregor Eesmaa grants:
+  (1) On-Site Interactive Use: unrestricted human interactive browser use of
+      UniOMR Assets strictly on https://bigband.eesmaa.eu/omr/ (commercial or
+      non-commercial, no attribution required). Automated/headless SaaS-wrapping,
+      reverse-proxying, iframing, scraping, or weight extraction is excluded.
+      No Obligation to Maintain or Continue Service: https://bigband.eesmaa.eu/omr/
+      is provided gratuitously, "as-is" and "as-available", with zero uptime or
+      reliability guarantee. Gregor Eesmaa may modify, suspend, or permanently
+      discontinue the website or any hosted models at any time without notice
+      or liability.
+  (2) Unrestricted Outputs: 100% unrestricted ownership, distribution, and
+      commercial sale of converted .mscz/MusicXML outputs (zero attribution
+      required), subject only to third-party rights in your input sheet music.
+
+4. COMMERCIAL TDM & AI-TRAINING OPT-OUT
+Subject to mandatory scientific-research exceptions (CDSM Directive (EU)
+2019/790 Art. 3; Estonian Copyright Act AutÕS § 19²(1)), all rights against
+commercial TDM, model distillation, and AI/ML training are expressly reserved
+under Directive (EU) 2019/790 Art. 4(3), AutÕS § 19²(2), and EU AI Act Art.
+53(1)(c). Removal or alteration of copyright management information is
+prohibited under AutÕS § 80⁴ and 17 U.S.C. § 1202.
+
+Commercial Licensing: Gregor Eesmaa — https://bigband.eesmaa.eu

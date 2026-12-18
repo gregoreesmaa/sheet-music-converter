@@ -2,7 +2,7 @@
 
 **Phone photo / scan / PDF packet / handwritten sheet music in → MuseScore 4 (`.mscz`), MusicXML 3.1 & structured `ScoreConversionResponse` JSON out.**
 
-A permissive-licensed (`MIT / BSD / Apache / CC0 / PDM-1.0 / CC-BY-4.0` — zero AGPL/GPL or `CC-BY-NC` in model weights or shipping runtime) optical music recognition (OMR) and score-intelligence engine built in **PyTorch**, **Rust/WASM**, and **ONNX (WebGPU / WebNN / WASM / CoreML / QNN)**.
+An optical music recognition (OMR) and score-intelligence engine built in **PyTorch**, **Rust/WASM**, and **ONNX (WebGPU / WebNN / WASM / CoreML / QNN)** on a clean permissive upstream dependency & training-corpus stack (`MIT / BSD / Apache / CC0 / PDM-1.0 / CC-BY-4.0` — zero AGPL/GPL or `CC-BY-NC` upstream inputs), published outbound under **PolyForm Noncommercial 1.0.0** (code, [`LICENSE`](LICENSE)) and **CC BY-NC-ND 4.0 + CC+** (UniOMR weights, [`MODEL_LICENSE.txt`](MODEL_LICENSE.txt)).
 
 - **Current Production (`UniOMR-v2` `pro200m`, `198.8M`):** Live WebUI default **`iter27_s2 6k` EMA** (`NS v0.3 = 59.88`, `24/24` Negative Controls PASS, `suite31_hw` Printed `0.9428 / 0.9410`, `HW11v` `0.5792 / 0.4937`, `117.82 MB` INT4 WebGPU in [`web/models/iter27_s2_6k/`](web/models/iter27_s2_6k/)). Latest SFT checkpoint **`iter29_s2 4k` EMA** sets all-time `suite31_hw` handwriting records (**`0.6425` clean / `0.5780` photo**) and NorthStar `HWM Q = 48.72`.
 - **Active Flagship Target (Spec Final v14 — Unified Two-Gear `144M` On-Device OMR & Score-Intelligence Engine):** Rebalances capacity into a single **`~141M` deployed** (`v3_rebalanced_140m`) Two-Gear native-acuity model targeting **`<= 90 MB`** opset-19 W4A16 WebGPU (`<= 72.0 MiB` Safari single-buffer cap) and **`<= 155 MB`** opset-17 static INT8 NPU/CoreML/QNN (`T=4`, `kv_buf_len=4224`, deduplicated `.bin` weights), featuring:
@@ -145,8 +145,7 @@ cargo test --manifest-path data-gen/photo-degrade/Cargo.toml
 
 ## License & AI-Training Opt-Out
 
-- **Source Code:** Licensed under **[PolyForm Noncommercial 1.0.0](LICENSE)** (`Copyright © 2026 Gregor Eesmaa`) — strictly non-commercial use with mandatory attribution to **Gregor Eesmaa**.
-- **Trained Model Weights (`UniOMR` ONNX / checkpoints):** Licensed under **[CC BY-NC-ND 4.0 + CC+ Additional Permissions](MODEL_LICENSE.txt)**:
-  - **Free & Unrestricted:** Interactive use on [`https://bigband.eesmaa.eu/omr/`](https://bigband.eesmaa.eu/omr/) (commercial or non-commercial) **and** owning, publishing, or selling converted `.mscz` / MusicXML outputs commercially (zero attribution required on outputs).
-  - **Strictly Prohibited without a commercial license:** Copying, extracting, redistributing, or hosting the model weights elsewhere for commercial purposes; non-commercial off-site hosting without attribution (`UniOMR © 2026 Gregor Eesmaa`); or distributing fine-tuned/distilled derivative weights.
-- **Commercial TDM & AI-Training Opt-Out:** Subject to mandatory statutory exceptions (Directive (EU) 2019/790 Art. 3 / AutÕS § 19²(1)), all rights against commercial text and data mining and AI/ML model training are expressly reserved pursuant to **Directive (EU) 2019/790 Art. 4(3)**, **Estonian Copyright Act (AutÕS) § 19²(2)**, and **EU AI Act Art. 53(1)(c)** (`17 U.S.C. § 1202` CMI applies). For commercial licensing, contact **Gregor Eesmaa** via [`https://bigband.eesmaa.eu`](https://bigband.eesmaa.eu).
+- **Source Code:** [PolyForm Noncommercial 1.0.0](LICENSE) ([`NOTICE`](NOTICE) required; non-commercial use with attribution to **Gregor Eesmaa**).
+- **Model Weights (`UniOMR`):** [CC BY-NC-ND 4.0 + CC+ Additional Permissions](MODEL_LICENSE.txt) — free interactive browser use on [`https://bigband.eesmaa.eu/omr/`](https://bigband.eesmaa.eu/omr/) (commercial or non-commercial); no off-site commercial hosting or derivative weight distribution.
+- **Converted Outputs (`.mscz` / MusicXML):** **100% unrestricted** — own, publish, and sell commercially with zero attribution required.
+- **Commercial TDM & AI-Training Opt-Out:** Commercial text/data mining and AI training rights are expressly reserved (subject to mandatory scientific-research exceptions; see [`NOTICE`](NOTICE) & [`MODEL_LICENSE.txt`](MODEL_LICENSE.txt)). Commercial licensing: [`https://bigband.eesmaa.eu`](https://bigband.eesmaa.eu).

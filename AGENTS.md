@@ -69,8 +69,12 @@ resolves to the WSL stub and fails. Each crate also runs standalone —
 - **Deps:** `converter/pipeline-orchestrator` stays std-only; `data-gen/pipeline-orchestrator` keeps config/RNG/hashing/CLI std-only with `image 0.25` (`jpeg`) for JPEG output. Stage crates may use crates.io
   (`image 0.25` with `png`+`jpeg`, `clap 4` derive, `zip 2` for `.mscz`,
   `kamadak-exif`, `rand`/`rand_chacha`, `serde`, `sha2`, `walkdir`).
-- **Licenses:** keep the stack permissive (MIT/BSD/Apache). No AGPL/GPL
-  tools in the path (no Ghostscript, no MuseScore binary dependency).
+- **Licenses:** keep all third-party dependencies and training inputs
+  permissive (`MIT/BSD/Apache/CC0/PDM-1.0/CC-BY-4.0`; no AGPL/GPL tools in the
+  path, no Ghostscript, no MuseScore binary dependency). Outbound repository
+  code is licensed under `PolyForm-Noncommercial-1.0.0` (`LICENSE` + `NOTICE`)
+  and UniOMR trained weights/ONNX artifacts under `CC BY-NC-ND 4.0 + CC+`
+  (`MODEL_LICENSE.txt`).
 - **Notation:** MusicXML 3.1 is the default emit; 4.0 is opt-in with an
   explicit loss table. `assembly-serialize pack` is the reference for
   `.mscz` output. Fixes-per-page vs manual-entry time is the correction-UX

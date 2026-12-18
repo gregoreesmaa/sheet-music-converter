@@ -1,5 +1,5 @@
 # Machine-Readable AI-Training & Commercial TDM Opt-Out
-# Directive (EU) 2019/790 Art. 4(3) | Estonian Copyright Act (AutOS) § 19^2(2)
+# Directive (EU) 2019/790 Art. 4(3) | Estonian Copyright Act (AutÕS) § 19²(2)
 # Regulation (EU) 2024/1689 (EU AI Act) Art. 53(1)(c) | IETF aipref Content-Usage
 # Copyright (c) 2026 Gregor Eesmaa
 
@@ -15,12 +15,15 @@ User-agent: CCBot
 User-agent: Bytespider
 User-agent: Meta-ExternalAgent
 User-agent: meta-externalfetcher
+User-agent: FacebookBot
 User-agent: Applebot-Extended
 User-agent: Amazonbot
 User-agent: PerplexityBot
 User-agent: Diffbot
 User-agent: Cohere-ai
 User-agent: cohere-training-data-crawler
+User-agent: MistralAI-User
+User-agent: DuckAssistBot
 User-agent: omgili
 User-agent: Timpibot
 User-agent: Webz.io
@@ -29,5 +32,5 @@ User-agent: PetalBot
 Disallow: /
 
 User-agent: *
-Content-Usage: train-ai=n, ai-use=n
+Content-Usage: train-ai=n, ai-input=n
 Disallow: /web/models/

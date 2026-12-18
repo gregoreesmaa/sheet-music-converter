@@ -1,11 +1,14 @@
 # Spawning / IETF aipref / W3C TDMRep Machine-Readable AI-Training Opt-Out
 # Copyright (c) 2026 Gregor Eesmaa (https://bigband.eesmaa.eu)
-# Directive (EU) 2019/790 Art. 4(3) | AutOS § 19^2(2) | EU AI Act Art. 53(1)(c)
-# Subject to mandatory statutory exceptions (Directive (EU) 2019/790 Art. 3).
+# Directive (EU) 2019/790 Art. 4(3) | AutÕS § 19²(2) | EU AI Act Art. 53(1)(c)
+# Subject to mandatory statutory exceptions (Directive (EU) 2019/790 Art. 3; AutÕS § 19²(1)).
 
+User-Agent: MistralAI-User
+User-Agent: DuckAssistBot
+User-Agent: FacebookBot
 User-Agent: *
 TDM-Reservation: 1
-Content-Usage: train-ai=n, ai-use=n
+Content-Usage: train-ai=n, ai-input=n
 Disallow: /
 Policy: https://bigband.eesmaa.eu/omr/TERMS.txt
 License-Code: PolyForm-Noncommercial-1.0.0

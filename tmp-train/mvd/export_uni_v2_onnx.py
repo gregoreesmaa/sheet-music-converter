@@ -3977,49 +3977,63 @@ def parse_targets(spec: str) -> List[str]:
 
 UNIOMR_ONNX_METADATA_PROPS: Dict[str, str] = {
     "model_author": "Gregor Eesmaa",
-    "model_license": "CC-BY-NC-ND-4.0 (https://creativecommons.org/licenses/by-nc-nd/4.0/)",
-    "eu.eesmaa.uniomr.copyright": "Copyright (c) 2026 Gregor Eesmaa",
-    "eu.eesmaa.uniomr.notice": "Non-commercial use only; attribution to Gregor Eesmaa mandatory; no derivative distribution.",
+    "model_license": (
+        "CC-BY-NC-ND-4.0 (https://creativecommons.org/licenses/by-nc-nd/4.0/legalcode) "
+        "+ CC+ Additional Permissions (https://bigband.eesmaa.eu/omr/LICENSE.txt)"
+    ),
+    "eu.eesmaa.uniomr.copyright": "UniOMR © 2026 Gregor Eesmaa",
+    "eu.eesmaa.uniomr.notice": (
+        "CC BY-NC-ND 4.0 + CC+ Additional Permissions (https://bigband.eesmaa.eu/omr/LICENSE.txt); "
+        "attribution 'UniOMR © 2026 Gregor Eesmaa — CC BY-NC-ND 4.0' mandatory off-site; "
+        "converted .mscz/MusicXML outputs are unrestricted."
+    ),
+    "eu.eesmaa.uniomr.terms_url": "https://bigband.eesmaa.eu/omr/TERMS.txt",
     "eu.eesmaa.uniomr.commercial_contact": "https://bigband.eesmaa.eu",
 }
 
 UNIOMR_MANIFEST_LICENSE_FIELDS: Dict[str, Any] = {
     "license": "CC-BY-NC-ND-4.0",
-    "license_url": "https://creativecommons.org/licenses/by-nc-nd/4.0/",
+    "license_url": "https://creativecommons.org/licenses/by-nc-nd/4.0/legalcode",
+    "additional_permissions_url": "https://bigband.eesmaa.eu/omr/LICENSE.txt",
+    "terms_url": "https://bigband.eesmaa.eu/omr/TERMS.txt",
     "author": "Gregor Eesmaa",
-    "copyright": "© 2026 Gregor Eesmaa",
+    "copyright": "UniOMR © 2026 Gregor Eesmaa",
     "attribution_required": True,
-    "commercial_use": False,
     "derivatives_allowed": False,
     "commercial_license_contact": "https://bigband.eesmaa.eu",
 }
 
-UNIOMR_LICENSE_TEXT: str = (
+_UNIOMR_LICENSE_TEXT_FALLBACK: str = (
     "SPDX-License-Identifier: CC-BY-NC-ND-4.0\n"
-    "Copyright (c) 2026 Gregor Eesmaa\n"
+    "Copyright (c) 2026 Gregor Eesmaa (https://bigband.eesmaa.eu)\n"
     "\n"
-    "This UniOMR ONNX model bundle and its associated weights, metadata, and\n"
-    "configuration files are licensed under the Creative Commons\n"
-    "Attribution-NonCommercial-NoDerivatives 4.0 International License\n"
-    "(CC BY-NC-ND 4.0).\n"
+    "UniOMR Assets are licensed under CC BY-NC-ND 4.0\n"
+    "(https://creativecommons.org/licenses/by-nc-nd/4.0/legalcode) plus CC+\n"
+    "Additional Permissions (https://bigband.eesmaa.eu/omr/LICENSE.txt):\n"
+    "  - Attribution: \"UniOMR © 2026 Gregor Eesmaa — CC BY-NC-ND 4.0\"\n"
+    "  - On-site interactive browser use on https://bigband.eesmaa.eu/omr/ is\n"
+    "    unrestricted (commercial or non-commercial).\n"
+    "  - Converted .mscz/MusicXML outputs are 100% unrestricted (including\n"
+    "    commercial sale, zero attribution required).\n"
+    "  - Commercial TDM & AI-training rights reserved (EU CDSM Art. 4(3),\n"
+    "    AutÕS § 19²(2), EU AI Act Art. 53(1)(c); CDSM Art. 3 / AutÕS § 19²(1)\n"
+    "    scientific-research exceptions unaffected).\n"
     "\n"
-    "Full license text:\n"
-    "  https://creativecommons.org/licenses/by-nc-nd/4.0/legalcode\n"
-    "Human-readable summary:\n"
-    "  https://creativecommons.org/licenses/by-nc-nd/4.0/\n"
-    "\n"
-    "Under the following terms:\n"
-    "  - Attribution (BY): You must give appropriate credit to Gregor Eesmaa,\n"
-    "    provide a link to the license, and preserve all copyright and\n"
-    "    Copyright Management Information (CMI) notices.\n"
-    "  - NonCommercial (NC): You may not use this model or its weights for\n"
-    "    commercial purposes.\n"
-    "  - NoDerivatives (ND): If you remix, transform, fine-tune, or build upon\n"
-    "    this model, you may not distribute the modified material.\n"
-    "\n"
-    "Commercial licensing inquiries:\n"
-    "  https://bigband.eesmaa.eu\n"
+    "Commercial Licensing: Gregor Eesmaa — https://bigband.eesmaa.eu\n"
 )
+
+
+def _load_uniomr_license_text() -> str:
+    """Load canonical MODEL_LICENSE.txt from repo root, falling back if unavailable."""
+    model_license_path = REPO_ROOT / "MODEL_LICENSE.txt"
+    if model_license_path.is_file():
+        text = model_license_path.read_text(encoding="utf-8")
+        if text.strip():
+            return text if text.endswith("\n") else text + "\n"
+    return _UNIOMR_LICENSE_TEXT_FALLBACK
+
+
+UNIOMR_LICENSE_TEXT: str = _load_uniomr_license_text()
 
 
 def stamp_onnx_license_metadata(
@@ -4048,11 +4062,12 @@ def stamp_onnx_license_metadata(
     os.replace(tmp_path, onnx_path)
 
 
-def write_license_txt_atomic(out_dir: Path, text: str = UNIOMR_LICENSE_TEXT) -> Path:
+def write_license_txt_atomic(out_dir: Path, text: Optional[str] = None) -> Path:
     """Write ``LICENSE.txt`` beside ``manifest.json`` atomically."""
+    resolved_text = _load_uniomr_license_text() if text is None else text
     license_path = out_dir / "LICENSE.txt"
     tmp_path = license_path.with_suffix(license_path.suffix + ".tmp")
-    tmp_path.write_text(text, encoding="utf-8")
+    tmp_path.write_text(resolved_text, encoding="utf-8")
     os.replace(tmp_path, license_path)
     return license_path
 
@@ -4095,6 +4110,7 @@ def stamp_bundle_license_metadata(
         if manifest_path.is_file():
             manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
             if isinstance(manifest, dict):
+                manifest.pop("commercial_use", None)
                 for k, v in UNIOMR_MANIFEST_LICENSE_FIELDS.items():
                     manifest[k] = v
                 if isinstance(manifest.get("targets"), dict):
