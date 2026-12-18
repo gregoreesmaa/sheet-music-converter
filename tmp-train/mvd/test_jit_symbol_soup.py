@@ -346,3 +346,131 @@ def test_cli_flag_and_recipe_iter39_symbol_soup() -> None:
     rec = iter_recipe.recipe_iter39()
     s2 = rec.stage("s2_full")
     assert s2.flags.get("--online-jit-symbol-soup-prob") == pytest.approx(0.04)
+
+
+def test_symbol_soup_octave_shift_pitches_keep_written_notes_in_staff(tmp_path: Path) -> None:
+    """Inside 15ma/8va/15mb/8vb bars, sounding <pitch><octave> must shift (+2/+1/-2/-1) and stay in 1..7."""
+    assert ASER_BIN.is_file(), f"assembly-serialize binary not found at {ASER_BIN}"
+
+    seen_shifts: set[tuple[str, int]] = set()
+    for s in range(1, 250):
+        xml_str, meta = jss.generate_symbol_soup_musicxml(random.Random(s), n_staves=1, n_bars=8)
+        if meta["clefs"][0] != "clef-G2":
+            continue
+        feats = [f for f in meta["features"] if f in ("oct-15ma", "oct-15mb", "oct-8va", "oct-8vb")]
+        if not feats:
+            continue
+
+        root = ET.fromstring(xml_str)
+        part = root.find("part")
+        assert part is not None
+        for m in part.findall("measure"):
+            active_shift: tuple[str, int] | None = None
+            for el in m:
+                if el.tag == "direction":
+                    os_el = el.find("direction-type/octave-shift")
+                    if os_el is not None:
+                        otype = os_el.attrib.get("type", "")
+                        osize = int(os_el.attrib.get("size", "8"))
+                        if otype in ("down", "up"):
+                            active_shift = (otype, osize)
+                        elif otype == "stop":
+                            active_shift = None
+                elif el.tag == "note" and active_shift is not None:
+                    oct_el = el.find("pitch/octave")
+                    if oct_el is not None and oct_el.text:
+                        oct_val = int(oct_el.text)
+                        assert 1 <= oct_val <= 7, f"Out-of-range octave {oct_val} in seed {s}"
+                        if active_shift == ("down", 15):
+                            # clef-G2 base_oct=4 + 2 = 6 (or 7 for C/D/E)
+                            assert oct_val in (6, 7), f"15ma expected oct in 6..7, got {oct_val}"
+                        elif active_shift == ("down", 8):
+                            assert oct_val in (5, 6), f"8va expected oct in 5..6, got {oct_val}"
+                        elif active_shift == ("up", 15):
+                            assert oct_val in (2, 3), f"15mb expected oct in 2..3, got {oct_val}"
+                        elif active_shift == ("up", 8):
+                            assert oct_val in (3, 4), f"8vb expected oct in 3..4, got {oct_val}"
+                        seen_shifts.add(active_shift)
+
+        xml_path = tmp_path / f"oct_{s}.musicxml"
+        xml_path.write_text(xml_str, encoding="utf-8")
+        res = subprocess.run(
+            [
+                str(ASER_BIN),
+                "bekern",
+                "--input",
+                str(xml_path),
+                "--out",
+                str(tmp_path),
+                "--stem",
+                f"oct_{s}",
+                "--measures",
+                f"1..{meta['n_bars']}",
+                "--full",
+            ],
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        assert res.returncode == 0, f"assembly-serialize failed on seed {s}: {res.stderr}"
+        if len(seen_shifts) == 4:
+            break
+
+    assert seen_shifts == {("down", 15), ("down", 8), ("up", 15), ("up", 8)}
+
+
+def test_symbol_soup_mixed_g2_and_perc_3line_no_part1_clef_bleed(tmp_path: Path) -> None:
+    """Part 1 (clef-G2, even with rhythm slash bar) must keep clef-G-2 while Part 2 gets percussion lines-3."""
+    assert ASER_BIN.is_file(), f"assembly-serialize binary not found at {ASER_BIN}"
+    from hw_score_sim.musescore_compat import _parse_musicxml_xml
+
+    tested_seeds: list[int] = []
+    for s in range(1, 200):
+        xml_str, meta = jss.generate_symbol_soup_musicxml(random.Random(s), n_staves=2, n_bars=8)
+        if meta["clefs"] != ["clef-G2", "staff-perc-3line"]:
+            continue
+        if not any(f.startswith("slash-") for f in meta["features"]):
+            continue
+
+        parsed = _parse_musicxml_xml(xml_str, "mixed_perc.musicxml")
+        assert len(parsed.parts) == 2
+        assert all(m.clef == "G-2" for m in parsed.parts[0].measures), (
+            f"Part 1 clef bled to {[m.clef for m in parsed.parts[0].measures]} on seed {s}"
+        )
+        assert all(m.clef == "percussion-2" for m in parsed.parts[1].measures)
+        assert parsed.parts[1].staff_lines == 3
+
+        xml_path = tmp_path / f"mixed_{s}.musicxml"
+        xml_path.write_text(xml_str, encoding="utf-8")
+        out_png = tmp_path / f"mixed_{s}.png"
+        item = ajr.render_hw_sim_page(
+            score_entry={
+                "path": str(xml_path),
+                "format": "musicxml",
+                "source": "jit_symbol_soup",
+                "era": "20c_21c",
+                "n_parts": 2,
+                "n_staves": 2,
+                "n_measures": meta["n_bars"],
+                "symbol_soup_meta": meta,
+            },
+            out_png=out_png,
+            seed=s,
+            draw_idx=0,
+            aser_bin=ASER_BIN,
+            timeout_sec=45.0,
+        )
+        assert item is not None, f"render_hw_sim_page failed on seed {s}"
+        bek_toks = str(item["bekern"]).split()
+        # First <staff-def> is Part 1 (clef-G-2), second is Part 2 (clef-p-2 + lines-3)
+        sd_indices = [i for i, t in enumerate(bek_toks) if t == "<staff-def>"]
+        assert len(sd_indices) >= 2
+        p1_slice = bek_toks[sd_indices[0] : sd_indices[1]]
+        p2_slice = bek_toks[sd_indices[1] : sd_indices[1] + 8]
+        assert "clef-G-2" in p1_slice and "clef-p-2" not in p1_slice, f"Part 1 header corrupted: {p1_slice}"
+        assert "clef-p-2" in p2_slice and "lines-3" in p2_slice, f"Part 2 header wrong: {p2_slice}"
+        tested_seeds.append(s)
+        if len(tested_seeds) >= 2:
+            break
+
+    assert len(tested_seeds) >= 1, "Failed to find seed with ['clef-G2', 'staff-perc-3line'] + slash-*"

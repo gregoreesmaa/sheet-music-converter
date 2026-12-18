@@ -464,10 +464,16 @@ def _tab_pitch_from_string_fret(string_num: int, fret: int) -> Tuple[str, int, i
     return step, alter, octave
 
 
-def _rand_pitch(rng: random.Random, base_oct: int, key_fifths: int) -> Tuple[str, int, int]:
+def _rand_pitch(
+    rng: random.Random,
+    base_oct: int,
+    key_fifths: int,
+    oct_delta: int = 0,
+) -> Tuple[str, int, int]:
     """Sample a musically sensible pitch in the staff's clef range."""
     step = rng.choice(_DIATONIC_STEPS)
-    oct_v = base_oct + (1 if step in ("C", "D", "E") and rng.random() < 0.35 else 0)
+    oct_v = base_oct + (1 if step in ("C", "D", "E") and rng.random() < 0.35 else 0) + oct_delta
+    oct_v = max(1, min(7, oct_v))
     # Apply key signature alteration occasionally, or keep natural
     sharp_order = ("F", "C", "G", "D", "A", "E", "B")
     flat_order = ("B", "E", "A", "D", "G", "C", "F")
@@ -485,6 +491,7 @@ def _build_tuplet_notes(
     base_oct: int,
     key_fifths: int,
     is_perc: bool,
+    oct_delta: int = 0,
 ) -> List[str]:
     """Build an exact 1-quarter-beat (840-tick) tuplet group for 3:2, 5:4, 6:4, or 7:4."""
     spec_map = {
@@ -514,7 +521,7 @@ def _build_tuplet_notes(
                 )
             )
         else:
-            step, alter, oct_v = _rand_pitch(rng, base_oct, key_fifths)
+            step, alter, oct_v = _rand_pitch(rng, base_oct, key_fifths, oct_delta=oct_delta)
             out.append(
                 _format_note_xml(
                     duration=dur,
@@ -540,6 +547,7 @@ def _fill_bar_notes(
     tab_bar_idx: int = 0,
     slash_mode: bool = False,
     slash_use_stems: bool = True,
+    slash_step_oct: Tuple[str, int] = ("B", 4),
     bar_features: Optional[List[str]] = None,
     bar_harmony: Optional[List[str]] = None,
     bar_pedal: Optional[str] = None,
@@ -611,6 +619,7 @@ def _fill_bar_notes(
 
     # Octave shift open
     oct_close_size: Optional[int] = None
+    oct_delta = 0
     if bar_octave_shift is not None:
         oct_dir, oct_place, oct_size = bar_octave_shift
         elems.append(
@@ -618,6 +627,11 @@ def _fill_bar_notes(
             f'<octave-shift type="{oct_dir}" size="{oct_size}"/></direction-type></direction>'
         )
         oct_close_size = oct_size
+        # MusicXML octave-shift="down" (8va/15ma) draws written notes 1/2 octaves lower
+        # than sounding <pitch>, so shift sounding <pitch> UP by +1/+2 to keep written
+        # notes inside the staff; octave-shift="up" (8vb/15mb) shifts sounding <pitch> DOWN.
+        oct_steps = 2 if oct_size >= 15 else 1
+        oct_delta = oct_steps if oct_dir == "down" else -oct_steps
 
     # Pedal start
     if bar_pedal in ("pedal-start-stop", "pedal-start-change-stop"):
@@ -628,6 +642,7 @@ def _fill_bar_notes(
 
     # Slash-notation bar: fill with clean slash noteheads matching total_ticks
     if slash_mode:
+        sl_step, sl_oct = ("B", 4) if is_perc else slash_step_oct
         rem = total_ticks
         while rem > 0:
             if rem >= DIVISIONS:
@@ -638,9 +653,9 @@ def _fill_bar_notes(
                 _format_note_xml(
                     duration=dur,
                     note_type=ntype,
-                    step="B",
-                    octave=4,
-                    is_unpitched=True,
+                    step=sl_step,
+                    octave=sl_oct,
+                    is_unpitched=is_perc,
                     notehead="slash",
                     stem=("up" if slash_use_stems else None),
                 )
@@ -833,15 +848,19 @@ def _fill_bar_notes(
 
         # 1. Tuplet group (consumes exactly 840 ticks)
         if tuplet_feat is not None and rem >= DIVISIONS:
-            elems.extend(_build_tuplet_notes(rng, tuplet_feat, base_oct, key_fifths, is_perc))
+            elems.extend(
+                _build_tuplet_notes(
+                    rng, tuplet_feat, base_oct, key_fifths, is_perc, oct_delta=oct_delta
+                )
+            )
             rem -= DIVISIONS
             tuplet_feat = None
             continue
 
         # 2. Glissando pair (consumes 2 quarters = 1680 ticks)
         if want_gliss and rem >= 2 * DIVISIONS:
-            s1, a1, o1 = _rand_pitch(rng, base_oct, key_fifths)
-            s2, a2, o2 = _rand_pitch(rng, base_oct, key_fifths)
+            s1, a1, o1 = _rand_pitch(rng, base_oct, key_fifths, oct_delta=oct_delta)
+            s2, a2, o2 = _rand_pitch(rng, base_oct, key_fifths, oct_delta=oct_delta)
             elems.append(
                 _format_note_xml(
                     duration=DIVISIONS,
@@ -868,8 +887,8 @@ def _fill_bar_notes(
 
         # 3. Trill + wavy-line span (consumes 2 quarters = 1680 ticks)
         if want_trill_wavy and rem >= 2 * DIVISIONS:
-            s1, a1, o1 = _rand_pitch(rng, base_oct, key_fifths)
-            s2, a2, o2 = _rand_pitch(rng, base_oct, key_fifths)
+            s1, a1, o1 = _rand_pitch(rng, base_oct, key_fifths, oct_delta=oct_delta)
+            s2, a2, o2 = _rand_pitch(rng, base_oct, key_fifths, oct_delta=oct_delta)
             elems.append(
                 _format_note_xml(
                     duration=DIVISIONS,
@@ -896,8 +915,8 @@ def _fill_bar_notes(
 
         # 3b. Two-note fingered tremolo (consumes 2 quarters = 1680 ticks)
         if want_tremolo_2n and rem >= 2 * DIVISIONS:
-            s1, a1, o1 = _rand_pitch(rng, base_oct, key_fifths)
-            s2, a2, o2 = _rand_pitch(rng, base_oct, key_fifths)
+            s1, a1, o1 = _rand_pitch(rng, base_oct, key_fifths, oct_delta=oct_delta)
+            s2, a2, o2 = _rand_pitch(rng, base_oct, key_fifths, oct_delta=oct_delta)
             elems.append(
                 _format_note_xml(
                     duration=DIVISIONS,
@@ -946,8 +965,8 @@ def _fill_bar_notes(
                     )
                 )
             else:
-                s1, a1, o1 = _rand_pitch(rng, base_oct, key_fifths)
-                s2, a2, o2 = _rand_pitch(rng, base_oct, key_fifths)
+                s1, a1, o1 = _rand_pitch(rng, base_oct, key_fifths, oct_delta=oct_delta)
+                s2, a2, o2 = _rand_pitch(rng, base_oct, key_fifths, oct_delta=oct_delta)
                 elems.append(
                     _format_note_xml(
                         duration=DIVISIONS,
@@ -974,13 +993,14 @@ def _fill_bar_notes(
 
         # 4. Arpeggiated chord (consumes 1 quarter = 840 ticks)
         if want_arp and rem >= DIVISIONS:
+            arp_oct = max(1, min(7, base_oct + oct_delta))
             elems.append(
                 _format_note_xml(
                     duration=DIVISIONS,
                     note_type="quarter",
                     step="C",
                     alter=0,
-                    octave=base_oct,
+                    octave=arp_oct,
                     notations=["<arpeggiate/>"],
                 )
             )
@@ -990,7 +1010,7 @@ def _fill_bar_notes(
                     note_type="quarter",
                     step="E",
                     alter=0,
-                    octave=base_oct,
+                    octave=arp_oct,
                     is_chord=True,
                     notations=["<arpeggiate/>"],
                 )
@@ -1001,7 +1021,7 @@ def _fill_bar_notes(
                     note_type="quarter",
                     step="G",
                     alter=0,
-                    octave=base_oct,
+                    octave=arp_oct,
                     is_chord=True,
                     notations=["<arpeggiate/>"],
                 )
@@ -1096,7 +1116,7 @@ def _fill_bar_notes(
                 )
             )
         else:
-            step, alter, oct_v = _rand_pitch(rng, base_oct, key_fifths)
+            step, alter, oct_v = _rand_pitch(rng, base_oct, key_fifths, oct_delta=oct_delta)
             acc_txt: Optional[str] = None
             acc_attrs: Optional[str] = None
             if micro_feat is not None:
@@ -1450,11 +1470,22 @@ def generate_symbol_soup_musicxml(
         xml_lines.append(f'    <score-part id="{pid}"><part-name>{pname}</part-name></score-part>')
     xml_lines.append("  </part-list>")
 
+    slash_center_map: Dict[str, Tuple[str, int]] = {
+        "clef-G2": ("B", 4),
+        "clef-G2-8vb": ("B", 3),
+        "clef-G2-15ma": ("B", 6),
+        "clef-F4": ("D", 3),
+        "clef-F4-8va": ("D", 4),
+        "clef-C3": ("C", 4),
+        "clef-C4": ("A", 3),
+    }
+
     for s_idx in range(staves):
         pid = f"P{s_idx + 1}"
         clef_id = staff_clefs[s_idx]
         c_sign, c_line, c_oct_chg, base_oct, is_perc = CLEF_SPECS[clef_id]
         is_tab = clef_id == "staff-guitar-tab"
+        slash_step_oct = slash_center_map.get(clef_id, ("B", 4))
         xml_lines.append(f'  <part id="{pid}">')
 
         for b_idx in range(bars):
@@ -1596,6 +1627,7 @@ def generate_symbol_soup_musicxml(
                 tab_bar_idx=b_idx,
                 slash_mode=is_slash,
                 slash_use_stems=slash_stems,
+                slash_step_oct=slash_step_oct,
                 bar_features=b_nfeats,
                 bar_harmony=b_harm,
                 bar_pedal=b_ped,
