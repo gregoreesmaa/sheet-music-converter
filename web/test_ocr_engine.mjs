@@ -11,6 +11,7 @@ import {
   preprocessDetImage,
   preprocessRecCrop,
   extractDbNetBoxes,
+  normalizeHarmChordCandidate,
   validateOcrTextForTag,
   refineBekernWithOcrJs,
 } from './ocr_engine.js';
@@ -21,12 +22,26 @@ test('buildCtcDict builds RapidOCR blank + dict + space table', () => {
   const dict = buildCtcDict('A\nB\nC\n');
   assert.deepEqual(dict, ['blank', 'A', 'B', 'C', ' ']);
 
-  // Verify staged web/models/ocr/dict.txt matches 504 classes
-  const stagedPath = path.join(__dirname, 'models', 'ocr', 'dict.txt');
+  // Verify staged web/models/ocr/dict.txt and manifest.json match PP-OCRv6_small (18710 classes)
+  const stagedDir = path.join(__dirname, 'models', 'ocr');
+  const manifest = JSON.parse(fs.readFileSync(path.join(stagedDir, 'manifest.json'), 'utf8'));
+  assert.equal(manifest.det_model, 'PP-OCRv6_det_small');
+  assert.equal(manifest.rec_model, 'PP-OCRv6_rec_small');
+  assert.equal(manifest.det_max_side, 1536);
+  assert.equal(manifest.rec_height, 48);
+  assert.equal(manifest.det.output_name, 'fetch_name_0');
+  assert.equal(manifest.det.max_side_len, 1536);
+  assert.equal(manifest.det.box_thresh, 0.4);
+  assert.equal(manifest.det.min_size, 2);
+  assert.equal(manifest.rec.num_classes, 18710);
+
+  const stagedPath = path.join(stagedDir, manifest.rec.dict_file || 'dict.txt');
   const stagedDict = buildCtcDict(fs.readFileSync(stagedPath, 'utf8'));
-  assert.equal(stagedDict.length, 504);
+  assert.equal(stagedDict.length, 18710);
   assert.equal(stagedDict[0], 'blank');
-  assert.equal(stagedDict[503], ' ');
+  assert.equal(stagedDict[18709], ' ');
+  assert.ok(stagedDict.includes('\u2206'), 'PP-OCRv6 dict must contain U+2206 (∆)');
+  assert.ok(stagedDict.includes('\u0394'), 'PP-OCRv6 dict must contain U+0394 (Δ)');
 });
 
 test('ctcGreedyDecode collapses repeats, respects blank separation, and averages conf', () => {
@@ -86,10 +101,11 @@ test('extractDbNetBoxes detects multiple text blobs, expands unclip, and filters
 });
 
 test('preprocessDetImage and preprocessRecCrop produce valid BGR normalized tensors', () => {
-  const { detW, detH } = computeDetDims(1500, 2000, 1024);
+  const { detW, detH } = computeDetDims(1500, 2000);
   assert.equal(detW % 32, 0);
   assert.equal(detH % 32, 0);
-  assert.ok(Math.max(detW, detH) <= 1024);
+  assert.ok(Math.max(detW, detH) <= 1536);
+  assert.ok(Math.max(detW, detH) >= 1472);
 
   // Solid red pixel RGBA image (R=255, G=0, B=0) -> BGR normalized [-1, -1, +1]
   const w = 64;
@@ -126,6 +142,34 @@ test('validateOcrTextForTag enforces One-Way OMR->OCR boundary and rejects noise
   assert.equal(validateOcrTextForTag('<sys_lyr>', '12.'), false);
   assert.equal(validateOcrTextForTag('<sys_lyr>', 'x02210'), false);
   assert.equal(validateOcrTextForTag('<sys_lyr>', 'Morgen'), true);
+
+  // Jazz chords: U+2206 (∆), U+0394 (Δ), ♭/♯/ø/°, and whitespace-collapsed short candidates
+  for (const chord of ['Bb\u22067', 'Ebm(\u22067)', 'Eb\u22069', 'Bb 6', 'Eb m(\u22067)', 'C\u266d7', 'F\u266fm7', 'D\u00f87', 'C\u00b07', 'Fm7/Bb']) {
+    assert.equal(validateOcrTextForTag('<harm>', chord), true, `expected valid <harm>: ${chord}`);
+  }
+  assert.equal(normalizeHarmChordCandidate('Bb 6'), 'Bb6');
+  assert.equal(normalizeHarmChordCandidate('Eb m(\u22067)'), 'Ebm(\u22067)');
+  assert.equal(validateOcrTextForTag('<harm>', 'C major'), false);
+  assert.equal(validateOcrTextForTag('<harm>', 'Allegro'), false);
+});
+
+test('refineBekernWithOcrJs collapses whitespace in <harm> chords and preserves U+2206', () => {
+  const tokens = [
+    '<schema:full>',
+    'clef-G-2', 'key+0', 'time-4-4',
+    '<harm>', '@0', 'Bb', '</text_span>',
+    '<harm>', '@2', 'Eb', '</text_span>',
+    'quarter', 'C', '4', 'quarter', 'D', '4', 'quarter', 'E', '4', 'quarter', 'F', '4', 'bar',
+  ];
+  const detections = [
+    { normBbox: [0.14, 0.18, 0.24, 0.24], text: 'Bb 6', conf: 0.95 },
+    { normBbox: [0.56, 0.18, 0.70, 0.24], text: 'Eb m(\u22067)', conf: 0.94 },
+  ];
+  const { tokens: out, stats } = refineBekernWithOcrJs(tokens, detections);
+  const joined = out.join(' ');
+  assert.equal(stats.spansFilled, 2);
+  assert.ok(joined.includes('<harm> @0 Bb6 </text_span>'), joined);
+  assert.ok(joined.includes('<harm> @2 Ebm(\u22067) </text_span>'), joined);
 });
 
 test('refineBekernWithOcrJs fills <title>, <part_name>, <dir>, <sys_lyr> and preserves closed-set dyn-*', () => {

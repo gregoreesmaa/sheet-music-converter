@@ -68,14 +68,25 @@ _WS_RE = re.compile(r"\s+")
 # Strict chord-symbol validator for <harm> spans (rejects titles/prose/garbage)
 _HARM_CHORD_RE = re.compile(
     r"^(?:"
-    r"[A-G][#b♯♭]?"
-    r"(?:maj|min|dim|aug|sus|add|dom|alt|m|M|Δ|°|ø|\+|-)?"
-    r"(?:[0-9]{1,2}(?:sus[24]?|add[0-9]{1,2}|[#b♯♭][0-9]{1,2}|/[0-9]{1,2})*)?"
+    r"[A-G][#b\u266f\u266d]?"
+    r"(?:maj|min|dim|aug|sus|add|dom|alt|mmaj|mM|m\u0394|m\u2206|m|M|\u0394|\u2206|\u00b0|\u00f8|\+|-)?"
+    r"(?:[0-9]{1,2}(?:sus[24]?|add[0-9]{1,2}|[#b\u266f\u266d][0-9]{1,2}|/[0-9]{1,2})*)?"
     r"(?:\([^)]{1,12}\))?"
-    r"(?:/[A-G][#b♯♭]?)?"
+    r"(?:/[A-G][#b\u266f\u266d]?)?"
     r"|N\.?C\.?"
     r")$"
 )
+
+
+def _normalize_harm_chord_candidate(text: str) -> str:
+    """Collapse internal whitespace in short OCR chord candidates (e.g. 'Bb 6' -> 'Bb6')."""
+    clean = _sanitize_ocr_text(text)
+    if not clean or len(clean) > 20:
+        return ""
+    compact = _WS_RE.sub("", clean)
+    if not compact or len(compact) > 16:
+        return ""
+    return compact
 
 _METRONOME_RE = re.compile(r"=\s*\d{2,3}\b")
 _OCR_METRONOME_BPM_RE = re.compile(r"=\s*(\d{2,3})\b")
@@ -139,9 +150,10 @@ def validate_ocr_text_for_tag(tag: str, text: str) -> bool:
     canon_tag = _canonical_open_tag(tag)
 
     if canon_tag == "<harm>":
-        if len(clean) > 16 or " " in clean:
+        compact = _normalize_harm_chord_candidate(clean)
+        if not compact:
             return False
-        return bool(_HARM_CHORD_RE.match(clean))
+        return bool(_HARM_CHORD_RE.match(compact))
 
     if canon_tag == "<reh>":
         if len(clean) > 6:
@@ -4123,7 +4135,12 @@ def refine_bekern_with_ocr(
                                     stats["ocr_spans_kept_omr"] += 1
                                 used_det_indices.update(claimed_dets)
                             else:
-                                refined_body = _replace_non_lyric_body(body, clean_text)
+                                inject_text = (
+                                    _normalize_harm_chord_candidate(clean_text) or clean_text
+                                    if canon_tag == "<harm>"
+                                    else clean_text
+                                )
+                                refined_body = _replace_non_lyric_body(body, inject_text)
                                 stats["ocr_spans_replaced"] += 1
                                 used_det_indices.update(claimed_dets)
                         else:

@@ -412,6 +412,12 @@ def test_validate_ocr_text_for_tag_edge_cases():
         "Dø7",
         "E+",
         "CΔ7",
+        "Bb\u22067",
+        "Eb\u22069",
+        "Ebm(\u22067)",
+        "Eb m(\u22067)",
+        "Bb 6",
+        "Cm\u22067",
         "C6/9",
         "N.C.",
     ):

@@ -41,7 +41,15 @@ const CLOSED_SET_DYNAMICS = new Set([
 ]);
 
 const HARM_CHORD_RE =
-  /^(?:[A-G][#b♯♭]?(?:maj|min|dim|aug|sus|add|dom|alt|m|M|Δ|°|ø|\+|-)?(?:[0-9]{1,2}(?:sus[24]?|add[0-9]{1,2}|[#b♯♭][0-9]{1,2}|\/[0-9]{1,2})*)?(?:\([^)]{1,12}\))?(?:\/[A-G][#b♯♭]?)?|N\.?C\.?)$/;
+  /^(?:[A-G][#b\u266f\u266d]?(?:maj|min|dim|aug|sus|add|dom|alt|mmaj|mM|m\u0394|m\u2206|m|M|\u0394|\u2206|\u00b0|\u00f8|\+|-)?(?:[0-9]{1,2}(?:sus[24]?|add[0-9]{1,2}|[#b\u266f\u266d][0-9]{1,2}|\/[0-9]{1,2})*)?(?:\([^)]{1,12}\))?(?:\/[A-G][#b\u266f\u266d]?)?|N\.?C\.?)$/;
+
+export function normalizeHarmChordCandidate(text) {
+  const clean = sanitizeOcrText(text);
+  if (!clean || clean.length > 20) return '';
+  const compact = clean.replace(/\s+/g, '');
+  if (!compact || compact.length > 16) return '';
+  return compact;
+}
 
 const METRONOME_RE = /=\s*\d{2,3}\b/;
 const BARE_MEASURE_NUM_RE = /^\d{1,3}\.?$/;
@@ -98,8 +106,9 @@ export function validateOcrTextForTag(tag, text) {
   const canon = canonicalOpenTag(tag);
 
   if (canon === '<harm>') {
-    if (clean.length > 16 || clean.includes(' ')) return false;
-    return HARM_CHORD_RE.test(clean);
+    const compact = normalizeHarmChordCandidate(clean);
+    if (!compact) return false;
+    return HARM_CHORD_RE.test(compact);
   }
 
   if (canon === '<reh>') {
@@ -165,7 +174,8 @@ export function ctcGreedyDecode(probs, T, C, charList, { blankIdx = 0, batchOffs
   if (!probs || T <= 0 || C <= 0 || !Array.isArray(charList)) {
     return { text: '', conf: 0 };
   }
-  const chars = [];
+  const nChars = charList.length;
+  let raw = '';
   let confSum = 0;
   let confCount = 0;
   let prevIdx = -1;
@@ -181,10 +191,10 @@ export function ctcGreedyDecode(probs, T, C, charList, { blankIdx = 0, batchOffs
         bestIdx = c;
       }
     }
-    if (bestIdx !== blankIdx && bestIdx !== prevIdx && bestIdx < charList.length) {
+    if (bestIdx !== blankIdx && bestIdx !== prevIdx && bestIdx < nChars) {
       const ch = charList[bestIdx];
       if (ch !== undefined && ch !== null) {
-        chars.push(ch);
+        raw += ch;
         confSum += clamp01(bestVal);
         confCount += 1;
       }
@@ -192,7 +202,7 @@ export function ctcGreedyDecode(probs, T, C, charList, { blankIdx = 0, batchOffs
     prevIdx = bestIdx;
   }
 
-  const text = sanitizeOcrText(chars.join(''));
+  const text = sanitizeOcrText(raw);
   const conf = confCount > 0 ? confSum / confCount : 0;
   return { text, conf };
 }
@@ -228,7 +238,7 @@ function sampleRgb01(img, x, y, out) {
 /**
  * Compute DBNet detection dimensions (multiples of 32, max side <= maxSideLen).
  */
-export function computeDetDims(srcW, srcH, maxSideLen = 1024) {
+export function computeDetDims(srcW, srcH, maxSideLen = 1536) {
   const maxDim = Math.max(srcW, srcH, 1);
   const ratio = maxDim > maxSideLen ? maxSideLen / maxDim : 1.0;
   const detW = Math.max(32, Math.round((srcW * ratio) / 32) * 32);
@@ -242,7 +252,7 @@ export function computeDetDims(srcW, srcH, maxSideLen = 1024) {
  */
 export function preprocessDetImage(
   imageView,
-  { maxSideLen = 1024, mean = [0.5, 0.5, 0.5], std = [0.5, 0.5, 0.5], colorOrder = 'BGR' } = {},
+  { maxSideLen = 1536, mean = [0.5, 0.5, 0.5], std = [0.5, 0.5, 0.5], colorOrder = 'BGR' } = {},
 ) {
   const { width: srcW, height: srcH } = imageView;
   const { detW, detH } = computeDetDims(srcW, srcH, maxSideLen);
@@ -409,9 +419,9 @@ export function extractDbNetBoxes(
   srcH,
   {
     thresh = 0.3,
-    boxThresh = 0.5,
+    boxThresh = 0.40,
     unclipRatio = 1.6,
-    minSize = 3,
+    minSize = 2,
     maxCandidates = 1000,
     useDilation = true,
   } = {},
@@ -576,15 +586,15 @@ export async function runPageOcr(ort, detSession, recSession, charList, imageVie
   const detCfg = opts.det || {};
   const recCfg = opts.rec || {};
   const maxBoxes = Number(opts.maxBoxes ?? 200);
-  const recConfThresh = Number(opts.recConfThresh ?? 0.35);
+  const recConfThresh = Number(opts.recConfThresh ?? opts.rec_conf_thresh ?? recCfg.conf_thresh ?? 0.35);
 
   const detInName = detCfg.input_name || (detSession.inputNames && detSession.inputNames[0]) || 'x';
-  const detOutName = detCfg.output_name || (detSession.outputNames && detSession.outputNames[0]) || 'sigmoid_0.tmp_0';
+  const detOutName = detCfg.output_name || (detSession.outputNames && detSession.outputNames[0]) || 'fetch_name_0';
   const recInName = recCfg.input_name || (recSession.inputNames && recSession.inputNames[0]) || 'x';
   const recOutName = recCfg.output_name || (recSession.outputNames && recSession.outputNames[0]) || 'fetch_name_0';
 
   const detPrep = preprocessDetImage(imageView, {
-    maxSideLen: Number(detCfg.max_side_len ?? 1024),
+    maxSideLen: Number(detCfg.max_side_len ?? opts.det_max_side ?? 1536),
     mean: detCfg.mean || [0.5, 0.5, 0.5],
     std: detCfg.std || [0.5, 0.5, 0.5],
     colorOrder: detCfg.color_order || 'BGR',
@@ -600,8 +610,9 @@ export async function runPageOcr(ort, detSession, recSession, charList, imageVie
     const probData = typeof probTensor.getData === 'function' ? await probTensor.getData() : probTensor.data;
     rawBoxes = extractDbNetBoxes(probData, detPrep.detW, detPrep.detH, imageView.width, imageView.height, {
       thresh: Number(detCfg.thresh ?? 0.3),
-      boxThresh: Number(detCfg.box_thresh ?? 0.5),
+      boxThresh: Number(detCfg.box_thresh ?? 0.40),
       unclipRatio: Number(detCfg.unclip_ratio ?? 1.6),
+      minSize: Number(detCfg.min_size ?? 2),
       maxCandidates: maxBoxes,
     });
   } finally {
@@ -615,7 +626,7 @@ export async function runPageOcr(ort, detSession, recSession, charList, imageVie
 
   const detections = [];
   const blankIdx = Number(recCfg.blank_idx ?? 0);
-  const imgHeight = Number(recCfg.img_height ?? 48);
+  const imgHeight = Number(recCfg.img_height ?? opts.rec_height ?? 48);
   const maxWidth = Number(recCfg.max_width ?? 1280);
 
   for (let i = 0; i < rawBoxes.length; i++) {
@@ -925,7 +936,10 @@ export function refineBekernWithOcrJs(tokens, ocrDetections, opts = {}) {
       }
       const chosen = pickBestBox(cands, (d) => Math.abs(d.cx - 0.5) - d.h * 4.0 + d.cy * 0.5);
       if (chosen >= 0) {
-        out.push(openTok, ...replaceNonLyricBody(body, dets[chosen].text));
+        const chosenText = canonTag === '<harm>'
+          ? (normalizeHarmChordCandidate(dets[chosen].text) || dets[chosen].text)
+          : dets[chosen].text;
+        out.push(openTok, ...replaceNonLyricBody(body, chosenText));
         stats.spansFilled++;
       } else {
         out.push(openTok, ...body);
@@ -941,7 +955,10 @@ export function refineBekernWithOcrJs(tokens, ocrDetections, opts = {}) {
       }
       const chosen = pickBestBox(cands, (d) => (1.0 - d.cx) + d.cy * 0.5);
       if (chosen >= 0) {
-        out.push(openTok, ...replaceNonLyricBody(body, dets[chosen].text));
+        const chosenText = canonTag === '<harm>'
+          ? (normalizeHarmChordCandidate(dets[chosen].text) || dets[chosen].text)
+          : dets[chosen].text;
+        out.push(openTok, ...replaceNonLyricBody(body, chosenText));
         stats.spansFilled++;
       } else {
         out.push(openTok, ...body);
@@ -963,7 +980,10 @@ export function refineBekernWithOcrJs(tokens, ocrDetections, opts = {}) {
       const bandMidY = 0.5 * (bandY0 + bandY1);
       const chosen = pickBestBox(cands, (d) => d.normBbox[0] * 2.0 + Math.abs(d.cy - bandMidY));
       if (chosen >= 0) {
-        out.push(openTok, ...replaceNonLyricBody(body, dets[chosen].text));
+        const chosenText = canonTag === '<harm>'
+          ? (normalizeHarmChordCandidate(dets[chosen].text) || dets[chosen].text)
+          : dets[chosen].text;
+        out.push(openTok, ...replaceNonLyricBody(body, chosenText));
         stats.spansFilled++;
       } else {
         out.push(openTok, ...body);
@@ -1037,7 +1057,10 @@ export function refineBekernWithOcrJs(tokens, ocrDetections, opts = {}) {
       const bandTopY = bandY0 + 0.25 * (bandY1 - bandY0);
       const chosen = pickBestBox(cands, (d) => Math.abs(d.cx - targetX) + 0.8 * Math.abs(d.cy - bandTopY));
       if (chosen >= 0) {
-        out.push(openTok, ...replaceNonLyricBody(body, dets[chosen].text));
+        const chosenText = canonTag === '<harm>'
+          ? (normalizeHarmChordCandidate(dets[chosen].text) || dets[chosen].text)
+          : dets[chosen].text;
+        out.push(openTok, ...replaceNonLyricBody(body, chosenText));
         stats.spansFilled++;
       } else {
         out.push(openTok, ...body);

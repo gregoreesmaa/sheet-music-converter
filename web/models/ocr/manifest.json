@@ -1,14 +1,20 @@
 {
-  "schema_version": 1,
+  "schema_version": 2,
   "engine": "ppocr_onnx_web",
   "license": "Apache-2.0",
+  "det_model": "PP-OCRv6_det_small",
+  "rec_model": "PP-OCRv6_rec_small",
+  "det_max_side": 1536,
+  "rec_height": 48,
+  "rec_conf_thresh": 0.35,
   "det": {
+    "model": "PP-OCRv6_det_small",
     "file": "det.onnx",
-    "source": "ch_PP-OCRv4_det_mobile.onnx",
-    "size_bytes": 4745517,
-    "sha256": "d2a7720d45a54257208b1e13e36a8479894cb74155a5efe29462512d42f49da9",
+    "source": "PP-OCRv6_det_small.onnx",
+    "size_bytes": 9929594,
+    "sha256": "090f04abcd9d9a7498bc4ebf677e4cb9bdce1fe4197ddb7e529f1ef44e1ff94f",
     "input_name": "x",
-    "output_name": "sigmoid_0.tmp_0",
+    "output_name": "fetch_name_0",
     "color_order": "BGR",
     "mean": [
       0.5,
@@ -20,21 +26,23 @@
       0.5,
       0.5
     ],
-    "max_side_len": 1024,
+    "max_side_len": 1536,
     "thresh": 0.3,
-    "box_thresh": 0.5,
-    "unclip_ratio": 1.6
+    "box_thresh": 0.4,
+    "unclip_ratio": 1.6,
+    "min_size": 2
   },
   "rec": {
+    "model": "PP-OCRv6_rec_small",
     "file": "rec.onnx",
-    "source": "latin_PP-OCRv5_rec_mobile.onnx",
-    "size_bytes": 7904513,
-    "sha256": "b20bd37c168a570f583afbc8cd7925603890efbcdc000a59e22c269d160b5f5a",
+    "source": "PP-OCRv6_rec_small.onnx",
+    "size_bytes": 21234383,
+    "sha256": "6f327246b50388f3c176ae304bd95767ea6dc0c9ae92153ef8cbe210b3c14884",
     "input_name": "x",
     "output_name": "fetch_name_0",
     "color_order": "BGR",
     "img_height": 48,
-    "min_width": 320,
+    "min_width": 32,
     "max_width": 1280,
     "mean": [
       0.5,
@@ -46,9 +54,10 @@
       0.5,
       0.5
     ],
-    "num_classes": 504,
+    "num_classes": 18710,
     "dict_file": "dict.txt",
     "blank_idx": 0,
-    "space_idx": 503
+    "space_idx": 18709,
+    "conf_thresh": 0.35
   }
 }
