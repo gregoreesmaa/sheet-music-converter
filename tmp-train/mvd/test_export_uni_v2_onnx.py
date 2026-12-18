@@ -2103,6 +2103,83 @@ class TestExportUniV2Round1Fixes(unittest.TestCase):
             self.assertLessEqual(float(np.max(np.abs(got_cs - ref_cs.numpy()))), 1.0)
             self.assertLess(float(np.max(np.abs(got_inv - ref_inv.numpy()))), 1e-3)
 
+    def test_fp16_rmsnorm_large_magnitude_no_overflow(self) -> None:
+        """RMSNorm with |x|=300 (x^2=90,000 > 65,504) must stay fused in FP32 with zero intermediate FP16 casts."""
+        from onnx import TensorProto
+
+        class _LargeMagRMSNormNet(torch.nn.Module):
+            def __init__(self) -> None:
+                super().__init__()
+                self.in_proj = torch.nn.Linear(16, 16, bias=False)
+                # Identity-like scaling so -300.0 stays near -300.0 entering dec_norm
+                with torch.no_grad():
+                    self.in_proj.weight.copy_(torch.eye(16))
+                self.dec_norm = uni_omr_v2.RMSNorm(16, eps=1e-6)
+                self.lm_head = torch.nn.Linear(16, 32, bias=False)
+
+            def forward(self, x: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
+                h = self.in_proj(x)
+                # Fan-out on h (two consumers) exercises onnxconverter_common multi-consumer Cast removal
+                aux = h * 0.5
+                normed = self.dec_norm(h)
+                logits = self.lm_head(normed)
+                return logits, aux
+
+        torch.manual_seed(7)
+        net = _LargeMagRMSNormNet().eval()
+        # Construct input where (-300.0)^2 = 90,000 > FP16 max (65,504)
+        x = torch.linspace(-300.0, 250.0, 16, dtype=torch.float32).view(1, 1, 16)
+        with torch.no_grad():
+            ref_logits, _ = net(x)
+
+        with tempfile.TemporaryDirectory(prefix="uni_v2_fp16_rmsnorm_") as td:
+            fp32_p = Path(td) / "rmsnorm_fp32.onnx"
+            fp16_p = Path(td) / "rmsnorm_fp16.onnx"
+            torch.onnx.export(
+                net,
+                (x,),
+                str(fp32_p),
+                input_names=["x"],
+                output_names=["logits", "aux"],
+                opset_version=17,
+                do_constant_folding=True,
+                dynamo=False,
+            )
+            ok = exp._convert_fp16_mixed(fp32_p, fp16_p)
+            self.assertTrue(ok, "_convert_fp16_mixed failed on LargeMagRMSNormNet")
+            fp16_model = onnx.load(str(fp16_p))
+            inferred = onnx.shape_inference.infer_shapes(fp16_model)
+            vt = {
+                vi.name: vi.type.tensor_type.elem_type
+                for vi in list(inferred.graph.input) + list(inferred.graph.value_info) + list(inferred.graph.output)
+                if vi.type.HasField("tensor_type")
+            }
+            pows = [n for n in inferred.graph.node if n.op_type == "Pow"]
+            self.assertEqual(len(pows), 1)
+            self.assertEqual(vt.get(pows[0].output[0]), TensorProto.FLOAT)
+            # Verify zero intermediate Cast(to=FLOAT16) between Pow and ReduceMean/Add/Sqrt/Div/Mul
+            cons: Dict[str, List[onnx.NodeProto]] = {}
+            for n in inferred.graph.node:
+                for inp in n.input:
+                    cons.setdefault(inp, []).append(n)
+            cur = pows[0]
+            seen_ops = [cur.op_type]
+            for _ in range(6):
+                nxts = cons.get(cur.output[0], [])
+                self.assertTrue(nxts, f"Broken chain after {cur.op_type}")
+                nxt = nxts[0]
+                self.assertNotEqual(nxt.op_type, "Cast", f"Unexpected Cast inside RMSNorm after {cur.op_type}")
+                self.assertEqual(vt.get(nxt.output[0]), TensorProto.FLOAT, f"{nxt.op_type} output must be FLOAT")
+                seen_ops.append(nxt.op_type)
+                cur = nxt
+            self.assertEqual(seen_ops[:6], ["Pow", "ReduceMean", "Add", "Sqrt", "Div", "Mul"])
+
+            sess = _make_ort_session(fp16_p)
+            got_logits, _ = sess.run(None, {"x": x.numpy()})
+            self.assertTrue(np.isfinite(got_logits).all(), "FP16 RMSNorm produced NaN/Inf")
+            self.assertGreater(float(np.std(got_logits)), 0.1, "FP16 RMSNorm collapsed to constant/zeros")
+            self.assertLess(float(np.max(np.abs(got_logits - ref_logits.numpy()))), 5e-2)
+
     def test_no_quantize_is_symmetric_false_and_manifest_and_load_autodetect(self) -> None:
         model, cfg = exp.build_tiny_test_model(seed=99)
         with tempfile.TemporaryDirectory(prefix="uni_v2_noquant_sym_") as td:

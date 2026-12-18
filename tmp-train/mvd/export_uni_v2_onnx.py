@@ -2708,6 +2708,221 @@ def _collect_rope_fp32_nodes(proto) -> List[str]:
     return keep
 
 
+def _collect_rmsnorm_fp32_nodes(proto) -> List[str]:
+    """Collect full RMSNorm/variance-norm chains (Pow..Mul) to keep fused in FLOAT32.
+
+    Keeping only ``Pow``, ``ReduceMean``, and ``Sqrt`` in ``op_block_list`` is
+    insufficient because ``Add``/``Div``/``Mul`` stay FP16 and any
+    ``Cast(to=FLOAT16)`` inserted after ``Pow`` overflows ``x^2 > 65504`` to
+    ``+inf`` -> ``1/sqrt(inf) = 0.0`` -> all-zero logits.
+    """
+    producers = {}
+    consumers: Dict[str, List[Any]] = {}
+    for n in proto.graph.node:
+        for o in n.output:
+            producers[o] = n
+        for inp in n.input:
+            if inp:
+                consumers.setdefault(inp, []).append(n)
+    init_names = {init.name for init in proto.graph.initializer}
+
+    def _is_param_or_const(tname: str) -> bool:
+        if not tname:
+            return False
+        if tname in init_names or "norm" in tname.lower() or "weight" in tname.lower():
+            return True
+        p = producers.get(tname)
+        return p is not None and p.op_type == "Constant"
+
+    def _next_non_cast(node: Any) -> Optional[Tuple[Any, List[Any]]]:
+        skipped: List[Any] = []
+        cur = node
+        for _ in range(4):
+            if len(cur.output) != 1:
+                return None
+            nxts = consumers.get(cur.output[0], [])
+            if len(nxts) != 1:
+                return None
+            nxt = nxts[0]
+            if nxt.op_type in ("Cast", "Identity"):
+                skipped.append(nxt)
+                cur = nxt
+                continue
+            return nxt, skipped
+        return None
+
+    keep_nodes: List[Any] = []
+    seen_ids = set()
+
+    def _add_node(n: Any) -> None:
+        if id(n) not in seen_ids:
+            seen_ids.add(id(n))
+            keep_nodes.append(n)
+
+    for node in proto.graph.node:
+        if node.op_type in ("Pow", "ReduceMean", "Add", "Sub", "Sqrt", "Rsqrt", "Div", "Mul"):
+            lname = (node.name or "").lower()
+            if any(pat in lname for pat in ("rmsnorm", "rms_norm", "dec_norm")):
+                _add_node(node)
+        if node.op_type != "Pow":
+            continue
+        rm_res = _next_non_cast(node)
+        if rm_res is None or rm_res[0].op_type != "ReduceMean":
+            continue
+        rm_node, rm_skip = rm_res
+        add_res = _next_non_cast(rm_node)
+        if add_res is None or add_res[0].op_type != "Add":
+            continue
+        add_node, add_skip = add_res
+        inv_res = _next_non_cast(add_node)
+        if inv_res is None:
+            continue
+        inv_node, inv_skip = inv_res
+        chain: List[Any] = [node, *rm_skip, rm_node, *add_skip, add_node, *inv_skip, inv_node]
+        tail: Optional[Any] = None
+        if inv_node.op_type == "Sqrt":
+            div_res = _next_non_cast(inv_node)
+            if div_res is None or div_res[0].op_type != "Div":
+                continue
+            div_node, div_skip = div_res
+            chain.extend([*div_skip, div_node])
+            tail = div_node
+            mul_res = _next_non_cast(div_node)
+            if mul_res is not None and mul_res[0].op_type == "Mul":
+                mul_node, mul_skip = mul_res
+                chain.extend([*mul_skip, mul_node])
+                tail = mul_node
+        elif inv_node.op_type == "Rsqrt":
+            mul_res = _next_non_cast(inv_node)
+            if mul_res is None or mul_res[0].op_type != "Mul":
+                continue
+            mul_node, mul_skip = mul_res
+            chain.extend([*mul_skip, mul_node])
+            tail = mul_node
+        else:
+            continue
+
+        # Include optional affine norm scale Mul(normed, weight)
+        if tail is not None:
+            scale_res = _next_non_cast(tail)
+            if scale_res is not None and scale_res[0].op_type == "Mul":
+                scale_node, scale_skip = scale_res
+                tail_out = (scale_skip[-1].output[0] if scale_skip else tail.output[0])
+                other_inputs = [inp for inp in scale_node.input if inp != tail_out]
+                if other_inputs and all(_is_param_or_const(inp) for inp in other_inputs):
+                    chain.extend([*scale_skip, scale_node])
+
+        for ch_node in chain:
+            _add_node(ch_node)
+
+    # Keep Constant producers (e.g. pow=2.0, eps=1e-6, div=1.0) in FP32 when all
+    # their consumers are already inside the FP32 norm chain.
+    keep_id_set = {id(n) for n in keep_nodes}
+    for n in list(keep_nodes):
+        for inp in n.input:
+            p = producers.get(inp)
+            if p is not None and p.op_type == "Constant":
+                c_list = consumers.get(inp, [])
+                if c_list and all(id(c) in keep_id_set for c in c_list):
+                    _add_node(p)
+
+    return [n.name for n in keep_nodes if n.name]
+
+
+def _remove_redundant_fp16_fp32_casts(graph_proto) -> int:
+    """Safely eliminate ``Cast(to=FLOAT16) -> Cast(to=FLOAT)`` roundtrips.
+
+    Replaces ``onnxconverter_common.float16.remove_unnecessary_cast_node`` which
+    crashes with ``AttributeError`` on multi-consumer Cast fan-out and leaves
+    FP16 casts inside FP32-blocked chains (e.g. ``Pow -> Cast(FP16) ->
+    Cast(FP32) -> ReduceMean``).
+    """
+    from onnx import TensorProto
+
+    elem_types: Dict[str, int] = {}
+    for init in graph_proto.initializer:
+        elem_types[init.name] = init.data_type
+    for vi in list(graph_proto.input) + list(graph_proto.value_info) + list(graph_proto.output):
+        if vi.type.HasField("tensor_type"):
+            elem_types[vi.name] = vi.type.tensor_type.elem_type
+    for n in graph_proto.node:
+        if n.op_type == "Constant":
+            for a in n.attribute:
+                if a.name == "value" and a.HasField("t"):
+                    for o in n.output:
+                        elem_types[o] = a.t.data_type
+
+    graph_outputs = {o.name for o in graph_proto.output}
+    producers = {o: n for n in graph_proto.node for o in n.output}
+
+    # Build map of Cast(to=FLOAT16) nodes whose input is known FLOAT
+    fp16_casts: Dict[str, Any] = {}
+    for n in graph_proto.node:
+        if n.op_type == "Cast" and len(n.input) == 1 and len(n.output) == 1:
+            to_attr = next((a for a in n.attribute if a.name == "to"), None)
+            if to_attr is not None and to_attr.i == TensorProto.FLOAT16:
+                src = n.input[0]
+                if elem_types.get(src) == TensorProto.FLOAT:
+                    fp16_casts[n.output[0]] = n
+
+    # Rewire every Cast(mid -> out, to=FLOAT) fed by such Cast(src -> mid, to=FLOAT16)
+    rewire: Dict[str, str] = {}
+    drop_c2: List[Any] = []
+    for n in graph_proto.node:
+        if n.op_type == "Cast" and len(n.input) == 1 and len(n.output) == 1:
+            to_attr = next((a for a in n.attribute if a.name == "to"), None)
+            if to_attr is not None and to_attr.i == TensorProto.FLOAT:
+                c1 = fp16_casts.get(n.input[0])
+                out = n.output[0]
+                if c1 is not None and out not in graph_outputs:
+                    rewire[out] = c1.input[0]
+                    drop_c2.append(n)
+
+    if not rewire:
+        return 0
+
+    for n in graph_proto.node:
+        for idx, inp in enumerate(n.input):
+            while inp in rewire:
+                inp = rewire[inp]
+            n.input[idx] = inp
+
+    for n in drop_c2:
+        graph_proto.node.remove(n)
+
+    # Drop any now-unused Cast(src -> mid, to=FLOAT16) and restore clean tensor name
+    used_inputs = {inp for n in graph_proto.node for inp in n.input if inp}
+    vi_by_name = {vi.name: vi for vi in list(graph_proto.value_info) + list(graph_proto.output)}
+    removed = len(drop_c2)
+    for mid, c1 in list(fp16_casts.items()):
+        if mid in used_inputs or mid in graph_outputs:
+            continue
+        src = c1.input[0]
+        prod = producers.get(src)
+        graph_proto.node.remove(c1)
+        producers.pop(mid, None)
+        removed += 1
+        # If producer is unique and mid is free, rename src back to mid (e.g. /Pow_36_output_0)
+        if prod is not None and src not in graph_outputs and mid not in producers:
+            for oi, o in enumerate(prod.output):
+                if o == src:
+                    prod.output[oi] = mid
+            for n in graph_proto.node:
+                for idx, inp in enumerate(n.input):
+                    if inp == src:
+                        n.input[idx] = mid
+            producers[mid] = prod
+            producers.pop(src, None)
+            if mid in vi_by_name and vi_by_name[mid].type.HasField("tensor_type"):
+                vi_by_name[mid].type.tensor_type.elem_type = TensorProto.FLOAT
+            if src in vi_by_name and src in list(vi_by_name.keys()):
+                try:
+                    graph_proto.value_info.remove(vi_by_name[src])
+                except ValueError:
+                    pass
+    return removed
+
+
 def _retype_io_to_fp16(fp16_proto, io_names: Sequence[str]) -> int:
     """Retype selected graph input/output ValueInfoProtos to FLOAT16 and strip boundary Casts."""
     from onnx import TensorProto
@@ -2796,20 +3011,21 @@ def _convert_fp16_mixed(
         proto = onnx.load(str(fp32_path))
         _assert_range_fits_fp16(proto)
         rope_fp32_nodes = _collect_rope_fp32_nodes(proto)
-        keep_nodes = list(rope_fp32_nodes)
-        if extra_keep_fp32_nodes:
-            keep_nodes.extend(extra_keep_fp32_nodes)
+        rmsnorm_fp32_nodes = _collect_rmsnorm_fp32_nodes(proto)
+        keep_nodes = list(dict.fromkeys([*rope_fp32_nodes, *rmsnorm_fp32_nodes, *(extra_keep_fp32_nodes or ())]))
         _orig_remove_cast = getattr(float16, "remove_unnecessary_cast_node", None)
 
         def _safe_remove_unnecessary_cast_node(graph_proto):
-            if _orig_remove_cast is None:
-                return
-            try:
-                _orig_remove_cast(graph_proto)
-            except AttributeError:
-                # Upstream onnxconverter_common bug: step 5 assumes downstream_node
-                # is a single NodeProto instead of a list when a Cast fans out to >1 consumer.
-                pass
+            if _orig_remove_cast is not None:
+                try:
+                    _orig_remove_cast(graph_proto)
+                except AttributeError:
+                    # Upstream onnxconverter_common bug: step 5 assumes downstream_node
+                    # is a single NodeProto instead of a list when a Cast fans out to >1 consumer.
+                    pass
+            # Always clean up any remaining Cast(FLOAT -> FLOAT16) -> Cast(FLOAT16 -> FLOAT)
+            # roundtrips inside FP32-blocked chains (e.g. Pow -> ReduceMean -> Add -> Sqrt -> Div -> Mul).
+            _remove_redundant_fp16_fp32_casts(graph_proto)
 
         if _orig_remove_cast is not None:
             float16.remove_unnecessary_cast_node = _safe_remove_unnecessary_cast_node
