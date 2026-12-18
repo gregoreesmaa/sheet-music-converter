@@ -288,7 +288,7 @@ def _normalize_sys_y_bands(sys_y_norms: Optional[Sequence[Any]]) -> List[Tuple[f
         spacing = float(np.median(gaps)) if gaps else 0.18
     else:
         spacing = min(0.22, max(0.12, 0.5 * (1.0 - centers[0])))
-    half_h = min(0.055, max(0.018, 0.28 * spacing))
+    half_h = min(0.115, max(0.025, 0.42 * spacing))
     bands = []
     for k, yc in enumerate(centers):
         y_top = _clamp01(yc - half_h)
