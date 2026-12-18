@@ -2607,7 +2607,7 @@ def _run_inprocess_canary_hook(
     dry_run: bool = False,
     amp_dtype: Optional[torch.dtype] = None,
     max_dim: int = 1280,
-    max_new_tokens: int = 512,
+    max_new_tokens: int = 2560,
     gpu_ema: Optional[Any] = None,
     qat_ctrl: Optional[Any] = None,
     opt: Optional[Any] = None,
@@ -8928,12 +8928,7 @@ class ArchivalStratifiedFullPageSampler(StratifiedFullPageSampler):
                     if _has_printed_tails_meta(entry):
                         dom = "printed_tails"
             else:
-                img_p = entry[0]
-                dom = str(entry[2]) if len(entry) > 2 else ""
-                beks = entry[1] if len(entry) > 1 else None
-                eng = ""
-                tier = ""
-                n_st = 0
+                img_p, dom, beks, eng, tier, n_st, _ = _fullpage_entry_fields(entry)
             bname = classify_fullpage_bucket_v2(
                 img_p,
                 dom,
@@ -9026,23 +9021,115 @@ class ArchivalStratifiedFullPageSampler(StratifiedFullPageSampler):
         self.active_weights = cur_w
 
 
+def _fullpage_entry_fields(entry: Any) -> Tuple[Any, str, Any, str, str, int, Optional[Dict[str, Any]]]:
+    """Extract ``(img_p, domain, beks, engraver, tier, n_staves, meta)`` from a dict or tuple entry."""
+    if isinstance(entry, dict):
+        img_p = entry.get("image", "")
+        dom = str(entry.get("domain") or "")
+        beks = entry.get("bekerns")
+        eng = str(entry.get("engraver") or "")
+        tier = str(entry.get("tier") or "")
+        n_st = 0
+        for _sk in ("n_staves", "staves_per_system", "staves", "n_parts"):
+            if entry.get(_sk) is not None:
+                try:
+                    n_st = int(entry.get(_sk))
+                    break
+                except (TypeError, ValueError):
+                    pass
+        return img_p, dom, beks, eng, tier, n_st, entry
+    img_p = entry[0] if len(entry) > 0 else ""
+    beks = entry[1] if len(entry) > 1 else None
+    dom = str(entry[2]) if len(entry) > 2 else ""
+    meta = entry[5] if (len(entry) > 5 and isinstance(entry[5], dict)) else None
+    eng = str(meta.get("engraver") or "") if meta is not None else ""
+    tier = str(meta.get("tier") or "") if meta is not None else ""
+    n_st = 0
+    if meta is not None:
+        for _sk in ("n_staves", "staves_per_system", "staves", "n_parts"):
+            if meta.get(_sk) is not None:
+                try:
+                    n_st = int(meta.get(_sk))
+                    break
+                except (TypeError, ValueError):
+                    pass
+    return img_p, dom, beks, eng, tier, n_st, meta
+
+
+def _fullpage_work_group_key(entry: Any) -> str:
+    """Group full-page rows strictly by ``work_id``, falling back to ``piece_key(stem)`` when absent."""
+    img_p, _, _, _, _, _, meta = _fullpage_entry_fields(entry)
+    if meta is not None:
+        wid = str(meta.get("work_id") or "").strip()
+        if wid:
+            return f"work_id:{wid}"
+    stem = img_p.stem if isinstance(img_p, Path) else Path(str(img_p)).stem
+    return data.piece_key(stem)
+
+
+def _is_fullpage_strip_entry(entry: Any) -> bool:
+    """Return True if a full-page entry is a single-system strip or has height < 400px."""
+    img_p, dom, _, _, _, _, meta = _fullpage_entry_fields(entry)
+    dom_lo = str(dom or "").strip().lower()
+    if dom_lo in ("strip", "single_system", "single_system_strip", "system_strip"):
+        return True
+    stem_lo = (img_p.stem if isinstance(img_p, Path) else Path(str(img_p)).stem).lower()
+    if (
+        stem_lo.endswith("_strip")
+        or "_strip_" in stem_lo
+        or "single_system" in stem_lo
+        or "system_strip" in stem_lo
+    ):
+        return True
+    h_px: Optional[int] = None
+    if meta is not None:
+        if bool(meta.get("is_strip", False)) or bool(meta.get("strip", False)):
+            return True
+        kind_s = str(meta.get("kind") or meta.get("capture") or "").strip().lower()
+        if kind_s in ("strip", "single_system", "single_system_strip"):
+            return True
+        for _hk in ("height", "orig_h", "img_h"):
+            if meta.get(_hk) is not None:
+                try:
+                    h_px = int(meta.get(_hk))
+                    break
+                except (TypeError, ValueError):
+                    pass
+    if h_px is None and img_p:
+        try:
+            p_obj = img_p if isinstance(img_p, Path) else Path(str(img_p))
+            if p_obj.is_file():
+                from PIL import Image  # lazy import
+
+                with Image.open(p_obj) as _im:
+                    h_px = int(_im.size[1])
+        except Exception:
+            h_px = None
+    if h_px is not None and 0 < h_px < 400:
+        return True
+    return False
+
+
 def split_fullpage_train_val_with_hw(
     fp_pairs: Sequence[Tuple[Any, ...]],
     val_count: int = 16,
     val_real_hw_count: int = 0,
     seed: int = 42,
 ) -> Tuple[List[Tuple[Any, ...]], List[Tuple[Any, ...]], List[Tuple[Any, ...]]]:
-    """Split full-page pairs into ``(train, val, real_hw_val)`` with piece-level grouping.
+    """Split full-page pairs into ``(train, val, real_hw_val)`` grouped strictly by ``work_id``.
 
-    When ``val_real_hw_count <= 0``, preserves exact legacy ``split_train_val`` behavior
-    and returns an empty ``real_hw_val`` list.
+    Groups by ``work_id`` (falling back to ``piece_key(stem)`` only when ``work_id`` is absent)
+    so sibling pages of the same work never leak across train and val. When ``val_real_hw_count > 0``,
+    stratifies ``real_hw_val`` so at least 50% of selected ``real_hw`` val pages are full-page
+    ``real_hw_3plus`` (>= 3 staves, height >= 400px, excluding single-system strips) and <= 50%
+    are ``real_hw_1_2`` (falling back gracefully when no ``real_hw_3plus`` pages exist).
     """
     if not fp_pairs:
         return [], [], []
     if int(val_real_hw_count) <= 0:
         fp_tr, fp_va = split_train_val(
             fp_pairs,
-            key_fn=lambda p: data.piece_key(p[0].stem),
+            key_fn=_fullpage_work_group_key,
             val_count=val_count,
             seed=seed,
         )
@@ -9051,11 +9138,11 @@ def split_fullpage_train_val_with_hw(
     real_hw_rows: List[Tuple[Any, ...]] = []
     other_rows: List[Tuple[Any, ...]] = []
     for entry in fp_pairs:
-        dom = str(entry[2]) if len(entry) > 2 else ""
+        img_p, dom, _, _, _, _, _ = _fullpage_entry_fields(entry)
         if (
-            (not _is_pseudo_hw_row(entry[0], dom))
-            and (not _is_neg_control_row(entry[0], dom))
-            and classify_fullpage_bucket(entry[0], dom) == "real_hw"
+            (not _is_pseudo_hw_row(img_p, dom))
+            and (not _is_neg_control_row(img_p, dom))
+            and classify_fullpage_bucket(img_p, dom) == "real_hw"
         ):
             real_hw_rows.append(entry)
         else:
@@ -9063,17 +9150,168 @@ def split_fullpage_train_val_with_hw(
 
     other_tr, other_va = split_train_val(
         other_rows,
-        key_fn=lambda p: data.piece_key(p[0].stem),
+        key_fn=_fullpage_work_group_key,
         val_count=val_count,
         seed=seed,
     ) if other_rows else ([], [])
 
-    hw_tr, hw_va = split_train_val(
-        real_hw_rows,
-        key_fn=lambda p: data.piece_key(p[0].stem),
-        val_count=int(val_real_hw_count),
-        seed=seed + 17,
-    ) if real_hw_rows else ([], [])
+    # Deduplicate real_hw_rows by resolved image path (mirrors split_train_val),
+    # then group strictly by work_id (fallback piece_key) and stratify >=50% real_hw_3plus.
+    dedup_hw: List[Any] = []
+    seen_hw_paths: set[str] = set()
+    for item in real_hw_rows:
+        img_p, _, _, _, _, _, _ = _fullpage_entry_fields(item)
+        if isinstance(img_p, Path):
+            try:
+                norm_p = str(img_p.resolve()).lower()
+            except OSError:
+                norm_p = str(img_p).lower()
+            if norm_p in seen_hw_paths:
+                continue
+            seen_hw_paths.add(norm_p)
+        dedup_hw.append(item)
+
+    if len(dedup_hw) <= 1:
+        hw_tr, hw_va = list(dedup_hw), []
+    else:
+        target_hw_val = min(int(val_real_hw_count), max(1, len(dedup_hw) // 5))
+        hw_groups: Dict[str, List[Any]] = {}
+        row_flags: Dict[int, Tuple[bool, bool]] = {}  # id(item) -> (is_3plus_fullpage, is_strip)
+        for item in dedup_hw:
+            wk = _fullpage_work_group_key(item)
+            hw_groups.setdefault(wk, []).append(item)
+            img_p, dom, beks, eng, tier, n_st, _ = _fullpage_entry_fields(item)
+            is_strip = _is_fullpage_strip_entry(item)
+            bname = classify_fullpage_bucket_v2(
+                img_p,
+                dom,
+                split_archival_hw=True,
+                support_v3_buckets=True,
+                split_real_hw_staves=True,
+                beks=beks,
+                engraver=eng,
+                tier=tier,
+                n_staves=n_st,
+            )
+            is_3plus = (not is_strip) and (bname == "real_hw_3plus")
+            row_flags[id(item)] = (is_3plus, is_strip)
+
+        groups_3plus: List[str] = []
+        groups_1_2: List[str] = []
+        groups_strip_only: List[str] = []
+        for wk in sorted(hw_groups.keys()):
+            grp = hw_groups[wk]
+            has_3plus = any(row_flags[id(it)][0] for it in grp)
+            all_strip = all(row_flags[id(it)][1] for it in grp)
+            if has_3plus:
+                groups_3plus.append(wk)
+            elif all_strip:
+                groups_strip_only.append(wk)
+            else:
+                groups_1_2.append(wk)
+
+        random.Random(seed + 17).shuffle(groups_3plus)
+        random.Random(seed + 31).shuffle(groups_1_2)
+        random.Random(seed + 47).shuffle(groups_strip_only)
+
+        selected_wks: set[str] = set()
+        hw_va_list: List[Any] = []
+        va_3plus_count = 0
+        va_1_2_count = 0
+        min_3plus_target = math.ceil(0.5 * float(target_hw_val))
+        n_hw_total = len(dedup_hw)
+
+        def _grp_counts(grp_items: Sequence[Any]) -> Tuple[int, int]:
+            c3 = sum(1 for it in grp_items if row_flags[id(it)][0])
+            c12 = len(grp_items) - c3
+            return c3, c12
+
+        # 1. Pick real_hw_3plus work-groups until >= 50% of target_hw_val (leave >= 1 3plus work in train if >= 2).
+        max_3plus_groups = max(0, len(groups_3plus) - 1) if len(groups_3plus) >= 2 else len(groups_3plus)
+        picked_3plus_groups = 0
+        for wk in groups_3plus:
+            if va_3plus_count >= min_3plus_target or len(hw_va_list) >= target_hw_val:
+                break
+            if picked_3plus_groups >= max_3plus_groups:
+                break
+            grp = hw_groups[wk]
+            if len(hw_va_list) + len(grp) > n_hw_total - 1:
+                continue
+            if hw_va_list and len(hw_va_list) + len(grp) > target_hw_val:
+                continue
+            selected_wks.add(wk)
+            hw_va_list.extend(grp)
+            c3, c12 = _grp_counts(grp)
+            va_3plus_count += c3
+            va_1_2_count += c12
+            picked_3plus_groups += 1
+
+        # 2. Pick real_hw_1_2 work-groups while keeping real_hw_1_2 <= 50% whenever 3plus is available.
+        for wk in groups_1_2:
+            if len(hw_va_list) >= target_hw_val:
+                break
+            grp = hw_groups[wk]
+            if len(hw_va_list) + len(grp) > n_hw_total - 1:
+                continue
+            if hw_va_list and len(hw_va_list) + len(grp) > target_hw_val:
+                continue
+            c3, c12 = _grp_counts(grp)
+            if va_3plus_count > 0 and (va_1_2_count + c12) > va_3plus_count:
+                continue
+            selected_wks.add(wk)
+            hw_va_list.extend(grp)
+            va_3plus_count += c3
+            va_1_2_count += c12
+
+        # 3. Top up with remaining real_hw_3plus work-groups if still under target_hw_val.
+        for wk in groups_3plus:
+            if len(hw_va_list) >= target_hw_val:
+                break
+            if wk in selected_wks or picked_3plus_groups >= max_3plus_groups:
+                continue
+            grp = hw_groups[wk]
+            if len(hw_va_list) + len(grp) > n_hw_total - 1:
+                continue
+            if hw_va_list and len(hw_va_list) + len(grp) > target_hw_val:
+                continue
+            selected_wks.add(wk)
+            hw_va_list.extend(grp)
+            c3, c12 = _grp_counts(grp)
+            va_3plus_count += c3
+            va_1_2_count += c12
+            picked_3plus_groups += 1
+
+        # 4. Graceful fallback only when zero non-strip pages were selected (e.g., all strips or 1 group).
+        if not hw_va_list:
+            for pool in (groups_1_2, groups_3plus, groups_strip_only):
+                for wk in pool:
+                    if len(hw_va_list) >= target_hw_val:
+                        break
+                    if wk in selected_wks:
+                        continue
+                    grp = hw_groups[wk]
+                    if len(hw_va_list) + len(grp) > n_hw_total - 1:
+                        continue
+                    selected_wks.add(wk)
+                    hw_va_list.extend(grp)
+
+        hw_va = hw_va_list
+        hw_tr = [
+            it
+            for wk in sorted(hw_groups.keys())
+            if wk not in selected_wks
+            for it in hw_groups[wk]
+        ]
+
+    # Guard against any same-work_id overlap between other_rows and real_hw_rows.
+    all_val_wks = {_fullpage_work_group_key(p) for p in other_va} | {
+        _fullpage_work_group_key(p) for p in hw_va
+    }
+    if all_val_wks:
+        f_other_tr = [p for p in other_tr if _fullpage_work_group_key(p) not in all_val_wks]
+        f_hw_tr = [p for p in hw_tr if _fullpage_work_group_key(p) not in all_val_wks]
+        if f_other_tr or f_hw_tr:
+            other_tr, hw_tr = f_other_tr, f_hw_tr
 
     return other_tr + hw_tr, other_va, hw_va
 
@@ -9708,6 +9946,24 @@ def load_fullpage_manifest_rows(
             row_substrate_mode = rec.get("substrate_mode")
             if row_substrate_mode is None and isinstance(rec.get("hw_meta"), dict):
                 row_substrate_mode = rec["hw_meta"].get("substrate_mode")
+            row_work_id = str(rec.get("work_id") or "").strip()
+            row_tier = str(rec.get("tier") or "").strip()
+            row_n_staves: Optional[int] = None
+            for _sk in ("n_staves", "staves_per_system", "staves", "n_parts"):
+                if rec.get(_sk) is not None:
+                    try:
+                        row_n_staves = int(rec.get(_sk))
+                        break
+                    except (TypeError, ValueError):
+                        pass
+            row_height: Optional[int] = None
+            for _hk in ("height", "orig_h", "img_h"):
+                if rec.get(_hk) is not None:
+                    try:
+                        row_height = int(rec.get(_hk))
+                        break
+                    except (TypeError, ValueError):
+                        pass
             has_extra_meta = (
                 (rec.get("trust_mask") is not None)
                 or (rec.get("trusted_measures") is not None)
@@ -9725,6 +9981,10 @@ def load_fullpage_manifest_rows(
                 or (rec.get("is_photo") is not None)
                 or (rec.get("capture") is not None)
                 or bool(rec.get("bekern_sha256"))
+                or bool(row_work_id)
+                or bool(row_tier)
+                or (row_n_staves is not None)
+                or (row_height is not None)
             )
             if has_extra_meta:
                 row_meta: Dict[str, Any] = {}
@@ -9762,6 +10022,14 @@ def load_fullpage_manifest_rows(
                     row_meta["capture"] = str(rec["capture"])
                 if rec.get("bekern_sha256"):
                     row_meta["bekern_sha256"] = str(rec["bekern_sha256"])
+                if row_work_id:
+                    row_meta["work_id"] = row_work_id
+                if row_tier:
+                    row_meta["tier"] = row_tier
+                if row_n_staves is not None:
+                    row_meta["n_staves"] = row_n_staves
+                if row_height is not None:
+                    row_meta["height"] = row_height
                 rows.append((img_p, beks, domain, bekern_version, row_lm, row_meta))
             elif row_lm is not None:
                 rows.append((img_p, beks, domain, bekern_version, row_lm))
@@ -10071,18 +10339,25 @@ def _build_datasets_and_iters(
                 seed=args.seed,
             )
 
-    # Shared piece-level val split prevents cross-modality train/val leaks.
+    # Shared piece-level / work-level val split prevents cross-modality train/val leaks.
     shared_val_keys: set[str] = set()
+    shared_val_work_keys: set[str] = set()
     for p in st_va:
         shared_val_keys.add(_strip_group_key(p[0].stem))
     for p in hw_va:
         shared_val_keys.add(_strip_group_key(p[0].stem))
     for p in fp_va:
-        shared_val_keys.add(data.piece_key(p[0].stem))
+        img_p_v = _fullpage_entry_fields(p)[0]
+        stem_v = img_p_v.stem if isinstance(img_p_v, Path) else Path(str(img_p_v)).stem
+        shared_val_keys.add(data.piece_key(stem_v))
+        shared_val_work_keys.add(_fullpage_work_group_key(p))
     for p in fp_hw_va:
-        shared_val_keys.add(data.piece_key(p[0].stem))
+        img_p_v = _fullpage_entry_fields(p)[0]
+        stem_v = img_p_v.stem if isinstance(img_p_v, Path) else Path(str(img_p_v)).stem
+        shared_val_keys.add(data.piece_key(stem_v))
+        shared_val_work_keys.add(_fullpage_work_group_key(p))
 
-    if shared_val_keys:
+    if shared_val_keys or shared_val_work_keys:
         if st_tr:
             f_st = [p for p in st_tr if _strip_group_key(p[0].stem) not in shared_val_keys]
             if f_st:
@@ -10092,7 +10367,17 @@ def _build_datasets_and_iters(
             if f_hw:
                 hw_tr = f_hw
         if fp_tr:
-            f_fp = [p for p in fp_tr if data.piece_key(p[0].stem) not in shared_val_keys]
+            f_fp = [
+                p
+                for p in fp_tr
+                if data.piece_key(
+                    (lambda _ip: _ip.stem if isinstance(_ip, Path) else Path(str(_ip)).stem)(
+                        _fullpage_entry_fields(p)[0]
+                    )
+                )
+                not in shared_val_keys
+                and _fullpage_work_group_key(p) not in shared_val_work_keys
+            ]
             if f_fp:
                 fp_tr = f_fp
 
@@ -10823,18 +11108,7 @@ def _build_online_hpo_val_slice(
             continue
         pairs = getattr(ds, "pairs", None) or []
         for idx, entry in enumerate(pairs):
-            if isinstance(entry, dict):
-                img_p = entry.get("image", "")
-                dom = str(entry.get("domain") or "")
-                beks = entry.get("bekerns")
-                eng = str(entry.get("engraver") or "")
-                tier = str(entry.get("tier") or "")
-            else:
-                img_p = entry[0]
-                dom = str(entry[2]) if len(entry) > 2 else ""
-                beks = entry[1] if len(entry) > 1 else None
-                eng = ""
-                tier = ""
+            img_p, dom, beks, eng, tier, n_st, _ = _fullpage_entry_fields(entry)
             bname = classify_fullpage_bucket_v2(
                 img_p,
                 dom,
@@ -10851,6 +11125,7 @@ def _build_online_hpo_val_slice(
                 split_real_hw_staves=bool(split_real_hw_staves),
                 engraver=eng,
                 tier=tier,
+                n_staves=n_st,
             )
             by_bucket.setdefault(bname, []).append((ds, idx, bname))
 
@@ -10880,10 +11155,17 @@ def _eval_online_hpo_val_losses(
     device: torch.device,
     use_bf16: bool = False,
     return_photo_split: bool = False,
+    return_bucket_counts: bool = False,
 ) -> Any:
     """Compute fast teacher-forced CE val loss overall and per bucket on a fixed <=64p val slice."""
     if not val_slice:
-        return (float("nan"), {}, None, None) if return_photo_split else (float("nan"), {})
+        if return_photo_split and return_bucket_counts:
+            return (float("nan"), {}, None, None, {})
+        if return_photo_split:
+            return (float("nan"), {}, None, None)
+        if return_bucket_counts:
+            return (float("nan"), {}, {})
+        return (float("nan"), {})
     was_training = model.training
     pad_id = int(model.cfg.resolved_pad_id())
     is_bekern_full = bool(getattr(model.cfg, "bekern_full", False))
@@ -11031,7 +11313,13 @@ def _eval_online_hpo_val_losses(
     finally:
         model.train(was_training)
     if total_n <= 0:
-        return (float("nan"), {}, None, None) if return_photo_split else (float("nan"), {})
+        if return_photo_split and return_bucket_counts:
+            return (float("nan"), {}, None, None, {})
+        if return_photo_split:
+            return (float("nan"), {}, None, None)
+        if return_bucket_counts:
+            return (float("nan"), {}, {})
+        return (float("nan"), {})
     per_bucket = {
         b: float(bucket_sums[b] / max(1, bucket_counts[b]))
         for b in bucket_sums
@@ -11040,7 +11328,11 @@ def _eval_online_hpo_val_losses(
     if return_photo_split:
         clean_vl = float(clean_sum / clean_n) if clean_n > 0 else None
         photo_vl = float(photo_sum / photo_n) if photo_n > 0 else None
+        if return_bucket_counts:
+            return overall, per_bucket, clean_vl, photo_vl, dict(bucket_counts)
         return overall, per_bucket, clean_vl, photo_vl
+    if return_bucket_counts:
+        return overall, per_bucket, dict(bucket_counts)
     return overall, per_bucket
 
 
@@ -12671,7 +12963,10 @@ def run_train_v2(args: argparse.Namespace) -> Dict[str, Any]:
             dry_run=bool(args.dry_run),
             amp_dtype=_amp_dt,
             max_dim=int(getattr(args, "fullpage_max_dim", 1280) or 1280),
-            max_new_tokens=512,
+            max_new_tokens=min(
+                2560,
+                int(getattr(args, "max_seq_len", 0) or getattr(cfg, "max_dec_len", 0) or 2560),
+            ),
             gpu_ema=gpu_ema,
             qat_ctrl=qat_ctrl,
             opt=opt,
@@ -13793,18 +14088,25 @@ def run_train_v2(args: argparse.Namespace) -> Dict[str, Any]:
                         hpo_bucket_losses,
                         hpo_clean_val_loss,
                         hpo_photo_val_loss,
+                        hpo_bucket_counts_raw,
                     ) = _eval_online_hpo_val_losses(
                         model,
                         online_hpo_val_slice,
                         device=device,
                         use_bf16=use_bf16,
                         return_photo_split=True,
+                        return_bucket_counts=True,
                     )
+                    hpo_bucket_counts: Optional[Dict[str, int]] = {
+                        str(k): int(hpo_bucket_counts_raw.get(k, 0))
+                        for k in online_hpo.bucket_weights
+                    }
                 else:
                     hpo_val_loss = float(acc_t[0].item())
                     hpo_bucket_losses = {}
                     hpo_clean_val_loss = None
                     hpo_photo_val_loss = None
+                    hpo_bucket_counts = None
                 _hpo_win = history[-max(1, min(len(history), online_hpo_every)) :] if history else []
                 _hpo_losses = [
                     float(r.get("ce_loss", r.get("loss", float("nan"))))
@@ -13843,6 +14145,7 @@ def run_train_v2(args: argparse.Namespace) -> Dict[str, Any]:
                         step=step,
                         val_loss=hpo_val_loss,
                         bucket_val_losses=hpo_bucket_losses,
+                        bucket_val_counts=hpo_bucket_counts,
                         train_loss=hpo_train_loss,
                         clean_val_loss=hpo_clean_val_loss,
                         photo_val_loss=hpo_photo_val_loss,

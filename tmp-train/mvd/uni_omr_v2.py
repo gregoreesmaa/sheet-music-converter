@@ -7220,13 +7220,14 @@ class UniOMRv2Net(nn.Module):
             out_extra["h_last"] = h[:, -1:, :]
         if use_text_emb and self.lm_head_text is not None:
             text_logits = self.lm_head_text(h)
-        elif want_aux and not use_cache:
+        elif want_aux or (out_extra is not None and bool(out_extra.get("want_sys_y", False))):
             if self.sys_y_head is not None:
                 sys_y_pred = self.sys_y_head(h)
-            if self.sys_staff_bar_head is not None and out_extra is not None:
-                out_extra["sys_staff_bar_pred"] = self.sys_staff_bar_head(h)
-            if self.lm_head_text is not None and not self.cfg.bekern_full:
-                text_logits = self.lm_head_text(h)
+            if want_aux and not use_cache:
+                if self.sys_staff_bar_head is not None and out_extra is not None:
+                    out_extra["sys_staff_bar_pred"] = self.sys_staff_bar_head(h)
+                if self.lm_head_text is not None and not self.cfg.bekern_full:
+                    text_logits = self.lm_head_text(h)
 
         if (
             self.eos_progress_gate is not None
@@ -7891,18 +7892,30 @@ class UniOMRv2Net(nn.Module):
                 gen_extra = {}
             gen_extra["enc_valid_mask"] = router_info["enc_valid_mask"]
 
+        want_sys_y = bool(return_info and getattr(self, "sys_y_head", None) is not None)
+        sys_y_traces: Optional[List[List[Optional[float]]]] = (
+            [[] for _ in range(B)] if want_sys_y else None
+        )
         step = 0
         while step < max_len:
-            logits, _, _, _, past_kvs = self._decode_tokens_impl(
+            logits, _, sys_y_step, _, past_kvs = self._decode_tokens_impl(
                 cur_ids,
                 memory=None,
                 return_mtp=False,
-                return_aux=False,
+                return_aux=want_sys_y,
                 past_kvs=past_kvs,
                 use_cache=True,
                 apply_tok_dropout=False,
                 out_extra=gen_extra,
             )
+            if sys_y_traces is not None:
+                if isinstance(sys_y_step, torch.Tensor) and sys_y_step.ndim == 2:
+                    _sy_vals = sys_y_step[:, -1].detach().float().cpu().tolist()
+                    for b in range(B):
+                        sys_y_traces[b].append(None if bool(finished[b].item()) else float(_sy_vals[b]))
+                else:
+                    for b in range(B):
+                        sys_y_traces[b].append(None)
             if gen_extra is not None and sys_emitted_offset is not None and staves_emitted_offset is not None:
                 cur_1d = cur_ids.squeeze(1)
                 sys_emitted_offset = sys_emitted_offset + (cur_1d == sys_id).to(torch.float32)
@@ -7961,6 +7974,35 @@ class UniOMRv2Net(nn.Module):
             cur_ids = next_tok.unsqueeze(1)
 
         seq = torch.cat(out_tokens, dim=1)
+        if sys_y_traces is not None:
+            import decode_flags as _dflags  # type: ignore
+
+            _vsz = int(self.cfg.vocab_size)
+            _id2tok = (
+                bekern_full.FULL_ID_TO_TOKEN
+                if (self.cfg.bekern_full or bekern_full.is_bekern_full_vocab_size(_vsz))
+                else UNI_ID_TO_TOKEN
+            )
+            _cps_id = bekern_full.PREV_STATE_CLOSE_ID if self.cfg.bekern_full else None
+            _seq_lists = seq.detach().cpu().tolist()
+            _per_b_sy = [
+                _dflags.extract_sys_y_norms_from_trace(
+                    _seq_lists[b],
+                    sys_y_traces[b],
+                    id_to_tok=_id2tok,
+                    bos_id=bos_id,
+                    eos_id=eos_id,
+                    pad_id=pad_id,
+                    sys_id=sys_id,
+                    close_prev_state_id=_cps_id,
+                )
+                for b in range(B)
+            ]
+            if B == 1:
+                if _per_b_sy[0] is not None:
+                    router_info["sys_y_norms"] = _per_b_sy[0]
+            elif any(x is not None for x in _per_b_sy):
+                router_info["sys_y_norms"] = _per_b_sy
         if return_text_spans and return_info:
             return seq, text_spans_per_batch, router_info
         if return_text_spans:

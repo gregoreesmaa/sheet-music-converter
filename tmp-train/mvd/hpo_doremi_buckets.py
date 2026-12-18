@@ -54,6 +54,8 @@ VARIANCE_V5_BUCKET_BOUNDS: Dict[str, Tuple[float, float]] = {
     "printed_tails_perc_tab": (0.02, 0.30),
     "pre_engraved": (0.02, 0.30),
     "real_hw_archival": (0.09, 0.14),
+    "real_hw_3plus": (0.06, 0.25),
+    "real_hw_1_2": (0.03, 0.10),
     "real_hw_pseudo": (0.02, 0.15),
     "synth_hw_8plus": (0.02, 0.30),
     "synth_hw_3plus": (0.02, 0.30),

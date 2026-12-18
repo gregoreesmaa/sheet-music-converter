@@ -1480,7 +1480,7 @@ def run_internal_canary12(
     tokenizer: Any,
     canary_path: Union[str, Path],
     device: Union[torch.device, str],
-    max_new_tokens: int = 512,
+    max_new_tokens: int = 2560,
     out_json: Optional[Union[str, Path]] = None,
     *,
     canary_root: Optional[Union[str, Path]] = None,
@@ -1528,6 +1528,10 @@ def run_internal_canary12(
     cfg = getattr(raw, "cfg", None)
     eff_max_dim = int(max_dim if max_dim is not None else (getattr(cfg, "fullpage_max_dim", 1280) or 1280))
     vocab_size = int(getattr(cfg, "vocab_size", 0) or 0)
+    cfg_max_seq_len = int(getattr(cfg, "max_seq_len", 0) or getattr(cfg, "max_dec_len", 0) or 0)
+    eff_max_new_tokens = int(max_new_tokens)
+    if cfg_max_seq_len > 0:
+        eff_max_new_tokens = min(eff_max_new_tokens, cfg_max_seq_len)
 
     was_training = bool(model.training)
     raw_was_training = bool(raw.training)
@@ -1566,7 +1570,7 @@ def run_internal_canary12(
                         device=dev, dtype=torch.float32
                     )
 
-                pred_ids = _greedy_decode_canary_image(raw, img_t, max_new_tokens=int(max_new_tokens))
+                pred_ids = _greedy_decode_canary_image(raw, img_t, max_new_tokens=eff_max_new_tokens)
                 pred_toks = _decode_canary_ids(
                     pred_ids,
                     tokenizer,
@@ -1679,7 +1683,7 @@ def run_internal_canary12(
         "repeat_loop_rate": round(repeat_loop_rate, 6),
         "mean_len": round(mean_len, 4),
         "elapsed_sec": round(elapsed_sec, 4),
-        "max_new_tokens": int(max_new_tokens),
+        "max_new_tokens": int(eff_max_new_tokens),
         "canary_path": str(cpath),
         "step": int(step) if step is not None else None,
         "tag": str(tag) if tag is not None else None,

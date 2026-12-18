@@ -1368,3 +1368,38 @@ def test_train_uni_v2_canary_hook_wiring_and_fallback(tmp_path: Path) -> None:
             pg_mod=_PgProxy,
         )
     assert m_fail.training is True
+
+
+def test_canary12_default_max_new_tokens_2560_and_seq_len_cap(tmp_path: Path) -> None:
+    """Canary12 default max_new_tokens is raised to 2560 (from 512) and capped by cfg.max_dec_len / max_seq_len."""
+    import inspect
+
+    assert inspect.signature(pg.run_internal_canary12).parameters["max_new_tokens"].default == 2560
+    assert inspect.signature(train_uni_v2._run_inprocess_canary_hook).parameters["max_new_tokens"].default == 2560
+
+    bk_unit = "clef-G-2 key+0 time-4-4 C 4 quarter ="
+    bk_long = " ".join(["C", "4", "quarter", "="] * 250)  # 1000 tokens (> 512, < 2560)
+    mpath, tok = _make_stub_canary_fixture(tmp_path, music_bekerns=[bk_long], n_nc=1)
+    t2i = tok.tok_to_id
+    long_ids = [t2i["<bos>"]] + [t2i[t] for t in bk_long.split()] + [t2i["<eos>"]]
+    nc_ids = [t2i["<bos>"], t2i["<no_music>"], t2i["<eos>"]]
+
+    # Default run_internal_canary12 (max_new_tokens=2560) must NOT truncate a 1000-token sequence at 512!
+    m_full = _StubCanaryModel([long_ids, nc_ids]).train()
+    res_full = pg.run_internal_canary12(m_full, tok, mpath, torch.device("cpu"))
+    assert res_full["max_new_tokens"] == 2560
+    assert res_full["pages"][0]["pred_len"] == 1000
+    assert res_full["pages"][0]["norm_edit_sim"] == pytest.approx(1.0)
+
+    # When cfg.max_dec_len (or max_seq_len) < 2560, max_new_tokens is capped cleanly.
+    m_capped = _StubCanaryModel([long_ids, nc_ids]).train()
+    m_capped.cfg.max_dec_len = 600
+    res_capped = pg.run_internal_canary12(m_capped, tok, mpath, torch.device("cpu"))
+    assert res_capped["max_new_tokens"] == 600
+    assert res_capped["pages"][0]["pred_len"] <= 600
+
+    # Verify _StubCanaryModel fallback with shorter sequence still works when capped via max_seq_len.
+    m_seq = _StubCanaryModel([[t2i["<bos>"]] + [t2i[t] for t in bk_unit.split()] + [t2i["<eos>"]], nc_ids]).train()
+    m_seq.cfg.max_seq_len = 700
+    res_seq = pg.run_internal_canary12(m_seq, tok, mpath, torch.device("cpu"))
+    assert res_seq["max_new_tokens"] == 700

@@ -86,7 +86,32 @@ _OMR_METRONOME_TOK_RE = re.compile(
 _METRONOME_BPM_MIN = 24
 _METRONOME_BPM_MAX = 300
 _METRONOME_BPM_CONF_THRESH = 0.70
-_SINGLE_CHAR_DYNAMICS = frozenset({"p", "f"})
+# Closed-set musical dynamics resolve natively in bekern (`dyn-*`) and must never
+# be accepted into <dir>/<tempo> OCR spans.
+_CLOSED_SET_DYNAMICS = frozenset(
+    {
+        "p",
+        "pp",
+        "ppp",
+        "pppp",
+        "f",
+        "ff",
+        "fff",
+        "ffff",
+        "mp",
+        "mf",
+        "fp",
+        "pf",
+        "sf",
+        "sfz",
+        "sfp",
+        "sfpp",
+        "sffz",
+        "fz",
+        "rf",
+        "rfz",
+    }
+)
 _LYRIC_SHORTHAND_RE = re.compile(r"^(?://\.?|bis\.?|etc\.?)$", re.IGNORECASE)
 _BOILERPLATE_RE = re.compile(
     r"(?:©|\bcopyright\b|\ball\s+rights\s+reserved\b|\bpublished\s+by\b|"
@@ -136,8 +161,8 @@ def validate_ocr_text_for_tag(tag: str, text: str) -> bool:
             return False
         if _BOILERPLATE_RE.search(clean):
             return False
-        if canon_tag == "<dir>" and clean in _SINGLE_CHAR_DYNAMICS:
-            return True
+        if clean.lower() in _CLOSED_SET_DYNAMICS:
+            return False
         if canon_tag == "<tempo>" and _METRONOME_RE.search(clean):
             return True
         alnum_count = sum(1 for ch in clean if ch.isalnum())
@@ -2316,6 +2341,7 @@ def _match_page_det_for_span(
     sibling_part_bboxes: Sequence[Sequence[float]] = (),
     lyric_corridor_bboxes: Sequence[Sequence[float]] = (),
     sys_y_band: Optional[Tuple[float, float]] = None,
+    lyric_verse: Optional[int] = None,
 ) -> Optional[Tuple[str, float, List[int]]]:
     """Match a Layer-3 span region against full-page RapidOCR detections.
 
@@ -2390,8 +2416,10 @@ def _match_page_det_for_span(
         x_lo = _clamp01(rx0 - 0.02)
         x_hi = _clamp01(rx1 + 0.02)
 
-        cands: List[Tuple[int, float, float, str, float]] = []  # (d_idx, dcx, dcy, txt, conf)
+        cands: List[Tuple[int, float, float, str, float, float, float]] = []  # (d_idx, dcx, dcy, txt, conf, bx0, bx1)
         for d_idx, det in enumerate(page_dets):
+            if d_idx in used_det_indices:
+                continue
             conf = float(det.get("conf", 0.0))
             if conf < conf_thresh:
                 continue
@@ -2399,29 +2427,52 @@ def _match_page_det_for_span(
             if not validate_ocr_text_for_tag(canon_tag, txt):
                 continue
             db = det["bbox"]
-            dcx = 0.5 * (float(db[0]) + float(db[2]))
+            bx0, bx1 = float(db[0]), float(db[2])
+            dcx = 0.5 * (bx0 + bx1)
             dcy = 0.5 * (float(db[1]) + float(db[3]))
             if not (y_lo <= dcy <= y_hi):
                 continue
-            if float(db[2]) < x_lo or float(db[0]) > x_hi:
+            if bx1 < x_lo or bx0 > x_hi:
                 continue
-            cands.append((d_idx, dcx, dcy, txt, conf))
+            cands.append((d_idx, dcx, dcy, txt, conf, bx0, bx1))
 
         if cands:
-            # Cluster by vertical y_center so chords from an adjacent system cannot cross-talk
-            row_tol = max(0.022, 0.35 * strip_h)
+            # Cluster by vertical y_center (capped tol + x-overlap guard so stacked verses stay separate)
+            row_tol = min(0.028, max(0.020, 0.30 * strip_h))
             cands.sort(key=lambda item: item[2])
-            rows: List[List[Tuple[int, float, float, str, float]]] = []
+            rows: List[List[Tuple[int, float, float, str, float, float, float]]] = []
             for item in cands:
-                if not rows or abs(item[2] - rows[-1][-1][2]) > row_tol:
+                _, _, dcy, _, _, bx0, bx1 = item
+                if (
+                    not rows
+                    or abs(dcy - rows[-1][-1][2]) > row_tol
+                    or any(min(bx1, p[6]) - max(bx0, p[5]) > 0.02 for p in rows[-1])
+                ):
                     rows.append([item])
                 else:
                     rows[-1].append(item)
 
-            best_row = min(
-                rows,
-                key=lambda r: abs((sum(x[2] for x in r) / len(r)) - strip_cy),
+            interior_rows = [
+                r for r in rows if ry0 <= (sum(x[2] for x in r) / len(r)) <= ry1
+            ]
+            cand_rows = interior_rows if interior_rows else rows
+            eff_verse = (
+                int(lyric_verse)
+                if lyric_verse is not None and int(lyric_verse) >= 1
+                else _resolve_lyric_verse_number(open_tok, (), reg)
             )
+            if len(cand_rows) == 1:
+                chosen_row = cand_rows[0]
+            elif len(interior_rows) >= 2:
+                # Multiple distinct lyric lines inside the corridor: assign top-to-bottom by verse
+                # (earlier verses already claimed via used_det_indices, so eff_verse==1 takes [0]).
+                chosen_row = cand_rows[min(len(cand_rows) - 1, max(0, eff_verse - 1))]
+            else:
+                chosen_row = min(
+                    cand_rows,
+                    key=lambda r: abs((sum(x[2] for x in r) / len(r)) - strip_cy),
+                )
+            best_row = [item[:5] for item in chosen_row]
         elif sys_y_band is not None:
             # Expanded fallback across the full system y-band (+-0.05) using already-computed
             # page_dets so tilted/shifted vocal lyric lines inside the system band are captured.
@@ -3911,6 +3962,11 @@ def refine_bekern_with_ocr(
                                 sibling_part_bboxes=sib_boxes,
                                 lyric_corridor_bboxes=lyric_corridor_bboxes,
                                 sys_y_band=span_sys_band,
+                                lyric_verse=(
+                                    _resolve_lyric_verse_number(open_tok, body, reg)
+                                    if is_lyric
+                                    else None
+                                ),
                             )
                             if det_match is not None:
                                 clean_text, ocr_conf, claimed_dets = det_match

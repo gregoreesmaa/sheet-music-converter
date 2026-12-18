@@ -603,3 +603,241 @@ def test_online_hpo_loads_legacy_v1_state_dict() -> None:
     # Can seamlessly step forward after loading v1 state.
     res = ctrl.step(step=5000, val_loss=1.70)
     assert res["step"] == 5000
+
+
+def test_v15_iter38_bounds_and_partial_variance_v5_lookup() -> None:
+    """v15_iter38 real_hw_3plus/real_hw_1_2 use VARIANCE_V5_BUCKET_BOUNDS & partial lookup keeps known caps/floors."""
+    assert hpo_doremi.VARIANCE_V5_BUCKET_BOUNDS["real_hw_3plus"] == (0.06, 0.25)
+    assert hpo_doremi.VARIANCE_V5_BUCKET_BOUNDS["real_hw_1_2"] == (0.03, 0.10)
+
+    ctrl = online_hpo.OnlineHPOController(
+        bucket_weights=dict(tv2.STRATIFIED_FULLPAGE_WEIGHTS_V15_ITER38),
+        arms="buckets",
+        eta=0.5,
+    )
+    adversarial_losses = {
+        "legacy_printed": 0.01,
+        "non_musescore_engraved": 0.01,
+        "orchestral_8plus": 0.01,
+        "printed_tails_perc_tab": 0.01,
+        "pre_engraved": 0.01,
+        "real_hw_3plus": 0.00,      # floor >= 0.06 (must NOT fall back to 0.04)
+        "real_hw_1_2": 20.00,       # cap <= 0.10
+        "real_hw_pseudo": 20.00,    # cap <= 0.15
+        "synth_hw_8plus": 0.01,
+        "synth_hw_3plus": 50.00,    # cap <= 0.30
+        "synth_hw_1_2": 0.01,
+        "neg_control": 50.00,       # cap <= 0.04 (must NOT fall back to 0.45!)
+    }
+    res = ctrl.step(step=1000, val_loss=1.00, bucket_val_losses=adversarial_losses)
+    w = res["bucket_weights"]
+    assert res["bucket_compliance"] is True
+    assert w["real_hw_3plus"] >= 0.06 - 1e-9
+    assert w["real_hw_3plus"] <= 0.25 + 1e-9
+    assert 0.03 - 1e-9 <= w["real_hw_1_2"] <= 0.10 + 1e-9
+    assert 0.03 - 1e-9 <= w["neg_control"] <= 0.04 + 1e-9
+    assert w["real_hw_pseudo"] <= 0.15 + 1e-9
+
+    # Even if one new unknown bucket appears, _resolve_doremi_bounds must preserve
+    # per-key VARIANCE_V5_BUCKET_BOUNDS instead of falling back to [0.04, 0.45].
+    w_mixed = dict(tv2.STRATIFIED_FULLPAGE_WEIGHTS_V15_ITER38)
+    w_mixed["legacy_printed"] = 0.15
+    w_mixed["brand_new_future_bucket"] = 0.03
+    ctrl_mixed = online_hpo.OnlineHPOController(
+        bucket_weights=w_mixed,
+        arms="buckets",
+        eta=0.5,
+    )
+    mixed_losses = dict(adversarial_losses)
+    mixed_losses["brand_new_future_bucket"] = 0.01
+    res_m = ctrl_mixed.step(step=1000, val_loss=1.00, bucket_val_losses=mixed_losses)
+    wm = res_m["bucket_weights"]
+    assert res_m["bucket_compliance"] is True
+    assert wm["real_hw_3plus"] >= 0.06 - 1e-9
+    assert wm["neg_control"] <= 0.04 + 1e-9
+    assert wm["real_hw_1_2"] <= 0.10 + 1e-9
+
+
+def test_online_hpo_holds_low_count_buckets_and_protects_tok_dropout_on_negative_gap() -> None:
+    """Buckets with N < 4 val samples are held steady; negative val-train gap never strips tok_dropout < 0.08."""
+    # 1. N < 4 bucket drift guard: N=1 on real_hw_3plus must hold weight strictly steady.
+    init_w = dict(tv2.STRATIFIED_FULLPAGE_WEIGHTS_V15_ITER38)
+    ctrl = online_hpo.OnlineHPOController(
+        bucket_weights=init_w,
+        arms="buckets",
+        eta=0.5,
+    )
+    losses = {k: 1.0 for k in init_w}
+    losses["real_hw_3plus"] = 0.00  # would otherwise be slashed
+    losses["orchestral_8plus"] = 4.00
+    counts = {k: 10 for k in init_w}
+    counts["real_hw_3plus"] = 1
+    counts["neg_control"] = 2
+
+    res = ctrl.step(
+        step=1000,
+        val_loss=1.00,
+        bucket_val_losses=losses,
+        bucket_val_counts=counts,
+    )
+    w = res["bucket_weights"]
+    assert res["bucket_compliance"] is True
+    assert w["real_hw_3plus"] == pytest.approx(init_w["real_hw_3plus"], abs=1e-9)
+    assert w["neg_control"] == pytest.approx(init_w["neg_control"], abs=1e-9)
+    assert w["orchestral_8plus"] > init_w["orchestral_8plus"]
+    assert "real_hw_3plus" in res["held_buckets"]
+    assert "neg_control" in res["held_buckets"]
+
+    # 2. Negative val-train gap (clean val < augmented train) must never strip tok_dropout below 0.08,
+    #    and val_loss <= 0.20 must never trigger underfit_low_gap_relax.
+    ctrl_td = online_hpo.OnlineHPOController(
+        initial_knobs={"dropout": 0.10, "tok_dropout": 0.085},
+        arms="dropout,tok_dropout",
+        enable_bandit=False,
+    )
+    ctrl_td.step(step=1000, val_loss=0.80, train_loss=1.10)  # baseline
+    r_neg1 = ctrl_td.step(step=2000, val_loss=0.60, train_loss=0.95)  # gap = -0.35 < 0
+    assert ctrl_td.knobs["tok_dropout"] == pytest.approx(0.08, abs=1e-9)
+    r_neg2 = ctrl_td.step(step=3000, val_loss=0.50, train_loss=0.90)  # already at 0.08 floor
+    assert ctrl_td.knobs["tok_dropout"] == pytest.approx(0.08, abs=1e-9)
+    assert "tok_dropout" not in r_neg2["knob_updates"]
+
+    # Well-converged val_loss <= 0.20 must not trigger underfit_low_gap_relax even with positive small gap.
+    ctrl_low_v = online_hpo.OnlineHPOController(
+        initial_knobs={"dropout": 0.10, "tok_dropout": 0.10},
+        arms="dropout,tok_dropout",
+        enable_bandit=False,
+    )
+    ctrl_low_v.step(step=1000, val_loss=0.22, train_loss=0.20)
+    r_low_v = ctrl_low_v.step(step=2000, val_loss=0.18, train_loss=0.17)  # val_loss <= 0.20
+    assert r_low_v["knob_updates"] == {}
+    assert ctrl_low_v.knobs["tok_dropout"] == pytest.approx(0.10)
+    assert ctrl_low_v.knobs["dropout"] == pytest.approx(0.10)
+
+
+def test_split_fullpage_train_val_with_hw_work_id_grouping_and_3plus_stratification(
+    tmp_path: Path,
+) -> None:
+    """split_fullpage_train_val_with_hw groups strictly by work_id and stratifies >=50% full-page real_hw_3plus."""
+    from PIL import Image
+
+    bek_1s = tmp_path / "b1.bekern"
+    bek_4s = tmp_path / "b4.bekern"
+    bek_1s.write_text("<schema:full> <staff-def> clef-G-2 =1 4c\n", encoding="utf-8")
+    bek_4s.write_text(
+        "<schema:full> <staff-def> clef-G-2 <staff-def> clef-G-2 <staff-def> clef-C-3 <staff-def> clef-F-4 =1 4c\n",
+        encoding="utf-8",
+    )
+
+    manifest_rows = []
+    # Printed filler
+    for i in range(10):
+        img = tmp_path / f"printed_{i:02d}.png"
+        Image.new("RGB", (600, 800), (255, 255, 255)).save(img)
+        manifest_rows.append(
+            {
+                "image": str(img),
+                "bekerns": [str(bek_1s)],
+                "domain": "printed",
+                "bekern_version": "full",
+                "work_id": f"w_printed_{i:02d}",
+                "n_staves": 1,
+                "height": 800,
+            }
+        )
+
+    # 12 works of real_hw_1_2 (2 pages each with completely different stems sharing work_id)
+    for w in range(12):
+        for p_idx, alias in enumerate(("alpha", "zeta")):
+            img = tmp_path / f"archive_{alias}_{w:02d}_{p_idx}.png"
+            Image.new("RGB", (600, 800), (255, 255, 255)).save(img)
+            manifest_rows.append(
+                {
+                    "image": str(img),
+                    "bekerns": [str(bek_1s)],
+                    "domain": "real_hw",
+                    "bekern_version": "full",
+                    "work_id": f"shared_folk_work_{w:02d}",
+                    "n_staves": 1,
+                    "height": 800,
+                }
+            )
+
+    # 6 works of real_hw_3plus full pages (height >= 400px, 2 pages each with different stems sharing work_id)
+    for w in range(6):
+        for p_idx, alias in enumerate(("folio_a", "folio_b")):
+            img = tmp_path / f"ms_{alias}_{w:02d}_{p_idx}.png"
+            Image.new("RGB", (800, 1100), (255, 255, 255)).save(img)
+            manifest_rows.append(
+                {
+                    "image": str(img),
+                    "bekerns": [str(bek_4s)],
+                    "domain": "real_hw",
+                    "bekern_version": "full",
+                    "work_id": f"shared_quartet_work_{w:02d}",
+                    "n_staves": 4,
+                    "height": 1100,
+                }
+            )
+
+    # 4 single-system strips claiming 4 staves but height < 400px (must be excluded from real_hw_3plus val!)
+    for w in range(4):
+        img = tmp_path / f"crop_{w:02d}.png"
+        Image.new("RGB", (900, 220), (255, 255, 255)).save(img)
+        manifest_rows.append(
+            {
+                "image": str(img),
+                "bekerns": [str(bek_4s)],
+                "domain": "real_hw",
+                "bekern_version": "full",
+                "work_id": f"strip_work_{w:02d}",
+                "n_staves": 4,
+                "height": 220,
+            }
+        )
+
+    mf = tmp_path / "manifest.jsonl"
+    mf.write_text("\n".join(json.dumps(r) for r in manifest_rows) + "\n", encoding="utf-8")
+    loaded_pairs = tv2.load_fullpage_manifest_rows(mf)
+
+    fp_tr, fp_va, fp_hw_va = tv2.split_fullpage_train_val_with_hw(
+        loaded_pairs,
+        val_count=2,
+        val_real_hw_count=8,
+        seed=42,
+    )
+    assert len(fp_hw_va) == 8
+
+    # Zero work_id leakage across train, printed val, and hw val even though sibling pages have different stems!
+    tr_wids = {tv2._fullpage_work_group_key(p) for p in fp_tr}
+    va_wids = {tv2._fullpage_work_group_key(p) for p in fp_va}
+    hw_va_wids = {tv2._fullpage_work_group_key(p) for p in fp_hw_va}
+    assert len(tr_wids & hw_va_wids) == 0
+    assert len(tr_wids & va_wids) == 0
+    assert len(va_wids & hw_va_wids) == 0
+
+    # At least 50% of hw_va must be full-page real_hw_3plus (height >= 400px, no strips) and <= 50% real_hw_1_2.
+    n_3plus = 0
+    n_1_2 = 0
+    for p in fp_hw_va:
+        img_p, dom, beks, eng, tier, n_st, meta = tv2._fullpage_entry_fields(p)
+        assert not tv2._is_fullpage_strip_entry(p), f"Strip leaked into hw_va: {img_p}"
+        assert int((meta or {}).get("height", 0)) >= 400
+        b = tv2.classify_fullpage_bucket_v2(
+            img_p,
+            dom,
+            split_archival_hw=True,
+            support_v3_buckets=True,
+            split_real_hw_staves=True,
+            beks=beks,
+            engraver=eng,
+            tier=tier,
+            n_staves=n_st,
+        )
+        if b == "real_hw_3plus":
+            n_3plus += 1
+        else:
+            n_1_2 += 1
+    assert n_3plus >= 4  # >= 50% of 8
+    assert n_1_2 <= 4    # <= 50% of 8
+    assert n_3plus + n_1_2 == len(fp_hw_va)

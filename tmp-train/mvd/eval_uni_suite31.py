@@ -1398,18 +1398,66 @@ def _decode_tokens_step(
     tgt_ids: torch.Tensor,
     *,
     out_extra: Optional[Dict[str, Any]] = None,
+    return_sys_y: bool = False,
     **dec_kwargs: Any,
-) -> Tuple[torch.Tensor, Any, Any]:
+) -> Any:
     """Call ``model._decode_tokens_impl(..., out_extra=out_extra)`` when active, else ``model.decode_tokens``."""
-    if out_extra is not None and hasattr(model, "_decode_tokens_impl"):
-        logits, mtp_logits, _sys_y, _text_logits, new_past_kvs = model._decode_tokens_impl(
+    want_sys_y = bool(return_sys_y and getattr(model, "sys_y_head", None) is not None)
+    if hasattr(model, "_decode_tokens_impl") and (out_extra is not None or want_sys_y):
+        call_kwargs = dict(dec_kwargs)
+        if want_sys_y:
+            call_kwargs["return_aux"] = True
+        logits, mtp_logits, sys_y, _text_logits, new_past_kvs = model._decode_tokens_impl(
             tgt_ids,
             apply_tok_dropout=False,
             out_extra=out_extra,
-            **dec_kwargs,
+            **call_kwargs,
         )
+        if return_sys_y:
+            return logits, mtp_logits, sys_y, new_past_kvs
         return logits, mtp_logits, new_past_kvs
-    return model.decode_tokens(tgt_ids, **dec_kwargs)
+    logits, mtp_logits, new_past_kvs = model.decode_tokens(tgt_ids, **dec_kwargs)
+    if return_sys_y:
+        return logits, mtp_logits, None, new_past_kvs
+    return logits, mtp_logits, new_past_kvs
+
+
+def _attach_sys_y_norms_to_router_info(
+    router_info: Dict[str, Any],
+    seq: torch.Tensor,
+    sys_y_traces: Sequence[Sequence[Optional[float]]],
+    *,
+    vocab_size: int,
+    id_to_tok: Dict[int, str],
+    bos_id: int,
+    eos_id: int,
+    pad_id: int,
+    sys_id: int,
+) -> None:
+    """Extract per-system ``y_center`` predictions into ``router_info['sys_y_norms']``."""
+    if not sys_y_traces:
+        return
+    B = int(seq.shape[0])
+    cps_id = bekern_full.PREV_STATE_CLOSE_ID if _is_bekern_full_vocab(vocab_size) else None
+    seq_lists = seq.detach().cpu().tolist()
+    per_b = [
+        _dflags.extract_sys_y_norms_from_trace(
+            seq_lists[b],
+            sys_y_traces[b],
+            id_to_tok=id_to_tok,
+            bos_id=bos_id,
+            eos_id=eos_id,
+            pad_id=pad_id,
+            sys_id=sys_id,
+            close_prev_state_id=cps_id,
+        )
+        for b in range(min(B, len(sys_y_traces)))
+    ]
+    if B == 1:
+        if per_b and per_b[0] is not None:
+            router_info["sys_y_norms"] = per_b[0]
+    elif any(x is not None for x in per_b):
+        router_info["sys_y_norms"] = per_b
 
 
 def _apply_text_mode_gate_logits(
@@ -1539,6 +1587,8 @@ def generate_constrained(
     pending_close = [False] * B
     staff_def_id: Optional[int] = tok_to_id.get("<staff-def>")
     gen_extra = _init_decode_out_extra(model, router_info, B, device)
+    want_sys_y = getattr(model, "sys_y_head", None) is not None
+    sys_y_traces: Optional[List[List[Optional[float]]]] = [[] for _ in range(B)] if want_sys_y else None
 
     for _ in range(max_len):
         dec_kwargs: Dict[str, Any] = dict(
@@ -1549,9 +1599,17 @@ def generate_constrained(
         )
         if past_kvs is None and coord_feat is not None:
             dec_kwargs["coord_feat"] = coord_feat
-        logits, _, past_kvs = _decode_tokens_step(
-            model, cur_ids, out_extra=gen_extra, **dec_kwargs
+        logits, _, sys_y_step, past_kvs = _decode_tokens_step(
+            model, cur_ids, out_extra=gen_extra, return_sys_y=want_sys_y, **dec_kwargs
         )
+        if sys_y_traces is not None:
+            if isinstance(sys_y_step, torch.Tensor) and sys_y_step.ndim == 2:
+                _sy_vals = sys_y_step[:, -1].detach().float().cpu().tolist()
+                for b in range(B):
+                    sys_y_traces[b].append(None if finished[b] else float(_sy_vals[b]))
+            else:
+                for b in range(B):
+                    sys_y_traces[b].append(None)
         if gen_extra is not None:
             cur_1d = cur_ids.squeeze(1)
             gen_extra["sys_emitted_offset"] = gen_extra["sys_emitted_offset"] + (
@@ -1631,6 +1689,18 @@ def generate_constrained(
     seq = torch.cat(out_tokens, dim=1)
     if can_decode_text:
         router_info["text_spans"] = text_spans_per_batch[0] if B == 1 else text_spans_per_batch
+    if sys_y_traces is not None:
+        _attach_sys_y_norms_to_router_info(
+            router_info,
+            seq,
+            sys_y_traces,
+            vocab_size=vocab_size,
+            id_to_tok=id_to_tok,
+            bos_id=bos_id,
+            eos_id=eos_id,
+            pad_id=pad_id,
+            sys_id=sys_id,
+        )
     if return_info:
         return seq, router_info
     return seq
@@ -1829,6 +1899,8 @@ def generate_conf_gated_ilms(
     pending_close = False
     staff_def_id: Optional[int] = tok_to_id.get("<staff-def>")
     orig_extra = _init_decode_out_extra(model, router_info, 1, device)
+    want_sys_y = getattr(model, "sys_y_head", None) is not None
+    sys_y_trace: Optional[List[Optional[float]]] = [] if want_sys_y else None
     blank_extra: Optional[Dict[str, Any]] = None
     if blank_rinfo is not None:
         blank_extra = _init_decode_out_extra(model, blank_rinfo, 1, device)
@@ -1855,9 +1927,14 @@ def generate_conf_gated_ilms(
         )
         if past_orig is None and coord_feat is not None:
             orig_kwargs["coord_feat"] = coord_feat
-        logits_o, _, past_orig = _decode_tokens_step(
-            model, cur_t, out_extra=orig_extra, **orig_kwargs
+        logits_o, _, sys_y_step, past_orig = _decode_tokens_step(
+            model, cur_t, out_extra=orig_extra, return_sys_y=want_sys_y, **orig_kwargs
         )
+        if sys_y_trace is not None:
+            if isinstance(sys_y_step, torch.Tensor) and sys_y_step.ndim == 2:
+                sys_y_trace.append(float(sys_y_step[0, -1].item()))
+            else:
+                sys_y_trace.append(None)
         if orig_extra is not None:
             if cur_id == sys_id:
                 orig_extra["sys_emitted_offset"] = orig_extra["sys_emitted_offset"] + 1.0
@@ -1987,6 +2064,18 @@ def generate_conf_gated_ilms(
     seq = torch.tensor([out_ids], dtype=torch.long, device=device)
     if can_decode_text:
         router_info["text_spans"] = text_spans
+    if sys_y_trace is not None:
+        _attach_sys_y_norms_to_router_info(
+            router_info,
+            seq,
+            [sys_y_trace],
+            vocab_size=vocab_size,
+            id_to_tok=id_to_tok,
+            bos_id=bos_id,
+            eos_id=eos_id,
+            pad_id=pad_id,
+            sys_id=sys_id,
+        )
     n_steps = max(1, len(out_ids) - 1)
     stats = {
         "ilms_alpha": float(alpha),
@@ -2066,6 +2155,8 @@ def generate_mtp_spec(
         any_text_spans = False
         all_sys_preds: List[Any] = [None] * B
         any_sys_preds = False
+        all_sys_y_norms: List[Any] = [None] * B
+        any_sys_y_norms = False
         for b in range(B):
             s_b, st_b = generate_mtp_spec(
                 model,
@@ -2113,11 +2204,16 @@ def generate_mtp_spec(
             if "sys_count_pred" in ri_b:
                 all_sys_preds[b] = ri_b["sys_count_pred"]
                 any_sys_preds = True
+            if "sys_y_norms" in ri_b:
+                all_sys_y_norms[b] = ri_b["sys_y_norms"]
+                any_sys_y_norms = True
         merged_router_info = dict(last_router_info)
         if any_text_spans:
             merged_router_info["text_spans"] = all_text_spans
         if any_sys_preds:
             merged_router_info["sys_count_pred"] = all_sys_preds
+        if any_sys_y_norms:
+            merged_router_info["sys_y_norms"] = all_sys_y_norms
         max_out = max(int(s.shape[0]) for s in seqs_b)
         seq = torch.full((B, max_out), pad_id, dtype=torch.long, device=device)
         for b, s in enumerate(seqs_b):
@@ -2448,6 +2544,8 @@ def generate_mtp_spec(
 
     # Step 0 (prefill BOS): get first verified token + initial M drafts.
     gen_extra = _init_decode_out_extra(model, router_info, B, device)
+    want_sys_y = getattr(model, "sys_y_head", None) is not None
+    sys_y_traces: Optional[List[List[Optional[float]]]] = [[] for _ in range(B)] if want_sys_y else None
     static_cap: Optional[int] = None
     if use_static_kv and hasattr(model, "precompute_cross_kv"):
         # Reserve room for BOS + max_len + MTP drafts + temporary UTF-8 text span.
@@ -2471,9 +2569,17 @@ def generate_mtp_spec(
     )
     if init_kvs is None and coord_feat is not None:
         step0_kwargs["coord_feat"] = coord_feat
-    logits0, mtp0, past_kvs = _decode_tokens_step(
-        model, bos, out_extra=gen_extra, **step0_kwargs
+    logits0, mtp0, sys_y0, past_kvs = _decode_tokens_step(
+        model, bos, out_extra=gen_extra, return_sys_y=want_sys_y, **step0_kwargs
     )
+    if sys_y_traces is not None:
+        if isinstance(sys_y0, torch.Tensor) and sys_y0.ndim == 2:
+            _s0_vals = sys_y0[:, -1].detach().float().cpu().tolist()
+            for b in range(B):
+                sys_y_traces[b].append(float(_s0_vals[b]))
+        else:
+            for b in range(B):
+                sys_y_traces[b].append(None)
     base_cross_kvs: List[Tuple[torch.Tensor, torch.Tensor]] = (
         _extract_cross_kvs(past_kvs, expand_beam=measure_beam_size)
         if use_measure_beam
@@ -2535,6 +2641,8 @@ def generate_mtp_spec(
             if best_toks != orig_bar_toks:
                 measure_beam_repaired += 1
             out_ids[bar_start_idx:] = [[t] for t in best_toks]
+            if sys_y_traces is not None:
+                sys_y_traces[0] = sys_y_traces[0][:bar_start_idx]
             total_sys_counts[0] = sum(1 for row in out_ids if row[0] == sys_id)
             if staff_def_id is not None:
                 _sdef = int(staff_def_id)
@@ -2573,15 +2681,21 @@ def generate_mtp_spec(
                         if gen_extra is not None
                         else None
                     )
-                    _, _, past_kvs = _decode_tokens_step(
+                    _, _, prefill_sys_y, past_kvs = _decode_tokens_step(
                         model,
                         prefill_ids,
                         out_extra=prefill_extra,
+                        return_sys_y=want_sys_y,
                         memory=None,
                         return_mtp=False,
                         past_kvs=kv0,
                         use_cache=True,
                     )
+                    if sys_y_traces is not None:
+                        if isinstance(prefill_sys_y, torch.Tensor) and prefill_sys_y.ndim == 2:
+                            sys_y_traces[0].extend(float(x) for x in prefill_sys_y[0].detach().float().cpu().tolist())
+                        else:
+                            sys_y_traces[0].extend([None] * len(best_toks[:-1]))
                 else:
                     past_kvs = kv0
                 cur_tok = [best_toks[-1]]
@@ -2644,14 +2758,20 @@ def generate_mtp_spec(
             else:
                 gen_extra["sys_emitted_offset"] = torch.zeros(B, dtype=torch.float32, device=device)
                 gen_extra["staves_emitted_offset"] = torch.zeros(B, dtype=torch.float32, device=device)
-        v_logits, v_mtp, new_past_kvs = _decode_tokens_step(
+        v_logits, v_mtp, v_sys_y, new_past_kvs = _decode_tokens_step(
             model,
             verify_ids,
             out_extra=gen_extra,
+            return_sys_y=want_sys_y,
             memory=None,
             return_mtp=(n_mtp > 0),
             past_kvs=past_kvs,
             use_cache=True,
+        )
+        v_sys_y_cpu: Optional[List[List[float]]] = (
+            v_sys_y.detach().float().cpu().tolist()
+            if (sys_y_traces is not None and isinstance(v_sys_y, torch.Tensor) and v_sys_y.ndim == 2)
+            else None
         )
         # Speed-11: move tiny (B, 1+m, V) logits to CPU once per verify pass so
         # _select_constrained_token hits its zero-allocation CPU fast path.
@@ -2664,6 +2784,17 @@ def generate_mtp_spec(
             v_gate_last = v_gate_last.float().cpu()
         verify_passes += 1
         draft_proposed += m
+
+        def _record_sys_y_col(col_idx: int) -> None:
+            if sys_y_traces is None:
+                return
+            for _b in range(B):
+                if finished[_b]:
+                    sys_y_traces[_b].append(None)
+                elif v_sys_y_cpu is not None and _b < len(v_sys_y_cpu) and col_idx < len(v_sys_y_cpu[_b]):
+                    sys_y_traces[_b].append(float(v_sys_y_cpu[_b][col_idx]))
+                else:
+                    sys_y_traces[_b].append(None)
 
         n_acc = 0
         mismatched = False
@@ -2679,6 +2810,7 @@ def generate_mtp_spec(
             if any(finished):
                 draft_j = [pad_id if finished[b] else draft_j[b] for b in range(B)]
 
+            _record_sys_y_col(j)
             if target_j == draft_j:
                 trig = _commit_token(draft_j)
                 gen_len += 1
@@ -2718,6 +2850,7 @@ def generate_mtp_spec(
                 else v_gate_last
             )
             bonus_tok = _pick_step(v_logits_cpu[:, m, :], gate_probs=gate_m)
+            _record_sys_y_col(m)
             trig = _commit_token(bonus_tok)
             gen_len += 1
             if trig:
@@ -2736,6 +2869,18 @@ def generate_mtp_spec(
     seq = torch.tensor(out_ids, dtype=torch.long, device=device).transpose(0, 1).contiguous()
     if can_decode_text:
         router_info["text_spans"] = text_spans_per_batch[0] if B == 1 else text_spans_per_batch
+    if sys_y_traces is not None:
+        _attach_sys_y_norms_to_router_info(
+            router_info,
+            seq,
+            sys_y_traces,
+            vocab_size=vocab_size,
+            id_to_tok=id_to_tok,
+            bos_id=bos_id,
+            eos_id=eos_id,
+            pad_id=pad_id,
+            sys_id=sys_id,
+        )
     # Count non-PAD generated tokens (excluding BOS).
     total_gen_toks = sum(1 for row in out_ids[1:] for tid in row if tid != pad_id)
 
@@ -2921,6 +3066,8 @@ def generate_beam(
     )
     _mode_gate_conf_thresh = float(getattr(model.cfg, "mode_gate_conf_thresh", 0.75))
     text_spans_per_batch: List[List[List[int]]] = [[] for _ in range(B)]
+    want_sys_y = getattr(model, "sys_y_head", None) is not None
+    sys_y_traces: Optional[List[List[Optional[float]]]] = [[] for _ in range(B)] if want_sys_y else None
 
     best_seqs: List[List[int]] = []
     lp_exp = float(length_penalty)
@@ -2949,8 +3096,13 @@ def generate_beam(
         )
         if init_kvs0 is None and coord_feat_b is not None:
             prefill_kwargs["coord_feat"] = coord_feat_b
-        logits0, _, past_kvs0 = _decode_tokens_step(
-            model, bos_b, out_extra=base_extra_b, **prefill_kwargs
+        logits0, _, sys_y0, past_kvs0 = _decode_tokens_step(
+            model, bos_b, out_extra=base_extra_b, return_sys_y=want_sys_y, **prefill_kwargs
+        )
+        s0_val: Optional[float] = (
+            float(sys_y0[0, -1].item())
+            if (want_sys_y and isinstance(sys_y0, torch.Tensor) and sys_y0.ndim == 2)
+            else None
         )
         step_gate_probs = getattr(model, "_last_text_gate_prob", None) if _text_open_ids_list else None
         if isinstance(step_gate_probs, torch.Tensor):
@@ -2960,7 +3112,7 @@ def generate_beam(
         # so slicing [:n_active] is zero-copy and safe on all SDPA backends.
         base_cross_kvs = _extract_cross_kvs(past_kvs0, expand_beam=beam_size)
 
-        # Active beam tuples: (tokens, raw_score, grammar_state, guard_state, pending_close, text_spans)
+        # Active beam tuples: (tokens, raw_score, grammar_state, guard_state, pending_close, text_spans, sys_y_trace)
         init_state = (
             _make_grammar_state(
                 vocab_size,
@@ -2989,18 +3141,20 @@ def generate_beam(
                 Optional[_dflags.DecodeGuardState],
                 bool,
                 List[List[int]],
+                List[Optional[float]],
             ]
-        ] = [([], 0.0, init_state, init_guard, False, [])]
-        # Completed beam tuples: (norm_score, raw_score, tokens, text_spans)
-        finished_beams: List[Tuple[float, float, List[int], List[List[int]]]] = []
+        ] = [([], 0.0, init_state, init_guard, False, [], [s0_val] if want_sys_y else [])]
+        # Completed beam tuples: (norm_score, raw_score, tokens, text_spans, sys_y_trace)
+        finished_beams: List[Tuple[float, float, List[int], List[List[int]], List[Optional[float]]]] = []
 
         step_logits = logits0[:, -1, :].float().cpu()  # (1, V)
         past_kvs: List[Any] = past_kvs0
 
         for step_idx in range(max_len):
+            step_sys_y: Optional[List[float]] = None
             if step_idx > 0:
                 cur_ids = torch.tensor(
-                    [[beam_toks[-1]] for beam_toks, _, _, _, _, _ in active_beams],
+                    [[beam_toks[-1]] for beam_toks, _, _, _, _, _, _ in active_beams],
                     dtype=torch.long,
                     device=device,
                 )
@@ -3008,25 +3162,28 @@ def generate_beam(
                     _expand_decode_out_extra(
                         base_extra_b,
                         len(active_beams),
-                        [sum(1 for t in bt[:-1] if t == sys_id) for bt, _, _, _, _, _ in active_beams],
+                        [sum(1 for t in bt[:-1] if t == sys_id) for bt, _, _, _, _, _, _ in active_beams],
                         [
                             sum(1 for t in bt[:-1] if staff_def_id is not None and t == staff_def_id)
-                            for bt, _, _, _, _, _ in active_beams
+                            for bt, _, _, _, _, _, _ in active_beams
                         ],
                         device,
                     )
                     if base_extra_b is not None
                     else None
                 )
-                logits, _, past_kvs = _decode_tokens_step(
+                logits, _, sys_y_step, past_kvs = _decode_tokens_step(
                     model,
                     cur_ids,
                     out_extra=beam_extra,
+                    return_sys_y=want_sys_y,
                     memory=None,
                     return_mtp=False,
                     past_kvs=past_kvs,
                     use_cache=True,
                 )
+                if want_sys_y and isinstance(sys_y_step, torch.Tensor) and sys_y_step.ndim == 2:
+                    step_sys_y = [float(x) for x in sys_y_step[:, -1].detach().float().cpu().tolist()]
                 step_logits = logits[:, -1, :].float().cpu()  # (n_active, V)
                 step_gate_probs = (
                     getattr(model, "_last_text_gate_prob", None) if _text_open_ids_list else None
@@ -3038,7 +3195,7 @@ def generate_beam(
             has_gate = bool(_text_open_ids_list and step_gate_probs is not None)
             if has_guard or has_gate:
                 adj_rows = []
-                for i, (_, _, beam_state, beam_guard, _, _) in enumerate(active_beams):
+                for i, (_, _, beam_state, beam_guard, _, _, _) in enumerate(active_beams):
                     row_l = (
                         _apply_decode_guard_logits(
                             step_logits[i],
@@ -3078,7 +3235,7 @@ def generate_beam(
             candidates: List[Tuple[float, float, int, int]] = []
             k_per_beam = 1 if beam_size == 1 else min(vocab_size, beam_size + 1)
 
-            for i, (beam_toks, beam_score, beam_state, _, beam_pending_close, _) in enumerate(active_beams):
+            for i, (beam_toks, beam_score, beam_state, _, beam_pending_close, _, _) in enumerate(active_beams):
                 next_len = len(beam_toks) + 1
                 row_logits = step_logits_eff[i]
                 row_lp = step_log_probs[i]
@@ -3132,16 +3289,30 @@ def generate_beam(
                     Optional[_dflags.DecodeGuardState],
                     bool,
                     List[List[int]],
+                    List[Optional[float]],
                 ]
             ] = []
             next_parents: List[int] = []
 
+            def _extend_sys_y(parent_idx_i: int, base_sy: List[Optional[float]]) -> List[Optional[float]]:
+                if not want_sys_y:
+                    return []
+                if step_idx == 0:
+                    return list(base_sy)
+                val_i: Optional[float] = (
+                    step_sys_y[parent_idx_i]
+                    if (step_sys_y is not None and parent_idx_i < len(step_sys_y))
+                    else None
+                )
+                return base_sy + [val_i]
+
             if beam_size == 1:
                 norm_s, raw_s, parent_i, tok_id = candidates[0]
-                p_toks, _, p_state, p_guard, _, p_spans = active_beams[parent_i]
+                p_toks, _, p_state, p_guard, _, p_spans, p_sy = active_beams[parent_i]
                 new_toks = p_toks + [tok_id]
+                c_sy = _extend_sys_y(parent_i, p_sy)
                 if tok_id == eos_id:
-                    finished_beams.append((norm_s, raw_s, new_toks, list(p_spans)))
+                    finished_beams.append((norm_s, raw_s, new_toks, list(p_spans), c_sy))
                 else:
                     if use_grammar and p_state is not None:
                         c_state = _advance_grammar_state(
@@ -3165,15 +3336,17 @@ def generate_beam(
                         )
                         c_spans.append(span_bytes)
                         c_pending_close = True
-                    next_active.append((new_toks, raw_s, c_state, c_guard, c_pending_close, c_spans))
+                    next_active.append((new_toks, raw_s, c_state, c_guard, c_pending_close, c_spans, c_sy))
                     next_parents.append(parent_i)
             else:
                 for rank, (norm_s, raw_s, parent_i, tok_id) in enumerate(candidates):
-                    p_toks, _, p_state, p_guard, _, p_spans = active_beams[parent_i]
+                    p_toks, _, p_state, p_guard, _, p_spans, p_sy = active_beams[parent_i]
                     new_toks = p_toks + [tok_id]
                     if tok_id == eos_id:
                         if rank < beam_size:
-                            finished_beams.append((norm_s, raw_s, new_toks, list(p_spans)))
+                            finished_beams.append(
+                                (norm_s, raw_s, new_toks, list(p_spans), _extend_sys_y(parent_i, p_sy))
+                            )
                         continue
                     if len(next_active) < beam_size:
                         if use_grammar and p_state is not None:
@@ -3198,7 +3371,9 @@ def generate_beam(
                             )
                             c_spans.append(span_bytes)
                             c_pending_close = True
-                        next_active.append((new_toks, raw_s, c_state, c_guard, c_pending_close, c_spans))
+                        next_active.append(
+                            (new_toks, raw_s, c_state, c_guard, c_pending_close, c_spans, _extend_sys_y(parent_i, p_sy))
+                        )
                         next_parents.append(parent_i)
                     if len(next_active) >= beam_size and rank >= beam_size - 1:
                         break
@@ -3226,6 +3401,7 @@ def generate_beam(
             best_fin = max(finished_beams, key=lambda f: (f[0], f[1]))
             best_toks = best_fin[2]
             best_spans = best_fin[3]
+            best_sy = best_fin[4]
         elif active_beams:
             best_act = max(
                 active_beams,
@@ -3233,12 +3409,16 @@ def generate_beam(
             )
             best_toks = best_act[0]
             best_spans = best_act[5]
+            best_sy = best_act[6]
         else:
             best_toks = []
             best_spans = []
+            best_sy = []
 
         best_seqs.append([bos_id] + best_toks)
         text_spans_per_batch[b] = best_spans
+        if sys_y_traces is not None:
+            sys_y_traces[b] = best_sy
 
     max_out_len = max(len(s) for s in best_seqs)
     seq_tensor = torch.full((B, max_out_len), pad_id, dtype=torch.long, device=device)
@@ -3247,6 +3427,18 @@ def generate_beam(
 
     if can_decode_text:
         router_info["text_spans"] = text_spans_per_batch[0] if B == 1 else text_spans_per_batch
+    if sys_y_traces is not None:
+        _attach_sys_y_norms_to_router_info(
+            router_info,
+            seq_tensor,
+            sys_y_traces,
+            vocab_size=vocab_size,
+            id_to_tok=id_to_tok,
+            bos_id=bos_id,
+            eos_id=eos_id,
+            pad_id=pad_id,
+            sys_id=sys_id,
+        )
     if return_info:
         return seq_tensor, router_info
     return seq_tensor
@@ -4151,7 +4343,14 @@ def _decode_single_view(
                 if isinstance(_st, dict):
                     router_info_out = _st.get("router_info")
             else:
-                seq = model.generate(img_t, max_len=args.max_len)
+                if aux_out is not None and getattr(model, "sys_y_head", None) is not None:
+                    gen_out = model.generate(img_t, max_len=args.max_len, return_info=True)
+                    if isinstance(gen_out, tuple) and len(gen_out) >= 2:
+                        seq, router_info_out = gen_out[0], gen_out[1]
+                    else:
+                        seq = gen_out
+                else:
+                    seq = model.generate(img_t, max_len=args.max_len)
             if compute_logprob:
                 mean_lp = compute_sequence_mean_logprob(model, img_t, seq, pad_id=pad_id)
     if aux_out is not None and isinstance(router_info_out, dict):
@@ -4161,6 +4360,8 @@ def _decode_single_view(
             aux_out["text_spans"] = router_info_out["text_spans"]
         if router_info_out.get("prose_layout_out") is not None:
             aux_out["prose_layout_out"] = router_info_out["prose_layout_out"]
+        if router_info_out.get("sys_y_norms") is not None:
+            aux_out["sys_y_norms"] = router_info_out["sys_y_norms"]
     if device.type == "cuda":
         torch.cuda.synchronize()
     elapsed = max(1e-6, time.perf_counter() - t0)
@@ -4319,6 +4520,7 @@ def decode_two_gear_page(
 
     band_records: List[Dict[str, Any]] = []
     prose_bands: List[Dict[str, Any]] = []
+    band_sys_y_vals: List[float] = []
     page_h_px = max(1, int(work_rgb.height))
     total_elapsed = 0.0
     all_hit_eos = True
@@ -4381,6 +4583,11 @@ def decode_two_gear_page(
         total_elapsed += float(elapsed)
         last_mtp_stats = mtp_stats
         last_aux_out = b_aux
+        _b_sy = b_aux.get("sys_y_norms")
+        if isinstance(_b_sy, (list, tuple)):
+            for _sy_item in _b_sy:
+                if isinstance(_sy_item, (int, float)) and math.isfinite(float(_sy_item)):
+                    band_sys_y_vals.append(float(_sy_item))
         if b_aux.get("prose_layout_out") is not None:
             prose_bands.append(
                 {
@@ -4431,8 +4638,22 @@ def decode_two_gear_page(
 
     stitched_page = band_tiler.stitch_mode_b_bands(mode_b_inputs)
     stitched_toks = stitched_page.split() if stitched_page else []
+    last_aux_out = dict(last_aux_out)
+    last_aux_out.pop("sys_y_norms", None)
+    last_aux_out.pop("sys_y", None)
+    if band_sys_y_vals:
+        _sorted_sy = sorted(band_sys_y_vals)
+        _dedup_sy: List[float] = []
+        for _yc in _sorted_sy:
+            if not _dedup_sy or (_yc - _dedup_sy[-1]) > 0.025:
+                _dedup_sy.append(_yc)
+        _stitched_n_sys = struct_mbr.count_emitted_systems(stitched_toks)
+        _valid_tg_sy = _dflags.validate_sys_y_norms(
+            _dedup_sy, expected_n_systems=_stitched_n_sys
+        )
+        if _valid_tg_sy is not None:
+            last_aux_out["sys_y_norms"] = _valid_tg_sy
     if prose_bands:
-        last_aux_out = dict(last_aux_out)
         last_aux_out["prose_bands"] = prose_bands
     return {
         "tokens": stitched_toks,

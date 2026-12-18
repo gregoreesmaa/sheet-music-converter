@@ -335,11 +335,19 @@ def _estimate_sys_y_norms_from_image(
         gray_im = gray_im.resize((target_w, target_h), Image.Resampling.BILINEAR)
     arr = np.asarray(gray_im, dtype=np.float32) / 255.0
     h, w = arr.shape
-    x0 = int(round(w * 0.06))
-    x1 = max(x0 + 1, int(round(w * 0.94)))
+    x_margin = max(int(round(w * 0.06)), int(math.ceil(w * 0.03)))
+    x0 = min(x_margin, max(0, w // 4))
+    x1 = max(x0 + 1, w - x0)
+    y_margin = max(1, int(math.ceil(h * 0.03))) if h >= 20 else 0
+    y_lo_mask = y_margin
+    y_hi_mask = max(y_lo_mask + 1, h - y_margin)
     row_luma = arr[:, x0:x1].mean(axis=1)
-    bg_luma = float(np.quantile(row_luma, 0.90))
+    bg_luma = float(np.quantile(row_luma[y_lo_mask:y_hi_mask], 0.90))
     row_ink = np.clip(bg_luma - row_luma, 0.0, 1.0)
+    if y_lo_mask > 0:
+        row_ink[:y_lo_mask] = 0.0
+    if y_hi_mask < h:
+        row_ink[y_hi_mask:] = 0.0
     # 1D vertical box smoothing bridges white spaces between the 5 lines of a staff
     k_win = max(3, int(round(h * 0.025)))
     if k_win % 2 == 0:
@@ -347,6 +355,10 @@ def _estimate_sys_y_norms_from_image(
     if h >= k_win:
         kernel = np.ones(k_win, dtype=np.float32) / float(k_win)
         row_ink = np.convolve(row_ink, kernel, mode="same")
+        if y_lo_mask > 0:
+            row_ink[:y_lo_mask] = 0.0
+        if y_hi_mask < h:
+            row_ink[y_hi_mask:] = 0.0
     peak = float(row_ink.max()) if h > 0 else 0.0
 
     bands: list[Tuple[float, float]] = []
@@ -1924,6 +1936,15 @@ def _decode_view_candidate(
         if isinstance(mtp_stats, dict) and mtp_stats.get("acceptance_rate") is not None
         else None
     )
+    _emitted_sys = struct_mbr.count_emitted_systems(toks_clean)
+    _raw_sys_y = aux_out.get("sys_y_norms")
+    if _raw_sys_y is None:
+        _raw_sys_y = aux_out.get("sys_y")
+    _cand_sys_y = (
+        decode_flags.validate_sys_y_norms(_raw_sys_y, expected_n_systems=_emitted_sys)
+        if _emitted_sys > 0
+        else None
+    )
     return {
         "view": view_name,
         "toks": toks_clean,
@@ -1932,10 +1953,10 @@ def _decode_view_candidate(
         "mean_logprob": mean_lp,
         "mtp_acc": mtp_acc,
         "sys_count_pred": aux_out.get("sys_count_pred"),
-        "sys_y_norms": _coerce_sys_y_norms(aux_out.get("sys_y_norms") or aux_out.get("sys_y")),
+        "sys_y_norms": _cand_sys_y,
         "rewind_telemetry": aux_out.get("rewind_telemetry"),
         "prose_layout_out": aux_out.get("prose_layout_out"),
-        "emitted_sys": struct_mbr.count_emitted_systems(toks_clean),
+        "emitted_sys": _emitted_sys,
         "rest_bar_excess": int(pf.get("rest_bar_excess", 0) or 0),
         "rest_bar_excess_unreferenced": True,
         "pf": pf,
@@ -2227,8 +2248,11 @@ def _run_replay_ocr_from(
                         )
                         pre_bundle = _preprocess_page_image(rec["image_path"], **p_pre_kwargs)
                     page_work_rgb = pre_bundle["page_work_rgb"]
+                    _n_sys_hint = int(struct_mbr.count_emitted_systems(toks_clean) or 0)
+                    _row_sys_y = decode_flags.validate_sys_y_norms(
+                        row.get("sys_y_norms"), expected_n_systems=_n_sys_hint
+                    )
                     if row_regions is not None:
-                        _row_sys_y = _coerce_sys_y_norms(row.get("sys_y_norms"))
                         _bridge_regions = (
                             ocr_regions.refresh_synthetic_l3_regions(
                                 row_regions, toks_clean, _row_sys_y
@@ -2237,9 +2261,7 @@ def _run_replay_ocr_from(
                             else list(row_regions)
                         )
                     else:
-                        _row_sys_y = _coerce_sys_y_norms(row.get("sys_y_norms"))
                         if _row_sys_y is None:
-                            _n_sys_hint = int(struct_mbr.count_emitted_systems(toks_clean) or 0)
                             _row_sys_y = _estimate_sys_y_norms_from_image(
                                 page_work_rgb, n_systems=_n_sys_hint
                             )
@@ -2751,6 +2773,15 @@ def main() -> int:
                         tg_pf["rest_bar_hyp_unreferenced"] = int(tg_pf.get("rest_bar_hyp", 0) or 0)
                         tg_pf["rest_bar_excess_unreferenced"] = True
                         tg_mtp = tg_res.get("mtp_stats")
+                        _tg_emitted_sys = struct_mbr.count_emitted_systems(tg_toks_clean)
+                        _tg_raw_sy = tg_aux.get("sys_y_norms")
+                        if _tg_raw_sy is None:
+                            _tg_raw_sy = tg_aux.get("sys_y")
+                        _tg_valid_sy = (
+                            decode_flags.validate_sys_y_norms(_tg_raw_sy, expected_n_systems=_tg_emitted_sys)
+                            if _tg_emitted_sys > 0
+                            else None
+                        )
                         pass1_cand = {
                             "view": "two_gear",
                             "toks": tg_toks_clean,
@@ -2763,11 +2794,11 @@ def main() -> int:
                                 else None
                             ),
                             "sys_count_pred": tg_aux.get("sys_count_pred"),
-                            "sys_y_norms": _coerce_sys_y_norms(tg_aux.get("sys_y_norms") or tg_aux.get("sys_y")),
+                            "sys_y_norms": _tg_valid_sy,
                             "rewind_telemetry": tg_aux.get("rewind_telemetry"),
                             "prose_layout_out": tg_aux.get("prose_layout_out"),
                             "prose_bands": tg_aux.get("prose_bands"),
-                            "emitted_sys": struct_mbr.count_emitted_systems(tg_toks_clean),
+                            "emitted_sys": _tg_emitted_sys,
                             "rest_bar_excess": int(tg_pf.get("rest_bar_excess", 0) or 0),
                             "rest_bar_excess_unreferenced": True,
                             "pf": tg_pf,
@@ -2969,15 +3000,22 @@ def main() -> int:
                     _page_sys_y: Optional[list[Any]] = None
                     _extracted_regions: Optional[list[Dict[str, Any]]] = None
                     if emit_ocr_active or ocr_requested or save_bekern_fh is not None:
-                        _page_sys_y = _coerce_sys_y_norms(
-                            selected_cand.get("sys_y_norms")
-                        ) or _coerce_sys_y_norms(selected_cand.get("sys_y"))
-                        if _page_sys_y is None and not is_empty_abstention(toks_clean):
-                            _n_sys_hint = int(
-                                selected_cand.get("emitted_sys")
-                                or struct_mbr.count_emitted_systems(toks_clean)
-                                or 0
+                        _n_sys_hint = int(
+                            selected_cand.get("emitted_sys")
+                            or struct_mbr.count_emitted_systems(toks_clean)
+                            or 0
+                        )
+                        _raw_page_sy = selected_cand.get("sys_y_norms")
+                        if _raw_page_sy is None:
+                            _raw_page_sy = selected_cand.get("sys_y")
+                        _page_sys_y = (
+                            decode_flags.validate_sys_y_norms(
+                                _raw_page_sy, expected_n_systems=_n_sys_hint
                             )
+                            if _n_sys_hint > 0
+                            else None
+                        )
+                        if _page_sys_y is None and not is_empty_abstention(toks_clean):
                             _page_sys_y = _estimate_sys_y_norms_from_image(
                                 selected_work_rgb, n_systems=_n_sys_hint
                             )

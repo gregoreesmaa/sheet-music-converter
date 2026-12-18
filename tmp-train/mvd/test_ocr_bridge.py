@@ -434,12 +434,12 @@ def test_validate_ocr_text_for_tag_edge_cases():
         assert ob.validate_ocr_text_for_tag("<harm>", bad_chord) is False, bad_chord
 
     # <dir> and <tempo>: valid markings accepted
-    for valid_dir in ("dolce", "Très expressif", "mf", "cresc.", "p", "f", "rit."):
+    for valid_dir in ("dolce", "Très expressif", "cresc.", "rit."):
         assert ob.validate_ocr_text_for_tag("<dir>", valid_dir) is True, valid_dir
     for valid_tempo in ("Allegro", "Allegro ma non troppo", "Andante", "♩ = 120", "q=96"):
         assert ob.validate_ocr_text_for_tag("<tempo>", valid_tempo) is True, valid_tempo
 
-    # <dir> and <tempo>: 1-char punctuation/digits and composer/copyright boilerplate rejected
+    # <dir> and <tempo>: 1-char punctuation/digits, closed-set dynamics, and boilerplate rejected
     for bad_dt in (
         "",
         ".",
@@ -447,6 +447,19 @@ def test_validate_ocr_text_for_tag_edge_cases():
         "4",
         "12",
         "-",
+        "p",
+        "f",
+        "pp",
+        "ff",
+        "mf",
+        "mp",
+        "sfz",
+        "fp",
+        "ppp",
+        "fff",
+        "P",
+        "PP",
+        "MF",
         "© 1920 Publisher",
         "Copyright 1954 All Rights Reserved",
         "Words by Stephen Foster",
@@ -2484,6 +2497,193 @@ def test_lyric_corridor_expanded_sys_band_recovers_tilted_shifted_lyrics():
     assert "pp" not in lyr_body
     assert "Am" in lyr_body and "Brun" in lyr_body and "nen" in lyr_body and "vor" in lyr_body
     assert [t for t in lyr_body if t.startswith("@")] == ["@0", "@1", "@2", "@3"]
+
+
+def test_dir_rejects_closed_set_dynamics_in_page_det_and_crop_rec():
+    """Closed-set dynamics (p, f, pp, ff, mf, mp, sfz, fp, etc.) resolve natively in bekern
+    and must never be injected into <dir> spans via OCR (neither page_det nor crop_rec).
+    """
+    dynamics = ("p", "f", "pp", "ff", "mf", "mp", "sfz", "fp")
+    for dyn in dynamics:
+        assert ob.validate_ocr_text_for_tag("<dir>", dyn) is False, dyn
+
+    img = np.full((240, 480, 3), 255, dtype=np.uint8)
+    tokens = [
+        "<schema:full>",
+        "<sys>",
+        "clef-G-2", "quarter", "C", "4", "quarter", "D", "4", "bar",
+        "<dir>", "@0", "dolc", "</text_span>",
+        "<dir>", "@1", "espr", "</text_span>",
+    ]
+    regions = [
+        {"span_idx": 0, "cls": "verbal_directive_comment", "bbox": [0.15, 0.25, 0.30, 0.35]},
+        {"span_idx": 1, "cls": "verbal_directive_comment", "bbox": [0.45, 0.25, 0.65, 0.35]},
+    ]
+
+    # 1. crop_rec mode: closed-set dynamics rejected by validator; real directive accepted
+    crop_backend = MockOCRBackend([("pp", 0.99), ("dolce", 0.95)])
+    refined_crop, stats_crop = ob.refine_bekern_with_ocr(
+        tokens, img, regions, crop_backend, conf_thresh=0.65
+    )
+    assert stats_crop["ocr_mode"] == "crop_rec"
+    assert stats_crop["ocr_spans_rejected_validator"] == 1
+    assert stats_crop["ocr_spans_replaced"] == 1
+    assert stats_crop["ocr_spans_kept_omr"] == 1
+    assert "pp" not in refined_crop
+    assert "dolc" in refined_crop and "dolce" in refined_crop
+
+    # 2. page_det mode: page_det boxes containing "p" / "f" / "sfz" must not match <dir>
+    class _DynamicsPageDetBackend:
+        name = "mock_dyn_pagedet"
+
+        def detect_and_recognize_page(self, _img):
+            return [
+                {"bbox": [0.18, 0.27, 0.24, 0.33], "text": "p", "conf": 0.99},
+                {"bbox": [0.25, 0.27, 0.29, 0.33], "text": "f", "conf": 0.99},
+                {"bbox": [0.48, 0.27, 0.56, 0.33], "text": "sfz", "conf": 0.99},
+            ]
+
+        def recognize_crop(self, _crop):
+            return "", 0.0
+
+        def recognize_batch(self, crops):
+            return [("", 0.0) for _ in crops]
+
+    refined_pd, stats_pd = ob.refine_bekern_with_ocr(
+        tokens, img, regions, _DynamicsPageDetBackend(), conf_thresh=0.65, use_page_det=True
+    )
+    assert stats_pd["ocr_mode"] == "page_det"
+    assert stats_pd["ocr_spans_replaced"] == 0
+    assert stats_pd["ocr_spans_kept_omr"] == 2
+    assert refined_pd == tokens
+
+
+def test_multiverse_sys_lyr_respects_used_det_indices_without_duplicate_line():
+    """Two <sys_lyr> verses on the same system must never reuse the same page_det line."""
+    # Direct _match_page_det_for_span check: claimed det indices are excluded on second call
+    page_dets_single = [
+        {"bbox": [0.15, 0.42, 0.35, 0.46], "text": "Freu-de", "conf": 0.96},
+        {"bbox": [0.45, 0.42, 0.65, 0.46], "text": "schö-ner", "conf": 0.95},
+    ]
+    reg_v1 = {
+        "cls": "lyric_block",
+        "bbox": [0.10, 0.40, 0.85, 0.52],
+        "musical_anchor": {"system_index": 0, "verse": 1},
+    }
+    reg_v2 = {
+        "cls": "lyric_block",
+        "bbox": [0.10, 0.40, 0.85, 0.52],
+        "musical_anchor": {"system_index": 0, "verse": 2},
+    }
+    used: set = set()
+    m1 = ob._match_page_det_for_span(
+        "<sys_lyr>",
+        reg_v1,
+        page_dets_single,
+        sys_idx=0,
+        conf_thresh=0.65,
+        used_det_indices=used,
+    )
+    assert m1 is not None and m1[0] == "Freu-de schö-ner"
+    used.update(m1[2])
+
+    m2 = ob._match_page_det_for_span(
+        "<sys_lyr>",
+        reg_v2,
+        page_dets_single,
+        sys_idx=0,
+        conf_thresh=0.65,
+        used_det_indices=used,
+    )
+    assert m2 is None
+
+    # End-to-end refine_bekern_with_ocr with 2 verses on system 0:
+    # Case A: only 1 lyric row detected -> v=1 gets it, v=2 is cleanly omitted (never duplicates v=1)
+    img = np.full((300, 600, 3), 255, dtype=np.uint8)
+    tokens = [
+        "<schema:full>",
+        "<sys>",
+        "clef-G-2", "quarter", "C", "4", "quarter", "D", "4", "quarter", "E", "4", "quarter", "F", "4", "bar",
+        "<sys_lyr>", "v=1", "@0", "lyr-beg", "@1", "lyr-end", "@2", "lyr-beg", "@3", "lyr-end", "</text_span>",
+        "<sys_lyr>", "v=2", "@0", "lyr-beg", "@1", "lyr-end", "@2", "lyr-beg", "@3", "lyr-end", "</text_span>",
+    ]
+    regions = [
+        {
+            "span_idx": 0,
+            "cls": "lyric_block",
+            "bbox": [0.10, 0.40, 0.85, 0.52],
+            "musical_anchor": {"system_index": 0, "verse": 1},
+        },
+        {
+            "span_idx": 1,
+            "cls": "lyric_block",
+            "bbox": [0.10, 0.40, 0.85, 0.52],
+            "musical_anchor": {"system_index": 0, "verse": 2},
+        },
+    ]
+
+    class _SingleRowLyricPageDetBackend:
+        name = "mock_single_row_lyr"
+
+        def detect_and_recognize_page(self, _img):
+            return list(page_dets_single)
+
+        def recognize_crop(self, _crop):
+            return "", 0.0
+
+        def recognize_batch(self, crops):
+            return [("", 0.0) for _ in crops]
+
+    refined_1, stats_1 = ob.refine_bekern_with_ocr(
+        tokens, img, regions, _SingleRowLyricPageDetBackend(), conf_thresh=0.65, use_page_det=True
+    )
+    assert stats_1["ocr_spans_replaced"] == 1
+    assert stats_1["ocr_lyric_spans_omitted"] == 1
+    v1_idx = refined_1.index("<sys_lyr>")
+    v1_end = refined_1.index("</text_span>", v1_idx)
+    v2_idx = refined_1.index("<sys_lyr>", v1_end)
+    v2_end = refined_1.index("</text_span>", v2_idx)
+    assert refined_1[v1_idx : v1_end + 1] == [
+        "<sys_lyr>", "v=1", "@0", "lyr-beg", "Freu", "@1", "lyr-end", "de",
+        "@2", "lyr-beg", "schö", "@3", "lyr-end", "ner", "</text_span>",
+    ]
+    assert refined_1[v2_idx : v2_end + 1] == [
+        "<sys_lyr>", "v=2", "@0", "lyr-beg", "@1", "lyr-end", "@2", "lyr-beg", "@3", "lyr-end", "</text_span>",
+    ]
+
+    # Case B: 2 distinct lyric rows inside shared corridor -> v=1 and v=2 match distinct lines
+    class _TwoRowLyricPageDetBackend:
+        name = "mock_two_row_lyr"
+
+        def detect_and_recognize_page(self, _img):
+            return [
+                {"bbox": [0.15, 0.41, 0.35, 0.44], "text": "Freu-de", "conf": 0.96},
+                {"bbox": [0.45, 0.41, 0.65, 0.44], "text": "schö-ner", "conf": 0.95},
+                {"bbox": [0.15, 0.47, 0.35, 0.50], "text": "Dei-ne", "conf": 0.94},
+                {"bbox": [0.45, 0.47, 0.65, 0.50], "text": "Zau-ber", "conf": 0.94},
+            ]
+
+        def recognize_crop(self, _crop):
+            return "", 0.0
+
+        def recognize_batch(self, crops):
+            return [("", 0.0) for _ in crops]
+
+    refined_2, stats_2 = ob.refine_bekern_with_ocr(
+        tokens, img, regions, _TwoRowLyricPageDetBackend(), conf_thresh=0.65, use_page_det=True
+    )
+    assert stats_2["ocr_spans_replaced"] == 2
+    assert stats_2["ocr_lyric_spans_omitted"] == 0
+    v1_idx2 = refined_2.index("<sys_lyr>")
+    v1_end2 = refined_2.index("</text_span>", v1_idx2)
+    v2_idx2 = refined_2.index("<sys_lyr>", v1_end2)
+    v2_end2 = refined_2.index("</text_span>", v2_idx2)
+    span_v1 = refined_2[v1_idx2 : v1_end2 + 1]
+    span_v2 = refined_2[v2_idx2 : v2_end2 + 1]
+    assert "Freu" in span_v1 and "schö" in span_v1
+    assert "Dei" in span_v2 and "Zau" in span_v2
+    assert span_v1[2:] != span_v2[2:]
+
 
 
 

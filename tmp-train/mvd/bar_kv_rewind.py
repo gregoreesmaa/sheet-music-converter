@@ -2140,6 +2140,8 @@ def generate_with_bar_kv_rewind(
     )
 
     out_ids: List[int] = [int(bos_id)]
+    want_sys_y = getattr(model, "sys_y_head", None) is not None
+    sys_y_by_pos: List[Optional[float]] = []
     text_spans: List[List[int]] = []
     pending_close = False
     kv_len = 0
@@ -2266,11 +2268,11 @@ def generate_with_bar_kv_rewind(
         else:
             verify_ids = torch.tensor([[cur_id]], dtype=torch.long, device=device)
 
-        v_logits, v_mtp, _, _, new_past_kvs = model._decode_tokens_impl(
+        v_logits, v_mtp, v_sys_y, _, new_past_kvs = model._decode_tokens_impl(
             verify_ids,
             memory=None,
             return_mtp=(n_mtp > 0),
-            return_aux=False,
+            return_aux=want_sys_y,
             past_kvs=past_kvs,
             use_cache=True,
             apply_tok_dropout=False,
@@ -2279,6 +2281,11 @@ def generate_with_bar_kv_rewind(
         verify_passes += 1
         draft_proposed += m
 
+        v_sys_y_row: Optional[List[float]] = (
+            [float(x) for x in v_sys_y[0].detach().float().cpu().tolist()]
+            if (want_sys_y and isinstance(v_sys_y, torch.Tensor) and v_sys_y.ndim == 2 and int(v_sys_y.shape[0]) >= 1)
+            else None
+        )
         v_gate_seq = getattr(model, "_last_text_gate_probs_seq", None) if text_open_ids is not None else None
         v_gate_last = getattr(model, "_last_text_gate_prob", None) if text_open_ids is not None else None
 
@@ -2359,6 +2366,15 @@ def generate_with_bar_kv_rewind(
                 tok_prob = float(math.exp(tok_lp)) if math.isfinite(tok_lp) else 0.0
 
             out_ids.append(next_id)
+            if want_sys_y:
+                sy_j: Optional[float] = (
+                    v_sys_y_row[j] if (v_sys_y_row is not None and j < len(v_sys_y_row)) else None
+                )
+                pos_j = past_len + j
+                if pos_j < len(sys_y_by_pos):
+                    sys_y_by_pos[pos_j] = sy_j
+                else:
+                    sys_y_by_pos.append(sy_j)
             steps_taken += 1
 
             is_draft_pos = j < m
@@ -2459,6 +2475,8 @@ def generate_with_bar_kv_rewind(
                         win_ids, _win_lp, _win_errs = win
                         guard_state = monitor.restore_anchor(eos_anchor)
                         out_ids = out_ids[: eos_anchor.out_len]
+                        if want_sys_y:
+                            sys_y_by_pos = sys_y_by_pos[: eos_anchor.kv_len]
                         text_spans = text_spans[: eos_anchor.text_span_count]
                         pending_close = eos_anchor.pending_close
                         past_kvs = model._slice_music_prefix_kvs(new_past_kvs, 0, eos_anchor.kv_len)
@@ -2469,16 +2487,21 @@ def generate_with_bar_kv_rewind(
                         replay_in = [eos_anchor.trigger_id] + win_ids[:-1]
                         if replay_in:
                             rep_t = torch.tensor([replay_in], dtype=torch.long, device=device)
-                            _, _, _, _, past_kvs = model._decode_tokens_impl(
+                            _, _, rep_sys_y, _, past_kvs = model._decode_tokens_impl(
                                 rep_t,
                                 memory=None,
                                 return_mtp=False,
-                                return_aux=False,
+                                return_aux=want_sys_y,
                                 past_kvs=past_kvs,
                                 use_cache=True,
                                 apply_tok_dropout=False,
                                 out_extra=_make_extra_at(base_out_extra, kv_len),
                             )
+                            if want_sys_y:
+                                if isinstance(rep_sys_y, torch.Tensor) and rep_sys_y.ndim == 2 and int(rep_sys_y.shape[0]) >= 1:
+                                    sys_y_by_pos.extend(float(x) for x in rep_sys_y[0].detach().float().cpu().tolist())
+                                else:
+                                    sys_y_by_pos.extend([None] * len(replay_in))
                             kv_len += len(replay_in)
                         out_ids.extend(win_ids)
                         for wid in win_ids[:-1]:
@@ -2656,6 +2679,8 @@ def generate_with_bar_kv_rewind(
                         # Accept: restore anchor, replay winning bar in one chunk forward
                         guard_state = monitor.restore_anchor(anchor)
                         out_ids = out_ids[: anchor.out_len]
+                        if want_sys_y:
+                            sys_y_by_pos = sys_y_by_pos[: anchor.kv_len]
                         text_spans = text_spans[: anchor.text_span_count]
                         pending_close = anchor.pending_close
                         past_kvs = model._slice_music_prefix_kvs(new_past_kvs, 0, anchor.kv_len)
@@ -2669,16 +2694,21 @@ def generate_with_bar_kv_rewind(
                         replay_in = [anchor.trigger_id] + win_ids[:-1]
                         if replay_in:
                             rep_t = torch.tensor([replay_in], dtype=torch.long, device=device)
-                            _, _, _, _, past_kvs = model._decode_tokens_impl(
+                            _, _, rep_sys_y, _, past_kvs = model._decode_tokens_impl(
                                 rep_t,
                                 memory=None,
                                 return_mtp=False,
-                                return_aux=False,
+                                return_aux=want_sys_y,
                                 past_kvs=past_kvs,
                                 use_cache=True,
                                 apply_tok_dropout=False,
                                 out_extra=_make_extra_at(base_out_extra, kv_len),
                             )
+                            if want_sys_y:
+                                if isinstance(rep_sys_y, torch.Tensor) and rep_sys_y.ndim == 2 and int(rep_sys_y.shape[0]) >= 1:
+                                    sys_y_by_pos.extend(float(x) for x in rep_sys_y[0].detach().float().cpu().tolist())
+                                else:
+                                    sys_y_by_pos.extend([None] * len(replay_in))
                             kv_len += len(replay_in)
 
                         out_ids.extend(win_ids)
@@ -2762,8 +2792,25 @@ def generate_with_bar_kv_rewind(
 
     total_ms = (time.perf_counter() - t_start) * 1000.0
     seq = torch.tensor([out_ids], dtype=torch.long, device=device)
+    sys_y_norms: Optional[List[float]] = None
+    if want_sys_y and sys_y_by_pos:
+        _pad_id = int(getattr(model.cfg, "resolved_pad_id", lambda: bekern_full.PAD_ID)())
+        _cps_id = bekern_full.PREV_STATE_CLOSE_ID if monitor.is_full else None
+        sys_y_norms = decode_flags.extract_sys_y_norms_from_trace(
+            out_ids,
+            sys_y_by_pos,
+            id_to_tok={tid: monitor.tok_str(tid) for tid in range(vocab_size)},
+            bos_id=int(bos_id),
+            eos_id=int(eos_id),
+            pad_id=_pad_id,
+            sys_id=int(_guard_sys_id if _guard_sys_id is not None else -1),
+            close_prev_state_id=_cps_id,
+        )
+        if sys_y_norms is not None:
+            router_info["sys_y_norms"] = sys_y_norms
     stats: Dict[str, Any] = {
         "router_info": router_info,
+        "sys_y_norms": sys_y_norms,
         "text_spans": text_spans,
         "flagged_measures": flagged_measures,
         "rewind_telemetry": {

@@ -868,3 +868,171 @@ def summarize_flags(rows: Sequence[Dict[str, Any]], prefix: str) -> Dict[str, An
         "short_output_count": sum(1 for r in rows if r.get(prefix + "short_output")),
         "rest_bar_excess_total": sum(int(r.get(prefix + "rest_bar_excess", 0) or 0) for r in rows),
     }
+
+
+_SYS_Y_NON_MUSICAL_TOKENS = frozenset(
+    {
+        "",
+        "<bos>",
+        "<eos>",
+        "<pad>",
+        "<sys>",
+        "<schema:v1>",
+        "<schema:v2a>",
+        "<schema:full>",
+    }
+)
+
+
+def extract_sys_y_norms_from_trace(
+    seq_ids: Sequence[int],
+    sys_y_by_pos: Sequence[Optional[float]],
+    *,
+    id_to_tok: Dict[int, str],
+    bos_id: int,
+    eos_id: int,
+    pad_id: int,
+    sys_id: int,
+    close_prev_state_id: Optional[int] = None,
+) -> Optional[List[float]]:
+    """Extract one normalized ``y_center`` per emitted musical system from a decoder trace.
+
+    Matches ``train_uni_v2.build_sys_y_targets`` indexing:
+      - ``sys_y_by_pos[p]`` holds ``SysYHead(h[p])`` when ``seq_ids[p]`` was fed as
+        decoder input (``p = 0`` for ``<bos>`` system 0, and each ``<sys>`` position
+        ``p`` for subsequent systems).
+      - Handles optional ``<prev_state>...</prev_state>`` prefixes and leading ``<sys>``
+        tokens before the first musical token without emitting phantom systems.
+    """
+    if not seq_ids or not sys_y_by_pos:
+        return None
+    start_idx = 0
+    cur_anchor_pos = 0
+    if close_prev_state_id is not None:
+        cps_id = int(close_prev_state_id)
+        for idx, tid in enumerate(seq_ids):
+            if int(tid) == cps_id:
+                start_idx = idx + 1
+                cur_anchor_pos = idx
+                break
+
+    anchors: List[int] = []
+    has_musical = False
+    for pos in range(start_idx, len(seq_ids)):
+        tid = int(seq_ids[pos])
+        if tid == int(pad_id) or tid == int(eos_id):
+            continue
+        if tid == int(bos_id) and pos == start_idx:
+            cur_anchor_pos = pos
+            continue
+        if tid == int(sys_id):
+            if has_musical:
+                anchors.append(cur_anchor_pos)
+                has_musical = False
+            cur_anchor_pos = pos
+            continue
+        tok_s = str(id_to_tok.get(tid, "")).strip()
+        if tok_s in _SYS_Y_NON_MUSICAL_TOKENS or tok_s.startswith("<schema:"):
+            continue
+        has_musical = True
+
+    if has_musical:
+        anchors.append(cur_anchor_pos)
+    if not anchors:
+        return None
+
+    out: List[float] = []
+    n_trace = len(sys_y_by_pos)
+    for ap in anchors:
+        raw_val: Optional[float] = None
+        if 0 <= ap < n_trace and sys_y_by_pos[ap] is not None:
+            raw_val = sys_y_by_pos[ap]
+        elif ap > 0 and (ap - 1) < n_trace and sys_y_by_pos[ap - 1] is not None:
+            raw_val = sys_y_by_pos[ap - 1]
+        if raw_val is None:
+            return None
+        v = float(raw_val)
+        if not math.isfinite(v):
+            return None
+        out.append(v)
+    return out
+
+
+def validate_sys_y_norms(
+    raw: Any,
+    *,
+    expected_n_systems: int = 0,
+    min_band_height: float = 0.02,
+) -> Optional[List[Any]]:
+    """Validate normalized ``sys_y_norms`` (center floats or ``(y_top, y_bot)`` pairs).
+
+    Checks:
+      - Non-empty, finite, all coordinates within ``[0.0, 1.0]``.
+      - Count matches ``expected_n_systems`` when ``expected_n_systems > 0``.
+      - Strictly monotonically ordered top-to-bottom.
+      - Band height (or center separation for multi-system pages) ``> min_band_height``.
+    Returns ``None`` on any degenerate or mismatched prediction so callers can
+    safely fall back to image-projection estimation.
+    """
+    if raw is None:
+        return None
+    obj = raw
+    if hasattr(obj, "detach"):
+        obj = obj.detach()
+    if hasattr(obj, "cpu"):
+        obj = obj.cpu()
+    if hasattr(obj, "tolist"):
+        obj = obj.tolist()
+    if isinstance(obj, tuple):
+        obj = list(obj)
+    if not isinstance(obj, list) or not obj:
+        return None
+    # Unwrap accidental batch-1 tensor/list shapes like [[0.2, 0.7]]
+    if len(obj) == 1 and isinstance(obj[0], list) and (len(obj[0]) != 2 or isinstance(obj[0][0], list)):
+        obj = obj[0]
+        if not obj:
+            return None
+
+    exp_n = int(expected_n_systems or 0)
+    if exp_n > 0 and len(obj) != exp_n:
+        return None
+
+    first = obj[0]
+    if isinstance(first, (list, tuple)):
+        bands: List[Tuple[float, float]] = []
+        for item in obj:
+            if not isinstance(item, (list, tuple)) or len(item) < 2:
+                return None
+            try:
+                y0 = float(item[0])
+                y1 = float(item[1])
+            except (TypeError, ValueError):
+                return None
+            if not (math.isfinite(y0) and math.isfinite(y1)):
+                return None
+            if y0 < 0.0 or y1 > 1.0 or y1 <= y0 + float(min_band_height):
+                return None
+            bands.append((y0, y1))
+        for k in range(len(bands) - 1):
+            c_prev = 0.5 * (bands[k][0] + bands[k][1])
+            c_next = 0.5 * (bands[k + 1][0] + bands[k + 1][1])
+            if not (bands[k + 1][0] > bands[k][0] and bands[k + 1][1] > bands[k][1] and c_next > c_prev):
+                return None
+        return bands
+
+    centers: List[float] = []
+    for item in obj:
+        if isinstance(item, (list, tuple)):
+            return None
+        try:
+            yc = float(item)
+        except (TypeError, ValueError):
+            return None
+        if not math.isfinite(yc) or yc < 0.0 or yc > 1.0:
+            return None
+        centers.append(yc)
+
+    for k in range(len(centers) - 1):
+        if centers[k + 1] <= centers[k] + float(min_band_height):
+            return None
+    return centers

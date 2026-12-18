@@ -580,18 +580,44 @@ class OnlineHPOController:
         if self.bucket_bounds is not None:
             return dict(self.bucket_bounds), 0.0, 1.0
         keys = list(self.bucket_weights.keys())
-        # Canonical v14_iter30 buckets use VARIANCE_V5_BUCKET_BOUNDS directly.
-        if all(k in hpo_doremi.VARIANCE_V5_BUCKET_BOUNDS for k in keys):
-            return None, hpo_doremi.DEFAULT_MIN_WEIGHT, hpo_doremi.DEFAULT_MAX_WEIGHT
+        # Canonical v14_iter30 / v15_iter38 buckets use VARIANCE_V5_BUCKET_BOUNDS directly.
+        if keys and all(k in hpo_doremi.VARIANCE_V5_BUCKET_BOUNDS for k in keys):
+            bounds_v5 = {k: hpo_doremi.VARIANCE_V5_BUCKET_BOUNDS[k] for k in keys}
+            sum_lo = sum(b[0] for b in bounds_v5.values())
+            sum_hi = sum(b[1] for b in bounds_v5.values())
+            if sum_lo <= 1.0 + 1e-9 and sum_hi >= 1.0 - 1e-9:
+                return None, hpo_doremi.DEFAULT_MIN_WEIGHT, hpo_doremi.DEFAULT_MAX_WEIGHT
         # Canonical 6-domain layout uses DEFAULT_DOMAIN_BOUNDS.
-        if all(k in DEFAULT_DOMAIN_BOUNDS for k in keys):
+        if keys and all(k in DEFAULT_DOMAIN_BOUNDS for k in keys):
             bounds = {k: DEFAULT_DOMAIN_BOUNDS[k] for k in keys}
             sum_lo = sum(b[0] for b in bounds.values())
             sum_hi = sum(b[1] for b in bounds.values())
             if sum_lo <= 1.0 + 1e-9 and sum_hi >= 1.0 - 1e-9:
                 return bounds, 0.0, 1.0
-        # Arbitrary custom domain set: ensure feasible simplex bounds.
+        # Partial VARIANCE_V5_BUCKET_BOUNDS match: look up per-key bounds instead of
+        # throwing away the entire dict when one new bucket name appears.
         n = max(1, len(keys))
+        fb_lo = min(hpo_doremi.DEFAULT_MIN_WEIGHT, 0.5 / float(n))
+        fb_hi = max(hpo_doremi.DEFAULT_MAX_WEIGHT, min(1.0, 2.5 / float(n)))
+        if keys and any(k in hpo_doremi.VARIANCE_V5_BUCKET_BOUNDS for k in keys):
+            bounds_mixed = {
+                k: (
+                    hpo_doremi.VARIANCE_V5_BUCKET_BOUNDS[k]
+                    if k in hpo_doremi.VARIANCE_V5_BUCKET_BOUNDS
+                    else (fb_lo, fb_hi)
+                )
+                for k in keys
+            }
+            unknown_keys = [k for k in keys if k not in hpo_doremi.VARIANCE_V5_BUCKET_BOUNDS]
+            sum_lo = sum(b[0] for b in bounds_mixed.values())
+            sum_hi = sum(b[1] for b in bounds_mixed.values())
+            if sum_hi < 1.0 - 1e-9 and unknown_keys:
+                for k in unknown_keys:
+                    bounds_mixed[k] = (fb_lo, 1.0)
+                sum_hi = sum(b[1] for b in bounds_mixed.values())
+            if sum_lo <= 1.0 + 1e-9 and sum_hi >= 1.0 - 1e-9:
+                return bounds_mixed, 0.0, 1.0
+        # Arbitrary custom domain set: ensure feasible simplex bounds.
         lo = min(0.04, 0.5 / float(n))
         hi = max(0.45, min(1.0, 2.5 / float(n)))
         return {k: (lo, hi) for k in keys}, lo, hi
@@ -753,6 +779,7 @@ class OnlineHPOController:
         step: int,
         val_loss: float,
         bucket_val_losses: Optional[Mapping[str, float]] = None,
+        bucket_val_counts: Optional[Mapping[str, int]] = None,
         domain_val_losses: Optional[Mapping[str, float]] = None,
         val_loss_ref: Optional[Mapping[str, float]] = None,
         in_cooldown: bool = False,
@@ -801,6 +828,15 @@ class OnlineHPOController:
         bucket_proof: Optional[Dict[str, Any]] = None
         bucket_deltas: Optional[Dict[str, Any]] = None
         domain_updates: Dict[str, Dict[str, float]] = {}
+        held_buckets: set[str] = set()
+        if bucket_val_counts is not None:
+            for k in self.bucket_weights:
+                if k in bucket_val_counts:
+                    try:
+                        if int(bucket_val_counts[k]) < 4:
+                            held_buckets.add(k)
+                    except (TypeError, ValueError):
+                        pass
         effective_bucket_losses = (
             bucket_val_losses if bucket_val_losses is not None else domain_val_losses
         )
@@ -808,11 +844,27 @@ class OnlineHPOController:
             finite_losses = {
                 str(k): float(v)
                 for k, v in effective_bucket_losses.items()
-                if str(k) in self.bucket_weights and _is_finite_number(v)
+                if str(k) in self.bucket_weights
+                and str(k) not in held_buckets
+                and _is_finite_number(v)
             }
             if finite_losses:
                 prev_bw = dict(self.bucket_weights)
                 resolved_bounds, min_w, max_w = self._resolve_doremi_bounds()
+                eff_bounds = hpo_doremi.resolve_bucket_bounds(
+                    list(self.bucket_weights.keys()),
+                    min_weight=min_w,
+                    max_weight=max_w,
+                    bucket_bounds=resolved_bounds,
+                    fix_neg_control=self.fix_neg_control,
+                )
+                if held_buckets:
+                    bw_sum_prev = sum(float(v) for v in prev_bw.values())
+                    bw_denom = bw_sum_prev if bw_sum_prev > 0.0 else 1.0
+                    for hk in held_buckets:
+                        lo_h, hi_h = eff_bounds[hk]
+                        w_hold = _clamp(float(prev_bw[hk]) / bw_denom, lo_h, hi_h)
+                        eff_bounds[hk] = (w_hold, w_hold)
                 doremi_res = hpo_doremi.compute_doremi_update(
                     self.bucket_weights,
                     finite_losses,
@@ -821,7 +873,7 @@ class OnlineHPOController:
                     damping=self.damping,
                     min_weight=min_w,
                     max_weight=max_w,
-                    bucket_bounds=resolved_bounds,
+                    bucket_bounds=eff_bounds,
                     fix_neg_control=self.fix_neg_control,
                     projection=self.projection,
                 )
@@ -956,17 +1008,33 @@ class OnlineHPOController:
                         "tok_dropout", +d_tok, "overfit_gap_widened", knob_updates
                     )
                     feedback_updated_arms.add("tok_dropout")
-            elif gap < self.overfit_gap_lo and (slope is not None and slope < -self.tol):
+            elif (
+                gap < self.overfit_gap_lo
+                and v_loss > 0.20
+                and (slope is not None and slope < -self.tol)
+            ):
                 if "dropout" in self.arms:
                     self._apply_bounded_knob_delta(
                         "dropout", -0.010, "underfit_low_gap_relax", knob_updates
                     )
                     feedback_updated_arms.add("dropout")
                 if "tok_dropout" in self.arms:
-                    self._apply_bounded_knob_delta(
-                        "tok_dropout", -0.005, "underfit_low_gap_relax", knob_updates
-                    )
-                    feedback_updated_arms.add("tok_dropout")
+                    cur_td = float(self.knobs["tok_dropout"])
+                    if gap < 0.0:
+                        # Clean val vs augmented/corrupted train routinely yields val_loss < train_loss;
+                        # prevent negative train-val gaps from stripping tok_dropout below 0.08.
+                        safe_td_floor = 0.08
+                        if cur_td > safe_td_floor + 1e-12:
+                            d_td = max(-0.005, safe_td_floor - cur_td)
+                            self._apply_bounded_knob_delta(
+                                "tok_dropout", d_td, "underfit_low_gap_relax", knob_updates
+                            )
+                        feedback_updated_arms.add("tok_dropout")
+                    else:
+                        self._apply_bounded_knob_delta(
+                            "tok_dropout", -0.005, "underfit_low_gap_relax", knob_updates
+                        )
+                        feedback_updated_arms.add("tok_dropout")
 
         # Knob 4: KD Probability (student-vs-teacher loss gap; falls back to bandit when teacher_loss is None)
         if "kd_prob" in self.arms and kd_active and _is_finite_number(teacher_loss):
@@ -1082,6 +1150,12 @@ class OnlineHPOController:
                 if effective_bucket_losses
                 else {}
             ),
+            "bucket_val_counts": (
+                {str(k): int(v) for k, v in bucket_val_counts.items()}
+                if bucket_val_counts is not None
+                else {}
+            ),
+            "held_buckets": sorted(held_buckets),
             "in_cooldown": bool(in_cooldown),
             "prev_trial_verdict": prev_trial_verdict,
             "prev_trial": prev_trial_report,
