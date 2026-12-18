@@ -32,9 +32,7 @@ or academic purposes—to:
     raw internal token streams); or
   - modify, fine-tune, prune, re-quantize, convert, create derivative weights from,
     distill, benchmark, or build AI/ML training datasets or train any AI/ML model
-    using UniOMR Model Artifacts or their outputs (without restricting ordinary
-    musical, educational, publishing, or commercial sheet-music use of converted
-    .mscz/MusicXML outputs under Section 5).
+    using UniOMR Model Artifacts or runtime internals.
 
 3. NARROW REVOCABLE OFFICIAL-SITE INTERACTIVE BROWSER PERMISSION
 Gregor Eesmaa grants you a strictly revocable, non-exclusive, non-transferable,
@@ -58,15 +56,12 @@ reliability guarantee. Gregor Eesmaa may modify, suspend, revoke access to, or
 permanently discontinue the website or any hosted models at any time without notice
 or liability.
 
-5. UNRESTRICTED MUSICAL USE OF CONVERTED OUTPUTS
-Gregor Eesmaa claims zero copyright or ownership over converted musical notation files
-(.mscz and MusicXML). You retain 100% ownership and may freely edit, publish,
-distribute, and sell them commercially with zero attribution required—subject only
-to (i) any third-party intellectual property rights in your input sheet music and
-(ii) the contractual AI/ML training, benchmarking, dataset-harvesting, and
-model-distillation prohibition in Section 2 and /omr/TERMS.txt. For clarity, this
-never restricts ordinary musical, educational, publishing, or commercial sheet-music
-use or sale.
+5. UNRESTRICTED USER OUTPUTS
+Gregor Eesmaa claims zero copyright, zero restrictions, and zero ownership over
+converted musical notation files (.mscz and MusicXML). You retain 100% unrestricted
+ownership and may freely edit, publish, distribute, sell commercially, or use your
+converted outputs for any purpose with zero attribution required, subject solely to
+any third-party intellectual property rights in your input sheet music.
 
 6. MANDATORY STATUTORY EXCEPTIONS, TDM/AI-TRAINING OPT-OUT & CMI
 Subject strictly to statutory exceptions that are mandatory and non-waivable by

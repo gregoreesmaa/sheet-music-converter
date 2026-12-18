@@ -18,14 +18,12 @@ Copyright © 2026 Gregor Eesmaa (https://bigband.eesmaa.eu). All Rights Reserved
 - Third-Party Dependencies: Upstream open-source dependencies remain governed by
   their own permissive licenses (see THIRD_PARTY_NOTICES.md).
 
-2. Unrestricted Musical Use of Converted Outputs
-------------------------------------------------
-Converted musical notation outputs (.mscz and MusicXML) produced via the official
-tool are yours to edit, publish, distribute, and sell commercially with zero
-attribution required—subject only to third-party rights in the input sheet music
-and the contractual AI/ML training, benchmarking, and model-distillation prohibition
-in MODEL_LICENSE.txt §2 and /omr/TERMS.txt §2(c); this never restricts ordinary
-musical or commercial sheet-music use or sale.
+2. Unrestricted Converted Outputs
+---------------------------------
+Converted musical notation outputs (.mscz and MusicXML) are 100% unrestricted for
+any purpose—including editing, publishing, distributing, and commercial use and sale,
+with zero attribution required—subject solely to third-party rights in the input
+sheet music.
 
 3. No Obligation to Maintain or Continue Service
 ------------------------------------------------
