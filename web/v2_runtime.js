@@ -550,7 +550,7 @@ export function computeSafeWebGpuMaxDim({
   const peakConvBytes = Math.ceil(b4pPixels * maxStageBytesPerPx);
   const allowsB4p = peakConvBytes <= safariConvCap && (cappedAttnFits || safeMaxPixelsAttn >= b4pPixels);
 
-  const stage1BudgetBytes = manifest ? safariConvCap : Math.floor(storageLimit * 0.90);
+  const stage1BudgetBytes = Math.floor(storageLimit * 0.90);
   const safeMaxPixelsStage1 = Math.max(
     patchArea,
     Math.floor(stage1BudgetBytes / maxStageBytesPerPx),
