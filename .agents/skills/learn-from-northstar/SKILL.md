@@ -30,7 +30,7 @@ description: >-
 10. **Log `--raw-decode` heuristic debt (`Δ_heur`) on every promotion candidate:** Run both guarded and `--raw-decode` inference and report `Δ_heur = NS_guarded - NS_raw` on every promotion candidate so inference-time guards never silently mask model capability regressions.
 11. **Hyperparameter Discipline (Differentiable-First or Mandatory HPO):** Whenever a Bucket A (model/training) or Bucket C (inference) fix introduces a new hyperparameter (loss weight, probability, temperature, threshold, scaling factor), first evaluate whether it can be made **differentiable** and learned during training (with stability clamps); if not differentiable, wire it into **in-training online HPO** (`--online-hpo-every` / `--online-hpo-arms` / `DeficitJitController`) or **post-training decode HPO** (`EXP-HPO-01..04`) so it is actively optimized in every training session.
 12. **Anti-Whack-a-Mole & Band-Aid Sunset Discipline (MANDATORY):** Never stack surface Bucket B/C workarounds on a recurring failure mode. Every scout and synthesis pass MUST enforce the **Anti-Whack-a-Mole & Recurrence Escalation Protocol** below and prune obsolete `# TEMPORARY-BAND-AID(...)` patches once upstream root causes are fixed.
-13. **Strongest-Model Requirement for All Learning Scouts (MANDATORY):** Every forensic learning subagent — both the **6 core forensic scouts (Step 2)** and the **up-to-3 weakest-works visual eyeball subagents (Step 2b)** — MUST run on the **strongest available model (`Model="pro"`, or `Model="inherit"` only when the coordinator is already on the strongest tier; NEVER `flash` or `flash_lite`)**. Deep root-cause attribution across music notation, visual score inspection, token streams, and MusicXML diffs requires maximum reasoning and visual acuity.
+13. **Strongest-Model Requirement for All Learning Scouts (MANDATORY):** Every forensic learning subagent — both the **6 core forensic scouts (Step 2)** and the **up-to-3 weakest-works visual eyeball subagents (Step 2b)** — MUST run on the **strongest available model tier** (use `Model="inherit"` when the coordinator is already on the strongest model, or the top reasoning tier e.g. `Model="pro"` — **NEVER** downgrade to a lighter/faster tier such as `flash` or `flash_lite`). Deep root-cause attribution across music notation, visual score inspection, token streams, and MusicXML diffs requires maximum reasoning and visual acuity.
 
 ---
 
@@ -54,9 +54,9 @@ Present a compact comparison table benchmarking **Previous UniOMR Iter(s) → Cu
 
 ---
 
-## Step 2 — Mandatory 6-Scout Parallel CPU Forensic Swarm (Strongest Model Only)
+## Step 2 — Mandatory 6-Scout Parallel CPU Forensic Swarm (Strongest Model Tier Only)
 
-Spawn **6 parallel read-only CPU subagents** (`typeName: "self"`, **`Model="pro"` — strongest model mandatory; NEVER `flash` or `flash_lite`**, explicit constraint: *STRICTLY READ-ONLY, ZERO FILE EDITS, CPU-only*). Each scout MUST cite exact piece IDs, measured deltas, and visual/token evidence, and MUST run **Recurrence Detection** (see protocol below) against the last `>= 2` NorthStar ledgers / `OUTCOME.md` files before proposing any fix:
+Spawn **6 parallel read-only CPU subagents** (`typeName: "self"`, **strongest available model tier mandatory — e.g. `Model="inherit"` if coordinator is on the strongest model or top tier `Model="pro"`; NEVER downgrade to lighter/faster tiers**, explicit constraint: *STRICTLY READ-ONLY, ZERO FILE EDITS, CPU-only*). Each scout MUST cite exact piece IDs, measured deltas, and visual/token evidence, and MUST run **Recurrence Detection** (see protocol below) against the last `>= 2` NorthStar ledgers / `OUTCOME.md` files before proposing any fix:
 
 1. **Scout 1 — `CDR`/`RWP` `CFR` & MusicXML Export / CER Alignment Autopsy:**
    - Inspect every `CDR` and `RWP` catastrophic failure (`CFR`) and worst-scoring outlier; eyeball input PNGs (`read_file`) alongside predicted `beKern`, exported MusicXML, and GT MusicXML.
@@ -77,9 +77,9 @@ Spawn **6 parallel read-only CPU subagents** (`typeName: "self"`, **`Model="pro"
    - Run/read `omr_northstar.compare` piece-by-piece differentials against every evaluated competitor (`homr`, `Audiveris`, `oemer`, etc.).
    - Isolate the exact pieces, domains, and axes where competitors still beat UniOMR — and diagnose **why** (layout/staff-count stability, archival contrast robustness, expressive symbols, MusicXML validity, or negative-control rejection).
 
-## Step 2b — Absolute Weakest-Works Visual Eyeball Swarm (MANDATORY, Up to 3 Subagents, Strongest Model Only)
+## Step 2b — Absolute Weakest-Works Visual Eyeball Swarm (MANDATORY, Up to 3 Subagents, Strongest Model Tier Only)
 
-In addition to comparing regressions against previous iterations, **ALWAYS** pick out the **absolute weakest-scoring works across all 4 domains** (`CDR`, `RWP`, `ALS`, `HWM` — regardless of whether they regressed vs the prior iter!) and spawn **up to 3 parallel read-only CPU subagents** (**`Model="pro"` — strongest model mandatory; NEVER `flash` or `flash_lite`**, partitioned cleanly by work/domain so each subagent inspects unique works with zero overlap):
+In addition to comparing regressions against previous iterations, **ALWAYS** pick out the **absolute weakest-scoring works across all 4 domains** (`CDR`, `RWP`, `ALS`, `HWM` — regardless of whether they regressed vs the prior iter!) and spawn **up to 3 parallel read-only CPU subagents** (**strongest available model tier mandatory — e.g. `Model="inherit"` if coordinator is on the strongest model or top tier `Model="pro"`; NEVER downgrade to lighter/faster tiers**, partitioned cleanly by work/domain so each subagent inspects unique works with zero overlap):
 - Visually **eyeball the actual input PNGs (`read_file`)** alongside GT MusicXML, predicted `beKern`, and exported MusicXML.
 - Diagnose **why** each weakest work scores poorly in absolute terms (e.g., dense 20–52 staff layout, handwriting ink/spacing, unusual notation/clefs/tuplets/repeats, OCR/layout misses, compiler/schema gaps).
 - Propose concrete, non-whack-a-mole **next-iteration improvements** (data, architecture, representation, inference, or compiler) ranked by expected Q/NS lift.
