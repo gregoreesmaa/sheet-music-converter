@@ -1056,6 +1056,9 @@ export async function runV2DynamicDecodeLoop({
     feeds[`cross_k_${i}`] = crossKv[`cross_k_${i}`];
     feeds[`cross_v_${i}`] = crossKv[`cross_v_${i}`];
   }
+  if (crossKv?.mem_y_norm && (!Array.isArray(decoderSession?.inputNames) || decoderSession.inputNames.includes('mem_y_norm'))) {
+    feeds.mem_y_norm = crossKv.mem_y_norm;
+  }
 
   const tokenIds = [];
   const emittedTokens = [];
@@ -1455,6 +1458,9 @@ export async function runV2NpuStaticDecodeLoop({
     presentVKeys[i] = `present_v_${i}`;
     feeds[`cross_k_${i}`] = crossKv[`cross_k_${i}`];
     feeds[`cross_v_${i}`] = crossKv[`cross_v_${i}`];
+  }
+  if (crossKv?.mem_y_norm && (!Array.isArray(decoderSession?.inputNames) || decoderSession.inputNames.includes('mem_y_norm'))) {
+    feeds.mem_y_norm = crossKv.mem_y_norm;
   }
 
   const tokenIds = [];

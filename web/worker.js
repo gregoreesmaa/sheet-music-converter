@@ -3771,6 +3771,9 @@ async function warmupWebGpuSessions(ort, encSession, decSession, vocab, target =
       feed1[`cross_k_${i}`] = activeCrossKv[`cross_k_${i}`];
       feed1[`cross_v_${i}`] = activeCrossKv[`cross_v_${i}`];
     }
+    if (encOut?.mem_y_norm && (!Array.isArray(decSession?.inputNames) || decSession.inputNames.includes('mem_y_norm'))) {
+      feed1.mem_y_norm = encOut.mem_y_norm;
+    }
     decOut1 = await decSession.run(feed1);
 
     // 3. Minimal T=4 MTP-4 decoder run (only when mtpK >= 2 and staticDecT !== 1)
@@ -3788,6 +3791,9 @@ async function warmupWebGpuSessions(ort, encSession, decSession, vocab, target =
       for (let i = 0; i < nCrossBanks; i++) {
         feed4[`cross_k_${i}`] = activeCrossKv[`cross_k_${i}`];
         feed4[`cross_v_${i}`] = activeCrossKv[`cross_v_${i}`];
+      }
+      if (encOut?.mem_y_norm && (!Array.isArray(decSession?.inputNames) || decSession.inputNames.includes('mem_y_norm'))) {
+        feed4.mem_y_norm = encOut.mem_y_norm;
       }
       decOut4 = await decSession.run(feed4);
     }
@@ -3864,7 +3870,9 @@ async function handleInit(msg = {}) {
     ort = mod.default || mod;
     state.ort = ort;
     ort.env.logLevel = 'error';
-    ort.env.wasm.wasmPaths = ORT_LOCAL_BASE;
+    ort.env.wasm.wasmPaths = (typeof self !== 'undefined' && self.location?.href)
+      ? new URL(ORT_LOCAL_BASE, self.location.href).href
+      : ORT_LOCAL_BASE;
     ort.env.wasm.simd = true;
     const hw = typeof navigator !== 'undefined' && navigator.hardwareConcurrency
       ? navigator.hardwareConcurrency
