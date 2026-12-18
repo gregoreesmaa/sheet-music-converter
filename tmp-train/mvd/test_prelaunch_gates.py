@@ -1515,3 +1515,119 @@ def test_compute_effective_sp_tableaux_52_gear1_fails_gear2_passes() -> None:
     assert pg.compute_effective_sp(0.0, 3508, 2480) == 0.0
     assert pg.compute_effective_sp(12.0, 0, 2480) == 0.0
     assert pg.compute_effective_sp(12.0, 3508, 2480, max_dim=0) == 0.0
+
+
+# ---------------------------------------------------------------------------
+# VARIANCE.md v6.5 Pre-Launch Contract Gate (iter39+)
+# ---------------------------------------------------------------------------
+
+
+def test_variance_v65_contract_symbol_soup_orch_stack_parts_and_sim2real() -> None:
+    from types import SimpleNamespace
+
+    # 1. Backward-compatible default (symbol_soup=0, strict_iter39_plus=False) passes
+    legacy_args = SimpleNamespace(
+        online_jit_render=True,
+        online_jit_hwsim_max_parts=52,
+        online_jit_symbol_soup_prob=0.0,
+    )
+    rep_legacy = pg.check_variance_v65_contract(legacy_args, strict_iter39_plus=False)
+    assert rep_legacy["passed"] is True
+    assert rep_legacy["orch_stack_prob"] == pytest.approx(0.05)
+    assert rep_legacy["hwsim_max_parts"] == 52
+
+    # 2. strict_iter39_plus=True rejects 0.0 symbol_soup_prob (starvation)
+    with pytest.raises(pg.PrelaunchGateError, match="online_jit_symbol_soup_prob"):
+        pg.check_variance_v65_contract(legacy_args, strict_iter39_plus=True)
+
+    # 3. Non-zero symbol_soup_prob outside [0.02, 0.08] fails even when strict_iter39_plus=False
+    for bad_soup in (0.005, 0.019, 0.081, 0.15, -0.01):
+        with pytest.raises(pg.PrelaunchGateError, match="online_jit_symbol_soup_prob"):
+            pg.check_variance_v65_contract({"online_jit_symbol_soup_prob": bad_soup})
+
+    # 4. Boundary values [0.02, 0.08] pass under strict_iter39_plus=True
+    for ok_soup in (0.02, 0.04, 0.08):
+        rep = pg.check_variance_v65_contract(
+            {
+                "online_jit_symbol_soup_prob": ok_soup,
+                "orch_stack_prob": 0.05,
+                "online_jit_hwsim_max_parts": 24,
+            },
+            strict_iter39_plus=True,
+        )
+        assert rep["passed"] is True
+        assert rep["online_jit_symbol_soup_prob"] == pytest.approx(ok_soup)
+
+    # 5. orch_stack_prob <= 0 fails
+    for bad_orch in (0.0, -0.05):
+        with pytest.raises(pg.PrelaunchGateError, match="orch_stack_prob"):
+            pg.check_variance_v65_contract(
+                {"online_jit_symbol_soup_prob": 0.04, "orch_stack_prob": bad_orch, "hwsim_max_parts": 52}
+            )
+
+    # 6. hwsim_max_parts < 24 fails
+    with pytest.raises(pg.PrelaunchGateError, match="hwsim_max_parts"):
+        pg.check_variance_v65_contract(
+            {"online_jit_symbol_soup_prob": 0.04, "orch_stack_prob": 0.05, "hwsim_max_parts": 16}
+        )
+
+    # 7. Sim2Real anchor guard: refined_frac <= 0.65 (raw anchor >= 0.35) passes; > 0.65 fails
+    rep_s2r_ok = pg.check_variance_v65_contract(
+        {
+            "online_jit_symbol_soup_prob": 0.04,
+            "orch_stack_prob": 0.05,
+            "hwsim_max_parts": 52,
+            "sim2real_refined_frac": 0.65,
+        },
+        strict_iter39_plus=True,
+    )
+    assert rep_s2r_ok["passed"] is True
+    assert rep_s2r_ok["sim2real_active"] is True
+    assert rep_s2r_ok["sim2real_raw_anchor_frac"] == pytest.approx(0.35)
+
+    with pytest.raises(pg.PrelaunchGateError, match="Sim2Real raw hw-score-sim anchor fraction"):
+        pg.check_variance_v65_contract(
+            {
+                "online_jit_symbol_soup_prob": 0.04,
+                "orch_stack_prob": 0.05,
+                "hwsim_max_parts": 52,
+                "sim2real_refined_frac": 0.70,
+            }
+        )
+
+    # Refined shards configured with explicit raw anchor >= 0.35 passes; < 0.35 or omitted fails
+    rep_shards_ok = pg.check_variance_v65_contract(
+        {
+            "sim2real_refined_shards": ["hw_sim_refined_v1.tar"],
+            "sim2real_raw_anchor_frac": 0.40,
+        }
+    )
+    assert rep_shards_ok["passed"] is True
+
+    with pytest.raises(pg.PrelaunchGateError, match="Sim2Real refined shards configured without"):
+        pg.check_variance_v65_contract({"sim2real_refined_shards": ["hw_sim_refined_v1.tar"]})
+
+    # strict=False returns structured errors without raising
+    rep_ns = pg.check_variance_v65_contract(
+        {
+            "online_jit_symbol_soup_prob": 0.12,
+            "orch_stack_prob": 0.0,
+            "hwsim_max_parts": 12,
+            "sim2real_refined_frac": 0.80,
+        },
+        strict=False,
+    )
+    assert rep_ns["passed"] is False
+    assert len(rep_ns["errors"]) == 4
+
+    # 8. Wired through run_prelaunch_gate when args is provided
+    tiny = _make_tiny_v2().train()
+    opt = train_uni_v2.build_optimizer_v2(tiny, optimizer_name="adamw", lr=1e-3, weight_decay=0.01)
+    bad_v65_args = SimpleNamespace(
+        online_jit_render=True,
+        online_jit_hwsim_max_parts=52,
+        fullpage_max_dim=1280,
+        online_jit_symbol_soup_prob=0.12,
+    )
+    with pytest.raises(pg.PrelaunchGateError, match="online_jit_symbol_soup_prob"):
+        pg.run_prelaunch_gate(model=tiny, opt=opt, steps=5000, args=bad_v65_args)

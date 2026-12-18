@@ -321,3 +321,101 @@ def test_v5_10d_hygiene_wires_to_p0_and_strict_exit_2(tmp_path: Path) -> None:
         "--no-check-pixels",
     ])
     assert rc == 2
+
+
+def test_v65_rare_token_coverage_and_sim2real_anchor_and_era_gates(tmp_path: Path) -> None:
+    """(f) VARIANCE.md v6.5 rare BigBand/piano token coverage & Sim2Real >=35% anchor + 18c-21c era gates."""
+    rich_bekern = (
+        "<schema:full> <staff-def> clef-G-2-15ma key+0 time-4-4 "
+        "<slash-start> quarter <slash-stop> "
+        "pedal-start quarter C 4 pedal-stop mrep-1 nav-segno nav-coda bar "
+        "<harm> @0 Cmaj7"
+    )
+
+    # 1. Passing manifest: all 6 rare token families present + 40% raw hw_sim anchor + 60% 20c_21c era
+    pass_rows: List[Dict[str, Any]] = []
+    for i in range(10):
+        is_refined = i < 6  # 6 refined + 4 raw = 40% raw hw_sim anchor (>= 35%)
+        era = "20c_21c" if i < 6 else ("19c" if i < 8 else "<=18c")  # 60% 20c_21c (in [50%, 65%])
+        pass_rows.append(
+            _make_clean_row(
+                i,
+                domain="hw_sim",
+                bekerns=[rich_bekern],
+                extra={
+                    "era": era,
+                    "sim2real_refined": is_refined,
+                    "generator": "epe_ink_refiner@1.0" if is_refined else "hw-score-sim@5e21161",
+                },
+            )
+        )
+
+    rep_pass = ahv.audit_rows(
+        pass_rows,
+        check_v65=True,
+        check_pixels=False,
+        min_distribution_rows=100,
+    )
+    v65_pass = rep_pass["variance_v65_audit"]
+    assert v65_pass["p0_pass"] is True
+    assert v65_pass["all_rare_families_present"] is True
+    assert v65_pass["missing_rare_token_families"] == []
+    assert v65_pass["sim2real"]["has_sim2real_refined"] is True
+    assert v65_pass["sim2real"]["raw_anchor_ratio"] == 0.4
+    assert v65_pass["sim2real"]["raw_anchor_pass"] is True
+    assert v65_pass["sim2real"]["era_floors_pass"] is True
+    assert rep_pass["p0_pass"] is True
+
+    m_pass = tmp_path / "v65_pass.jsonl"
+    m_pass.write_text("\n".join(json.dumps(r) for r in pass_rows) + "\n", encoding="utf-8")
+    rc_pass = ahv.main([str(m_pass), "--check-v65", "--min-distribution-rows", "100", "--no-check-pixels"])
+    assert rc_pass == 0
+
+    # 2. Failing rare-token coverage: missing mrep / <harm> / <slash-start> / pedal- / 15ma / Coda-Segno
+    bare_rows = [_make_clean_row(i, domain="printed") for i in range(4)]
+    # Non-breaking default (check_v65=False): summary reports missing families, p0_pass stays True
+    rep_nonbreaking = ahv.audit_rows(bare_rows, check_v65=False, check_pixels=False, min_distribution_rows=100)
+    assert rep_nonbreaking["p0_pass"] is True
+    assert rep_nonbreaking["variance_v65_audit"]["p0_pass"] is False
+    assert set(rep_nonbreaking["variance_v65_audit"]["missing_rare_token_families"]) == {
+        "mrep",
+        "harm",
+        "slash",
+        "pedal",
+        "ottava_15ma",
+        "coda_segno",
+    }
+
+    # Enforced (check_v65=True): fails P0 and CLI returns Exit 2
+    rep_missing_fail = ahv.audit_rows(bare_rows, check_v65=True, check_pixels=False, min_distribution_rows=100)
+    assert rep_missing_fail["p0_pass"] is False
+    assert "v65_missing_rare_token_families" in {b["code"] for b in rep_missing_fail["p0_blockers"]}
+    m_miss = tmp_path / "v65_missing.jsonl"
+    m_miss.write_text("\n".join(json.dumps(r) for r in bare_rows) + "\n", encoding="utf-8")
+    assert ahv.main([str(m_miss), "--check-v65", "--min-distribution-rows", "100", "--no-check-pixels"]) == 2
+
+    # 3. Failing Sim2Real raw hw_sim anchor ratio (< 35%) and era floor violation
+    bad_s2r_rows: List[Dict[str, Any]] = []
+    for i in range(10):
+        is_refined = i < 8  # 8 refined + 2 raw = 20% raw anchor (< 35% -> FAIL)
+        bad_s2r_rows.append(
+            _make_clean_row(
+                100 + i,
+                domain="hw_sim",
+                bekerns=[rich_bekern],
+                extra={
+                    "era": "<=18c",  # 0% 20c_21c (outside [50%, 65%] -> FAIL)
+                    "sim2real_refined": is_refined,
+                },
+            )
+        )
+    rep_bad_s2r = ahv.audit_rows(bad_s2r_rows, check_v65=True, check_pixels=False, min_distribution_rows=100)
+    p0_codes = {b["code"] for b in rep_bad_s2r["p0_blockers"]}
+    assert "v65_sim2real_raw_anchor_floor" in p0_codes
+    assert "v65_sim2real_era_20c_21c_band" in p0_codes
+    assert rep_bad_s2r["variance_v65_audit"]["sim2real"]["raw_anchor_pass"] is False
+    assert rep_bad_s2r["variance_v65_audit"]["sim2real"]["era_floors_pass"] is False
+
+    m_s2r = tmp_path / "v65_bad_s2r.jsonl"
+    m_s2r.write_text("\n".join(json.dumps(r) for r in bad_s2r_rows) + "\n", encoding="utf-8")
+    assert ahv.main([str(m_s2r), "--check-v65", "--min-distribution-rows", "100", "--no-check-pixels"]) == 2

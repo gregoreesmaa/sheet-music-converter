@@ -483,6 +483,28 @@ _RARE_TAB_TOK_RE = re.compile(r"\b(?:clef-T-\d+|fret-\d+|tuning-guitar-std|tunin
 _RARE_VOICE2_RE = re.compile(r"\bvoice-2\b")
 _RARE_DRUM_NH_RE = re.compile(r"\b(?:nh-x|nh-circle-x)\b")
 
+# VARIANCE.md v6.5 Rare-Token / Symbol-Soup Coverage & Sim2Real Anchor Guard
+SIM2REAL_RAW_ANCHOR_MIN = 0.35
+V65_RARE_TOKEN_FAMILIES: Dict[str, re.Pattern[str]] = {
+    "mrep": re.compile(r"\bmrep-[a-z0-9_-]+\b"),
+    "harm": re.compile(r"<harm>"),
+    "slash": re.compile(r"(?:<slash-start>|<slash-stop>|\bnh-slash\b)"),
+    "pedal": re.compile(r"\bpedal-[a-z0-9_-]+\b"),
+    "ottava_15ma": re.compile(
+        r"(?:\b15ma\b|\b15mb\b|\bclef-[A-G]-\d-15ma\b|\bottava-15(?:ma|mb)\b)",
+        re.IGNORECASE,
+    ),
+    "coda_segno": re.compile(
+        r"(?:\bnav-(?:coda|segno|to-coda|ds-al-coda|ds-al-fine)\b|\bcoda\b|\bsegno\b)",
+        re.IGNORECASE,
+    ),
+}
+_SIM2REAL_REFINED_RE = re.compile(
+    r"(?:sim2real[_-]?refined|hw[_-]?sim[_-]?refined|epe[_-]?ink[_-]?refiner|epe[_-]?refiner)",
+    re.IGNORECASE,
+)
+_SYMBOL_SOUP_RE = re.compile(r"symbol[_-]?soup", re.IGNORECASE)
+
 # G7 corpus-level [P0-Manifest CI] thresholds (VARIANCE.md v6.3)
 PHYS_V7_POLARITY_INV_MAX = 0.04
 PHYS_V7_CLEAN_ANCHOR_MIN = 0.35
@@ -1133,7 +1155,7 @@ def infer_domain(row: Dict[str, Any]) -> str:
         s = raw.strip().lower().replace("-", "_")
         if s in CANONICAL_DOMAINS:
             return s
-        if s in {"synth_hw", "hw_synth", "hw_score_sim"}:
+        if s in {"synth_hw", "hw_synth", "hw_score_sim", "sim2real_refined", "hw_sim_refined", "hw_sim_sim2real"}:
             return "hw_sim"
         if s in {"real_hw_archival", "gold", "real_hw"}:
             return "real_hw_gold"
@@ -1193,7 +1215,16 @@ def infer_era(row: Dict[str, Any], composer_key: str, composer_raw: str) -> str:
                 return "<=18c"
             if s in {"19c", "romantic"}:
                 return "19c"
-            if s in {"20c_21c", "20c", "21c", "modern", "modern_20c_21c", "contemporary"}:
+            if s in {
+                "20c_21c",
+                "20c",
+                "21c",
+                "modern",
+                "modern_20c_21c",
+                "contemporary",
+                "early_20c_1900_1959",
+                "contemporary_1960_2026",
+            }:
                 return "20c_21c"
             if s == "unknown":
                 return "unknown"
@@ -3611,6 +3642,7 @@ def audit_rows(
     anti_fingerprint: bool = False,
     anti_fingerprint_sample_n: int = 400,
     anti_fingerprint_min_group: int = 10,
+    check_v65: bool = False,
     check_pixels: bool = True,
     pixel_sample_n: int = 200,
     canon_sample_n: int = 500,
@@ -5227,6 +5259,19 @@ def audit_rows(
             "p1_warnings": [],
         }
 
+    # -----------------------------------------------------------------------
+    # VARIANCE.md v6.5 Rare-Token / Symbol-Soup Coverage & Sim2Real Anchor Audit
+    # -----------------------------------------------------------------------
+    variance_v65_audit = audit_v65_coverage_and_sim2real(
+        row_list,
+        enforce=bool(check_v65),
+    )
+    if check_v65:
+        for v65v in variance_v65_audit.get("violations", []):
+            vcode = str(v65v.get("code") or "v65_violation")
+            vaxis = int(v65v.get("axis", 3 if "sim2real" in vcode else 1))
+            add_p0(vaxis, vcode, str(v65v.get("message", "")), v65v)
+
     summary: Dict[str, Any] = {
         "name": name,
         "schema_version": "variance_v6.3",
@@ -5340,6 +5385,7 @@ def audit_rows(
         "micro_v6_audit": micro_v6_audit,
         "anti_fingerprint_audit": anti_fingerprint_audit,
         "rare_token_audit": audit_rare_tokens(rows),
+        "variance_v65_audit": variance_v65_audit,
     }
     summary["gap_report"] = build_gap_report(summary)
     return summary
@@ -5474,6 +5520,228 @@ def audit_rare_tokens(
     }
 
 
+def is_sim2real_refined_row(row: Dict[str, Any]) -> bool:
+    """Return True if a manifest row represents a Sim2Real-refined (EpeInkRefiner) hw_sim page."""
+    if row.get("sim2real_refined") is True:
+        return True
+    hw_meta = row.get("hw_meta")
+    if isinstance(hw_meta, dict):
+        if hw_meta.get("sim2real_refined") is True:
+            return True
+        if _SIM2REAL_REFINED_RE.search(str(hw_meta.get("refiner") or "")):
+            return True
+    for key in ("domain", "generator", "source_id", "stage", "sim2real_stage"):
+        val = row.get(key)
+        if isinstance(val, str) and val and _SIM2REAL_REFINED_RE.search(val):
+            return True
+    return False
+
+
+def audit_v65_coverage_and_sim2real(
+    rows: Sequence[Dict[str, Any]],
+    *,
+    enforce: bool = False,
+) -> Dict[str, Any]:
+    """VARIANCE.md v6.5 Rare-Token / Symbol-Soup Coverage & Sim2Real Anchor Check.
+
+    Non-breaking summary metric by default; enforced as [P0] Exit 2 when ``--check-v65``
+    (``enforce=True``) is enabled:
+      1. Checks presence of rare BigBand/piano token families (``mrep-``, ``<harm>``,
+         ``<slash-start>``/``nh-slash``, ``pedal-``, ``15ma``, ``Coda``/``Segno``).
+      2. If any ``sim2real_refined`` rows are present in the manifest, verifies that:
+         - raw ``hw_sim`` anchor ratio is ``>= 35%`` of the combined ``hw_sim`` pool, and
+         - ``18c-21c`` era floors still hold (``era=unknown <= 5%`` and known-era
+           ``20c_21c`` share in ``[50%, 65%]``).
+    """
+    total = len(rows)
+    n_music_rows = 0
+    symbol_soup_rows = 0
+    family_counts: Counter[str] = Counter()
+
+    n_sim2real_refined = 0
+    n_raw_hw_sim = 0
+    hw_sim_era_counts: Counter[str] = Counter()
+
+    for row in rows:
+        dom = infer_domain(row)
+        is_nc = (dom == "neg_control") or bool(row.get("is_negative_control"))
+
+        # Track symbol_soup provenance
+        if row.get("is_symbol_soup") is True or any(
+            isinstance(row.get(k), str) and _SYMBOL_SOUP_RE.search(str(row.get(k)))
+            for k in ("generator", "source_id", "style", "source")
+        ):
+            symbol_soup_rows += 1
+
+        # Track Sim2Real refined vs raw hw_sim anchor pool & era distribution
+        is_refined = is_sim2real_refined_row(row)
+        if is_refined or dom in SYNTH_HW_DOMAINS:
+            if is_refined:
+                n_sim2real_refined += 1
+            else:
+                n_raw_hw_sim += 1
+            comp_raw = str(row.get("composer") or "")
+            comp_key = _norm_composer(comp_raw) if "_norm_composer" in globals() else comp_raw.strip().lower()
+            era = infer_era(row, comp_key, comp_raw)
+            hw_sim_era_counts[era] += 1
+
+        if is_nc:
+            continue
+        n_music_rows += 1
+
+        raw_bk = row.get("bekerns")
+        sys_texts: List[str] = []
+        if isinstance(raw_bk, str):
+            sys_texts = [raw_bk]
+        elif isinstance(raw_bk, (list, tuple)):
+            for entry in raw_bk:
+                if isinstance(entry, str) and entry:
+                    resolved = resolve_bekern_entry(entry)
+                    sys_texts.append(resolved if resolved else entry)
+        joined = "\n".join(sys_texts)
+
+        for fam_name, pat in V65_RARE_TOKEN_FAMILIES.items():
+            if pat.search(joined):
+                family_counts[fam_name] += 1
+
+    missing_families = [
+        fam for fam in V65_RARE_TOKEN_FAMILIES if n_music_rows > 0 and family_counts.get(fam, 0) == 0
+    ]
+
+    violations: List[Dict[str, Any]] = []
+    if missing_families:
+        violations.append(
+            {
+                "axis": 1,
+                "code": "v65_missing_rare_token_families",
+                "missing_families": list(missing_families),
+                "message": (
+                    f"VARIANCE.md v6.5 missing rare BigBand/piano token families "
+                    f"({len(missing_families)}/{len(V65_RARE_TOKEN_FAMILIES)}): "
+                    f"{', '.join(missing_families)}."
+                ),
+            }
+        )
+
+    n_hw_sim_total = n_raw_hw_sim + n_sim2real_refined
+    has_sim2real = n_sim2real_refined > 0
+    raw_anchor_ratio: Optional[float] = (
+        (n_raw_hw_sim / float(n_hw_sim_total)) if n_hw_sim_total > 0 else None
+    )
+    raw_anchor_pass = True
+    era_floors_pass = True
+    era_unknown_share: Optional[float] = None
+    era_20c_21c_share: Optional[float] = None
+
+    if has_sim2real:
+        if raw_anchor_ratio is None or raw_anchor_ratio < SIM2REAL_RAW_ANCHOR_MIN - 1e-9:
+            raw_anchor_pass = False
+            violations.append(
+                {
+                    "axis": 3,
+                    "code": "v65_sim2real_raw_anchor_floor",
+                    "raw_hw_sim_rows": n_raw_hw_sim,
+                    "sim2real_refined_rows": n_sim2real_refined,
+                    "total_hw_sim_pool": n_hw_sim_total,
+                    "raw_anchor_ratio": round(raw_anchor_ratio or 0.0, 6),
+                    "min_required": SIM2REAL_RAW_ANCHOR_MIN,
+                    "message": (
+                        f"VARIANCE.md v6.5 Sim2Real raw hw_sim anchor ratio is "
+                        f"{(raw_anchor_ratio or 0.0) * 100:.2f}% ({n_raw_hw_sim}/{n_hw_sim_total}) "
+                        f"< {SIM2REAL_RAW_ANCHOR_MIN * 100:.0f}% floor."
+                    ),
+                }
+            )
+
+        era_unknown_share = hw_sim_era_counts.get("unknown", 0) / float(n_hw_sim_total)
+        if era_unknown_share > ERA_UNKNOWN_CAP + 1e-9:
+            era_floors_pass = False
+            violations.append(
+                {
+                    "axis": 3,
+                    "code": "v65_sim2real_era_unknown_cap",
+                    "era_unknown_share": round(era_unknown_share, 6),
+                    "max_allowed": ERA_UNKNOWN_CAP,
+                    "message": (
+                        f"VARIANCE.md v6.5 Sim2Real hw_sim pool `era=unknown` is "
+                        f"{era_unknown_share * 100:.2f}% (> {ERA_UNKNOWN_CAP * 100:.1f}% cap)."
+                    ),
+                }
+            )
+
+        known_hw_sim = n_hw_sim_total - hw_sim_era_counts.get("unknown", 0)
+        if known_hw_sim > 0:
+            era_20c_21c_share = hw_sim_era_counts.get("20c_21c", 0) / float(known_hw_sim)
+            if (
+                era_20c_21c_share < SYNTH_HW_ERA_20C_21C_MIN - 1e-9
+                or era_20c_21c_share > SYNTH_HW_ERA_20C_21C_MAX + 1e-9
+            ):
+                era_floors_pass = False
+                violations.append(
+                    {
+                        "axis": 3,
+                        "code": "v65_sim2real_era_20c_21c_band",
+                        "era_20c_21c_share": round(era_20c_21c_share, 6),
+                        "min_allowed": SYNTH_HW_ERA_20C_21C_MIN,
+                        "max_allowed": SYNTH_HW_ERA_20C_21C_MAX,
+                        "message": (
+                            f"VARIANCE.md v6.5 Sim2Real hw_sim pool `20c_21c` share is "
+                            f"{era_20c_21c_share * 100:.2f}% (outside "
+                            f"[{SYNTH_HW_ERA_20C_21C_MIN * 100:.0f}%, {SYNTH_HW_ERA_20C_21C_MAX * 100:.0f}%] band)."
+                        ),
+                    }
+                )
+        else:
+            era_floors_pass = False
+            violations.append(
+                {
+                    "axis": 3,
+                    "code": "v65_sim2real_era_20c_21c_band",
+                    "era_20c_21c_share": 0.0,
+                    "min_allowed": SYNTH_HW_ERA_20C_21C_MIN,
+                    "max_allowed": SYNTH_HW_ERA_20C_21C_MAX,
+                    "message": (
+                        "VARIANCE.md v6.5 Sim2Real hw_sim pool has 0 known-era rows "
+                        "(cannot satisfy 18c-21c era floors)."
+                    ),
+                }
+            )
+
+    return {
+        "schema_version": "variance_v6.5",
+        "enforced": bool(enforce),
+        "row_count": total,
+        "music_row_count": n_music_rows,
+        "symbol_soup_rows": symbol_soup_rows,
+        "rare_token_families": {
+            fam: {
+                "count": int(family_counts.get(fam, 0)),
+                "share": _pct(family_counts.get(fam, 0), n_music_rows),
+                "present": family_counts.get(fam, 0) > 0,
+            }
+            for fam in V65_RARE_TOKEN_FAMILIES
+        },
+        "missing_rare_token_families": missing_families,
+        "all_rare_families_present": len(missing_families) == 0,
+        "sim2real": {
+            "has_sim2real_refined": has_sim2real,
+            "sim2real_refined_rows": n_sim2real_refined,
+            "raw_hw_sim_rows": n_raw_hw_sim,
+            "total_hw_sim_pool": n_hw_sim_total,
+            "raw_anchor_ratio": round(raw_anchor_ratio, 6) if raw_anchor_ratio is not None else None,
+            "raw_anchor_min": SIM2REAL_RAW_ANCHOR_MIN,
+            "raw_anchor_pass": raw_anchor_pass,
+            "era_distribution": _dist_dict(hw_sim_era_counts, n_hw_sim_total),
+            "era_unknown_share": round(era_unknown_share, 6) if era_unknown_share is not None else None,
+            "era_20c_21c_share": round(era_20c_21c_share, 6) if era_20c_21c_share is not None else None,
+            "era_floors_pass": era_floors_pass,
+        },
+        "p0_pass": len(violations) == 0,
+        "violation_count": len(violations),
+        "violations": violations,
+    }
+
+
 def load_jsonl(path: Path) -> List[Dict[str, Any]]:
     rows: List[Dict[str, Any]] = []
     with path.open("r", encoding="utf-8", errors="replace") as f:
@@ -5573,6 +5841,26 @@ def render_markdown(report: Dict[str, Any]) -> str:
                 f"- **Anti-Fingerprinting G9 / G6 FFT (`n={af.get('n_visual_extracted', 0)}`):** "
                 f"{af_verdict} | p0_violations={af.get('p0_violation_count', 0)} | "
                 f"FFT HF/MF IQR={iqr_str}"
+            )
+        v65 = sec.get("variance_v65_audit")
+        if isinstance(v65, dict) and (
+            v65.get("enforced")
+            or v65.get("sim2real", {}).get("has_sim2real_refined")
+            or v65.get("symbol_soup_rows", 0) > 0
+        ):
+            v65_verdict = "PASS" if v65.get("p0_pass", True) else "FAIL"
+            s2r = v65.get("sim2real", {})
+            anchor_str = (
+                f"{s2r.get('raw_anchor_ratio') * 100:.1f}%"
+                if isinstance(s2r.get("raw_anchor_ratio"), (int, float))
+                else "n/a"
+            )
+            lines.append(
+                f"- **VARIANCE v6.5 (Rare Tokens / Symbol-Soup / Sim2Real):** {v65_verdict} | "
+                f"missing_families={len(v65.get('missing_rare_token_families', []))} | "
+                f"symbol_soup={v65.get('symbol_soup_rows', 0):,} | "
+                f"sim2real_refined={s2r.get('sim2real_refined_rows', 0):,} "
+                f"(raw_anchor={anchor_str})"
             )
         if sec.get("p0_blockers"):
             lines.append("- **[P0] Hard Blockers (Exit 2):**")
@@ -5817,6 +6105,11 @@ def main(argv: Optional[List[str]] = None) -> int:
         default=10,
         help="Minimum samples per class for G9 probe/NMI evaluation (default 10).",
     )
+    ap.add_argument(
+        "--check-v65",
+        action="store_true",
+        help="Enforce VARIANCE.md v6.5 rare BigBand/piano token family presence & Sim2Real >=35%% raw hw_sim anchor + 18c-21c era floors (Exit 2 on failure).",
+    )
     ap.add_argument("--no-check-pixels", action="store_true", help="Disable PIL pixel-hygiene spot check on local files.")
     ap.add_argument("--pixel-sample-n", type=int, default=200, help="Max local images to spot-check for pixel hygiene.")
     ap.add_argument("--canon-sample-n", type=int, default=500, help="Max rows to spot-check for bekern_canon idempotency.")
@@ -5865,6 +6158,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     any_joint_p0_fail = False
     any_v6_p0_fail = False
     any_af_p0_fail = False
+    any_v65_p0_fail = False
 
     effective_v6_micro = args.v6_micro if args.v6_micro is not None else ("strict" if args.strict else "warn")
 
@@ -5885,6 +6179,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         anti_fingerprint=bool(args.anti_fingerprint),
         anti_fingerprint_sample_n=int(args.anti_fingerprint_sample_n),
         anti_fingerprint_min_group=int(args.anti_fingerprint_min_group),
+        check_v65=bool(args.check_v65),
         check_pixels=not args.no_check_pixels,
         pixel_sample_n=args.pixel_sample_n,
         canon_sample_n=args.canon_sample_n,
@@ -5913,6 +6208,8 @@ def main(argv: Optional[List[str]] = None) -> int:
                 any_v6_p0_fail = True
             if not rep.get("anti_fingerprint_audit", {}).get("p0_pass", True):
                 any_af_p0_fail = True
+            if not rep.get("variance_v65_audit", {}).get("p0_pass", True):
+                any_v65_p0_fail = True
         else:
             # In multi-manifest mode, corpus-ratio & joint-coverage P0 gates are evaluated on COMBINED_ALL_MANIFESTS;
             # only non-ratio per-row P0 blockers on individual shards fail directly.
@@ -5924,6 +6221,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                     and not code.startswith("joint_v4_")
                     and not code.startswith("v5_t2_")
                     and not code.startswith("v5_t3_")
+                    and not code.startswith("v65_")
                     and not code.startswith("g9_")
                     and code != "micro_v6_dead_knob_entropy"
                 ):
@@ -5946,6 +6244,8 @@ def main(argv: Optional[List[str]] = None) -> int:
             any_v6_p0_fail = True
         if not combined.get("anti_fingerprint_audit", {}).get("p0_pass", True):
             any_af_p0_fail = True
+        if not combined.get("variance_v65_audit", {}).get("p0_pass", True):
+            any_v65_p0_fail = True
 
     full_report: Dict[str, Any] = {
         "manifests": manifest_reports,
@@ -5981,6 +6281,8 @@ def main(argv: Optional[List[str]] = None) -> int:
     if any_stream_p0_fail:
         return 2
     if args.anti_fingerprint and any_af_p0_fail:
+        return 2
+    if args.check_v65 and any_v65_p0_fail:
         return 2
     if args.tier1_only:
         target_sec = combined if combined is not None else next(iter(manifest_reports.values()), None)

@@ -359,6 +359,193 @@ def check_high_staff_and_acuity_contract(
 
 
 # ---------------------------------------------------------------------------
+# VARIANCE.md v6.5 Pre-Launch Contract Gate (iter39+)
+# ---------------------------------------------------------------------------
+
+V65_SYMBOL_SOUP_PROB_MIN: float = 0.02
+V65_SYMBOL_SOUP_PROB_MAX: float = 0.08
+V65_DEFAULT_ORCH_STACK_PROB: float = 0.05
+V65_HWSIM_MAX_PARTS_MIN: int = 24
+V65_DEFAULT_HWSIM_MAX_PARTS: int = 52
+V65_SIM2REAL_RAW_ANCHOR_MIN: float = 0.35
+
+
+def _has_arg_or_key(obj: Any, name: str) -> bool:
+    if obj is None:
+        return False
+    if isinstance(obj, Mapping):
+        return name in obj
+    return hasattr(obj, name)
+
+
+def check_variance_v65_contract(
+    cfg_or_args: Any,
+    *,
+    strict_iter39_plus: bool = False,
+    strict: bool = True,
+) -> Dict[str, Any]:
+    """Enforce VARIANCE.md v6.5 compliance gates on training config/args before iter39+ launch.
+
+    Checks:
+      1. ``online_jit_symbol_soup_prob`` (or ``symbol_soup_prob``): when ``> 0`` or
+         ``strict_iter39_plus=True``, must satisfy ``0.02 <= p <= 0.08`` (preventing both
+         0-coverage starvation and >8% musical-prior dilution).
+      2. ``orch_stack_prob`` (or ``online_jit_orch_stack_prob``, default ``0.05`` matching
+         ``AsyncJitRenderPool``): must be ``> 0``.
+      3. ``hwsim_max_parts`` (or ``online_jit_hwsim_max_parts``, default ``52``): must be ``>= 24``.
+      4. Sim2Real anchor guard: when ``sim2real_refined_frac`` (> 0) or refined shards
+         (``sim2real_refined_shards`` / ``sim2real_refined_manifests``) are configured,
+         the raw ``hw-score-sim`` anchor fraction must stay ``>= 0.35``.
+    """
+    failures: List[str] = []
+
+    # 1. online_jit_symbol_soup_prob
+    if _has_arg_or_key(cfg_or_args, "online_jit_symbol_soup_prob"):
+        soup_raw = _get_arg_or_key(cfg_or_args, "online_jit_symbol_soup_prob", 0.0)
+    elif _has_arg_or_key(cfg_or_args, "symbol_soup_prob"):
+        soup_raw = _get_arg_or_key(cfg_or_args, "symbol_soup_prob", 0.0)
+    else:
+        soup_raw = 0.0
+
+    try:
+        soup_prob = float(0.0 if soup_raw is None else soup_raw)
+    except (TypeError, ValueError):
+        soup_prob = float("nan")
+
+    if not math.isfinite(soup_prob) or soup_prob < 0.0:
+        failures.append(
+            f"[Gate VARIANCE v6.5] online_jit_symbol_soup_prob must be finite and >= 0 (got {soup_raw!r})."
+        )
+    elif soup_prob > 0.0 or strict_iter39_plus:
+        if soup_prob < V65_SYMBOL_SOUP_PROB_MIN or soup_prob > V65_SYMBOL_SOUP_PROB_MAX:
+            failures.append(
+                f"[Gate VARIANCE v6.5] online_jit_symbol_soup_prob={soup_prob:.4f} outside "
+                f"[{V65_SYMBOL_SOUP_PROB_MIN:.2f}, {V65_SYMBOL_SOUP_PROB_MAX:.2f}] "
+                f"(prevents 0-coverage starvation and >8% musical-prior dilution)."
+            )
+
+    # 2. orch_stack_prob (> 0, defaulting to 0.05 matching AsyncJitRenderPool when omitted)
+    if _has_arg_or_key(cfg_or_args, "orch_stack_prob"):
+        orch_raw = _get_arg_or_key(cfg_or_args, "orch_stack_prob", None)
+    elif _has_arg_or_key(cfg_or_args, "online_jit_orch_stack_prob"):
+        orch_raw = _get_arg_or_key(cfg_or_args, "online_jit_orch_stack_prob", None)
+    else:
+        orch_raw = V65_DEFAULT_ORCH_STACK_PROB
+
+    try:
+        orch_prob = float(orch_raw) if orch_raw is not None else float("nan")
+    except (TypeError, ValueError):
+        orch_prob = float("nan")
+
+    if not math.isfinite(orch_prob) or orch_prob <= 0.0:
+        failures.append(
+            f"[Gate VARIANCE v6.5] orch_stack_prob must be > 0 (got {orch_raw!r}; "
+            f"AsyncJitRenderPool default is {V65_DEFAULT_ORCH_STACK_PROB:.2f})."
+        )
+
+    # 3. hwsim_max_parts (>= 24)
+    if _has_arg_or_key(cfg_or_args, "online_jit_hwsim_max_parts"):
+        parts_raw = _get_arg_or_key(cfg_or_args, "online_jit_hwsim_max_parts", None)
+    elif _has_arg_or_key(cfg_or_args, "hwsim_max_parts"):
+        parts_raw = _get_arg_or_key(cfg_or_args, "hwsim_max_parts", None)
+    else:
+        parts_raw = V65_DEFAULT_HWSIM_MAX_PARTS
+
+    try:
+        hwsim_max_parts = int(parts_raw) if parts_raw is not None else -1
+    except (TypeError, ValueError):
+        hwsim_max_parts = -1
+
+    if hwsim_max_parts < V65_HWSIM_MAX_PARTS_MIN:
+        failures.append(
+            f"[Gate VARIANCE v6.5] hwsim_max_parts={parts_raw!r} < {V65_HWSIM_MAX_PARTS_MIN} "
+            f"(20+-staff native orchestral/band support requires >= {V65_HWSIM_MAX_PARTS_MIN})."
+        )
+
+    # 4. Sim2Real raw hw-score-sim anchor fraction >= 0.35
+    refined_frac_present = _has_arg_or_key(cfg_or_args, "sim2real_refined_frac")
+    refined_frac_raw = _get_arg_or_key(cfg_or_args, "sim2real_refined_frac", None) if refined_frac_present else None
+
+    raw_anchor_present = _has_arg_or_key(cfg_or_args, "sim2real_raw_anchor_frac") or _has_arg_or_key(
+        cfg_or_args, "hwsim_raw_anchor_frac"
+    )
+    if _has_arg_or_key(cfg_or_args, "sim2real_raw_anchor_frac"):
+        raw_anchor_raw = _get_arg_or_key(cfg_or_args, "sim2real_raw_anchor_frac", None)
+    elif _has_arg_or_key(cfg_or_args, "hwsim_raw_anchor_frac"):
+        raw_anchor_raw = _get_arg_or_key(cfg_or_args, "hwsim_raw_anchor_frac", None)
+    else:
+        raw_anchor_raw = None
+
+    refined_shards = _get_arg_or_key(cfg_or_args, "sim2real_refined_shards", None)
+    if not refined_shards:
+        refined_shards = _get_arg_or_key(cfg_or_args, "sim2real_refined_manifests", None)
+    has_refined_shards = bool(refined_shards)
+
+    sim2real_active = False
+    resolved_raw_anchor_frac: Optional[float] = None
+    resolved_refined_frac: Optional[float] = None
+
+    if refined_frac_raw is not None:
+        try:
+            rf = float(refined_frac_raw)
+        except (TypeError, ValueError):
+            rf = float("nan")
+        if not math.isfinite(rf) or rf < 0.0 or rf > 1.0:
+            failures.append(
+                f"[Gate VARIANCE v6.5] sim2real_refined_frac must be in [0.0, 1.0] (got {refined_frac_raw!r})."
+            )
+        else:
+            resolved_refined_frac = rf
+            if rf > 0.0:
+                sim2real_active = True
+
+    if has_refined_shards:
+        sim2real_active = True
+
+    if sim2real_active:
+        if raw_anchor_raw is not None:
+            try:
+                raf = float(raw_anchor_raw)
+            except (TypeError, ValueError):
+                raf = float("nan")
+            if not math.isfinite(raf) or raf < 0.0 or raf > 1.0:
+                failures.append(
+                    f"[Gate VARIANCE v6.5] sim2real_raw_anchor_frac must be in [0.0, 1.0] (got {raw_anchor_raw!r})."
+                )
+            else:
+                resolved_raw_anchor_frac = raf
+        elif resolved_refined_frac is not None:
+            resolved_raw_anchor_frac = max(0.0, 1.0 - resolved_refined_frac)
+
+        if resolved_raw_anchor_frac is None:
+            failures.append(
+                "[Gate VARIANCE v6.5] Sim2Real refined shards configured without sim2real_refined_frac "
+                "or sim2real_raw_anchor_frac; cannot verify raw hw-score-sim anchor fraction >= 0.35."
+            )
+        elif resolved_raw_anchor_frac < V65_SIM2REAL_RAW_ANCHOR_MIN - 1e-9:
+            failures.append(
+                f"[Gate VARIANCE v6.5] Sim2Real raw hw-score-sim anchor fraction "
+                f"{resolved_raw_anchor_frac:.4f} < {V65_SIM2REAL_RAW_ANCHOR_MIN:.2f} "
+                f"(preserves diversity and prevents refiner-artifact overfitting)."
+            )
+
+    if failures and strict:
+        raise PrelaunchGateError(" | ".join(failures))
+
+    return {
+        "passed": len(failures) == 0,
+        "errors": list(failures),
+        "strict_iter39_plus": bool(strict_iter39_plus),
+        "online_jit_symbol_soup_prob": soup_prob if math.isfinite(soup_prob) else None,
+        "orch_stack_prob": orch_prob if math.isfinite(orch_prob) else None,
+        "hwsim_max_parts": hwsim_max_parts,
+        "sim2real_active": sim2real_active,
+        "sim2real_refined_frac": resolved_refined_frac,
+        "sim2real_raw_anchor_frac": resolved_raw_anchor_frac,
+    }
+
+
+# ---------------------------------------------------------------------------
 # Gate 4.1: Programmatic Head-Bundle Guard
 # ---------------------------------------------------------------------------
 
@@ -1368,11 +1555,16 @@ def run_prelaunch_gate(
 
     report: Dict[str, Any] = {"skipped": False}
 
-    # 0. 20+-Staff & Acuity Contract Gate
+    # 0. 20+-Staff & Acuity Contract Gate + VARIANCE.md v6.5 Contract Gate
     if args is not None:
         report["high_staff_acuity_contract"] = check_high_staff_and_acuity_contract(
             args,
             model=raw,
+            strict=True,
+        )
+        report["variance_v65_contract"] = check_variance_v65_contract(
+            args,
+            strict_iter39_plus=bool(_get_arg_or_key(args, "strict_iter39_plus", False)),
             strict=True,
         )
 
