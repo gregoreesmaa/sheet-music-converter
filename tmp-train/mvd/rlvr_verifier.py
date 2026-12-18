@@ -72,6 +72,8 @@ __all__ = [
     "score_bekern_rollout",
     "compute_grpo_advantages",
     "compute_r_meter",
+    "compute_expr_music_f1",
+    "compute_l3_text_f1",
     "compute_expr_l3_f1",
     "compute_dense_prm_token_rewards",
     "compute_tail_bar_loop_penalty",
@@ -112,8 +114,11 @@ _DUR_BEATS: Dict[str, float] = {
 _METER_TOL = 0.05
 _R_METER_WEIGHT = 0.10
 _EXPR_L3_WEIGHT = 0.12
+_EXPR_MUSIC_SPLIT_WEIGHT = 0.08
+_L3_TEXT_SPLIT_WEIGHT = 0.04
 
-_EXPR_L23_EXACT = frozenset(
+# Closed-set musical expression tokens (dynamics, articulations, hairpins, slurs, <dir>, etc.)
+_EXPR_MUSIC_EXACT = frozenset(
     (
         "fermata",
         "trill",
@@ -123,15 +128,19 @@ _EXPR_L23_EXACT = frozenset(
         "tenuto",
         "marcato",
         "turn",
+        "turn-inv",
         "ped",
         "breath",
         "caesura",
-        "<txt>",
-        "</txt>",
-        "</text_span>",
+        "harmonics",
+        "arp-up",
+        "arp-down",
+        "arp-non",
+        "15-stop",
+        "<dir>",
     )
 )
-_EXPR_L23_PREFIXES = (
+_EXPR_MUSIC_PREFIXES = (
     "dyn-",
     "hairpin-",
     "slur-",
@@ -149,16 +158,29 @@ _EXPR_L23_PREFIXES = (
     "grace-",
     "nav-",
     "tempo-",
-    "lyr-",
+    "tremolo-",
+    "fing-",
 )
+_L3_TEXT_EXACT = frozenset(("<txt>", "</txt>", "</text_span>"))
+_L3_TEXT_PREFIXES = ("lyr-", "@", "v=")
+_EXPR_L23_EXACT = _EXPR_MUSIC_EXACT | _L3_TEXT_EXACT
+_EXPR_L23_PREFIXES = _EXPR_MUSIC_PREFIXES + ("lyr-",)
 try:
     import bekern_full as _bf_mod  # type: ignore[import-not-found]
-    _BF_EXPR_L23_TOKENS: frozenset[str] = frozenset(
+    _BF_EXPR_L2_TOKENS: frozenset[str] = frozenset(
         tok
         for tok, tid in _bf_mod.FULL_TOKEN_TO_ID.items()
-        if _bf_mod.TOKEN_LAYER_ID[tid] in (2, 3)
+        if _bf_mod.TOKEN_LAYER_ID[tid] == 2
     )
+    _BF_L3_TEXT_TOKENS: frozenset[str] = frozenset(
+        tok
+        for tok, tid in _bf_mod.FULL_TOKEN_TO_ID.items()
+        if _bf_mod.TOKEN_LAYER_ID[tid] == 3 and tok != "<dir>"
+    )
+    _BF_EXPR_L23_TOKENS: frozenset[str] = _BF_EXPR_L2_TOKENS | _BF_L3_TEXT_TOKENS | frozenset(("<dir>",))
 except Exception:
+    _BF_EXPR_L2_TOKENS = frozenset()
+    _BF_L3_TEXT_TOKENS = frozenset()
     _BF_EXPR_L23_TOKENS = frozenset()
 _REST_TOKENS = frozenset(("bar-rest", "rest"))
 _CHORD_TOKENS = frozenset(("chord", "<chord>"))
@@ -2482,8 +2504,73 @@ def compute_r_meter(toks: Sequence[str]) -> Tuple[float, int, int]:
     return float(n_valid) / float(n_checked), int(n_valid), int(n_checked)
 
 
+def _extract_expr_music_tokens(toks: Sequence[str]) -> List[str]:
+    """Extract closed-set musical expression tokens (``dyn-*``, ``art-*``, ``hairpin-*``, ``slur-*``, ``<dir>``, etc.)."""
+    out: List[str] = []
+    in_txt = False
+    in_l3 = False
+    for tok in toks:
+        if in_txt:
+            if tok == "</txt>":
+                in_txt = False
+            continue
+        if in_l3:
+            if tok == "</text_span>":
+                in_l3 = False
+            continue
+        if tok == "<txt>":
+            in_txt = True
+            continue
+        if _is_l3_text_open(tok):
+            if tok == "<dir>":
+                out.append(tok)
+            in_l3 = True
+            continue
+        if (
+            tok in _BF_EXPR_L2_TOKENS
+            or tok in _EXPR_MUSIC_EXACT
+            or tok.startswith(_EXPR_MUSIC_PREFIXES)
+        ):
+            out.append(tok)
+    return out
+
+
+def _extract_l3_text_tokens(toks: Sequence[str]) -> List[str]:
+    """Extract Layer-3 lyric/prose text-span tokens (excluding closed-set musical expression)."""
+    out: List[str] = []
+    in_txt = False
+    in_l3 = False
+    for tok in toks:
+        if in_txt:
+            out.append(tok)
+            if tok == "</txt>":
+                in_txt = False
+            continue
+        if in_l3:
+            out.append(tok)
+            if tok == "</text_span>":
+                in_l3 = False
+            continue
+        if tok == "<txt>":
+            in_txt = True
+            out.append(tok)
+            continue
+        if _is_l3_text_open(tok):
+            in_l3 = True
+            if tok != "<dir>":
+                out.append(tok)
+            continue
+        if (
+            tok in _BF_L3_TEXT_TOKENS
+            or tok in _L3_TEXT_EXACT
+            or tok.startswith(_L3_TEXT_PREFIXES)
+        ):
+            out.append(tok)
+    return out
+
+
 def _extract_expr_l3_tokens(toks: Sequence[str]) -> List[str]:
-    """Extract Layer-2 expressive and Layer-3 text-span tokens from a cleaned sequence."""
+    """Extract combined Layer-2 expressive and Layer-3 text-span tokens from a cleaned sequence."""
     out: List[str] = []
     in_txt = False
     in_l3 = False
@@ -2515,40 +2602,76 @@ def _extract_expr_l3_tokens(toks: Sequence[str]) -> List[str]:
     return out
 
 
-def compute_expr_l3_f1(
-    hyp_toks: Sequence[str],
-    ref_toks: Sequence[str],
-) -> Tuple[float, bool]:
-    """Compute ordered LCS F1 over Layer-2/Layer-3 expressive tokens.
-
-    Returns ``(expr_l3_f1, has_ref_expr)``. When ``ref_toks`` contains no
-    expressive tokens, returns ``(0.0, False)`` so callers do not apply the
-    ``+0.12`` expressive reward bonus.
-    """
-    ref_expr = _extract_expr_l3_tokens(ref_toks)
-    if not ref_expr:
-        return 0.0, False
-    hyp_expr = _extract_expr_l3_tokens(hyp_toks)
-    if not hyp_expr:
-        return 0.0, True
-
+def _ordered_tok_lcs_f1(hyp_sub: Sequence[str], ref_sub: Sequence[str]) -> float:
+    """Compute ordered LCS F1 between two extracted token lists."""
+    if not ref_sub or not hyp_sub:
+        return 0.0
     sym_map: Dict[str, int] = {}
     h_ids: List[int] = []
-    for t in hyp_expr:
+    for t in hyp_sub:
         sid = sym_map.get(t)
         if sid is None:
             sid = len(sym_map)
             sym_map[t] = sid
         h_ids.append(sid)
     r_ids: List[int] = []
-    for t in ref_expr:
+    for t in ref_sub:
         sid = sym_map.get(t)
         if sid is None:
             sid = len(sym_map)
             sym_map[t] = sid
         r_ids.append(sid)
     lcs_len = _bit_parallel_lcs_len(h_ids, r_ids)
-    return float((2.0 * lcs_len) / float(len(h_ids) + len(r_ids))), True
+    return float((2.0 * lcs_len) / float(len(h_ids) + len(r_ids)))
+
+
+def compute_expr_music_f1(
+    hyp_toks: Sequence[str],
+    ref_toks: Sequence[str],
+) -> Tuple[float, bool]:
+    """Compute ordered LCS F1 strictly over closed-set musical expression tokens."""
+    ref_expr = _extract_expr_music_tokens(ref_toks)
+    if not ref_expr:
+        return 0.0, False
+    hyp_expr = _extract_expr_music_tokens(hyp_toks)
+    return _ordered_tok_lcs_f1(hyp_expr, ref_expr), True
+
+
+def compute_l3_text_f1(
+    hyp_toks: Sequence[str],
+    ref_toks: Sequence[str],
+) -> Tuple[float, bool]:
+    """Compute ordered LCS F1 over Layer-3 lyric/prose text-span tokens."""
+    ref_txt = _extract_l3_text_tokens(ref_toks)
+    if not ref_txt:
+        return 0.0, False
+    hyp_txt = _extract_l3_text_tokens(hyp_toks)
+    return _ordered_tok_lcs_f1(hyp_txt, ref_txt), True
+
+
+def compute_expr_l3_f1(
+    hyp_toks: Sequence[str],
+    ref_toks: Sequence[str],
+) -> Tuple[float, bool]:
+    """Compute split-aware ordered LCS F1 over musical expression and Layer-3 text tokens.
+
+    Separates closed-set musical expression (``dyn-*``, ``art-*``, ``hairpin-*``,
+    ``slur-*``, ``<dir>``, etc.) from lyrics/prose (``<sys_lyr>``, ``lyr-*``,
+    ``<part_name>``, etc.) so lyric-heavy pages cannot dilute dynamic/articulation
+    recall. When both are present, weights musical expression 2:1 over text spans
+    (matching the ``0.08 / 0.04`` split of the ``+0.12`` reward budget).
+    """
+    music_f1, has_music = compute_expr_music_f1(hyp_toks, ref_toks)
+    text_f1, has_text = compute_l3_text_f1(hyp_toks, ref_toks)
+    if has_music and has_text:
+        w_sum = _EXPR_MUSIC_SPLIT_WEIGHT + _L3_TEXT_SPLIT_WEIGHT
+        combined = (_EXPR_MUSIC_SPLIT_WEIGHT * music_f1 + _L3_TEXT_SPLIT_WEIGHT * text_f1) / w_sum
+        return float(combined), True
+    if has_music:
+        return float(music_f1), True
+    if has_text:
+        return float(text_f1), True
+    return 0.0, False
 
 
 def _compute_per_bar_note_f1(
@@ -2840,6 +2963,10 @@ def score_bekern_rollout(
             "r_meter": 1.0 if clean_abstain else 0.0,
             "r_meter_valid_bars": 0.0,
             "r_meter_checked_bars": 0.0,
+            "expr_music_f1": 0.0,
+            "has_ref_expr_music": 0.0,
+            "l3_text_f1": 0.0,
+            "has_ref_l3_text": 0.0,
             "expr_l3_f1": 0.0,
             "has_ref_expr": 0.0,
             "is_neg_control": 1.0,
@@ -2915,8 +3042,25 @@ def score_bekern_rollout(
     # 4b. Boundary-tolerant bar-duration consistency reward r_meter (+0.10)
     r_meter, r_meter_valid_bars, r_meter_checked_bars = compute_r_meter(hyp_toks)
 
-    # 4c. Layer-2 / Layer-3 expressive token F1 (+0.12 when ref_toks has expressive tokens)
-    expr_l3_f1, has_ref_expr = compute_expr_l3_f1(hyp_toks, ref_toks)
+    # 4c. Split Layer-2 closed-set musical expression vs Layer-3 text-span F1 (+0.12 budget)
+    expr_music_f1, has_ref_expr_music = compute_expr_music_f1(hyp_toks, ref_toks)
+    l3_text_f1, has_ref_l3_text = compute_l3_text_f1(hyp_toks, ref_toks)
+    if has_ref_expr_music and has_ref_l3_text:
+        expr_reward = _EXPR_MUSIC_SPLIT_WEIGHT * expr_music_f1 + _L3_TEXT_SPLIT_WEIGHT * l3_text_f1
+        expr_l3_f1 = expr_reward / _EXPR_L3_WEIGHT
+        has_ref_expr = True
+    elif has_ref_expr_music:
+        expr_reward = _EXPR_L3_WEIGHT * expr_music_f1
+        expr_l3_f1 = expr_music_f1
+        has_ref_expr = True
+    elif has_ref_l3_text:
+        expr_reward = _EXPR_L3_WEIGHT * l3_text_f1
+        expr_l3_f1 = l3_text_f1
+        has_ref_expr = True
+    else:
+        expr_reward = 0.0
+        expr_l3_f1 = 0.0
+        has_ref_expr = False
 
     # 5. Excess rest-flood penalty (RBE)
     rbe_excess = max(0, rest_hyp - rest_ref)
@@ -2988,7 +3132,7 @@ def score_bekern_rollout(
         + 0.30 * bar_note_f1
         + 0.15 * sys_completeness
         + _R_METER_WEIGHT * r_meter
-        + (_EXPR_L3_WEIGHT * expr_l3_f1 if has_ref_expr else 0.0)
+        + expr_reward
         - 0.10 * rbe_penalty
         - 0.15 * staff_drop_penalty
         - tail_bar_loop_penalty
@@ -3011,6 +3155,10 @@ def score_bekern_rollout(
         "r_meter": float(r_meter),
         "r_meter_valid_bars": float(r_meter_valid_bars),
         "r_meter_checked_bars": float(r_meter_checked_bars),
+        "expr_music_f1": float(expr_music_f1),
+        "has_ref_expr_music": 1.0 if has_ref_expr_music else 0.0,
+        "l3_text_f1": float(l3_text_f1),
+        "has_ref_l3_text": 1.0 if has_ref_l3_text else 0.0,
         "expr_l3_f1": float(expr_l3_f1),
         "has_ref_expr": 1.0 if has_ref_expr else 0.0,
         "is_neg_control": 0.0,

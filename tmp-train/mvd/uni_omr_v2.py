@@ -332,6 +332,9 @@ _PLAUSIBLE_TOK_LUT_CACHE: Dict[
     Tuple[int, torch.device],
     Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor],
 ] = {}
+_TOK_DROPOUT_PROTECTED_LUT_CACHE: Dict[Tuple[int, bool, torch.device], torch.Tensor] = {}
+_TOK_DROPOUT_PROTECTED_EXACT: Tuple[str, ...] = ("a-2", "a-1", "a1", "a2")
+_TOK_DROPOUT_PROTECTED_PREFIXES: Tuple[str, ...] = ("dyn-", "art-")
 
 
 def _drop_path(x: torch.Tensor, drop_prob: float, training: bool) -> torch.Tensor:
@@ -390,6 +393,38 @@ def _get_plausible_tok_luts(
     val = (is_pitch, pitch_prev, pitch_next, is_dur, dur_prev, dur_next)
     _PLAUSIBLE_TOK_LUT_CACHE[key] = val
     return val
+
+
+def _get_tok_dropout_protected_lut(
+    vocab_size: int, device: torch.device, *, is_bekern_full: bool = True
+) -> torch.Tensor:
+    """Return cached 1D bool LUT of tokens protected from ``tok_dropout`` / span-overwrite.
+
+    Protects accidentals (``a-2``, ``a-1``, ``a1``, ``a2``), dynamics (``dyn-*``),
+    and articulations (``art-*``) so rare expressive/accidental ink cues are never
+    corrupted or overwritten during input token perturbation.
+    """
+    v = int(vocab_size)
+    bf = bool(is_bekern_full) or bekern_full.is_bekern_full_vocab_size(v)
+    key = (v, bf, device)
+    cached = _TOK_DROPOUT_PROTECTED_LUT_CACHE.get(key)
+    if cached is not None:
+        return cached
+    id_to_tok = bekern_full.FULL_ID_TO_TOKEN if bf else UNI_ID_TO_TOKEN
+    lut = torch.zeros(v, device=device, dtype=torch.bool)
+    prot_ids = [
+        int(tid)
+        for tid, tok in id_to_tok.items()
+        if 0 <= int(tid) < v
+        and (
+            tok in _TOK_DROPOUT_PROTECTED_EXACT
+            or tok.startswith(_TOK_DROPOUT_PROTECTED_PREFIXES)
+        )
+    ]
+    if prot_ids:
+        lut[torch.tensor(prot_ids, device=device, dtype=torch.long)] = True
+    _TOK_DROPOUT_PROTECTED_LUT_CACHE[key] = lut
+    return lut
 
 
 def _get_valid_music_body_pool(device: torch.device, dtype: torch.dtype) -> torch.Tensor:
@@ -7263,14 +7298,22 @@ class UniOMRv2Net(nn.Module):
                         _get_plausible_tok_luts(int(self.cfg.vocab_size), dev_td)
                     )
                     clamped_ids = inp_ids.clamp(0, int(self.cfg.vocab_size) - 1)
+                    prot_lut = _get_tok_dropout_protected_lut(
+                        int(self.cfg.vocab_size), dev_td, is_bekern_full=True
+                    )
+                    is_protected = (
+                        (inp_ids >= 0)
+                        & (inp_ids < int(self.cfg.vocab_size))
+                        & prot_lut[clamped_ids]
+                    )
                     is_pitch = is_pitch_lut[clamped_ids]
                     is_dur = is_dur_lut[clamped_ids]
                     coin_dir = torch.rand((B_td, T_td), device=dev_td) < 0.5
                     pitch_repl = torch.where(coin_dir, pitch_next_lut[clamped_ids], pitch_prev_lut[clamped_ids])
                     dur_repl = torch.where(coin_dir, dur_next_lut[clamped_ids], dur_prev_lut[clamped_ids])
                     u_tok = torch.rand((B_td, T_td), device=dev_td)
-                    pitch_drop = (u_tok < p_td) & body_mask & is_pitch
-                    dur_drop = (u_tok < p_td) & body_mask & is_dur
+                    pitch_drop = (u_tok < p_td) & body_mask & (~is_protected) & is_pitch
+                    dur_drop = (u_tok < p_td) & body_mask & (~is_protected) & is_dur
                     perturbed = torch.where(pitch_drop, pitch_repl, perturbed)
                     perturbed = torch.where(dur_drop, dur_repl, perturbed)
                     # 25% budget: vectorized 2..6 token contiguous span copy from earlier in same sequence (0 CPU sync)
@@ -7293,7 +7336,7 @@ class UniOMRv2Net(nn.Module):
                         src_pos = (pos - span_shift).clamp(min=0)
                         src_toks = inp_ids.gather(1, src_pos)
                         src_body = body_mask.gather(1, src_pos)
-                        span_mask = span_mask & body_mask & src_body
+                        span_mask = span_mask & body_mask & src_body & (~is_protected)
                         perturbed = torch.where(span_mask, src_toks, perturbed)
                 # Optional <part_name> ... </text_span> payload masking (breaks "Clarinet" -> <transpose> shortcut; 0 CPU sync)
                 if p_pn_drop > 0.0 and T_td >= 2:
@@ -7318,9 +7361,16 @@ class UniOMRv2Net(nn.Module):
                 inp_ids = perturbed
             elif self.cfg.tok_dropout > 0.0:
                 music_end = self.cfg.resolved_music_vocab_end()
+                v_td = int(self.cfg.vocab_size)
+                prot_lut = _get_tok_dropout_protected_lut(
+                    v_td, inp_ids.device, is_bekern_full=bool(self.cfg.bekern_full)
+                )
+                in_v_td = (inp_ids >= 0) & (inp_ids < v_td)
+                is_prot_td = in_v_td & prot_lut[inp_ids.clamp(0, max(0, v_td - 1))]
                 rand_toks = torch.randint(0, music_end, inp_ids.shape, device=inp_ids.device, dtype=inp_ids.dtype)
                 drop_mask = (
                     (torch.rand_like(inp_ids, dtype=torch.float32) < self.cfg.tok_dropout)
+                    & (~is_prot_td)
                     & (inp_ids != pad_id)
                     & (inp_ids != bos_id)
                     & (inp_ids != eos_id)

@@ -70,6 +70,7 @@ except Exception:
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+from torch.utils.checkpoint import checkpoint as _grad_ckpt
 from torch.utils.data import DataLoader, Dataset, Subset
 
 # Ensure sibling imports resolve regardless of CWD.
@@ -130,10 +131,12 @@ from uni_omr_v2 import (  # noqa: E402
     UniOMRv2Config,
     UniOMRv2Net,
     _get_expr_ce_mask_col,
+    _slice_masked_cols_chunk,
     chunked_active_ce_from_logits,
     chunked_lm_head_active_ce,
     chunked_mtp_active_ce,
     compute_stroke_hog_loss,
+    compute_sys_count_loss,
     restore_bekern_full_stage1_frozen_slices,
     set_bekern_full_stage,
     warm_start_from_v265_checkpoint,
@@ -3473,6 +3476,11 @@ _STATE_TOKEN_PREFIXES: Tuple[str, ...] = (
     "grace",
     "grace-slash",
     "a0",
+    "a-2",
+    "a-1",
+    "a1",
+    "a2",
+    "<dir>",
 )
 
 _EXPR_TOKEN_PREFIXES: Tuple[str, ...] = (
@@ -3492,7 +3500,7 @@ _EXPR_TOKEN_EXACT: Tuple[str, ...] = (
 )
 
 _STATE_TOKEN_WEIGHT_CACHE: Dict[Tuple[int, float, torch.device, torch.dtype], torch.Tensor] = {}
-_CE_TOKEN_WEIGHT_CACHE: Dict[Tuple[int, float, float, float, torch.device, torch.dtype], torch.Tensor] = {}
+_CE_TOKEN_WEIGHT_CACHE: Dict[Tuple[int, float, float, float, float, torch.device, torch.dtype], torch.Tensor] = {}
 
 # Structural anchor tokens (Iter 16 ordering supervision): system/staff separators + all barlines.
 _STRUCT_TOKEN_EXACT: Tuple[str, ...] = ("<sys>", "<staff>", "bar", "<pickup>")
@@ -4028,6 +4036,252 @@ def build_sys_staff_bar_targets(
     return targets, mask
 
 
+def build_sys_y_bands_targets(
+    n_bins: int = 128,
+    *,
+    sys_y_bands_target: Optional[torch.Tensor] = None,
+    sys_y_target: Optional[torch.Tensor] = None,
+    sys_count_target: Optional[torch.Tensor] = None,
+    sys_y_norms: Optional[Sequence[Any]] = None,
+    batch_size: int = 1,
+    device: torch.device = torch.device("cpu"),
+) -> Tuple[Optional[torch.Tensor], bool]:
+    """Build ``(B, n_bins)`` 3-class vertical layout targets from batch ``sys_y`` GT when present.
+
+    Classes per vertical bin ``0..n_bins-1``:
+      - ``0``: background / outer page margin (and entire blank negative-control page)
+      - ``1``: inter-system gutter (strictly between consecutive systems)
+      - ``2``: system / staff band occupancy
+      - ``-100``: ignored (no valid ``sys_y`` GT for that sample)
+    """
+    bins = max(1, int(n_bins))
+    if sys_y_bands_target is not None:
+        t = (
+            sys_y_bands_target.to(device=device, dtype=torch.long)
+            if isinstance(sys_y_bands_target, torch.Tensor)
+            else torch.as_tensor(sys_y_bands_target, device=device, dtype=torch.long)
+        )
+        if t.ndim == 1:
+            t = t.unsqueeze(0)
+        return t, bool((t != -100).any().item())
+
+    bsz = max(
+        int(batch_size),
+        int(sys_y_target.shape[0]) if isinstance(sys_y_target, torch.Tensor) and sys_y_target.ndim >= 2 else 0,
+        int(sys_count_target.shape[0]) if isinstance(sys_count_target, torch.Tensor) and sys_count_target.ndim >= 1 else 0,
+        len(sys_y_norms) if sys_y_norms is not None else 0,
+    )
+    if bsz <= 0:
+        return None, False
+
+    has_norms = sys_y_norms is not None and any(x is not None for x in sys_y_norms)
+    has_sys_y_t = sys_y_target is not None
+    if (not has_norms) and (not has_sys_y_t):
+        return None, False
+
+    out_rows = torch.full((bsz, bins), -100, dtype=torch.long, device=device)
+    y_centers = (torch.arange(bins, device=device, dtype=torch.float32) + 0.5) / float(bins)
+    sc_cpu: Optional[List[float]] = (
+        sys_count_target.detach().float().cpu().tolist()
+        if isinstance(sys_count_target, torch.Tensor)
+        else None
+    )
+    sy_cpu: Optional[List[List[float]]] = (
+        sys_y_target.detach().float().cpu().tolist()
+        if isinstance(sys_y_target, torch.Tensor)
+        else None
+    )
+    any_valid = False
+
+    def _paint_intervals(row_t: torch.Tensor, intervals: Sequence[Tuple[float, float]]) -> None:
+        nonlocal any_valid
+        row_t.fill_(0)
+        if not intervals:
+            any_valid = True
+            return
+        ivs = sorted((max(0.0, min(1.0, float(a))), max(0.0, min(1.0, float(b)))) for a, b in intervals)
+        ivs = [(a, max(a + 1.0 / float(bins), b)) for a, b in ivs]
+        g_top = ivs[0][0]
+        g_bot = ivs[-1][1]
+        if len(ivs) >= 2:
+            in_span = (y_centers >= g_top) & (y_centers <= g_bot)
+            row_t[in_span] = 1
+        for y0, y1 in ivs:
+            in_sys = (y_centers >= y0) & (y_centers <= y1)
+            if not bool(in_sys.any()):
+                mid_idx = max(0, min(bins - 1, int(round(0.5 * (y0 + y1) * bins - 0.5))))
+                row_t[mid_idx] = 2
+            else:
+                row_t[in_sys] = 2
+        any_valid = True
+
+    for b in range(bsz):
+        sc_b = float(sc_cpu[b]) if (sc_cpu is not None and b < len(sc_cpu)) else -1.0
+        if sc_cpu is not None and sc_b < -0.5:
+            continue
+        if sc_cpu is not None and sc_b == 0.0:
+            out_rows[b].fill_(0)
+            any_valid = True
+            continue
+        raw_norm = sys_y_norms[b] if (sys_y_norms is not None and b < len(sys_y_norms)) else None
+        if isinstance(raw_norm, (list, tuple)) and len(raw_norm) > 0:
+            if isinstance(raw_norm[0], (list, tuple)) and len(raw_norm[0]) >= 2:
+                ivs_n = [(float(p[0]), float(p[1])) for p in raw_norm if isinstance(p, (list, tuple)) and len(p) >= 2]
+                if ivs_n:
+                    _paint_intervals(out_rows[b], ivs_n)
+                    continue
+            else:
+                centers_n = sorted(float(c) for c in raw_norm if 0.0 <= float(c) <= 1.0)
+                if centers_n:
+                    k_n = len(centers_n)
+                    ivs_c: List[Tuple[float, float]] = []
+                    for idx_c, yc in enumerate(centers_n):
+                        if k_n == 1:
+                            hh = max(0.04, min(0.22, 0.45 * min(yc, 1.0 - yc, 0.45)))
+                        else:
+                            g_l = (yc - centers_n[idx_c - 1]) if idx_c > 0 else (centers_n[1] - yc)
+                            g_r = (centers_n[idx_c + 1] - yc) if (idx_c + 1 < k_n) else (yc - centers_n[idx_c - 1])
+                            hh = max(0.015, min(0.45 / float(k_n), 0.35 * min(g_l, g_r)))
+                        ivs_c.append((yc - hh, yc + hh))
+                    _paint_intervals(out_rows[b], ivs_c)
+                    continue
+        if sy_cpu is not None and b < len(sy_cpu):
+            seen_c: List[float] = []
+            for v in sy_cpu[b]:
+                if 0.0 <= v <= 1.0 and (not seen_c or abs(v - seen_c[-1]) > 1e-4):
+                    if all(abs(v - u) > 1e-4 for u in seen_c):
+                        seen_c.append(v)
+            if seen_c:
+                seen_c.sort()
+                k_s = len(seen_c)
+                ivs_s: List[Tuple[float, float]] = []
+                for idx_c, yc in enumerate(seen_c):
+                    if k_s == 1:
+                        hh = max(0.04, min(0.22, 0.45 * min(yc, 1.0 - yc, 0.45)))
+                    else:
+                        g_l = (yc - seen_c[idx_c - 1]) if idx_c > 0 else (seen_c[1] - yc)
+                        g_r = (seen_c[idx_c + 1] - yc) if (idx_c + 1 < k_s) else (yc - seen_c[idx_c - 1])
+                        hh = max(0.015, min(0.45 / float(k_s), 0.35 * min(g_l, g_r)))
+                    ivs_s.append((yc - hh, yc + hh))
+                _paint_intervals(out_rows[b], ivs_s)
+    return (out_rows if any_valid else None), any_valid
+
+
+def compute_vertical_spatial_layout_loss(
+    vsl_out: Mapping[str, torch.Tensor],
+    seq_ids: torch.Tensor,
+    *,
+    sys_count_target: Optional[torch.Tensor] = None,
+    sys_token_id: int = SYS_ID,
+    staff_token_id: int = -1,
+    staff_def_id: int = -1,
+    bar_token_ids: Optional[Sequence[int]] = None,
+    pad_token_id: int = PAD_ID,
+    eos_token_id: int = EOS_ID,
+    close_prev_state_idx: Optional[torch.Tensor] = None,
+    page_valid_sw: Optional[torch.Tensor] = None,
+    sys_y_bands_target: Optional[torch.Tensor] = None,
+    sys_y_target: Optional[torch.Tensor] = None,
+    sys_y_norms: Optional[Sequence[Any]] = None,
+    bekern_full_mode: bool = False,
+) -> Dict[str, torch.Tensor]:
+    """Compute supervised loss for ``VerticalSpatialLayoutHead`` (sys_count, staves_per_sys, sys_y_bands)."""
+    sys_pred = vsl_out["sys_count_pred"]
+    staves_pred = vsl_out["staves_per_sys_pred"]
+    bands_logits = vsl_out["sys_y_bands_logits"]
+    dev = sys_pred.device
+    bsz = int(seq_ids.shape[0])
+
+    # 1. sys_count target (derive from GT bekern if sys_count_target not supplied)
+    if sys_count_target is not None:
+        eff_sys_tgt = sys_count_target.to(device=dev, dtype=torch.float32)
+    else:
+        non_c = (seq_ids == int(pad_token_id)) | (seq_ids == int(eos_token_id))
+        if close_prev_state_idx is not None and seq_ids.shape[1] > 0:
+            pos_g = torch.arange(seq_ids.shape[1], device=dev, dtype=torch.long).unsqueeze(0)
+            post_ps = pos_g > close_prev_state_idx.to(device=dev, dtype=torch.long).view(-1, 1)
+            non_c = non_c | (~post_ps)
+        else:
+            post_ps = None
+        if bekern_full_mode:
+            for sid in bekern_full.SCHEMA_TOKEN_IDS:
+                non_c = non_c | (seq_ids == int(sid))
+        has_c = (~non_c).any(dim=1).to(torch.float32)
+        is_sys_p = (seq_ids == int(sys_token_id)) & (post_ps if post_ps is not None else True)
+        eff_sys_tgt = has_c * (is_sys_p.sum(dim=1).to(torch.float32) + 1.0)
+        if page_valid_sw is not None:
+            eff_sys_tgt = torch.where(page_valid_sw.to(device=dev), eff_sys_tgt, torch.full_like(eff_sys_tgt, -1.0))
+
+    sys_loss = compute_sys_count_loss(sys_pred, eff_sys_tgt).to(dtype=torch.float32)
+
+    # 2. staves_per_sys target derived directly from GT bekern token IDs
+    ssb_tgt, ssb_mask = build_sys_staff_bar_targets(
+        seq_ids,
+        sys_token_id=sys_token_id,
+        staff_token_id=staff_token_id,
+        bar_token_ids=bar_token_ids,
+        pad_token_id=pad_token_id,
+        eos_token_id=eos_token_id,
+        close_prev_state_idx=close_prev_state_idx,
+    )
+    staves_per_anchor = ssb_tgt[..., 0]  # (B, T)
+    n_anchors = ssb_mask.sum(dim=1).to(torch.float32)
+    bar_staves = torch.where(
+        n_anchors > 0.0,
+        (staves_per_anchor * ssb_mask.to(torch.float32)).sum(dim=1) / n_anchors.clamp(min=1.0),
+        torch.zeros((bsz,), device=dev, dtype=torch.float32),
+    )
+    if int(staff_def_id) >= 0 and seq_ids.shape[1] > 0:
+        # Count <staff-def> tokens in system 0 (before first post-prefix <sys>)
+        is_sys_first = seq_ids == int(sys_token_id)
+        if close_prev_state_idx is not None:
+            pos_g2 = torch.arange(seq_ids.shape[1], device=dev, dtype=torch.long).unsqueeze(0)
+            post_ps2 = pos_g2 > close_prev_state_idx.to(device=dev, dtype=torch.long).view(-1, 1)
+            is_sys_first = is_sys_first & post_ps2
+        else:
+            post_ps2 = None
+        seen_sys = is_sys_first.cumsum(dim=1) > 0
+        is_sd = (seq_ids == int(staff_def_id)) & (~seen_sys)
+        if post_ps2 is not None:
+            is_sd = is_sd & post_ps2
+        sd_cnt = is_sd.sum(dim=1).to(torch.float32)
+        bar_staves = torch.where(sd_cnt > 0.0, torch.maximum(bar_staves, sd_cnt), bar_staves)
+
+    has_c_st = eff_sys_tgt > 0.5
+    invalid_st = eff_sys_tgt < -0.5
+    staves_tgt = torch.where(has_c_st, bar_staves.clamp(min=1.0), torch.zeros_like(bar_staves))
+    staves_tgt = torch.where(invalid_st, torch.full_like(staves_tgt, -1.0), staves_tgt)
+    staves_loss = compute_sys_count_loss(staves_pred, staves_tgt).to(dtype=torch.float32)
+
+    # 3. sys_y_bands 3-class loss from batch sys_y GT when present
+    n_bins = int(bands_logits.shape[1])
+    bands_tgt, has_bands_gt = build_sys_y_bands_targets(
+        n_bins=n_bins,
+        sys_y_bands_target=sys_y_bands_target,
+        sys_y_target=sys_y_target,
+        sys_count_target=eff_sys_tgt,
+        sys_y_norms=sys_y_norms,
+        batch_size=bsz,
+        device=dev,
+    )
+    if has_bands_gt and bands_tgt is not None:
+        bands_loss = F.cross_entropy(
+            bands_logits.float().reshape(-1, int(bands_logits.shape[-1])),
+            bands_tgt.reshape(-1),
+            ignore_index=-100,
+        )
+    else:
+        bands_loss = bands_logits.new_zeros((), dtype=torch.float32)
+
+    total_loss = sys_loss + 0.5 * staves_loss + bands_loss
+    return {
+        "total_loss": total_loss,
+        "sys_loss": sys_loss,
+        "staves_loss": staves_loss,
+        "bands_loss": bands_loss,
+    }
+
+
 @contextlib.contextmanager
 def _skip_dead_aux_heads(
     model: nn.Module,
@@ -4130,6 +4384,183 @@ def compute_cross_style_logit_kl(
         denom = m.sum().clamp(min=1.0)
         return (sym_kl * m).sum() / denom
     return sym_kl.mean()
+
+
+def _chunked_cross_style_logit_kl_from_h(
+    h_a: torch.Tensor,
+    h_b: torch.Tensor,
+    lm_head: nn.Module,
+    mask: Optional[torch.Tensor] = None,
+    *,
+    temp: float = 1.0,
+    stop_grad: bool = True,
+    chunk_tokens: int = 512,
+    delta_eos_a: Optional[torch.Tensor] = None,
+    delta_eos_b: Optional[torch.Tensor] = None,
+    eos_id: Optional[int] = None,
+) -> torch.Tensor:
+    """Chunked symmetric KL between ``lm_head(h_a)`` and ``lm_head(h_b)`` without ``[B, T, V]`` allocation."""
+    B, T, _ = h_a.shape
+    if B == 0 or T == 0:
+        return h_a.new_zeros((), dtype=torch.float32)
+    t_val = max(1e-4, float(temp))
+    eff_chunk = int(chunk_tokens) if int(chunk_tokens) > 0 else max(1, int(T))
+    with torch.no_grad():
+        if mask is not None:
+            m_bt = mask.to(device=h_a.device, dtype=torch.float32)
+            denom = m_bt.sum().clamp(min=1.0)
+        else:
+            m_bt = None
+            denom = h_a.new_tensor(float(B * T), dtype=torch.float32)
+
+    lm_head_has_grad = any(p.requires_grad for p in lm_head.parameters())
+    need_ckpt = bool(
+        torch.is_grad_enabled()
+        and (h_a.requires_grad or h_b.requires_grad or lm_head_has_grad)
+        and T > eff_chunk
+    )
+    eos_idx = (
+        torch.tensor([int(eos_id)], device=h_a.device, dtype=torch.long)
+        if ((delta_eos_a is not None or delta_eos_b is not None) and eos_id is not None)
+        else None
+    )
+
+    def _kl_chunk(
+        ha_c: torch.Tensor,
+        hb_c: torch.Tensor,
+        m_c: Optional[torch.Tensor],
+        da_c: Optional[torch.Tensor],
+        db_c: Optional[torch.Tensor],
+    ) -> torch.Tensor:
+        la_raw = lm_head(ha_c)
+        if da_c is not None and eos_idx is not None:
+            la_raw = la_raw.index_add(-1, eos_idx, da_c.unsqueeze(-1).to(la_raw.dtype))
+        lb_raw = lm_head(hb_c)
+        if db_c is not None and eos_idx is not None:
+            lb_raw = lb_raw.index_add(-1, eos_idx, db_c.unsqueeze(-1).to(lb_raw.dtype))
+        la = la_raw.float() / t_val
+        lb = lb_raw.float() / t_val
+        log_pa = F.log_softmax(la, dim=-1)
+        log_pb = F.log_softmax(lb, dim=-1)
+        pa = log_pa.exp()
+        pb = log_pb.exp()
+        if stop_grad:
+            kl_ab = (pb.detach() * (log_pb.detach() - log_pa)).sum(dim=-1)
+            kl_ba = (pa.detach() * (log_pa.detach() - log_pb)).sum(dim=-1)
+        else:
+            kl_ab = (pb * (log_pb - log_pa)).sum(dim=-1)
+            kl_ba = (pa * (log_pa - log_pb)).sum(dim=-1)
+        sym_kl = (0.5 * (kl_ab + kl_ba) * (t_val * t_val)).clamp_min(0.0)
+        if m_c is not None:
+            sym_kl = sym_kl * m_c
+        return sym_kl.sum() / denom
+
+    total_kl = h_a.new_zeros((), dtype=torch.float32)
+    for t0 in range(0, T, eff_chunk):
+        t1 = min(T, t0 + eff_chunk)
+        ha_c = h_a[:, t0:t1, :]
+        hb_c = h_b[:, t0:t1, :]
+        m_c = m_bt[:, t0:t1] if m_bt is not None else None
+        da_c = delta_eos_a[:, t0:t1] if delta_eos_a is not None else None
+        db_c = delta_eos_b[:, t0:t1] if delta_eos_b is not None else None
+        if need_ckpt:
+            kl_c = _grad_ckpt(
+                _kl_chunk,
+                ha_c,
+                hb_c,
+                m_c,
+                da_c,
+                db_c,
+                use_reentrant=False,
+                preserve_rng_state=False,
+            )
+        else:
+            kl_c = _kl_chunk(ha_c, hb_c, m_c, da_c, db_c)
+        total_kl = total_kl + kl_c.float()
+    return total_kl
+
+
+@torch.no_grad()
+def _chunked_per_sample_active_ce(
+    *,
+    targets: torch.Tensor,
+    masked_cols: Optional[torch.Tensor] = None,
+    dec_h: Optional[torch.Tensor] = None,
+    lm_head: Optional[nn.Module] = None,
+    logits: Optional[torch.Tensor] = None,
+    chunk_tokens: int = 512,
+    label_smoothing: float = 0.0,
+    pad_id: int = 0,
+    weight: Optional[torch.Tensor] = None,
+    per_token_weight: Optional[torch.Tensor] = None,
+    delta_eos: Optional[torch.Tensor] = None,
+    eos_id: Optional[int] = None,
+) -> torch.Tensor:
+    """Compute exact detached per-sample active-class CE ``(B,)`` in ``chunk_tokens`` slices."""
+    if logits is None and (dec_h is None or lm_head is None):
+        raise ValueError("_chunked_per_sample_active_ce requires either logits or (dec_h, lm_head)")
+    ref = logits if logits is not None else dec_h
+    assert ref is not None
+    B, T = int(targets.shape[0]), int(targets.shape[1])
+    V = (
+        int(logits.shape[-1])
+        if logits is not None
+        else (int(lm_head.weight.shape[0]) if hasattr(lm_head, "weight") else int(getattr(lm_head, "out_features")))
+    )
+    if B == 0 or T == 0:
+        return ref.new_zeros((B,), dtype=torch.float32)
+
+    ls = float(max(0.0, min(0.5, label_smoothing)))
+    valid = (targets != int(pad_id)) & (targets >= 0) & (targets < V)
+    if per_token_weight is not None:
+        w_bt = per_token_weight.detach().to(device=ref.device, dtype=torch.float32) * valid.to(torch.float32)
+    elif weight is not None:
+        safe_t = targets.clamp(min=0, max=max(0, V - 1))
+        w_bt = weight.detach().to(device=ref.device, dtype=torch.float32)[safe_t] * valid.to(torch.float32)
+    else:
+        w_bt = valid.to(torch.float32)
+    den_b = w_bt.sum(dim=1).clamp(min=1e-8)
+    num_b = ref.new_zeros((B,), dtype=torch.float32)
+
+    eff_chunk = int(chunk_tokens) if int(chunk_tokens) > 0 else max(1, int(T))
+    eos_idx = (
+        torch.tensor([int(eos_id)], device=ref.device, dtype=torch.long)
+        if (logits is None and delta_eos is not None and eos_id is not None)
+        else None
+    )
+    empty_mc = torch.zeros((1, 1, V), dtype=torch.bool, device=ref.device) if masked_cols is None else None
+    for t0 in range(0, T, eff_chunk):
+        t1 = min(T, t0 + eff_chunk)
+        if logits is not None:
+            logits_c = logits[:, t0:t1, :]
+        else:
+            assert dec_h is not None and lm_head is not None
+            logits_c = lm_head(dec_h[:, t0:t1, :])
+            if delta_eos is not None and eos_idx is not None:
+                logits_c = logits_c.index_add(-1, eos_idx, delta_eos[:, t0:t1].unsqueeze(-1).to(logits_c.dtype))
+        tgt_c = targets[:, t0:t1]
+        safe_c = tgt_c.clamp(min=0, max=max(0, V - 1))
+        mc_c = empty_mc if empty_mc is not None else _slice_masked_cols_chunk(masked_cols, t0, t1, T, V, ref.device)
+        has_mc = bool(masked_cols is not None)
+        if has_mc:
+            buf = logits_c.detach().float().masked_fill(mc_c, -1e30)
+            lp = F.log_softmax(buf, dim=-1).masked_fill(mc_c, 0.0)
+            nll = -lp.gather(-1, safe_c.unsqueeze(-1)).squeeze(-1)
+            if ls > 0.0:
+                n_act = (~mc_c).sum(dim=-1).clamp(min=1).float()
+                per_tok = (1.0 - ls) * nll + ls * (-lp.sum(dim=-1) / n_act)
+            else:
+                per_tok = nll
+        else:
+            per_tok = F.cross_entropy(
+                logits_c.detach().float().reshape(-1, V),
+                tgt_c.reshape(-1).to(dtype=torch.long),
+                ignore_index=int(pad_id),
+                label_smoothing=ls,
+                reduction="none",
+            ).reshape(B, t1 - t0)
+        num_b.add_((per_tok * w_bt[:, t0:t1]).sum(dim=1))
+    return num_b / den_b
 
 
 def _get_dead_token_ids(
@@ -4950,7 +5381,7 @@ class AdaptiveRLVRController:
 
 
 def _compute_unlikelihood_loss(
-    logits: torch.Tensor,
+    logits: Optional[torch.Tensor],
     tgt_in: torch.Tensor,
     tgt_out: torch.Tensor,
     *,
@@ -4960,65 +5391,38 @@ def _compute_unlikelihood_loss(
     pitch_id_max: int = 6,
     window: int = 256,
     dead_token_ids: Optional[Sequence[int]] = None,
+    dec_h: Optional[torch.Tensor] = None,
+    lm_head: Optional[nn.Module] = None,
+    chunk_tokens: int = 0,
+    delta_eos: Optional[torch.Tensor] = None,
+    eos_id: Optional[int] = None,
 ) -> torch.Tensor:
     """Vectorized token-level unlikelihood loss ``-log(1 - p(c))`` on:
       1. Repeated 4-gram continuations ``c != target`` within a causal sliding window.
       2. False ``bar-rest`` predictions when the ground-truth target is a pitched note
          (``0 <= tgt_out <= pitch_id_max``, i.e. ``A..G``) on multi-staff pages.
+
+    Supports chunked execution (``chunk_tokens > 0`` or deferred ``dec_h + lm_head``)
+    so peak VRAM stays ``O(B * chunk_tokens * V)`` instead of ``O(B * T * V)``.
     """
-    bsz, t_len, vocab_sz = int(logits.shape[0]), int(logits.shape[1]), int(logits.shape[2])
+    if logits is None and (dec_h is None or lm_head is None):
+        raise ValueError("_compute_unlikelihood_loss requires either logits or (dec_h, lm_head)")
+    ref_t = logits if logits is not None else dec_h
+    assert ref_t is not None
+    bsz, t_len = int(ref_t.shape[0]), int(ref_t.shape[1])
+    vocab_sz = (
+        int(logits.shape[2])
+        if logits is not None
+        else (int(lm_head.weight.shape[0]) if hasattr(lm_head, "weight") else int(getattr(lm_head, "out_features")))
+    )
     if bsz == 0 or t_len == 0 or vocab_sz == 0:
-        return logits.new_zeros((), dtype=torch.float32)
+        return ref_t.new_zeros((), dtype=torch.float32)
 
     valid_bt = (tgt_out != pad_id) & (tgt_out >= 0) & (tgt_out < vocab_sz)
     if not bool(valid_bt.any()):
-        return logits.new_zeros((), dtype=torch.float32)
+        return ref_t.new_zeros((), dtype=torch.float32)
 
     safe_tgt = tgt_out.clamp(min=0, max=vocab_sz - 1)
-    neg_cnt = torch.zeros((bsz, t_len, vocab_sz), device=logits.device, dtype=torch.int32)
-
-    # (A) Repeated 4-grams within causal sliding window W:
-    # At position t >= 2, preceding 3-gram is (tgt_in[t-2], tgt_in[t-1], tgt_in[t]);
-    # any earlier occurrence s < t had continuation tgt_out[s].
-    if t_len >= 4:
-        w_eff = min(int(window), t_len - 2)
-        v_stride = int(vocab_sz) + 1
-        g3 = (
-            tgt_in[:, :-2].to(torch.int64) * (v_stride * v_stride)
-            + tgt_in[:, 1:-1].to(torch.int64) * v_stride
-            + tgt_in[:, 2:].to(torch.int64)
-        )  # (B, T - 2)
-        pad_g3 = F.pad(g3, (w_eff, 0), value=-1)
-        win_g3 = pad_g3.unfold(1, w_eff, 1)[:, : t_len - 2, :]  # (B, T - 2, W)
-        match = (win_g3 == g3.unsqueeze(-1)) & (win_g3 >= 0)
-
-        t_out_tail = tgt_out[:, 2:]
-        pad_cand = F.pad(t_out_tail, (w_eff, 0), value=pad_id)
-        cand_tok = pad_cand.unfold(1, w_eff, 1)[:, : t_len - 2, :]  # (B, T - 2, W)
-        cand_valid = (
-            match
-            & valid_bt[:, 2:].unsqueeze(-1)
-            & (cand_tok != pad_id)
-            & (cand_tok >= 0)
-            & (cand_tok < vocab_sz)
-            & (cand_tok != t_out_tail.unsqueeze(-1))
-        )
-        neg_cnt[:, 2:, :].scatter_add_(
-            -1,
-            cand_tok.clamp(min=0, max=vocab_sz - 1),
-            cand_valid.to(torch.int32),
-        )
-
-    # (B) False bar-rest when target is a pitched note onset (A..G) on multi-staff pages.
-    if 0 <= bar_rest_id < vocab_sz and 0 <= staff_id < vocab_sz:
-        is_multistaff = (tgt_in == staff_id).any(dim=1) | (tgt_out == staff_id).any(dim=1)  # (B,)
-        is_pitched_tgt = valid_bt & (tgt_out >= 0) & (tgt_out <= int(pitch_id_max))
-        false_br = is_multistaff.unsqueeze(1) & is_pitched_tgt & (tgt_out != bar_rest_id)
-        if bool(false_br.any()):
-            neg_cnt[:, :, bar_rest_id] = neg_cnt[:, :, bar_rest_id] + false_br.to(torch.int32)
-
-    neg_mask = neg_cnt > 0
-    neg_mask.scatter_(-1, safe_tgt.unsqueeze(-1), False)
     dead_id_set = (
         {int(i) for i in dead_token_ids if 0 <= int(i) < vocab_sz}
         if dead_token_ids is not None
@@ -5026,22 +5430,197 @@ def _compute_unlikelihood_loss(
     )
     if 0 <= int(pad_id) < vocab_sz:
         dead_id_set.add(int(pad_id))
-    for did in dead_id_set:
-        neg_mask[:, :, did] = False
-    neg_mask = neg_mask & valid_bt.unsqueeze(-1)
-
-    n_neg = neg_mask.sum()
-    if int(n_neg.item()) <= 0:
-        return logits.new_zeros((), dtype=torch.float32)
-
-    logits_f = logits.float().clone()
+    dead_col: Optional[torch.Tensor] = None
     if dead_id_set:
-        dead_col = torch.zeros(vocab_sz, dtype=torch.bool, device=logits_f.device)
+        dead_col = torch.zeros(vocab_sz, dtype=torch.bool, device=ref_t.device)
         dead_col[sorted(dead_id_set)] = True
-        logits_f = logits_f.masked_fill(dead_col, -1e30)
-    probs = F.softmax(logits_f, dim=-1)
-    ul_terms = -torch.log((1.0 - probs).clamp(min=1e-6)) * neg_mask.to(dtype=probs.dtype)
-    return ul_terms.sum() / n_neg.to(dtype=probs.dtype)
+
+    eff_chunk = int(chunk_tokens) if int(chunk_tokens) > 0 else t_len
+    use_chunked = (logits is None) or (eff_chunk < t_len)
+    if not use_chunked:
+        assert logits is not None
+        neg_cnt = torch.zeros((bsz, t_len, vocab_sz), device=logits.device, dtype=torch.int32)
+        if t_len >= 4:
+            w_eff = min(int(window), t_len - 2)
+            v_stride = int(vocab_sz) + 1
+            g3 = (
+                tgt_in[:, :-2].to(torch.int64) * (v_stride * v_stride)
+                + tgt_in[:, 1:-1].to(torch.int64) * v_stride
+                + tgt_in[:, 2:].to(torch.int64)
+            )
+            pad_g3 = F.pad(g3, (w_eff, 0), value=-1)
+            win_g3 = pad_g3.unfold(1, w_eff, 1)[:, : t_len - 2, :]
+            match = (win_g3 == g3.unsqueeze(-1)) & (win_g3 >= 0)
+
+            t_out_tail = tgt_out[:, 2:]
+            pad_cand = F.pad(t_out_tail, (w_eff, 0), value=pad_id)
+            cand_tok = pad_cand.unfold(1, w_eff, 1)[:, : t_len - 2, :]
+            cand_valid = (
+                match
+                & valid_bt[:, 2:].unsqueeze(-1)
+                & (cand_tok != pad_id)
+                & (cand_tok >= 0)
+                & (cand_tok < vocab_sz)
+                & (cand_tok != t_out_tail.unsqueeze(-1))
+            )
+            neg_cnt[:, 2:, :].scatter_add_(
+                -1,
+                cand_tok.clamp(min=0, max=vocab_sz - 1),
+                cand_valid.to(torch.int32),
+            )
+        if 0 <= bar_rest_id < vocab_sz and 0 <= staff_id < vocab_sz:
+            is_multistaff = (tgt_in == staff_id).any(dim=1) | (tgt_out == staff_id).any(dim=1)
+            is_pitched_tgt = valid_bt & (tgt_out >= 0) & (tgt_out <= int(pitch_id_max))
+            false_br = is_multistaff.unsqueeze(1) & is_pitched_tgt & (tgt_out != bar_rest_id)
+            if bool(false_br.any()):
+                neg_cnt[:, :, bar_rest_id] = neg_cnt[:, :, bar_rest_id] + false_br.to(torch.int32)
+        neg_mask = neg_cnt > 0
+        neg_mask.scatter_(-1, safe_tgt.unsqueeze(-1), False)
+        if dead_col is not None:
+            neg_mask = neg_mask & (~dead_col.view(1, 1, vocab_sz))
+        neg_mask = neg_mask & valid_bt.unsqueeze(-1)
+        n_neg = neg_mask.sum()
+        if int(n_neg.item()) <= 0:
+            return logits.new_zeros((), dtype=torch.float32)
+        logits_f = logits.float().clone()
+        if dead_col is not None:
+            logits_f = logits_f.masked_fill(dead_col, -1e30)
+        probs = F.softmax(logits_f, dim=-1)
+        ul_terms = -torch.log((1.0 - probs).clamp(min=1e-6)) * neg_mask.to(dtype=probs.dtype)
+        return ul_terms.sum() / n_neg.to(dtype=probs.dtype)
+
+    # Chunked path: precompute compact (B, T) metadata once, materialize only (B, chunk, V) per chunk.
+    with torch.no_grad():
+        pad_g3: Optional[torch.Tensor] = None
+        pad_cand: Optional[torch.Tensor] = None
+        g3: Optional[torch.Tensor] = None
+        t_out_tail: Optional[torch.Tensor] = None
+        w_eff = 0
+        if t_len >= 4:
+            w_eff = min(int(window), t_len - 2)
+            v_stride = int(vocab_sz) + 1
+            g3 = (
+                tgt_in[:, :-2].to(torch.int64) * (v_stride * v_stride)
+                + tgt_in[:, 1:-1].to(torch.int64) * v_stride
+                + tgt_in[:, 2:].to(torch.int64)
+            )
+            pad_g3 = F.pad(g3, (w_eff, 0), value=-1)
+            t_out_tail = tgt_out[:, 2:]
+            pad_cand = F.pad(t_out_tail, (w_eff, 0), value=pad_id)
+
+        false_br_full: Optional[torch.Tensor] = None
+        if 0 <= bar_rest_id < vocab_sz and 0 <= staff_id < vocab_sz:
+            is_multistaff = (tgt_in == staff_id).any(dim=1) | (tgt_out == staff_id).any(dim=1)
+            is_pitched_tgt = valid_bt & (tgt_out >= 0) & (tgt_out <= int(pitch_id_max))
+            cand_br = is_multistaff.unsqueeze(1) & is_pitched_tgt & (tgt_out != bar_rest_id)
+            if bool(cand_br.any()):
+                false_br_full = cand_br
+
+        def _build_neg_mask_chunk(t0: int, t1: int) -> torch.Tensor:
+            c_len = t1 - t0
+            neg_cnt_c = torch.zeros((bsz, c_len, vocab_sz), device=ref_t.device, dtype=torch.int32)
+            if t1 > 2 and g3 is not None and pad_g3 is not None and pad_cand is not None and t_out_tail is not None:
+                c_start = max(2, t0)
+                idx0 = c_start - 2
+                idx1 = t1 - 2
+                if idx1 > idx0:
+                    off_c = c_start - t0
+                    win_g3_c = pad_g3[:, idx0 : idx1 + w_eff - 1].unfold(1, w_eff, 1)
+                    match_c = (win_g3_c == g3[:, idx0:idx1].unsqueeze(-1)) & (win_g3_c >= 0)
+                    cand_tok_c = pad_cand[:, idx0 : idx1 + w_eff - 1].unfold(1, w_eff, 1)
+                    t_tail_c = t_out_tail[:, idx0:idx1]
+                    cand_valid_c = (
+                        match_c
+                        & valid_bt[:, c_start:t1].unsqueeze(-1)
+                        & (cand_tok_c != pad_id)
+                        & (cand_tok_c >= 0)
+                        & (cand_tok_c < vocab_sz)
+                        & (cand_tok_c != t_tail_c.unsqueeze(-1))
+                    )
+                    neg_cnt_c[:, off_c:, :].scatter_add_(
+                        -1,
+                        cand_tok_c.clamp(min=0, max=vocab_sz - 1),
+                        cand_valid_c.to(torch.int32),
+                    )
+            if false_br_full is not None:
+                fbr_c = false_br_full[:, t0:t1]
+                if bool(fbr_c.any()):
+                    neg_cnt_c[:, :, bar_rest_id] = neg_cnt_c[:, :, bar_rest_id] + fbr_c.to(torch.int32)
+            nm_c = neg_cnt_c > 0
+            nm_c.scatter_(-1, safe_tgt[:, t0:t1].unsqueeze(-1), False)
+            if dead_col is not None:
+                nm_c = nm_c & (~dead_col.view(1, 1, vocab_sz))
+            return nm_c & valid_bt[:, t0:t1].unsqueeze(-1)
+
+        total_n_neg = 0
+        active_chunks: List[Tuple[int, int, int]] = []
+        for t0 in range(0, t_len, eff_chunk):
+            t1 = min(t_len, t0 + eff_chunk)
+            nm_c = _build_neg_mask_chunk(t0, t1)
+            cnt_c = int(nm_c.sum().item())
+            if cnt_c > 0:
+                total_n_neg += cnt_c
+                active_chunks.append((t0, t1, cnt_c))
+
+    if total_n_neg <= 0:
+        return ref_t.new_zeros((), dtype=torch.float32)
+
+    n_neg_f = float(total_n_neg)
+    eos_idx = (
+        torch.tensor([int(eos_id)], device=ref_t.device, dtype=torch.long)
+        if (logits is None and delta_eos is not None and eos_id is not None)
+        else None
+    )
+    lm_head_has_grad = (
+        lm_head is not None and any(p.requires_grad for p in lm_head.parameters())
+    )
+    need_ckpt = bool(
+        logits is None
+        and torch.is_grad_enabled()
+        and (dec_h is not None and (dec_h.requires_grad or lm_head_has_grad))
+        and t_len > eff_chunk
+    )
+
+    def _ul_from_h(h_c: torch.Tensor, nm_c: torch.Tensor, deos_c: Optional[torch.Tensor]) -> torch.Tensor:
+        assert lm_head is not None
+        lg_c = lm_head(h_c)
+        if deos_c is not None and eos_idx is not None:
+            lg_c = lg_c.index_add(-1, eos_idx, deos_c.unsqueeze(-1).to(lg_c.dtype))
+        lg_f = lg_c.float()
+        if dead_col is not None:
+            lg_f = lg_f.masked_fill(dead_col, -1e30)
+        probs_c = F.softmax(lg_f, dim=-1)
+        ul_c = -torch.log((1.0 - probs_c).clamp(min=1e-6)) * nm_c.to(dtype=probs_c.dtype)
+        return ul_c.sum() / n_neg_f
+
+    total_ul = ref_t.new_zeros((), dtype=torch.float32)
+    for t0, t1, _ in active_chunks:
+        with torch.no_grad():
+            nm_c = _build_neg_mask_chunk(t0, t1)
+        if logits is not None:
+            lg_f = logits[:, t0:t1, :].float()
+            if dead_col is not None:
+                lg_f = lg_f.masked_fill(dead_col, -1e30)
+            probs_c = F.softmax(lg_f, dim=-1)
+            ul_c = -torch.log((1.0 - probs_c).clamp(min=1e-6)) * nm_c.to(dtype=probs_c.dtype)
+            total_ul = total_ul + ul_c.sum() / n_neg_f
+        else:
+            assert dec_h is not None
+            h_c = dec_h[:, t0:t1, :]
+            deos_c = delta_eos[:, t0:t1] if delta_eos is not None else None
+            if need_ckpt:
+                ul_c = _grad_ckpt(
+                    _ul_from_h,
+                    h_c,
+                    nm_c,
+                    deos_c,
+                    use_reentrant=False,
+                    preserve_rng_state=False,
+                )
+            else:
+                ul_c = _ul_from_h(h_c, nm_c, deos_c)
+            total_ul = total_ul + ul_c.float()
+    return total_ul
 
 
 _GROUNDING_ANCHOR_LUT_CACHE: Dict[Tuple[int, bool, torch.device], torch.Tensor] = {}
@@ -5353,6 +5932,8 @@ def forward_and_loss_v2(
     sys_y_target: Optional[torch.Tensor] = None,
     sys_y_mask: Optional[torch.Tensor] = None,
     use_sys_y_aux: bool = False,
+    sys_y_bands_target: Optional[torch.Tensor] = None,
+    vertical_spatial_loss_weight: float = 0.25,
     staff_seg_target: Optional[torch.Tensor] = None,
     trust_masks: Optional[torch.Tensor] = None,
     mask_expressive_ce: Optional[torch.Tensor] = None,
@@ -5792,10 +6373,7 @@ def forward_and_loss_v2(
                 (float(kd_alpha) > 0.0 and float(kd_prob) > 0.0)
                 or (float(pseudo_struct_rkl_weight) > 0.0)
                 or (float(cross_style_kl_weight) > 0.0)
-                or (float(unlikelihood_weight) > 0.0)
-                or (float(g11_dual_view_prob) > 0.0)
                 or (paired_images is not None)
-                or (g11_visual_group_dro is not None and int(images.shape[0]) > 1)
             )
             use_defer_lm_head = (_eff_chunk_ce > 0) and (not _need_full_logits) and (not run_cass)
             want_visual_grounding = (float(visual_grounding_loss_weight) > 0.0) and model.training
@@ -5941,6 +6519,8 @@ def forward_and_loss_v2(
                 if aux_enc.get("vprofile_sys_pred") is not None:
                     out["vprofile_sys_pred"] = aux_enc["vprofile_sys_pred"]
                     out["vprofile_staves_pred"] = aux_enc["vprofile_staves_pred"]
+                if aux_enc.get("vertical_spatial_layout") is not None:
+                    out["vertical_spatial_layout"] = aux_enc["vertical_spatial_layout"]
                 if router_info.get("prose_layout_out") is not None:
                     out["prose_layout_out"] = router_info["prose_layout_out"]
                 if "mtp_logits_stacked" in cass_extra:
@@ -6172,6 +6752,7 @@ def forward_and_loss_v2(
         _has_mat_logits = out.get("logits") is not None
         _lz_w_cfg = float(logit_z_loss_weight)
         _chunked_z_already_computed = False
+        _dro_already_handled = False
         if not _has_mat_logits:
             out_for_compute_loss = dict(out)
             if sw_out is not None:
@@ -6286,14 +6867,18 @@ def forward_and_loss_v2(
             if not _has_mat_logits:
                 bf_masked_tgt = torch.where(bf_valid_bt, bf_tgt, torch.full_like(bf_tgt, pad_id_bf))
                 _dro_w_bf_tok: Optional[torch.Tensor] = None
+                _dro_keys_bf: List[str] = []
+                _dro_w_bf: Optional[torch.Tensor] = None
                 if g11_visual_group_dro is not None:
+                    _dro_b_bf = int(bf_tgt.shape[0])
                     _dro_keys_bf = [
                         extract_visual_group_key(
-                            batch_stream_telemetry[0]
-                            if (batch_stream_telemetry is not None and len(batch_stream_telemetry) > 0)
+                            batch_stream_telemetry[i]
+                            if (batch_stream_telemetry is not None and i < len(batch_stream_telemetry))
                             else None,
-                            domain=(str(domains[0]) if (domains is not None and len(domains) > 0) else ""),
+                            domain=(str(domains[i]) if (domains is not None and i < len(domains)) else ""),
                         )
+                        for i in range(_dro_b_bf)
                     ]
                     _dro_w_bf = g11_visual_group_dro.get_weights(
                         _dro_keys_bf, device=ref_out_t.device, dtype=torch.float32
@@ -6319,12 +6904,26 @@ def forward_and_loss_v2(
                         z_valid_mask=zv_c,
                         return_z_loss=True,
                     )
-                    if g11_visual_group_dro is not None:
-                        _ce_1 = ce_bf.detach().float().reshape(1) / _dro_w_bf[0].clamp(min=1e-8)
-                        if g11_visual_group_dro_defer_update:
-                            g11_visual_group_dro.buffer_update(_dro_keys_bf, _ce_1)
+                    if g11_visual_group_dro is not None and _dro_w_bf is not None:
+                        if int(bf_tgt.shape[0]) == 1:
+                            _ce_ps_bf = ce_bf.detach().float().reshape(1) / _dro_w_bf[0].clamp(min=1e-8)
                         else:
-                            g11_visual_group_dro.update(_dro_keys_bf, _ce_1.cpu().tolist())
+                            _ce_ps_bf = _chunked_per_sample_active_ce(
+                                targets=bf_masked_tgt,
+                                masked_cols=bf_sup_bv.unsqueeze(1),
+                                dec_h=out["dec_h"],
+                                lm_head=model.lm_head,
+                                chunk_tokens=_eff_chunk_ce,
+                                label_smoothing=ls_bf,
+                                pad_id=pad_id_bf,
+                                weight=ce_token_weights,
+                                delta_eos=out.get("delta_eos"),
+                                eos_id=pad_id_bf if out.get("delta_eos") is None else model.cfg.resolved_eos_id(),
+                            )
+                        if g11_visual_group_dro_defer_update:
+                            g11_visual_group_dro.buffer_update(_dro_keys_bf, _ce_ps_bf)
+                        else:
+                            g11_visual_group_dro.update(_dro_keys_bf, _ce_ps_bf.cpu().tolist())
                     losses["logit_z_loss"] = z_val_bf
                     losses["loss"] = (losses["loss"] - losses["ce_loss"].detach()) + ce_plus_z.to(dtype=losses["loss"].dtype)
                     losses["ce_loss"] = ce_bf.to(dtype=losses["ce_loss"].dtype)
@@ -6344,16 +6943,48 @@ def forward_and_loss_v2(
                         delta_eos=out.get("delta_eos"),
                         eos_id=pad_id_bf if out.get("delta_eos") is None else model.cfg.resolved_eos_id(),
                     ).to(dtype=losses["ce_loss"].dtype)
-                    if g11_visual_group_dro is not None:
-                        _ce_1 = ce_bf.detach().float().reshape(1) / _dro_w_bf[0].clamp(min=1e-8)
-                        if g11_visual_group_dro_defer_update:
-                            g11_visual_group_dro.buffer_update(_dro_keys_bf, _ce_1)
+                    if g11_visual_group_dro is not None and _dro_w_bf is not None:
+                        if int(bf_tgt.shape[0]) == 1:
+                            _ce_ps_bf = ce_bf.detach().float().reshape(1) / _dro_w_bf[0].clamp(min=1e-8)
                         else:
-                            g11_visual_group_dro.update(_dro_keys_bf, _ce_1.cpu().tolist())
+                            _ce_ps_bf = _chunked_per_sample_active_ce(
+                                targets=bf_masked_tgt,
+                                masked_cols=bf_sup_bv.unsqueeze(1),
+                                dec_h=out["dec_h"],
+                                lm_head=model.lm_head,
+                                chunk_tokens=_eff_chunk_ce,
+                                label_smoothing=ls_bf,
+                                pad_id=pad_id_bf,
+                                weight=ce_token_weights,
+                                delta_eos=out.get("delta_eos"),
+                                eos_id=pad_id_bf if out.get("delta_eos") is None else model.cfg.resolved_eos_id(),
+                            )
+                        if g11_visual_group_dro_defer_update:
+                            g11_visual_group_dro.buffer_update(_dro_keys_bf, _ce_ps_bf)
+                        else:
+                            g11_visual_group_dro.update(_dro_keys_bf, _ce_ps_bf.cpu().tolist())
                     losses["loss"] = (losses["loss"] - losses["ce_loss"].detach()) + ce_bf
                     losses["ce_loss"] = ce_bf
-            elif _eff_chunk_ce > 0 and g11_visual_group_dro is None:
+            elif _eff_chunk_ce > 0:
                 bf_masked_tgt = torch.where(bf_valid_bt, bf_tgt, torch.full_like(bf_tgt, pad_id_bf))
+                _dro_w_bf_tok_m: Optional[torch.Tensor] = None
+                _dro_keys_bf_m: List[str] = []
+                _dro_w_bf_m: Optional[torch.Tensor] = None
+                if g11_visual_group_dro is not None:
+                    _dro_b_bf_m = int(bf_tgt.shape[0])
+                    _dro_keys_bf_m = [
+                        extract_visual_group_key(
+                            batch_stream_telemetry[i]
+                            if (batch_stream_telemetry is not None and i < len(batch_stream_telemetry))
+                            else None,
+                            domain=(str(domains[i]) if (domains is not None and i < len(domains)) else ""),
+                        )
+                        for i in range(_dro_b_bf_m)
+                    ]
+                    _dro_w_bf_m = g11_visual_group_dro.get_weights(
+                        _dro_keys_bf_m, device=out["logits"].device, dtype=torch.float32
+                    )
+                    _dro_w_bf_tok_m = _dro_w_bf_m.unsqueeze(1)
                 ce_bf = chunked_active_ce_from_logits(
                     out["logits"],
                     bf_masked_tgt,
@@ -6362,7 +6993,26 @@ def forward_and_loss_v2(
                     label_smoothing=ls_bf,
                     pad_id=pad_id_bf,
                     weight=ce_token_weights,
+                    token_weights=_dro_w_bf_tok_m,
+                    token_weight_denom_uses_token_weights=False,
                 ).to(dtype=losses["ce_loss"].dtype)
+                if g11_visual_group_dro is not None and _dro_w_bf_m is not None:
+                    if int(bf_tgt.shape[0]) == 1:
+                        _ce_ps_bf_m = ce_bf.detach().float().reshape(1) / _dro_w_bf_m[0].clamp(min=1e-8)
+                    else:
+                        _ce_ps_bf_m = _chunked_per_sample_active_ce(
+                            targets=bf_masked_tgt,
+                            masked_cols=bf_sup_bv.unsqueeze(1),
+                            logits=out["logits"],
+                            chunk_tokens=_eff_chunk_ce,
+                            label_smoothing=ls_bf,
+                            pad_id=pad_id_bf,
+                            weight=ce_token_weights,
+                        )
+                    if g11_visual_group_dro_defer_update:
+                        g11_visual_group_dro.buffer_update(_dro_keys_bf_m, _ce_ps_bf_m)
+                    else:
+                        g11_visual_group_dro.update(_dro_keys_bf_m, _ce_ps_bf_m.cpu().tolist())
                 losses["loss"] = (losses["loss"] - losses["ce_loss"].detach()) + ce_bf
                 losses["ce_loss"] = ce_bf
             else:
@@ -6405,9 +7055,15 @@ def forward_and_loss_v2(
                     ce_bf = ((per_tok_bf * w_bf).sum() / w_bf.sum().clamp(min=1e-8)).to(dtype=losses["ce_loss"].dtype)
                 losses["loss"] = (losses["loss"] - losses["ce_loss"].detach()) + ce_bf
                 losses["ce_loss"] = ce_bf
-        elif (not _has_mat_logits) and (sw_out is None) and (not _is_bf_dead_ce) and (_lz_w_cfg > 0.0) and "ce_loss" in losses:
+        elif (
+            (not _has_mat_logits)
+            and (sw_out is None)
+            and (not _is_bf_dead_ce)
+            and (_g11_dro_std_per_sample or (_lz_w_cfg > 0.0))
+            and "ce_loss" in losses
+        ):
             pad_id_std = model.cfg.resolved_pad_id()
-            zv_c, zsup_c = _build_z_specs_for_chunk()
+            ls_std = float(max(0.0, min(0.5, label_smoothing)))
             std_tgt = tgt_out_for_loss.to(dtype=torch.long)
             std_mc: Optional[torch.Tensor] = out.get("v1_mask_btv")
             if eff_mask_expr is not None:
@@ -6424,26 +7080,82 @@ def forward_and_loss_v2(
                     std_tgt,
                     torch.full_like(std_tgt, pad_id_std),
                 )
-            ce_plus_z, ce_std, z_val_std = chunked_lm_head_active_ce(
-                out["dec_h"],
-                model.lm_head,
-                std_tgt,
-                std_mc,
-                chunk_tokens=_eff_chunk_ce,
-                label_smoothing=float(max(0.0, min(0.5, label_smoothing))),
-                pad_id=pad_id_std,
-                weight=ce_token_weights,
-                delta_eos=out.get("delta_eos"),
-                eos_id=model.cfg.resolved_eos_id(),
-                logit_z_loss_weight=_lz_w_cfg,
-                z_masked_cols=zsup_c,
-                z_valid_mask=zv_c,
-                return_z_loss=True,
-            )
-            losses["logit_z_loss"] = z_val_std
-            losses["loss"] = (losses["loss"] - losses["ce_loss"].detach()) + ce_plus_z.to(dtype=losses["loss"].dtype)
-            losses["ce_loss"] = ce_std.to(dtype=losses["ce_loss"].dtype)
-            _chunked_z_already_computed = True
+            _dro_w_std_tok: Optional[torch.Tensor] = None
+            _dro_keys_std: List[str] = []
+            if _g11_dro_std_per_sample and g11_visual_group_dro is not None:
+                _dro_b_std = int(std_tgt.shape[0])
+                _dro_keys_std = [
+                    extract_visual_group_key(
+                        batch_stream_telemetry[i]
+                        if (batch_stream_telemetry is not None and i < len(batch_stream_telemetry))
+                        else None,
+                        domain=(str(domains[i]) if (domains is not None and i < len(domains)) else ""),
+                    )
+                    for i in range(_dro_b_std)
+                ]
+                _dro_w_std = g11_visual_group_dro.get_weights(
+                    _dro_keys_std, device=ref_out_t.device, dtype=torch.float32
+                )
+                _dro_w_std_tok = _dro_w_std.unsqueeze(1)
+            if _lz_w_cfg > 0.0:
+                zv_c, zsup_c = _build_z_specs_for_chunk()
+                ce_plus_z, ce_std, z_val_std = chunked_lm_head_active_ce(
+                    out["dec_h"],
+                    model.lm_head,
+                    std_tgt,
+                    std_mc,
+                    chunk_tokens=_eff_chunk_ce,
+                    label_smoothing=ls_std,
+                    pad_id=pad_id_std,
+                    weight=ce_token_weights,
+                    token_weights=_dro_w_std_tok,
+                    token_weight_denom_uses_token_weights=False,
+                    delta_eos=out.get("delta_eos"),
+                    eos_id=model.cfg.resolved_eos_id(),
+                    logit_z_loss_weight=_lz_w_cfg,
+                    z_masked_cols=zsup_c,
+                    z_valid_mask=zv_c,
+                    return_z_loss=True,
+                )
+                losses["logit_z_loss"] = z_val_std
+                losses["loss"] = (losses["loss"] - losses["ce_loss"].detach()) + ce_plus_z.to(dtype=losses["loss"].dtype)
+                losses["ce_loss"] = ce_std.to(dtype=losses["ce_loss"].dtype)
+                _chunked_z_already_computed = True
+            else:
+                ce_std = chunked_lm_head_active_ce(
+                    out["dec_h"],
+                    model.lm_head,
+                    std_tgt,
+                    std_mc,
+                    chunk_tokens=_eff_chunk_ce,
+                    label_smoothing=ls_std,
+                    pad_id=pad_id_std,
+                    weight=ce_token_weights,
+                    token_weights=_dro_w_std_tok,
+                    token_weight_denom_uses_token_weights=False,
+                    delta_eos=out.get("delta_eos"),
+                    eos_id=model.cfg.resolved_eos_id(),
+                ).to(dtype=losses["ce_loss"].dtype)
+                losses["loss"] = (losses["loss"] - losses["ce_loss"].detach()) + ce_std
+                losses["ce_loss"] = ce_std
+            if _g11_dro_std_per_sample and g11_visual_group_dro is not None:
+                _ce_ps_std = _chunked_per_sample_active_ce(
+                    targets=std_tgt,
+                    masked_cols=std_mc,
+                    dec_h=out["dec_h"],
+                    lm_head=model.lm_head,
+                    chunk_tokens=_eff_chunk_ce,
+                    label_smoothing=ls_std,
+                    pad_id=pad_id_std,
+                    weight=ce_token_weights,
+                    delta_eos=out.get("delta_eos"),
+                    eos_id=model.cfg.resolved_eos_id(),
+                )
+                if g11_visual_group_dro_defer_update:
+                    g11_visual_group_dro.buffer_update(_dro_keys_std, _ce_ps_std)
+                else:
+                    g11_visual_group_dro.update(_dro_keys_std, _ce_ps_std.cpu().tolist())
+                _dro_already_handled = True
 
         # Sub-Shift 3C: continuous [0, 1] soft M-PLM post-denominator unweighted-N_valid CE & MTP-4.
         # Computed ONCE here with zero duplicate CE/MTP autograd nodes.
@@ -7277,22 +7989,30 @@ def forward_and_loss_v2(
         losses["loss"] = losses["loss"] + float(cross_style_kl_weight) * cs_kl
 
     # Vectorized token-level unlikelihood loss (--unlikelihood-weight > 0; 0% overhead when 0.0).
-    if float(unlikelihood_weight) > 0.0 and "ce_loss" in losses and out.get("logits") is not None:
+    if float(unlikelihood_weight) > 0.0 and "ce_loss" in losses and (
+        out.get("logits") is not None or out.get("dec_h") is not None
+    ):
         _is_bf_ul = bool(getattr(model.cfg, "bekern_full", False))
         _tok2id_ul = bekern_full.FULL_TOKEN_TO_ID if _is_bf_ul else data.TOKEN_TO_ID
+        _ul_v = int(out["logits"].shape[-1]) if out.get("logits") is not None else int(model.cfg.vocab_size)
         _ul_dead_ids = _get_dead_token_ids(
-            int(out["logits"].shape[-1]),
+            _ul_v,
             pad_tok_eff,
             is_bekern_full=_is_bf_ul,
         )
         _ul_loss = _compute_unlikelihood_loss(
-            out["logits"],
+            out.get("logits"),
             tgt_in,
             tgt_out_for_loss,
             pad_id=pad_tok_eff,
             bar_rest_id=int(_tok2id_ul.get("bar-rest", 95)),
             staff_id=int(_tok2id_ul.get("<staff>", 250)),
             dead_token_ids=_ul_dead_ids,
+            dec_h=(None if out.get("logits") is not None else out.get("dec_h")),
+            lm_head=(None if out.get("logits") is not None else model.lm_head),
+            chunk_tokens=_eff_chunk_ce,
+            delta_eos=(None if out.get("logits") is not None else out.get("delta_eos")),
+            eos_id=model.cfg.resolved_eos_id(),
         ).to(dtype=losses["loss"].dtype)
         losses["unlikelihood_loss"] = _ul_loss
         losses["loss"] = losses["loss"] + float(unlikelihood_weight) * _ul_loss
@@ -7472,9 +8192,63 @@ def forward_and_loss_v2(
             losses["prose_orient_loss"] = _pl_losses["orient_loss"]
             losses["loss"] = losses["loss"] + (_pl_w * _pl_losses["total_loss"]).to(dtype=losses["loss"].dtype)
 
+    # Iter 39: Supervised VerticalSpatialLayoutHead loss (sys_count, staves_per_sys, sys_y_bands)
+    # Zero-cost no-op when VerticalSpatialLayoutHead is disabled or weight <= 0.0.
+    _vsl_out = out.get("vertical_spatial_layout")
+    if (
+        isinstance(_vsl_out, Mapping)
+        and float(vertical_spatial_loss_weight) > 0.0
+    ):
+        _is_bf_vsl = bool(getattr(model.cfg, "bekern_full", False))
+        _tok_map_vsl = bekern_full.FULL_TOKEN_TO_ID if _is_bf_vsl else data.TOKEN_TO_ID
+        _staff_tid_vsl = int(_tok_map_vsl.get("<staff>", -1))
+        _staff_def_vsl = int(_tok_map_vsl.get("<staff-def>", -1)) if _is_bf_vsl else -1
+        _bar_tids_vsl = [
+            int(tid)
+            for tok, tid in _tok_map_vsl.items()
+            if (tok in ("bar", "barline") or tok.startswith("bar-")) and tok != "bar-rest"
+        ]
+        _vsl_bands_tgt = sys_y_bands_target
+        if _vsl_bands_tgt is None and isinstance(l3_packed, Mapping):
+            _vsl_bands_tgt = l3_packed.get("sys_y_bands_target")
+        _vsl_sys_y_norms: Optional[Sequence[Any]] = None
+        if isinstance(l3_packed, Mapping) and l3_packed.get("sys_y_norms") is not None:
+            _vsl_sys_y_norms = l3_packed.get("sys_y_norms")
+        elif batch_stream_telemetry is not None:
+            _cands_syn = [
+                (t.get("sys_y_norms") if isinstance(t, Mapping) else None)
+                for t in batch_stream_telemetry
+            ]
+            if any(x is not None for x in _cands_syn):
+                _vsl_sys_y_norms = _cands_syn
+        _vsl_losses = compute_vertical_spatial_layout_loss(
+            _vsl_out,
+            orig_tgt_out_raw,
+            sys_count_target=sys_count_target,
+            sys_token_id=model.cfg.resolved_sys_id(),
+            staff_token_id=_staff_tid_vsl,
+            staff_def_id=_staff_def_vsl,
+            bar_token_ids=_bar_tids_vsl,
+            pad_token_id=model.cfg.resolved_pad_id(),
+            eos_token_id=model.cfg.resolved_eos_id(),
+            close_prev_state_idx=eff_close_ps_idx,
+            page_valid_sw=page_valid_sw,
+            sys_y_bands_target=_vsl_bands_tgt,
+            sys_y_target=sys_y_target,
+            sys_y_norms=_vsl_sys_y_norms,
+            bekern_full_mode=_is_bf_vsl,
+        )
+        _vsl_w = float(vertical_spatial_loss_weight)
+        losses["vertical_spatial_loss"] = _vsl_losses["total_loss"].to(dtype=losses["loss"].dtype)
+        losses["vertical_spatial_sys_loss"] = _vsl_losses["sys_loss"].detach()
+        losses["vertical_spatial_staves_loss"] = _vsl_losses["staves_loss"].detach()
+        losses["vertical_spatial_bands_loss"] = _vsl_losses["bands_loss"].detach()
+        losses["loss"] = losses["loss"] + _vsl_w * losses["vertical_spatial_loss"]
+
     # G11 Visual-Group-DRO per-sample CE re-weighting for non-bekern_full-dead-ce paths (0 extra forward pass)
     if (
-        g11_visual_group_dro is not None
+        (not _dro_already_handled)
+        and g11_visual_group_dro is not None
         and "ce_loss" in losses
         and not ((sw_out is None) and _is_bf_dead_ce)
     ):
@@ -7500,6 +8274,36 @@ def forward_and_loss_v2(
             _w0_t = _dro_w[0].to(dtype=losses["ce_loss"].dtype)
             losses["loss"] = losses["loss"] + (_w0_t - 1.0) * losses["ce_loss"]
             losses["ce_loss"] = losses["ce_loss"] * _w0_t
+        elif _g11_dro_std_per_sample and _eff_chunk_ce > 0 and _has_mat_logits:
+            _ls_dro = float(max(0.0, min(0.5, label_smoothing)))
+            _tgt_dro = tgt_out_for_loss.to(dtype=torch.long)
+            _mc_dro = out.get("v1_mask_btv")
+            _per_sample_dro = _chunked_per_sample_active_ce(
+                targets=_tgt_dro,
+                masked_cols=_mc_dro,
+                logits=out["logits"],
+                chunk_tokens=_eff_chunk_ce,
+                label_smoothing=_ls_dro,
+                pad_id=pad_tok_eff,
+                weight=ce_token_weights,
+            )
+            if g11_visual_group_dro_defer_update:
+                g11_visual_group_dro.buffer_update(_dro_keys, _per_sample_dro)
+            else:
+                g11_visual_group_dro.update(_dro_keys, _per_sample_dro.detach().cpu().tolist())
+            _ce_dro = chunked_active_ce_from_logits(
+                out["logits"],
+                _tgt_dro,
+                _mc_dro,
+                chunk_tokens=_eff_chunk_ce,
+                label_smoothing=_ls_dro,
+                pad_id=pad_tok_eff,
+                weight=ce_token_weights,
+                token_weights=_dro_w.unsqueeze(1),
+                token_weight_denom_uses_token_weights=False,
+            ).to(dtype=losses["ce_loss"].dtype)
+            losses["loss"] = (losses["loss"] - losses["ce_loss"].detach()) + _ce_dro
+            losses["ce_loss"] = _ce_dro
         elif _g11_dro_std_per_sample:
             _v_dro = int(out["logits"].shape[-1])
             _ls_dro = float(max(0.0, min(0.5, label_smoothing)))
@@ -7528,17 +8332,31 @@ def forward_and_loss_v2(
             losses["ce_loss"] = _ce_dro
         else:
             # sw_out is active with B > 1: update EMA under no_grad and scale CE by batch mean DRO weight
-            with torch.no_grad():
-                _v_dro = int(out["logits"].shape[-1])
-                _tgt_dro = tgt_out_for_loss.to(dtype=torch.long)
-                _valid_dro = (_tgt_dro != pad_tok_eff) & (_tgt_dro >= 0) & (_tgt_dro < _v_dro)
-                _per_tok_ng = F.cross_entropy(
-                    out["logits"].detach().float().reshape(-1, _v_dro),
-                    _tgt_dro.reshape(-1),
-                    ignore_index=pad_tok_eff,
-                    reduction="none",
-                ).reshape_as(_tgt_dro)
-                _per_sample_ng = (_per_tok_ng * _valid_dro.float()).sum(dim=1) / _valid_dro.float().sum(dim=1).clamp(min=1e-8)
+            _tgt_dro = tgt_out_for_loss.to(dtype=torch.long)
+            if (not _has_mat_logits) or (_eff_chunk_ce > 0):
+                _per_sample_ng = _chunked_per_sample_active_ce(
+                    targets=_tgt_dro,
+                    masked_cols=None,
+                    logits=out.get("logits"),
+                    dec_h=(None if _has_mat_logits else out.get("dec_h")),
+                    lm_head=(None if _has_mat_logits else model.lm_head),
+                    chunk_tokens=max(1, _eff_chunk_ce),
+                    label_smoothing=0.0,
+                    pad_id=pad_tok_eff,
+                    delta_eos=(None if _has_mat_logits else out.get("delta_eos")),
+                    eos_id=model.cfg.resolved_eos_id(),
+                )
+            else:
+                with torch.no_grad():
+                    _v_dro = int(out["logits"].shape[-1])
+                    _valid_dro = (_tgt_dro != pad_tok_eff) & (_tgt_dro >= 0) & (_tgt_dro < _v_dro)
+                    _per_tok_ng = F.cross_entropy(
+                        out["logits"].detach().float().reshape(-1, _v_dro),
+                        _tgt_dro.reshape(-1),
+                        ignore_index=pad_tok_eff,
+                        reduction="none",
+                    ).reshape_as(_tgt_dro)
+                    _per_sample_ng = (_per_tok_ng * _valid_dro.float()).sum(dim=1) / _valid_dro.float().sum(dim=1).clamp(min=1e-8)
             if g11_visual_group_dro_defer_update:
                 g11_visual_group_dro.buffer_update(_dro_keys, _per_sample_ng)
             else:
@@ -7610,6 +8428,10 @@ def forward_and_loss_v2(
                     _dv_extra["band_n_sys_est"] = _dv_rinfo["sys_count_pred"].detach()
                 if _dv_rinfo.get("mem_y_norm") is not None:
                     _dv_extra["mem_y_norm"] = _dv_rinfo["mem_y_norm"]
+                _dv_chunked = (s_logits_raw is None) and (out.get("dec_h") is not None) and (_eff_chunk_ce > 0)
+                if _dv_chunked:
+                    _dv_extra["defer_lm_head"] = True
+                    _dv_extra["want_dec_h"] = True
                 _dv_logits, _, _, _, _ = model._decode_tokens_impl(
                     _dv_dec_in,
                     _dv_mem,
@@ -7620,13 +8442,28 @@ def forward_and_loss_v2(
                     out_extra=_dv_extra,
                 )
         _dv_mask = tgt_out[_dv_idx : _dv_idx + 1] != pad_tok_eff
-        _dv_kl = compute_cross_style_logit_kl(
-            s_logits_raw[_dv_idx : _dv_idx + 1],
-            _dv_logits,
-            mask=_dv_mask,
-            temp=float(cross_style_kl_temp),
-            stop_grad=True,
-        )
+        if _dv_chunked:
+            _de_a_all = out.get("delta_eos")
+            _dv_kl = _chunked_cross_style_logit_kl_from_h(
+                out["dec_h"][_dv_idx : _dv_idx + 1],
+                _dv_extra["dec_h"],
+                model.lm_head,
+                mask=_dv_mask,
+                temp=float(cross_style_kl_temp),
+                stop_grad=True,
+                chunk_tokens=_eff_chunk_ce,
+                delta_eos_a=(_de_a_all[_dv_idx : _dv_idx + 1] if _de_a_all is not None else None),
+                delta_eos_b=_dv_extra.get("delta_eos"),
+                eos_id=model.cfg.resolved_eos_id(),
+            )
+        else:
+            _dv_kl = compute_cross_style_logit_kl(
+                s_logits_raw[_dv_idx : _dv_idx + 1],
+                _dv_logits,
+                mask=_dv_mask,
+                temp=float(cross_style_kl_temp),
+                stop_grad=True,
+            )
         _dv_kl_w = float(cross_style_kl_weight) if float(cross_style_kl_weight) > 0.0 else float(g11_dual_view_weight)
         _dv_total = _dv_kl_w * _dv_kl
         _mem_a_all = out.get("mem_final")
@@ -7916,6 +8753,8 @@ def rlvr_grpo_step(
         "bar_note_f1": 0.0,
         "sys_completeness": 0.0,
         "r_meter": 0.0,
+        "expr_music_f1": 0.0,
+        "l3_text_f1": 0.0,
         "expr_l3_f1": 0.0,
         "rbe_penalty": 0.0,
         "staff_drop_penalty": 0.0,
@@ -8119,6 +8958,8 @@ def rlvr_grpo_step(
         "bar_note_f1_mean": float(metric_sums["bar_note_f1"] / n_total),
         "sys_completeness_mean": float(metric_sums["sys_completeness"] / n_total),
         "r_meter_mean": float(metric_sums["r_meter"] / n_total),
+        "expr_music_f1_mean": float(metric_sums["expr_music_f1"] / n_total),
+        "l3_text_f1_mean": float(metric_sums["l3_text_f1"] / n_total),
         "expr_l3_f1_mean": float(metric_sums["expr_l3_f1"] / n_total),
         "dense_prm_active": float(dense_prm_active_rows > 0),
         "rbe_penalty_mean": float(metric_sums["rbe_penalty"] / n_total),
@@ -13283,6 +14124,7 @@ def run_train_v2(args: argparse.Namespace) -> Dict[str, Any]:
         "tag_insert_loss",
         "jepa_loss",
         "prose_layout_loss",
+        "vertical_spatial_loss",
     )
     _kd_gate_acc_idx = _acc_keys.index("kd_gate_frac")
     _acc_idx = {k: i for i, k in enumerate(_acc_keys)}
@@ -13982,6 +14824,8 @@ def run_train_v2(args: argparse.Namespace) -> Dict[str, Any]:
                             "rlvr_bar_note_f1_mean": float(rlvr_stats["bar_note_f1_mean"]),
                             "rlvr_sys_completeness_mean": float(rlvr_stats["sys_completeness_mean"]),
                             "rlvr_r_meter_mean": float(rlvr_stats["r_meter_mean"]),
+                            "rlvr_expr_music_f1_mean": float(rlvr_stats["expr_music_f1_mean"]),
+                            "rlvr_l3_text_f1_mean": float(rlvr_stats["l3_text_f1_mean"]),
                             "rlvr_expr_l3_f1_mean": float(rlvr_stats["expr_l3_f1_mean"]),
                             "rlvr_dense_prm_active": float(rlvr_stats["dense_prm_active"]),
                             "rlvr_rbe_penalty_mean": float(rlvr_stats["rbe_penalty_mean"]),
@@ -14064,6 +14908,7 @@ def run_train_v2(args: argparse.Namespace) -> Dict[str, Any]:
                         saliency_loss_weight=float(args.saliency_loss_weight),
                         sys_y_loss_weight=float(args.sys_y_loss_weight) * cur_sys_aux_scale,
                         use_sys_y_aux=bool(args.use_sys_y_aux),
+                        vertical_spatial_loss_weight=float(getattr(args, "vertical_spatial_loss_weight", 0.25)),
                         sys_count_loss_weight=float(args.sys_count_loss_weight) * cur_sys_aux_scale,
                         sys_staff_bar_loss_weight=float(getattr(args, "sys_staff_bar_weight", 0.15)),
                         staff_seg_loss_weight=float(args.staff_seg_loss_weight),
@@ -14085,7 +14930,7 @@ def run_train_v2(args: argparse.Namespace) -> Dict[str, Any]:
                             if text_aux_loss_weight is not None
                             else None
                         ),
-                        text_gate_loss_weight=0.1 * cur_text_aux_scale,
+                        text_gate_loss_weight=float(getattr(args, "text_gate_loss_weight", 0.1)),
                         ce_inv_freq_weights=ce_inv_freq_weights,
                         bd3_repair_weight=float(getattr(args, "bd3_repair_weight", 0.0)),
                         bd3_n_views=int(getattr(args, "bd3_n_views", 2)),
@@ -15539,6 +16384,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Override for text-aux head CE loss weight (default: 0.10; 0.05..0.12 prevents L3 dominating music CE)",
     )
     p.add_argument(
+        "--text-gate-loss-weight",
+        type=float,
+        default=0.10,
+        help="Loss weight for text_mode_gate BCE (kept constant during WSD cooldown; default: 0.10)",
+    )
+    p.add_argument(
         "--schema-mask-v1",
         action="store_true",
         default=True,
@@ -15568,7 +16419,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "--aux-cooldown-decay",
         action="store_true",
         default=True,
-        help="Linearly decay sys_y/sys_count to 0.1x and text_aux/text_gate to 0.2x during WSD cooldown (default: True)",
+        help="Linearly decay sys_y/sys_count to 0.1x during WSD cooldown while keeping text_aux/text_gate constant at 1.0x (default: True)",
     )
     p.add_argument(
         "--no-aux-cooldown-decay",
@@ -16094,6 +16945,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
         action="store_true",
         default=False,
         help="Opt-in JEPA-shielded VerticalSpatialLayoutHead (n_bins=128) on p3.detach() (default: False)",
+    )
+    p.add_argument(
+        "--vertical-spatial-loss-weight",
+        type=float,
+        default=0.25,
+        help="Loss weight for VerticalSpatialLayoutHead (sys_count + 0.5*staves_per_sys + sys_y_bands; default: 0.25)",
     )
     p.add_argument(
         "--prose-layout-loss-weight",

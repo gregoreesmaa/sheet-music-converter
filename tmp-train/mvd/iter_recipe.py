@@ -68,10 +68,13 @@ class PlatformProfile:
     prefetch_factor: Optional[int] = None
     # Single-loader (--curriculum fullpage) worker count when distinct from mixed-curriculum num_workers.
     fullpage_num_workers: Optional[int] = None
-    # Optional high-res platform overrides (e.g. colab_h100_highres: 2048px / 8192 mem & seq / gear2 0.25).
+    # Optional high-res platform overrides (e.g. colab_h100_highres: 2048px / 8192 mem & seq / 12288 dec / 100000 RoPE / 512 chunked CE / gear2 0.25).
     target_fullpage_max_dim: Optional[int] = None
     max_mem_tokens: Optional[int] = None
     max_seq_len: Optional[int] = None
+    max_dec_len: Optional[int] = None
+    dec_rope_base: Optional[float] = None
+    chunked_ce_tokens: Optional[int] = None
     gear2_cotrain_prob: Optional[float] = None
 
 
@@ -106,6 +109,9 @@ PLATFORMS: Dict[str, PlatformProfile] = {
         target_fullpage_max_dim=2048,
         max_mem_tokens=8192,
         max_seq_len=8192,
+        max_dec_len=12288,
+        dec_rope_base=100000.0,
+        chunked_ce_tokens=512,
         gear2_cotrain_prob=0.25,
     ),
     "colab_l4": PlatformProfile(
@@ -1039,6 +1045,48 @@ def recipe_iter38() -> Recipe:
     )
 
 
+def recipe_iter39() -> Recipe:
+    """Iter 39: inherits iter38 + VerticalSpatialLayoutHead, ce-inv-freq-gamma 0.25, and 4096/10000 local vs 12288/100000/512 highres context."""
+    base = recipe_iter38()
+    s2 = copy.deepcopy(base.stage("s2_full"))
+    s2.notes = (
+        "Iter 39 Two-Gear UniOMR-144M (v3_rebalanced_140m): inherits iter38 and enables "
+        "--ce-inv-freq-gamma 0.25, --gear2-cotrain-prob 0.25, --use-vertical-spatial-layout-head, "
+        "and --auto-post-sft-rlvr, while keeping max_seq_len=4096 / max_dec_len=4096 / "
+        "dec_rope_base=10000.0 on local RTX 4080 SUPER warm-start (and scaling to 2048px / "
+        "max_mem_tokens=8192 / max_seq_len=8192 / max_dec_len=12288 / dec_rope_base=100000 / "
+        "chunked_ce_tokens=512 on colab_h100_highres)."
+    )
+    s2.flags.update(
+        {
+            "--max-seq-len": 4096,
+            "--max-dec-len": 4096,
+            "--dec-rope-base": 10000.0,
+            "--ce-inv-freq-gamma": 0.25,
+            "--text-gate-loss-weight": 0.25,
+            "--gear2-cotrain-prob": 0.25,
+            "--use-vertical-spatial-layout-head": True,
+            "--auto-post-sft-rlvr": True,
+        }
+    )
+    return Recipe(
+        tag="iter39",
+        preset="v3_rebalanced_140m",
+        description=(
+            "Iter 39 Two-Gear UniOMR-144M (v3_rebalanced_140m): inherits iter38 and adds "
+            "--ce-inv-freq-gamma 0.25, --use-vertical-spatial-layout-head, --gear2-cotrain-prob 0.25, "
+            "--auto-post-sft-rlvr, and explicit 4096/10000.0 local vs 12288/100000/512 colab_h100_highres split."
+        ),
+        stages=[
+            s2,
+            _make_rlvr_stage(preset="v3_rebalanced_140m", steps=600),
+            _make_prose_refresh_stage(preset="v3_rebalanced_140m", steps=2000),
+        ],
+        gates="iter16b",
+        parent_tag="iter38",
+    )
+
+
 RECIPES = {
     "iter16a": recipe_iter16a,
     "iter16b": recipe_iter16b,
@@ -1054,6 +1102,7 @@ RECIPES = {
     "iter36": recipe_iter36,
     "iter37": recipe_iter37,
     "iter38": recipe_iter38,
+    "iter39": recipe_iter39,
 }
 
 
@@ -1248,6 +1297,12 @@ def apply_platform(
         out["--max-mem-tokens"] = int(prof.max_mem_tokens)
     if prof.max_seq_len is not None and not (is_linux_colab and "--max-seq-len" in ov_keys):
         out["--max-seq-len"] = int(prof.max_seq_len)
+    if prof.max_dec_len is not None and not (is_linux_colab and "--max-dec-len" in ov_keys):
+        out["--max-dec-len"] = int(prof.max_dec_len)
+    if prof.dec_rope_base is not None and not (is_linux_colab and "--dec-rope-base" in ov_keys):
+        out["--dec-rope-base"] = float(prof.dec_rope_base)
+    if prof.chunked_ce_tokens is not None and not (is_linux_colab and "--chunked-ce-tokens" in ov_keys):
+        out["--chunked-ce-tokens"] = int(prof.chunked_ce_tokens)
     if prof.gear2_cotrain_prob is not None and out.get("--curriculum") != "strip":
         if not (is_linux_colab and "--gear2-cotrain-prob" in ov_keys):
             out["--gear2-cotrain-prob"] = float(prof.gear2_cotrain_prob)
@@ -1372,7 +1427,7 @@ def build_train_cmd(
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--recipe", default="iter16a")
+    ap.add_argument("--recipe", default="iter16a", choices=sorted(RECIPES))
     ap.add_argument("--stage", default="s2_full")
     ap.add_argument("--platform", default="local", choices=sorted(PLATFORMS))
     ap.add_argument("--out-dir", default="OUT")
