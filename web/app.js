@@ -117,6 +117,8 @@ const els = {
   chkAutoRotate: document.getElementById('chk-auto-rotate'),
   chkDewarp: document.getElementById('chk-dewarp'),
   chkBrowserOcr: document.getElementById('chk-browser-ocr'),
+  chkTwoGear: document.getElementById('chk-two-gear'),
+  chkBarRepair: document.getElementById('chk-bar-repair'),
   rotationPill: document.getElementById('rotation-pill'),
   dropZone: document.getElementById('drop-zone'),
   dropPlaceholder: document.getElementById('drop-placeholder'),
@@ -137,6 +139,8 @@ const els = {
   statSpeed: document.getElementById('stat-speed'),
   statElapsed: document.getElementById('stat-elapsed'),
   statOcr: document.getElementById('stat-ocr'),
+  statTwoGear: document.getElementById('stat-two-gear'),
+  statBarRepair: document.getElementById('stat-bar-repair'),
   btnDownloadMscz: document.getElementById('btn-download-mscz'),
   btnDownloadXml: document.getElementById('btn-download-xml'),
   btnDownloadOcrJson: document.getElementById('btn-download-ocr-json'),
@@ -177,10 +181,14 @@ const state = {
   nextPartId: 1,
   rotationDeg: 0, // Manual user rotation CW: 0 | 90 | 180 | 270
   previewBakedDeg: 0, // Rotation already baked into els.previewImg.src
-  autoRotate: true,
+  autoRotate: false, // Default OFF: only rotate sideways scans when explicitly enabled
   dewarpEnabled: false, // Opt-in lightweight vertical staff-line dewarp (WebUI-P2)
   browserOcrEnabled: true, // Offline client-side PP-OCR ONNX (default ON)
+  twoGearEnabled: false, // Opt-in Two-Gear high-res band tiling (enable via UI or ?two_gear=1 once iter39 Gear-2 weights land)
+  barRepairEnabled: true, // Targeted high-res broken-bar zoom repair (default ON)
   lastOcrStats: null,
+  lastTwoGearStats: null,
+  lastBarRepairStats: null,
   inputKind: null, // 'image' | 'pdf'
   loadedImage: null,
   previewObjectUrl: null,
@@ -218,8 +226,13 @@ window.__smcGetResult = () => ({
   musicXmlHead: state.lastMusicXml ? state.lastMusicXml.slice(0, 120) : '',
   musicXml: state.lastMusicXml || '',
   bekern: els.bekernText.value,
+  autoRotate: state.autoRotate,
   browserOcrEnabled: state.browserOcrEnabled,
+  twoGearEnabled: state.twoGearEnabled,
+  barRepairEnabled: state.barRepairEnabled,
   ocrStats: state.lastOcrStats || null,
+  twoGearStats: state.lastTwoGearStats || null,
+  barRepairStats: state.lastBarRepairStats || null,
   ocrRegionsCount: Array.isArray(state.lastOcrRegions) ? state.lastOcrRegions.length : 0,
   ocrRegions: state.lastOcrRegions || [],
   proseBoxesCount: Array.isArray(state.lastProseBoxes) ? state.lastProseBoxes.length : 0,
@@ -549,8 +562,22 @@ function workerRecognizePage(
   onProgress,
   prevTailState = null,
   enableBrowserOcr = state.browserOcrEnabled,
+  extraOpts = {},
 ) {
   const requestId = state.nextRequestId++;
+  const {
+    nativeRgba = null,
+    nativeW = width,
+    nativeH = height,
+    enableTwoGear = state.twoGearEnabled,
+    enableBarRepair = state.barRepairEnabled,
+  } = extraOpts || {};
+  const transfer = [nchwFloat32.buffer];
+  let nativeRgbaBuffer = null;
+  if (nativeRgba && nativeRgba.buffer) {
+    nativeRgbaBuffer = nativeRgba.buffer;
+    transfer.push(nativeRgbaBuffer);
+  }
   return new Promise((resolve, reject) => {
     state.pendingRequests.set(requestId, { resolve, reject, onProgress });
     state.worker.postMessage(
@@ -560,12 +587,17 @@ function workerRecognizePage(
         nchwBuffer: nchwFloat32.buffer,
         width,
         height,
+        nativeRgbaBuffer,
+        nativeWidth: nativeW,
+        nativeHeight: nativeH,
         pageIndex,
         pageCount,
         prevTailState,
         enableBrowserOcr: Boolean(enableBrowserOcr),
+        enableTwoGear: Boolean(enableTwoGear),
+        enableBarRepair: Boolean(enableBarRepair),
       },
-      [nchwFloat32.buffer],
+      transfer,
     );
   });
 }
@@ -780,9 +812,40 @@ function preprocessImageToNchw(img, maxDim, { needPreview = true } = {}) {
       ? canvas.toDataURL('image/jpeg', 0.85)
       : null;
   const { nchw } = canvasToNchw(canvas);
+
+  let nativeRgba = null;
+  let nativeW = targetW;
+  let nativeH = targetH;
+  if (state.twoGearEnabled || state.barRepairEnabled) {
+    const maxNativeEdge = 3600;
+    const natScale = Math.min(1.0, maxNativeEdge / Math.max(origW, origH, 1));
+    const candW = Math.max(targetW, Math.round(origW * natScale));
+    const candH = Math.max(targetH, Math.round(origH * natScale));
+    if (!dewarped && (candW > targetW || candH > targetH)) {
+      nativeW = candW;
+      nativeH = candH;
+      drawImageRotatedToCanvas(img, canvas, nativeW, nativeH, rotDeg);
+    }
+    const natCtx = canvas.getContext('2d', { willReadFrequently: true });
+    nativeRgba = new Uint8ClampedArray(natCtx.getImageData(0, 0, nativeW, nativeH).data);
+  }
+
   canvas.width = 0;
   canvas.height = 0;
-  return { nchw, origW, origH, targetW, targetH, rotationDeg: rotDeg, autoRotated, dewarped, previewDataUrl };
+  return {
+    nchw,
+    origW,
+    origH,
+    targetW,
+    targetH,
+    nativeRgba,
+    nativeW,
+    nativeH,
+    rotationDeg: rotDeg,
+    autoRotated,
+    dewarped,
+    previewDataUrl,
+  };
 }
 
 // ---------------------------------------------------------------------------
@@ -868,9 +931,16 @@ async function renderPdfPageToNchw(pdfDoc, pageNumber, maxDim, { needPreview = t
     }
     const previewDataUrl = needPreview ? canvas.toDataURL('image/jpeg', 0.82) : null;
     const { nchw } = canvasToNchw(canvas);
+    let nativeRgba = null;
+    const nativeW = targetW;
+    const nativeH = targetH;
+    if (state.twoGearEnabled || state.barRepairEnabled) {
+      const natCtx = canvas.getContext('2d', { willReadFrequently: true });
+      nativeRgba = new Uint8ClampedArray(natCtx.getImageData(0, 0, nativeW, nativeH).data);
+    }
     canvas.width = 0;
     canvas.height = 0;
-    return { nchw, targetW, targetH, previewDataUrl, rotationDeg: rotDeg, autoRotated, dewarped };
+    return { nchw, targetW, targetH, nativeRgba, nativeW, nativeH, previewDataUrl, rotationDeg: rotDeg, autoRotated, dewarped };
   } finally {
     try { if (typeof page.cleanup === 'function') page.cleanup(); } catch (_) {}
   }
@@ -1089,8 +1159,28 @@ async function runConversion() {
     const aggOcrStats = { ocrDetBoxes: 0, ocrRecBoxes: 0, spansFilled: 0, spansTotal: 0, lyricSpansOmitted: 0, ocrMs: 0 };
     let hasOcrStats = false;
     state.lastOcrStats = null;
+    let lastTwoGearStats = null;
+    const aggBarRepairStats = {
+      enabled: Boolean(state.barRepairEnabled),
+      brokenFound: 0,
+      barsRepaired: 0,
+      decodeCalls: 0,
+      systemsCropped: 0,
+      barsRejected: 0,
+      repairMs: 0,
+      sanitize: { postFinalTruncated: 0, sysLyrSpansDropped: 0, sysLyrSpansTrimmed: 0, dupVersesDropped: 0 },
+    };
+    let hasBarRepairStats = false;
+    state.lastTwoGearStats = null;
+    state.lastBarRepairStats = null;
     if (els.statOcr) {
       els.statOcr.textContent = state.browserOcrEnabled ? '…' : 'Off';
+    }
+    if (els.statTwoGear) {
+      els.statTwoGear.textContent = state.twoGearEnabled ? '…' : 'Off';
+    }
+    if (els.statBarRepair) {
+      els.statBarRepair.textContent = state.barRepairEnabled ? '…' : 'Off';
     }
     renderConfidenceOverlay(null);
     updateOcrRegionsUi([], [], null);
@@ -1105,6 +1195,9 @@ async function runConversion() {
       let nchw;
       let targetW;
       let targetH;
+      let nativeRgba = null;
+      let nativeW = 0;
+      let nativeH = 0;
 
       if (state.inputKind === 'pdf') {
         setActivePdfThumb(pageIdx, pageIdx - 1);
@@ -1117,6 +1210,9 @@ async function runConversion() {
         nchw = rendered.nchw;
         targetW = rendered.targetW;
         targetH = rendered.targetH;
+        nativeRgba = rendered.nativeRgba || null;
+        nativeW = rendered.nativeW || targetW;
+        nativeH = rendered.nativeH || targetH;
         if (rendered.previewDataUrl) {
           state.previewBakedDeg = rendered.rotationDeg || 0;
           els.previewImg.style.transform = '';
@@ -1130,6 +1226,9 @@ async function runConversion() {
         nchw = prep.nchw;
         targetW = prep.targetW;
         targetH = prep.targetH;
+        nativeRgba = prep.nativeRgba || null;
+        nativeW = prep.nativeW || targetW;
+        nativeH = prep.nativeH || targetH;
         if (prep.previewDataUrl) {
           state.previewBakedDeg = prep.rotationDeg || 0;
           els.previewImg.style.transform = '';
@@ -1167,6 +1266,18 @@ async function runConversion() {
               `${pagePrefix}Encoding (${state.backend.toUpperCase()} worker)…`,
               pageCount > 1 ? `Page ${pageIdx}/${pageCount}` : 'Encoding',
             );
+          } else if (prog.stage === 'two_gear') {
+            setProgress(
+              overallPct,
+              `${pagePrefix}Two-Gear high-res band ${(prog.bandIdx ?? 0) + 1}/${prog.bandsTotal ?? '?'}…`,
+              pageCount > 1 ? `Page ${pageIdx}/${pageCount}` : 'Gear-2',
+            );
+          } else if (prog.stage === 'bar_repair') {
+            setProgress(
+              overallPct,
+              `${pagePrefix}Repairing broken bars (high-res zoom)…`,
+              pageCount > 1 ? `Page ${pageIdx}/${pageCount}` : 'Bar Repair',
+            );
           } else if (prog.stage === 'ocr') {
             setProgress(
               overallPct,
@@ -1182,6 +1293,14 @@ async function runConversion() {
           }
         },
         prevTailState,
+        state.browserOcrEnabled,
+        {
+          nativeRgba,
+          nativeW,
+          nativeH,
+          enableTwoGear: state.twoGearEnabled,
+          enableBarRepair: state.barRepairEnabled,
+        },
       );
 
       if (pageRes.cancelled || state.cancelRequested) {
@@ -1215,6 +1334,24 @@ async function runConversion() {
         aggOcrStats.spansTotal += Number(pageRes.ocrStats.spansTotal || 0);
         aggOcrStats.lyricSpansOmitted += Number(pageRes.ocrStats.lyricSpansOmitted || 0);
         aggOcrStats.ocrMs += Number(pageRes.ocrStats.ocrMs || 0);
+      }
+      if (pageRes.twoGearStats) {
+        lastTwoGearStats = pageRes.twoGearStats;
+      }
+      if (pageRes.barRepairStats) {
+        hasBarRepairStats = true;
+        aggBarRepairStats.brokenFound += Number(pageRes.barRepairStats.brokenFound || 0);
+        aggBarRepairStats.barsRepaired += Number(pageRes.barRepairStats.barsRepaired || 0);
+        aggBarRepairStats.decodeCalls += Number(pageRes.barRepairStats.decodeCalls || 0);
+        aggBarRepairStats.systemsCropped += Number(pageRes.barRepairStats.systemsCropped || 0);
+        aggBarRepairStats.barsRejected += Number(pageRes.barRepairStats.barsRejected || 0);
+        aggBarRepairStats.repairMs += Number(pageRes.barRepairStats.repairMs || 0);
+        if (pageRes.barRepairStats.sanitize) {
+          aggBarRepairStats.sanitize.postFinalTruncated += Number(pageRes.barRepairStats.sanitize.postFinalTruncated || 0);
+          aggBarRepairStats.sanitize.sysLyrSpansDropped += Number(pageRes.barRepairStats.sanitize.sysLyrSpansDropped || 0);
+          aggBarRepairStats.sanitize.sysLyrSpansTrimmed += Number(pageRes.barRepairStats.sanitize.sysLyrSpansTrimmed || 0);
+          aggBarRepairStats.sanitize.dupVersesDropped += Number(pageRes.barRepairStats.sanitize.dupVersesDropped || 0);
+        }
       }
       if (pageRes.stoppedByLoop) anyLoopStopped = true;
 
@@ -1277,6 +1414,8 @@ async function runConversion() {
     els.statElapsed.textContent = `${totalS.toFixed(1)} s`;
     els.statSpeed.textContent = `${(totalTokens / decS).toFixed(1)} tok/s`;
     state.lastOcrStats = hasOcrStats ? aggOcrStats : null;
+    state.lastTwoGearStats = lastTwoGearStats;
+    state.lastBarRepairStats = hasBarRepairStats ? aggBarRepairStats : null;
     if (els.statOcr) {
       if (!state.browserOcrEnabled) {
         els.statOcr.textContent = 'Off';
@@ -1284,6 +1423,27 @@ async function runConversion() {
         els.statOcr.textContent = `OCR: ${aggOcrStats.spansFilled} spans / ${aggOcrStats.ocrMs} ms`;
       } else {
         els.statOcr.textContent = '—';
+      }
+    }
+    if (els.statTwoGear) {
+      if (!state.twoGearEnabled) {
+        els.statTwoGear.textContent = 'Off';
+      } else if (lastTwoGearStats) {
+        const spStr = Number.isFinite(lastTwoGearStats.effectiveSp) ? `${lastTwoGearStats.effectiveSp.toFixed(1)}px` : '?';
+        els.statTwoGear.textContent = lastTwoGearStats.gear === 2
+          ? `G2 (${lastTwoGearStats.bandsRun}b, sp=${spStr})`
+          : `G1 (sp=${spStr})`;
+      } else {
+        els.statTwoGear.textContent = '—';
+      }
+    }
+    if (els.statBarRepair) {
+      if (!state.barRepairEnabled) {
+        els.statBarRepair.textContent = 'Off';
+      } else if (hasBarRepairStats) {
+        els.statBarRepair.textContent = `${aggBarRepairStats.barsRepaired}/${aggBarRepairStats.brokenFound} fixed`;
+      } else {
+        els.statBarRepair.textContent = '—';
       }
     }
 
@@ -1596,6 +1756,9 @@ async function runCombinePartsConversion() {
         let nchw;
         let targetW;
         let targetH;
+        let nativeRgba = null;
+        let nativeW = 0;
+        let nativeH = 0;
 
         if (part.kind === 'pdf') {
           setProgress(
@@ -1607,6 +1770,9 @@ async function runCombinePartsConversion() {
           nchw = rendered.nchw;
           targetW = rendered.targetW;
           targetH = rendered.targetH;
+          nativeRgba = rendered.nativeRgba || null;
+          nativeW = rendered.nativeW || targetW;
+          nativeH = rendered.nativeH || targetH;
         } else {
           setProgress(
             basePct + spanPct * 0.05,
@@ -1617,6 +1783,9 @@ async function runCombinePartsConversion() {
           nchw = prep.nchw;
           targetW = prep.targetW;
           targetH = prep.targetH;
+          nativeRgba = prep.nativeRgba || null;
+          nativeW = prep.nativeW || targetW;
+          nativeH = prep.nativeH || targetH;
         }
 
         if (state.cancelRequested) break;
@@ -1643,6 +1812,14 @@ async function runCombinePartsConversion() {
             );
           },
           prevTailState,
+          state.browserOcrEnabled,
+          {
+            nativeRgba,
+            nativeW,
+            nativeH,
+            enableTwoGear: state.twoGearEnabled,
+            enableBarRepair: state.barRepairEnabled,
+          },
         );
 
         if (pageRes.cancelled || state.cancelRequested) {
@@ -1739,6 +1916,8 @@ async function runCombinePartsConversion() {
     els.statElapsed.textContent = `${totalS.toFixed(1)} s`;
     els.statSpeed.textContent = `${(totalTokens / decS).toFixed(1)} tok/s`;
     state.lastOcrStats = hasOcrStats ? aggOcrStats : null;
+    state.lastTwoGearStats = lastTwoGearStats;
+    state.lastBarRepairStats = hasBarRepairStats ? aggBarRepairStats : null;
     if (els.statOcr) {
       if (!state.browserOcrEnabled) {
         els.statOcr.textContent = 'Off';
@@ -1746,6 +1925,27 @@ async function runCombinePartsConversion() {
         els.statOcr.textContent = `OCR: ${aggOcrStats.spansFilled} spans / ${aggOcrStats.ocrMs} ms`;
       } else {
         els.statOcr.textContent = '—';
+      }
+    }
+    if (els.statTwoGear) {
+      if (!state.twoGearEnabled) {
+        els.statTwoGear.textContent = 'Off';
+      } else if (lastTwoGearStats) {
+        const spStr = Number.isFinite(lastTwoGearStats.effectiveSp) ? `${lastTwoGearStats.effectiveSp.toFixed(1)}px` : '?';
+        els.statTwoGear.textContent = lastTwoGearStats.gear === 2
+          ? `G2 (${lastTwoGearStats.bandsRun}b, sp=${spStr})`
+          : `G1 (sp=${spStr})`;
+      } else {
+        els.statTwoGear.textContent = '—';
+      }
+    }
+    if (els.statBarRepair) {
+      if (!state.barRepairEnabled) {
+        els.statBarRepair.textContent = 'Off';
+      } else if (hasBarRepairStats) {
+        els.statBarRepair.textContent = `${aggBarRepairStats.barsRepaired}/${aggBarRepairStats.brokenFound} fixed`;
+      } else {
+        els.statBarRepair.textContent = '—';
       }
     }
 
@@ -2050,21 +2250,30 @@ if (els.btnRotateCw) {
     updateRotationUi();
   });
 }
-if (els.chkAutoRotate) {
+// Auto-rotate sideways scans toggle (default OFF; ?auto_rotate=1 enables)
+(() => {
+  state.autoRotate = false;
   try {
-    const saved = localStorage.getItem('omr_auto_rotate');
-    if (saved !== null) {
-      state.autoRotate = saved !== '0';
-      els.chkAutoRotate.checked = state.autoRotate;
+    const params = new URLSearchParams(location.search);
+    const urlRot = params.get('auto_rotate');
+    if (urlRot !== null) {
+      state.autoRotate = urlRot === '1' || urlRot.toLowerCase() === 'true';
+    } else {
+      const saved = localStorage.getItem('omr_auto_rotate');
+      if (saved === '1') state.autoRotate = true;
     }
   } catch (_) {}
-  els.chkAutoRotate.addEventListener('change', () => {
-    state.autoRotate = Boolean(els.chkAutoRotate.checked);
-    try {
-      localStorage.setItem('omr_auto_rotate', state.autoRotate ? '1' : '0');
-    } catch (_) {}
-  });
-}
+
+  if (els.chkAutoRotate) {
+    els.chkAutoRotate.checked = state.autoRotate;
+    els.chkAutoRotate.addEventListener('change', () => {
+      state.autoRotate = Boolean(els.chkAutoRotate.checked);
+      try {
+        localStorage.setItem('omr_auto_rotate', state.autoRotate ? '1' : '0');
+      } catch (_) {}
+    });
+  }
+})();
 
 // Opt-in vertical staff-line dewarp toggle (WebUI-P2, default OFF)
 (() => {
@@ -2114,6 +2323,62 @@ if (els.chkAutoRotate) {
       }
       try {
         localStorage.setItem('omr_browser_ocr', state.browserOcrEnabled ? '1' : '0');
+      } catch (_) {}
+    });
+  }
+})();
+
+// Adaptive Two-Gear high-res band tiling toggle (default ON; ?two_gear=0 disables)
+(() => {
+  try {
+    const params = new URLSearchParams(location.search);
+    const urlVal = params.get('two_gear');
+    if (urlVal !== null) {
+      state.twoGearEnabled = !(urlVal === '0' || urlVal.toLowerCase() === 'false');
+    } else {
+      const saved = localStorage.getItem('omr_two_gear');
+      if (saved !== null) state.twoGearEnabled = saved !== '0';
+    }
+  } catch (_) {}
+
+  const chk = els.chkTwoGear;
+  if (chk) {
+    chk.checked = state.twoGearEnabled;
+    chk.addEventListener('change', () => {
+      state.twoGearEnabled = Boolean(chk.checked);
+      if (els.statTwoGear && !state.running) {
+        els.statTwoGear.textContent = state.twoGearEnabled ? '—' : 'Off';
+      }
+      try {
+        localStorage.setItem('omr_two_gear', state.twoGearEnabled ? '1' : '0');
+      } catch (_) {}
+    });
+  }
+})();
+
+// Targeted broken-bar high-res zoom repair toggle (default ON; ?bar_repair=0 disables)
+(() => {
+  try {
+    const params = new URLSearchParams(location.search);
+    const urlVal = params.get('bar_repair');
+    if (urlVal !== null) {
+      state.barRepairEnabled = !(urlVal === '0' || urlVal.toLowerCase() === 'false');
+    } else {
+      const saved = localStorage.getItem('omr_bar_repair');
+      if (saved !== null) state.barRepairEnabled = saved !== '0';
+    }
+  } catch (_) {}
+
+  const chk = els.chkBarRepair;
+  if (chk) {
+    chk.checked = state.barRepairEnabled;
+    chk.addEventListener('change', () => {
+      state.barRepairEnabled = Boolean(chk.checked);
+      if (els.statBarRepair && !state.running) {
+        els.statBarRepair.textContent = state.barRepairEnabled ? '—' : 'Off';
+      }
+      try {
+        localStorage.setItem('omr_bar_repair', state.barRepairEnabled ? '1' : '0');
       } catch (_) {}
     });
   }

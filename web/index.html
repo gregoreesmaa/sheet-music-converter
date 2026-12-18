@@ -137,6 +137,14 @@
               <input id="chk-browser-ocr" type="checkbox" checked />
               <span>Browser OCR (PP-OCR)</span>
             </label>
+            <label class="auto-rotate-label" title="Automatically switch to Two-Gear high-resolution band tiling when effective staff space drops below 10 px or on dense multi-staff scores">
+              <input id="chk-two-gear" type="checkbox" />
+              <span>Two-Gear high-res (dense scores)</span>
+            </label>
+            <label class="auto-rotate-label" title="Automatically re-decode broken-meter bars from high-res system crops and splice only exact-meter verified bars">
+              <input id="chk-bar-repair" type="checkbox" checked />
+              <span>Broken-bar zoom repair</span>
+            </label>
           </div>
           <span id="rotation-pill" class="meta-pill">0&deg;</span>
         </div>
@@ -181,6 +189,14 @@
           <div class="stat-box">
             <span class="stat-label">OCR</span>
             <strong id="stat-ocr" class="stat-value">—</strong>
+          </div>
+          <div class="stat-box">
+            <span class="stat-label">Two-Gear</span>
+            <strong id="stat-two-gear" class="stat-value">—</strong>
+          </div>
+          <div class="stat-box">
+            <span class="stat-label">Bar Repair</span>
+            <strong id="stat-bar-repair" class="stat-value">—</strong>
           </div>
         </div>
 

@@ -56,6 +56,15 @@ import {
   stitchModeABands,
   stitchModeBBands,
 } from './band_tiler.js';
+import {
+  estimateStaffSpacePx,
+  computeEffectiveSp,
+  runTwoGearDecode,
+} from './two_gear.js';
+import {
+  repairBrokenBarsHighRes,
+  sanitizeDecodedBekernTokens,
+} from './bar_repair.js';
 
 export {
   decodeProseLayoutOutputs,
@@ -4223,18 +4232,252 @@ export function formatOrtError(err, ctx = {}) {
   return `${raw}${meta}`;
 }
 
+function rgbaToNchwFloat32(rgba, width, height) {
+  const hw = width * height;
+  const nchw = new Float32Array(3 * hw);
+  const inv255 = 1.0 / 255.0;
+  for (let i = 0; i < hw; i++) {
+    const p = i * 4;
+    nchw[i] = rgba[p] * inv255;
+    nchw[hw + i] = rgba[p + 1] * inv255;
+    nchw[2 * hw + i] = rgba[p + 2] * inv255;
+  }
+  return nchw;
+}
+
+function nchwFloat32ToRgba(nchw, width, height) {
+  const hw = width * height;
+  const rgba = new Uint8ClampedArray(hw * 4);
+  for (let i = 0; i < hw; i++) {
+    const p = i * 4;
+    rgba[p] = Math.round(Math.max(0, Math.min(1, nchw[i])) * 255);
+    rgba[p + 1] = Math.round(Math.max(0, Math.min(1, nchw[hw + i])) * 255);
+    rgba[p + 2] = Math.round(Math.max(0, Math.min(1, nchw[2 * hw + i])) * 255);
+    rgba[p + 3] = 255;
+  }
+  return rgba;
+}
+
+/**
+ * Reusable V2 ONNX encoder + autoregressive decoder helper for a single image
+ * or high-res band (`bandRgba` or precomputed `opts.nchwFloat32`).
+ * Automatically feeds `scale_id` (if present in encoder inputs) and `mem_y_norm`
+ * (via `encOutputs`), and disposes all ORT tensors in `finally`.
+ */
+async function encodeAndDecodeCanvasBand(bandRgba, bandW, bandH, opts = {}) {
+  const ort = state.ort;
+  const {
+    nchwFloat32 = null,
+    scaleId = 0,
+    maxTokens = state.modelIo.max_tokens || DEFAULT_MAX_TOKENS,
+    isCancelled = () => false,
+    onProgress = null,
+    logFirstStage = false,
+  } = opts;
+
+  const nLayers = state.vocab.nDecLayers || state.modelIo.n_dec_layers || 6;
+  const nHeads = state.vocab.nHeads || state.modelIo.n_heads || 6;
+  const nKvHeads = state.vocab.nKvHeads ?? state.modelIo.n_kv_heads ?? nHeads;
+  const headDim = state.vocab.headDim || state.modelIo.head_dim || 64;
+  const { bosId, eosId, sysId, padId, idToToken, vocabSize } = state.vocab;
+  const isBekernFull = Boolean(state.vocab.bekernFull);
+  const fsa = state.fsa || (isBekernFull ? new BekernFullSyntaxFsa(idToToken) : new BekernFsa(idToToken));
+  if (fsa) fsa.reset();
+
+  let imgTensor = null;
+  let scaleIdTensor = null;
+  let encOutputs = null;
+  let nMem = 0;
+
+  try {
+    const bandNchw = nchwFloat32 || rgbaToNchwFloat32(bandRgba, bandW, bandH);
+    imgTensor = new ort.Tensor('float32', bandNchw, [1, 3, bandH, bandW]);
+
+    const tEnc0 = performance.now();
+    const encFeeds = { image: imgTensor };
+    if ((state.encoderSession.inputNames || []).includes('scale_id')) {
+      scaleIdTensor = new ort.Tensor('int64', BigInt64Array.from([BigInt(scaleId || 0)]), [1]);
+      encFeeds.scale_id = scaleIdTensor;
+    }
+    encOutputs = await state.encoderSession.run(encFeeds);
+    const encodeMs = performance.now() - tEnc0;
+
+    disposeTensorSafeWorker(imgTensor);
+    imgTensor = null;
+    if (scaleIdTensor) {
+      disposeTensorSafeWorker(scaleIdTensor);
+      scaleIdTensor = null;
+    }
+
+    const ck0 = encOutputs.cross_k_0;
+    if (ck0 && Array.isArray(ck0.dims) && ck0.dims.length >= 3) {
+      nMem = ck0.dims[2];
+    }
+
+    if (logFirstStage && !state.firstEncodeLogged) {
+      state.firstEncodeLogged = true;
+      sendStageLog('first-encode', {
+        ok: true,
+        provider: state.backend,
+        ms: Math.round(encodeMs),
+        image: `${bandW}x${bandH}`,
+        nMem,
+        maxStorageBufferBindingSize: state.capabilities.limits?.maxStorageBufferBindingSize || 0,
+      });
+    }
+
+    if (isCancelled()) {
+      return { cancelled: true, tokens: [], ids: [], entropies: [], prose_boxes: [], encodeMs, decodeMs: 0, steps: 0, rawTokens: 0, nMem };
+    }
+
+    let expectedSysCount = null;
+    if (encOutputs && encOutputs.sys_count_pred) {
+      try {
+        const scpData = typeof encOutputs.sys_count_pred.getData === 'function'
+          ? await encOutputs.sys_count_pred.getData()
+          : encOutputs.sys_count_pred.data;
+        if (scpData && scpData.length > 0 && Number.isFinite(Number(scpData[0]))) {
+          expectedSysCount = Number(scpData[0]);
+        }
+      } catch {
+        expectedSysCount = null;
+      }
+    }
+
+    const decodeStart = performance.now();
+    const nSelfBanks = Number(state.v2Manifest?.model?.n_self_banks ?? nLayers);
+    const nCrossBanks = Number(state.v2Manifest?.model?.n_cross_banks ?? nLayers);
+    const v2Res = state.v2Target?.kvMode === 'static_ring_buffer'
+      ? await runV2NpuStaticDecodeLoop({
+        decoderSession: state.decoderSession,
+        crossKv: encOutputs,
+        kvMaxLen: state.v2Target.kvMaxLen || 2048,
+        nKvHeads,
+        headDim,
+        nDecLayers: nLayers,
+        nSelfBanks,
+        nCrossBanks,
+        bosId,
+        eosId,
+        sysId,
+        expectedSysCount,
+        maxTokens,
+        staticDecT: state.v2Target.staticDecT || 1,
+        intDtype: state.v2Target.intDtype || 'int64',
+        kvDtype: state.v2Target.kvDtype || 'float32',
+        fsa,
+        ort,
+        vocabSize,
+        idToToken,
+        contentHwPx: [bandH, bandW],
+        onProgress,
+        shouldCancel: isCancelled,
+      })
+      : await runV2DynamicDecodeLoop({
+        decoderSession: state.decoderSession,
+        crossKv: encOutputs,
+        bosId,
+        eosId,
+        sysId,
+        expectedSysCount,
+        maxTokens,
+        mtpK: state.mtpK,
+        fsa,
+        ort,
+        nDecLayers: nLayers,
+        nKvHeads,
+        headDim,
+        vocabSize,
+        idToToken,
+        contentHwPx: [bandH, bandW],
+        onProgress,
+        shouldCancel: isCancelled,
+      });
+
+    const decodeMs = performance.now() - decodeStart;
+    if (v2Res.cancelled) {
+      return { cancelled: true, tokens: [], ids: [], entropies: [], prose_boxes: [], encodeMs, decodeMs, steps: 0, rawTokens: 0, nMem };
+    }
+
+    const generatedIds = [];
+    const generatedTokens = [];
+    const generatedEntropies = [];
+    const v2Entropies = Array.isArray(v2Res.tokenEntropies) ? v2Res.tokenEntropies : [];
+    for (let idx = 0; idx < v2Res.tokenIds.length; idx++) {
+      const tokId = v2Res.tokenIds[idx];
+      if (tokId !== padId && tokId !== bosId && tokId !== eosId) {
+        const tok = idToToken[tokId] ?? '';
+        if (!tok) continue;
+        generatedIds.push(tokId);
+        generatedTokens.push(tok);
+        generatedEntropies.push(idx < v2Entropies.length ? v2Entropies[idx] : 0);
+      }
+    }
+
+    let stoppedByLoop = false;
+    let loopPeriod = null;
+    if (v2Res.stoppedByLoop) {
+      stoppedByLoop = true;
+      loopPeriod = v2Res.loopPeriod ?? null;
+    } else {
+      const loopCheck = detectRepetitionLoop(generatedIds, idToToken);
+      if (loopCheck.detected) {
+        stoppedByLoop = true;
+        loopPeriod = loopCheck.period ?? null;
+        generatedTokens.length = Math.max(0, loopCheck.cutAt);
+        generatedIds.length = Math.min(generatedIds.length, generatedTokens.length);
+        generatedEntropies.length = Math.min(generatedEntropies.length, generatedTokens.length);
+      }
+    }
+
+    const finalTokens = stoppedByLoop ? trimToCleanBoundary(generatedTokens) : generatedTokens;
+    const finalEntropies = generatedEntropies.slice(0, finalTokens.length);
+
+    return {
+      cancelled: false,
+      tokens: finalTokens,
+      ids: generatedIds.slice(0, finalTokens.length),
+      entropies: finalEntropies,
+      prose_boxes: Array.isArray(v2Res.prose_boxes) ? v2Res.prose_boxes : [],
+      stoppedByLoop,
+      loopPeriod,
+      expectedSysCount,
+      encodeMs,
+      decodeMs,
+      steps: Number(v2Res.steps || 0),
+      rawTokens: Number(v2Res.rawTokens || v2Res.tokenIds.length || 0),
+      nMem,
+    };
+  } finally {
+    disposeTensorSafeWorker(imgTensor);
+    imgTensor = null;
+    disposeTensorSafeWorker(scaleIdTensor);
+    scaleIdTensor = null;
+    if (encOutputs) {
+      for (const t of Object.values(encOutputs)) {
+        disposeTensorSafeWorker(t);
+      }
+      encOutputs = null;
+    }
+  }
+}
+
 async function handleRecognizePage(msg, queuedCancelEpoch = state.cancelEpoch) {
   const {
     requestId,
     nchwBuffer,
     width,
     height,
+    nativeRgbaBuffer = null,
+    nativeWidth = width,
+    nativeHeight = height,
     pageIndex = 1,
     pageCount = 1,
-    prevStateIds = null,
     prevTailState = null,
     scaleId = 0,
     enableBrowserOcr = true,
+    enableTwoGear = true,
+    enableBarRepair = true,
   } = msg;
   if (!state.modelsReady || !state.ort) {
     self.postMessage({ type: 'error', requestId, message: 'UniOMR models are not loaded yet.' });
@@ -4249,30 +4492,29 @@ async function handleRecognizePage(msg, queuedCancelEpoch = state.cancelEpoch) {
   const isCancelled = () => state.cancelRequested || state.cancelEpoch !== queuedCancelEpoch;
   const ort = state.ort;
   const maxTokens = state.modelIo.max_tokens || DEFAULT_MAX_TOKENS;
-  const nLayers = state.vocab.nDecLayers || state.modelIo.n_dec_layers || 6;
-  const nHeads = state.vocab.nHeads || state.modelIo.n_heads || 6;
-  const nKvHeads = state.vocab.nKvHeads ?? state.modelIo.n_kv_heads ?? nHeads;
-  const headDim = state.vocab.headDim || state.modelIo.head_dim || 64;
-  const { bosId, eosId, sysId, padId, idToToken, tokenToId, vocabSize } = state.vocab;
+  const isBekernFull = Boolean(state.vocab.bekernFull);
 
   const t0 = performance.now();
-  let imgTensor = null;
   let pageNchw = null;
-  let scaleIdTensor = null;
-  let encOutputs = null;
-  let pastK = [];
-  let pastV = [];
+  let nativeRgba = null;
   let stage = 'encoding';
   let currentStep = -1;
   let nMem = 0;
 
   try {
     const maxStorageBufferBindingSize = state.capabilities.limits?.maxStorageBufferBindingSize || 0;
-    {
-      pageNchw = new Float32Array(nchwBuffer);
-      imgTensor = new ort.Tensor('float32', pageNchw, [1, 3, height, width]);
-    }
+    pageNchw = new Float32Array(nchwBuffer);
     msg.nchwBuffer = null;
+
+    const natW = Math.max(1, Math.floor(Number(nativeWidth) || width));
+    const natH = Math.max(1, Math.floor(Number(nativeHeight) || height));
+    if (nativeRgbaBuffer) {
+      nativeRgba = new Uint8ClampedArray(nativeRgbaBuffer);
+      msg.nativeRgbaBuffer = null;
+    } else if (enableTwoGear || enableBarRepair) {
+      nativeRgba = nchwFloat32ToRgba(pageNchw, width, height);
+    }
+    const nativeImg = nativeRgba ? { rgba: nativeRgba, width: nativeRgbaBuffer ? natW : width, height: nativeRgbaBuffer ? natH : height } : null;
 
     self.postMessage({
       type: 'progress',
@@ -4287,99 +4529,30 @@ async function handleRecognizePage(msg, queuedCancelEpoch = state.cancelEpoch) {
       pageCount,
     });
 
-    const tEnc0 = performance.now();
-    const encFeeds = { image: imgTensor };
-    if ((state.encoderSession.inputNames || []).includes('scale_id')) {
-      scaleIdTensor = new ort.Tensor('int64', BigInt64Array.from([BigInt(scaleId || 0)]), [1]);
-      encFeeds.scale_id = scaleIdTensor;
-    }
-    encOutputs = await state.encoderSession.run(encFeeds);
-    const encMs = Math.round(performance.now() - tEnc0);
-    disposeTensorSafeWorker(imgTensor);
-    imgTensor = null;
-    if (scaleIdTensor) {
-      disposeTensorSafeWorker(scaleIdTensor);
-      scaleIdTensor = null;
-    }
-    const ck0 = encOutputs.cross_k_0;
-    if (ck0 && Array.isArray(ck0.dims) && ck0.dims.length >= 3) {
-      nMem = ck0.dims[2];
-    }
-    // P0-2: first real encoder session.run proves end-to-end ORT encoder execution.
-    // Posted once per init; headless stalls before this line stay distinguishable.
-    if (!state.firstEncodeLogged) {
-      state.firstEncodeLogged = true;
-      sendStageLog('first-encode', {
-        ok: true,
-        provider: state.backend,
-        ms: encMs,
-        image: `${width}x${height}`,
-        nMem,
-        maxStorageBufferBindingSize,
-      });
-    }
-
-    const encodeMs = performance.now() - t0;
-
-    if (isCancelled()) {
-      self.postMessage({ type: 'cancelled', requestId });
-      return;
-    }
-
-    stage = 'decoding';
-
-    const generatedIds = [];
-    const generatedTokens = [];
-    const generatedEntropies = [];
-    const isBekernFull = Boolean(state.vocab.bekernFull);
-    const fsa = state.fsa || (isBekernFull ? new BekernFullSyntaxFsa(idToToken) : new BekernFsa(idToToken));
-    if (fsa) fsa.reset();
-    let curId = bosId;
-    let systemCount = 1;
+    const decodeStart = performance.now();
+    let totalEncodeMs = 0;
+    let totalDecodeMs = 0;
+    let decodeSteps = 0;
+    let rawDecodeTokens = 0;
     let stoppedByLoop = false;
     let loopPeriod = null;
-    let rawDecodeTokens = 0;
-    let decodeSteps = 0;
     let expectedSysCount = null;
     let decodedProseBoxes = [];
-    const decodeStart = performance.now();
-
-    self.postMessage({
-      type: 'progress',
-      requestId,
-      stage: 'decoding',
-      tokens: 0,
-      systems: systemCount,
-      tokPerSec: 0,
-      elapsedMs: performance.now() - t0,
-      pct: 22,
-      pageIndex,
-      pageCount,
-    });
-
-    const emitToken = (tokId) => {
-      if (tokId !== padId && tokId !== bosId && tokId !== eosId) {
-        const tok = idToToken[tokId] ?? '';
-        if (!tok) return;
-        generatedIds.push(tokId);
-        generatedTokens.push(tok);
-        if (tokId === sysId || tok === '<sys>') {
-          systemCount++;
-        }
-      }
-    };
+    let rawFinalTokens = [];
+    let rawFinalEntropies = [];
+    let lastProgressAt = 0;
 
     const postDecodeProgress = (stepCount, liveTokens = null, liveSystems = null) => {
       const now = performance.now();
       const decS = Math.max(0.001, (now - decodeStart) / 1000);
       const tokPerSec = Math.max(1, stepCount) / decS;
-      const pct = 22 + Math.min(70, (stepCount / Math.min(maxTokens, 1024)) * 70);
+      const pct = 22 + Math.min(68, (stepCount / Math.min(maxTokens, 1024)) * 68);
       self.postMessage({
         type: 'progress',
         requestId,
         stage: 'decoding',
-        tokens: liveTokens != null ? liveTokens : generatedTokens.length,
-        systems: liveSystems != null ? liveSystems : systemCount,
+        tokens: liveTokens != null ? liveTokens : stepCount,
+        systems: liveSystems != null ? liveSystems : 1,
         tokPerSec,
         elapsedMs: now - t0,
         pct,
@@ -4388,124 +4561,186 @@ async function handleRecognizePage(msg, queuedCancelEpoch = state.cancelEpoch) {
       });
     };
 
-    {
-      let lastProgressAt = 0;
-      const v2Progress = (info) => {
-        currentStep = info.tokens;
-        if (info.sysBoundaryCompleted != null) {
+    const v2Progress = (info) => {
+      currentStep = info.tokens;
+      if (info.sysBoundaryCompleted != null) {
+        self.postMessage({
+          type: 'sys-progress',
+          requestId,
+          completedSystem: info.sysBoundaryCompleted,
+          systems: info.systems || (info.sysBoundaryCompleted + 1),
+          tokens: info.tokens,
+          elapsedMs: performance.now() - t0,
+          pageIndex,
+          pageCount,
+        });
+      }
+      if (info.tokens - lastProgressAt >= 4 || info.hitEos || info.sysBoundaryCompleted != null) {
+        lastProgressAt = info.tokens;
+        postDecodeProgress(info.tokens, info.tokens, info.systems ?? 1);
+      }
+    };
+
+    // ---------------------------------------------------------------------
+    // Step 1: Adaptive Two-Gear check (zero overhead on normal Gear-1 pages)
+    // ---------------------------------------------------------------------
+    let twoGearStats = {
+      enabled: Boolean(enableTwoGear),
+      gear: 1,
+      needsGear2: false,
+      bandsRun: 1,
+      systemsStitched: 0,
+      overlapSysDeduped: 0,
+      mode: 'single',
+      staffSpacePx: null,
+      confidence: 0,
+      effectiveSp: null,
+      detectedStavesEst: 0,
+      reason: enableTwoGear ? 'gear1_ok' : 'disabled',
+    };
+
+    const canUseDynamicBands = !(Array.isArray(state.v2Target?.staticHw) && state.v2Target.staticHw.length === 2);
+    let runGear2 = false;
+    let spEst = null;
+    let effSp = null;
+    if (enableTwoGear && canUseDynamicBands && nativeImg && nativeImg.rgba) {
+      spEst = estimateStaffSpacePx(nativeImg.rgba, nativeImg.width, nativeImg.height);
+      effSp = computeEffectiveSp(nativeImg.height, height, spEst.staffSpacePx, {
+        estStaves: spEst.detectedStavesEst,
+      });
+      twoGearStats.staffSpacePx = Number(spEst.staffSpacePx.toFixed(2));
+      twoGearStats.confidence = Number(spEst.confidence.toFixed(3));
+      twoGearStats.effectiveSp = Number(effSp.effectiveSp.toFixed(2));
+      twoGearStats.detectedStavesEst = spEst.detectedStavesEst;
+      // Only trigger Gear-2 when staves were actually detected (confidence >= 0.25)
+      // so non-music negative-control photos stay on fast Gear-1!
+      if (spEst.confidence >= 0.25 && effSp.needsGear2) {
+        runGear2 = true;
+        twoGearStats.needsGear2 = true;
+        twoGearStats.reason = effSp.reason;
+      } else {
+        twoGearStats.reason = spEst.confidence < 0.25 ? 'low_conf_gear1' : effSp.reason;
+      }
+    }
+
+    if (runGear2) {
+      stage = 'two_gear';
+      const tgRes = await runTwoGearDecode(
+        nativeImg,
+        {
+          gear1H: height,
+          staffSpacePx: spEst.staffSpacePx,
+          estStaves: spEst.detectedStavesEst,
+          forceGear2: true,
+        },
+        async (bandImg, meta) => {
+          if (isCancelled()) return { tokens: [] };
           self.postMessage({
-            type: 'sys-progress',
+            type: 'progress',
             requestId,
-            completedSystem: info.sysBoundaryCompleted,
-            systems: info.systems || (info.sysBoundaryCompleted + 1),
-            tokens: info.tokens,
+            stage: 'two_gear',
+            bandIdx: meta.bandIdx,
+            bandsTotal: null,
+            tokens: rawDecodeTokens,
+            systems: 0,
+            tokPerSec: 0,
             elapsedMs: performance.now() - t0,
+            pct: Math.min(82, 22 + meta.bandIdx * 18),
             pageIndex,
             pageCount,
           });
-        }
-        if (info.tokens - lastProgressAt >= 4 || info.hitEos || info.sysBoundaryCompleted != null) {
-          lastProgressAt = info.tokens;
-          postDecodeProgress(info.tokens, info.tokens, info.systems ?? 1);
-        }
-      };
-
-      expectedSysCount = null;
-      if (encOutputs && encOutputs.sys_count_pred) {
-        try {
-          const scpData = typeof encOutputs.sys_count_pred.getData === 'function'
-            ? await encOutputs.sys_count_pred.getData()
-            : encOutputs.sys_count_pred.data;
-          if (scpData && scpData.length > 0 && Number.isFinite(Number(scpData[0]))) {
-            expectedSysCount = Number(scpData[0]);
+          const bandRes = await encodeAndDecodeCanvasBand(bandImg.rgba, bandImg.width, bandImg.height, {
+            scaleId: meta.scaleId ?? 1,
+            maxTokens,
+            isCancelled,
+            logFirstStage: meta.bandIdx === 0,
+          });
+          if (bandRes.cancelled) return { tokens: [] };
+          totalEncodeMs += bandRes.encodeMs;
+          totalDecodeMs += bandRes.decodeMs;
+          decodeSteps += bandRes.steps;
+          rawDecodeTokens += bandRes.rawTokens;
+          if (bandRes.nMem > nMem) nMem = bandRes.nMem;
+          if (bandRes.stoppedByLoop) {
+            stoppedByLoop = true;
+            loopPeriod = bandRes.loopPeriod ?? loopPeriod;
           }
-        } catch {
-          expectedSysCount = null;
-        }
-      }
+          if (Array.isArray(bandRes.prose_boxes) && bandRes.prose_boxes.length > 0) {
+            const [y0n, y1n] = meta.yRangeNorm || [0, 1];
+            const spanY = Math.max(1e-4, y1n - y0n);
+            for (const pb of bandRes.prose_boxes) {
+              if (pb && Array.isArray(pb.bbox_norm) && pb.bbox_norm.length === 4) {
+                decodedProseBoxes.push({
+                  ...pb,
+                  bbox_norm: [
+                    pb.bbox_norm[0],
+                    y0n + pb.bbox_norm[1] * spanY,
+                    pb.bbox_norm[2],
+                    y0n + pb.bbox_norm[3] * spanY,
+                  ],
+                });
+              } else {
+                decodedProseBoxes.push(pb);
+              }
+            }
+          }
+          return { tokens: bandRes.tokens };
+        },
+      );
 
-      const nSelfBanks = Number(state.v2Manifest?.model?.n_self_banks ?? nLayers);
-      const nCrossBanks = Number(state.v2Manifest?.model?.n_cross_banks ?? nLayers);
-      const v2Res = state.v2Target?.kvMode === 'static_ring_buffer'
-        ? await runV2NpuStaticDecodeLoop({
-          decoderSession: state.decoderSession,
-          crossKv: encOutputs,
-          kvMaxLen: state.v2Target.kvMaxLen || 2048,
-          nKvHeads,
-          headDim,
-          nDecLayers: nLayers,
-          nSelfBanks,
-          nCrossBanks,
-          bosId,
-          eosId,
-          sysId,
-          expectedSysCount,
-          maxTokens,
-          staticDecT: state.v2Target.staticDecT || 1,
-          intDtype: state.v2Target.intDtype || 'int64',
-          kvDtype: state.v2Target.kvDtype || 'float32',
-          fsa,
-          ort,
-          vocabSize,
-          idToToken,
-          contentHwPx: [height, width],
-          onProgress: v2Progress,
-          shouldCancel: isCancelled,
-        })
-        : await runV2DynamicDecodeLoop({
-          decoderSession: state.decoderSession,
-          crossKv: encOutputs,
-          bosId,
-          eosId,
-          sysId,
-          expectedSysCount,
-          maxTokens,
-          mtpK: state.mtpK,
-          fsa,
-          ort,
-          nDecLayers: nLayers,
-          nKvHeads,
-          headDim,
-          vocabSize,
-          idToToken,
-          contentHwPx: [height, width],
-          onProgress: v2Progress,
-          shouldCancel: isCancelled,
-        });
-
-      if (v2Res.cancelled) {
+      if (isCancelled()) {
         self.postMessage({ type: 'cancelled', requestId });
         return;
       }
 
-      decodedProseBoxes = Array.isArray(v2Res.prose_boxes) ? v2Res.prose_boxes : [];
-      decodeSteps = Number(v2Res.steps || 0);
-      rawDecodeTokens = Number(v2Res.rawTokens || v2Res.tokenIds.length || 0);
-      const v2Entropies = Array.isArray(v2Res.tokenEntropies) ? v2Res.tokenEntropies : [];
-      for (let idx = 0; idx < v2Res.tokenIds.length; idx++) {
-        const tokId = v2Res.tokenIds[idx];
-        const prevLen = generatedTokens.length;
-        emitToken(tokId);
-        if (generatedTokens.length > prevLen) {
-          generatedEntropies.push(idx < v2Entropies.length ? v2Entropies[idx] : 0);
-        }
+      rawFinalTokens = (tgRes.tokens || []).filter((t) => t !== '<bos>' && t !== '<eos>' && t !== '<pad>');
+      rawFinalEntropies = [];
+      twoGearStats = {
+        enabled: true,
+        gear: tgRes.stats.gear ?? 2,
+        needsGear2: true,
+        bandsRun: tgRes.stats.bandsRun ?? 0,
+        systemsStitched: tgRes.stats.systemsStitched ?? 0,
+        overlapSysDeduped: tgRes.stats.overlapSysDeduped ?? 0,
+        mode: tgRes.stats.mode ?? 'uniform',
+        staffSpacePx: Number((tgRes.stats.staffSpacePx ?? spEst.staffSpacePx).toFixed(2)),
+        confidence: Number((tgRes.stats.confidence ?? spEst.confidence).toFixed(3)),
+        effectiveSp: Number((tgRes.stats.effectiveSp ?? effSp.effectiveSp).toFixed(2)),
+        detectedStavesEst: tgRes.stats.detectedStavesEst ?? spEst.detectedStavesEst,
+        reason: effSp.reason,
+      };
+    } else {
+      stage = 'decoding';
+      const gear1Res = await encodeAndDecodeCanvasBand(null, width, height, {
+        nchwFloat32: pageNchw,
+        scaleId,
+        maxTokens,
+        isCancelled,
+        onProgress: v2Progress,
+        logFirstStage: true,
+      });
+
+      if (gear1Res.cancelled || isCancelled()) {
+        self.postMessage({ type: 'cancelled', requestId });
+        return;
       }
-      if (v2Res.stoppedByLoop) {
-        stoppedByLoop = true;
-        loopPeriod = v2Res.loopPeriod ?? null;
-      } else {
-        const loopCheck = detectRepetitionLoop(generatedIds, idToToken);
-        if (loopCheck.detected) {
-          stoppedByLoop = true;
-          loopPeriod = loopCheck.period ?? null;
-          generatedTokens.length = Math.max(0, loopCheck.cutAt);
-          generatedEntropies.length = Math.min(generatedEntropies.length, generatedTokens.length);
-        }
-      }
+
+      totalEncodeMs = gear1Res.encodeMs;
+      totalDecodeMs = gear1Res.decodeMs;
+      decodeSteps = gear1Res.steps;
+      rawDecodeTokens = gear1Res.rawTokens;
+      nMem = gear1Res.nMem;
+      stoppedByLoop = gear1Res.stoppedByLoop;
+      loopPeriod = gear1Res.loopPeriod;
+      expectedSysCount = gear1Res.expectedSysCount;
+      decodedProseBoxes = gear1Res.prose_boxes;
+      rawFinalTokens = gear1Res.tokens;
+      rawFinalEntropies = gear1Res.entropies;
     }
 
-    const rawFinalTokens = stoppedByLoop ? trimToCleanBoundary(generatedTokens) : generatedTokens;
-    const rawFinalEntropies = generatedEntropies.slice(0, rawFinalTokens.length);
+    // ---------------------------------------------------------------------
+    // Step 2: Decode guards + Post-decode sanitizer (always on)
+    // ---------------------------------------------------------------------
     const dedupRes = truncateDuplicateTrailingSystems(rawFinalTokens, {
       entropies: rawFinalEntropies,
       expectedSysCount: typeof expectedSysCount === 'number' ? expectedSysCount : null,
@@ -4516,17 +4751,90 @@ async function handleRecognizePage(msg, queuedCancelEpoch = state.cancelEpoch) {
     const confidence = alignedEntropies.length === rawGuardedTokens.length && alignedEntropies.length > 0
       ? aggregateMeasureConfidence(rawGuardedTokens, alignedEntropies, { pageIndex })
       : null;
-    const guardedFinalTokens = stripSysLyrTextTokens(rawGuardedTokens);
-    let postOcrTokens = guardedFinalTokens;
+    const strippedLyrTokens = stripSysLyrTextTokens(rawGuardedTokens);
+    const sanitizedStep = sanitizeDecodedBekernTokens(strippedLyrTokens);
+    let postRepairTokens = sanitizedStep.tokens;
+
+    // ---------------------------------------------------------------------
+    // Step 3: Targeted broken-bar high-res zoom repair (0-cost no-op if 0 broken)
+    // ---------------------------------------------------------------------
+    const barRepairStats = {
+      enabled: Boolean(enableBarRepair),
+      brokenFound: 0,
+      barsRepaired: 0,
+      decodeCalls: 0,
+      systemsCropped: 0,
+      barsRejected: 0,
+      repairMs: 0,
+      sanitize: sanitizedStep.stats,
+    };
+
+    if (enableBarRepair && canUseDynamicBands && postRepairTokens.length > 0 && nativeImg && nativeImg.rgba && !isCancelled()) {
+      const tRep0 = performance.now();
+      let numSys = 1;
+      for (let i = 0; i < postRepairTokens.length; i++) {
+        if (postRepairTokens[i] === '<sys>') numSys += 1;
+      }
+      const sysYNorms = Array.from({ length: numSys }, (_, idx) => (idx + 0.5) / numSys);
+      const repRes = await repairBrokenBarsHighRes(
+        postRepairTokens,
+        nativeImg,
+        sysYNorms,
+        async (band, meta) => {
+          if (isCancelled()) return { tokens: [] };
+          stage = 'bar_repair';
+          self.postMessage({
+            type: 'progress',
+            requestId,
+            stage: 'bar_repair',
+            tokens: postRepairTokens.length,
+            systems: numSys,
+            tokPerSec: 0,
+            elapsedMs: performance.now() - t0,
+            pct: 90,
+            pageIndex,
+            pageCount,
+          });
+          const bRes = await encodeAndDecodeCanvasBand(band.rgba, band.width, band.height, {
+            scaleId: meta.scaleId ?? 1,
+            maxTokens: Math.min(maxTokens, 1536),
+            isCancelled,
+          });
+          totalEncodeMs += bRes.encodeMs;
+          totalDecodeMs += bRes.decodeMs;
+          decodeSteps += bRes.steps;
+          rawDecodeTokens += bRes.rawTokens;
+          return { tokens: bRes.tokens };
+        },
+        {
+          estSpPx: twoGearStats.staffSpacePx || 10.0,
+        },
+      );
+      barRepairStats.brokenFound = repRes.stats.brokenFound;
+      barRepairStats.barsRepaired = repRes.stats.barsRepaired;
+      barRepairStats.decodeCalls = repRes.stats.decodeCalls;
+      barRepairStats.systemsCropped = repRes.stats.systemsCropped;
+      barRepairStats.barsRejected = repRes.stats.barsRejected;
+      barRepairStats.repairMs = Math.round(performance.now() - tRep0);
+      if (repRes.stats.barsRepaired > 0) {
+        const postSan = sanitizeDecodedBekernTokens(repRes.tokens);
+        postRepairTokens = postSan.tokens;
+      }
+    }
+
+    // ---------------------------------------------------------------------
+    // Step 4: Browser PP-OCR pass (lyrics, part names, titles, directions)
+    // ---------------------------------------------------------------------
+    let postOcrTokens = postRepairTokens;
     let ocrStats = null;
-    if (enableBrowserOcr && guardedFinalTokens.length > 0 && pageNchw && !isCancelled()) {
+    if (enableBrowserOcr && postRepairTokens.length > 0 && pageNchw && !isCancelled()) {
       stage = 'ocr';
       self.postMessage({
         type: 'progress',
         requestId,
         stage: 'ocr',
-        tokens: guardedFinalTokens.length,
-        systems: systemCount,
+        tokens: postRepairTokens.length,
+        systems: 1 + postRepairTokens.filter((t) => t === '<sys>').length,
         tokPerSec: 0,
         elapsedMs: performance.now() - t0,
         pct: 93,
@@ -4544,7 +4852,7 @@ async function handleRecognizePage(msg, queuedCancelEpoch = state.cancelEpoch) {
             { format: 'nchw', data: pageNchw, width, height },
             state.ocrManifest || {},
           );
-          const refined = refineBekernWithOcrJs(guardedFinalTokens, ocrRes.detections, {
+          const refined = refineBekernWithOcrJs(postRepairTokens, ocrRes.detections, {
             detCount: ocrRes.detCount,
             ocrMs: ocrRes.ocrMs,
           });
@@ -4555,6 +4863,7 @@ async function handleRecognizePage(msg, queuedCancelEpoch = state.cancelEpoch) {
         sendWorkerLog('warn', `Browser OCR pass failed, continuing with OMR-only tokens: ${ocrErr?.message || ocrErr}`);
       }
     }
+
     const sanitizedRaw = sanitizeBekernForMscz(postOcrTokens.join(' '), { bekernFull: isBekernFull });
     const sanitizedBekern = prevTailState
       ? applyCrossPageHeaderCarryover(sanitizedRaw, prevTailState)
@@ -4563,11 +4872,12 @@ async function handleRecognizePage(msg, queuedCancelEpoch = state.cancelEpoch) {
     const finalTokenCount = sanitizedBekern ? sanitizedBekern.split(/\s+/).length : 0;
     const finalSystemCount = finalTokenCount > 0 ? sanitizedBekern.split('<sys>').length : 0;
     const ocrRegions =
-      decodedProseBoxes.length > 0 || guardedFinalTokens.length > 0
-        ? emitOcrRegions(decodedProseBoxes, guardedFinalTokens, null, [height, width])
+      decodedProseBoxes.length > 0 || postRepairTokens.length > 0
+        ? emitOcrRegions(decodedProseBoxes, postRepairTokens, null, [height, width])
         : [];
     const effectiveGenTokens = Math.max(rawDecodeTokens, finalTokenCount);
-    const decodeMs = performance.now() - decodeStart;
+    const encodeMs = totalEncodeMs;
+    const decodeMs = Math.max(1, totalDecodeMs);
     const tokPerSec = effectiveGenTokens / Math.max(0.001, decodeMs / 1000);
 
     // Log first-decode AFTER decoding finishes with real token count & throughput.
@@ -4577,7 +4887,7 @@ async function handleRecognizePage(msg, queuedCancelEpoch = state.cancelEpoch) {
         ok: true,
         provider: state.backend,
         ms: Math.round(decodeMs),
-        encodeMs: Math.round(encMs),
+        encodeMs: Math.round(encodeMs),
         image: `${width}x${height}`,
         tokens: finalTokenCount,
         rawTokens: effectiveGenTokens,
@@ -4586,6 +4896,8 @@ async function handleRecognizePage(msg, queuedCancelEpoch = state.cancelEpoch) {
         stoppedByLoop,
         nMem,
         maxStorageBufferBindingSize,
+        gear: twoGearStats.gear,
+        barsRepaired: barRepairStats.barsRepaired,
       };
       if (loopPeriod !== null) firstDecPayload.loopPeriod = loopPeriod;
       sendStageLog('first-decode', firstDecPayload);
@@ -4602,6 +4914,8 @@ async function handleRecognizePage(msg, queuedCancelEpoch = state.cancelEpoch) {
       prose_boxes: decodedProseBoxes,
       ocr_regions: ocrRegions,
       ocrStats,
+      twoGearStats,
+      barRepairStats,
       stoppedByLoop,
       tokPerSec,
       encodeMs,
@@ -4633,21 +4947,8 @@ async function handleRecognizePage(msg, queuedCancelEpoch = state.cancelEpoch) {
       message: formatted,
     });
   } finally {
-    disposeTensorSafeWorker(imgTensor);
-    imgTensor = null;
     pageNchw = null;
-    disposeTensorSafeWorker(scaleIdTensor);
-    scaleIdTensor = null;
-    for (const t of pastK) disposeTensorSafeWorker(t);
-    for (const t of pastV) disposeTensorSafeWorker(t);
-    pastK = [];
-    pastV = [];
-    if (encOutputs) {
-      for (const t of Object.values(encOutputs)) {
-        disposeTensorSafeWorker(t);
-      }
-      encOutputs = null;
-    }
+    nativeRgba = null;
   }
 }
 
