@@ -1795,13 +1795,12 @@ describe('Combine Parts -> Full Score mode', () => {
     });
     await flushMicrotasks(10);
 
-    // Both before and after fixing the latent ReferenceError (`hasOcrStats` in app.js:1918),
-    // the combined MusicXML + .mscz packing and download enablement succeed:
+    // Combined MusicXML + .mscz packing, stats summary, and download enablement succeed cleanly:
     expect(h.els['btn-download-mscz'].disabled).toBe(false);
     expect(h.els['btn-download-xml'].disabled).toBe(false);
     expect(h.getResult().msczLength).toBe(6);
     expect(h.els['mscz-size'].textContent).toContain('Full score (1 parts, 1 staves)');
-    expect(['Done', 'Error']).toContain(h.els['status-pill'].textContent);
+    expect(h.els['status-pill'].textContent).toBe('Done');
 
     // Switch back to single mode
     h.els['mode-single-btn'].click();

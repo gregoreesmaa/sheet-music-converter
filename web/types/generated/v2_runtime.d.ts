@@ -150,6 +150,31 @@ export type RepetitionLoopResult = {
     period: number;
     cutAt: number;
 };
+export interface ConsecRestVocabHelpers {
+    idToToken?: readonly string[] | null;
+    sysId?: number | null;
+    restIds?: readonly number[] | null;
+    barRestId?: number | null;
+    barlineIds?: readonly number[] | null;
+    noteheadIds?: readonly number[] | null;
+    multirestIds?: readonly number[] | null;
+    textOpenIds?: readonly number[] | null;
+    textCloseIds?: readonly number[] | null;
+}
+export type ConsecRestVocabInput = ConsecRestVocabHelpers | readonly string[] | null | undefined;
+export interface ShouldBreakConsecRestBarLoopOptions {
+    vocabHelpers?: ConsecRestVocabInput;
+    idToToken?: readonly string[] | null;
+    sysId?: number | null;
+    emittedSystems?: number | null;
+    maxConsecRestBars?: number;
+    requireBarline?: boolean;
+}
+export interface DetectRepetitionLoopOptions {
+    expectedSysCount?: number | null;
+    emittedSystems?: number | null;
+    allowRestLoopSysBreak?: boolean;
+}
 export interface MutableNumericArray {
     readonly length: number;
     [index: number]: number;
@@ -248,6 +273,7 @@ export interface V2DynamicDecodeParams {
     eosId: number;
     sysId?: number | null;
     expectedSysCount?: number | null;
+    maxConsecRestBars?: number;
     maxTokens: number;
     mtpK?: number;
     fsa?: BekernFsaLike | null;
@@ -306,6 +332,7 @@ export interface V2NpuStaticDecodeBaseParams {
     eosId?: number;
     sysId?: number | null;
     expectedSysCount?: number | null;
+    maxConsecRestBars?: number;
     maxTokens?: number;
     staticDecT?: number;
     intDtype?: string;
@@ -385,7 +412,19 @@ export declare function computeAreaBudgetDims(origW: number, origH: number, { ma
  * limits and WDDM/WASM memory headroom.
  */
 export declare function computeSafeWebGpuMaxDim({ backend, requestedMaxDim, maxStorageBufferBindingSize, maxBufferSize, manifest, nHeads, anisoPatchMerger, chunkedSdpaQ, maxMemTokens, assumedKeepRatio, attnBytesPerElem, c1, stage1Expand, backboneChannels, stageExpand, actBpe, hardAttnBudgetBytes, minSafeMaxDim, }?: SafeWebGpuMaxDimOptions): SafeWebGpuMaxDimResult;
-export declare function detectRepetitionLoop(tokenIds: readonly number[], idToToken?: readonly string[] | null, knownStaffDefCount?: number | null): RepetitionLoopResult;
+/**
+ * Count consecutive trailing whole-measure pure-rest bars in the current system
+ * (matching `DecodeGuardState.consecutive_pure_rest_bars` in `decode_flags.py`).
+ * Handles both `bekern` (`bar-rest bar`) and `bekern_full` (`voice-1 bar-rest bar`,
+ * `voice-1 bar-rest bar-double`, etc.).
+ */
+export declare function countConsecTrailingRestBars(tokens: readonly number[], vocabHelpers?: ConsecRestVocabInput): number;
+/**
+ * Decide whether to break a consecutive trailing pure-rest bar loop into `<sys>`
+ * on a barline boundary (ported from `decode_flags.py:should_break_consec_rest_bar_loop`).
+ */
+export declare function shouldBreakConsecRestBarLoop(tokens: readonly number[], expectedSysCount: number | null | undefined, opts?: ShouldBreakConsecRestBarLoopOptions): boolean;
+export declare function detectRepetitionLoop(tokenIds: readonly number[], idToToken?: readonly string[] | null, knownStaffDefCount?: number | null, opts?: DetectRepetitionLoopOptions): RepetitionLoopResult;
 /**
  * Decode optional ProseLayoutHead tensors from encoder/stem ONNX outputs and
  * merge them with decoded Layer-3 `bekern` tokens into `ocr_regions[]`.
@@ -409,7 +448,7 @@ export declare function npuHostRouteAndPool({ tokensFlat, scoreFlat, bgLogitsAll
  *     `acceptedCount - 1` (`0 .. T-1`) so partial accepts immediately draft the
  *     next `K-1` tokens with **0 wasted `T=1` fallback steps**.
  */
-export declare function runV2DynamicDecodeLoop({ decoderSession, crossKv, bosId, eosId, sysId, expectedSysCount, maxTokens, mtpK, fsa, ort, nDecLayers: optLayers, nKvHeads: optKvHeads, headDim: optHeadDim, kvDtype, vocabSize: optVocabSize, idToToken, detectLoop, contentHwPx, caXyStats, proseScoreThresh, proseTopk, onProgress, shouldCancel, }: V2DynamicDecodeParams): Promise<V2DynamicDecodeResult>;
+export declare function runV2DynamicDecodeLoop({ decoderSession, crossKv, bosId, eosId, sysId, expectedSysCount, maxConsecRestBars, maxTokens, mtpK, fsa, ort, nDecLayers: optLayers, nKvHeads: optKvHeads, headDim: optHeadDim, kvDtype, vocabSize: optVocabSize, idToToken, detectLoop, contentHwPx, caXyStats, proseScoreThresh, proseTopk, onProgress, shouldCancel, }: V2DynamicDecodeParams): Promise<V2DynamicDecodeResult>;
 /**
  * Run the UniOMR v2 100%-static-shape NPU ring-buffer KV decoder.
  *

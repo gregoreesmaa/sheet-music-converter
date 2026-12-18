@@ -5,11 +5,13 @@ import {
   selectV2Target,
   computeAreaBudgetDims,
   computeSafeWebGpuMaxDim,
+  countConsecTrailingRestBars,
   detectRepetitionLoop,
   extractProseAndOcrRegions,
   npuHostRouteAndPool,
   runV2DynamicDecodeLoop,
   runV2NpuStaticDecodeLoop,
+  shouldBreakConsecRestBarLoop,
   shouldEnterTextMode,
   decodeProseLayoutOutputs,
   emitOcrRegions,
@@ -1782,5 +1784,258 @@ describe('runV2NpuStaticDecodeLoop', () => {
     });
     expect(resNoVocabNpuLoop.stoppedByLoop).toBe(true);
     expect(resNoVocabNpuLoop.tokenIds).toEqual([]);
+  });
+});
+
+describe('countConsecTrailingRestBars & shouldBreakConsecRestBarLoop', () => {
+  const vocab = [
+    '<pad>',        // 0
+    '<bos>',        // 1
+    '<eos>',        // 2
+    '<sys>',        // 3
+    'voice-1',      // 4
+    'bar-rest',     // 5
+    'rest',         // 6
+    'bar',          // 7
+    'bar-double',   // 8
+    'quarter',      // 9
+    'C',            // 10
+    '4',            // 11
+    '<staff>',      // 12
+    '<multirest>',  // 13
+    '<sys_lyr>',    // 14
+    '</text_span>', // 15
+    '<staff-def>',  // 16
+  ];
+  const tokId = (s: string) => vocab.indexOf(s);
+  const toIds = (arr: string[]) => arr.map(tokId);
+
+  it('counts trailing pure-rest bars for both bekern (bar-rest bar) and bekern_full (voice-1 bar-rest bar / bar-double)', () => {
+    expect(countConsecTrailingRestBars([], vocab)).toBe(0);
+
+    // bekern: 8x `bar-rest bar`
+    const bekern8 = toIds(Array.from({ length: 8 }, () => ['bar-rest', 'bar']).flat());
+    expect(countConsecTrailingRestBars(bekern8, vocab)).toBe(8);
+
+    // bekern_full: 7x `voice-1 bar-rest bar` + `voice-1 bar-rest bar-double`
+    const full8 = toIds([
+      ...Array.from({ length: 7 }, () => ['voice-1', 'bar-rest', 'bar']).flat(),
+      'voice-1', 'bar-rest', 'bar-double',
+    ]);
+    expect(countConsecTrailingRestBars(full8, vocab)).toBe(8);
+
+    // Multi-staff bar with rest on staff 1 and pitch on staff 2 resets streak to 0
+    const multiStaffWithPitch = toIds([
+      ...Array.from({ length: 8 }, () => ['voice-1', 'bar-rest', 'bar']).flat(),
+      'voice-1', 'bar-rest', '<staff>', 'voice-1', 'quarter', 'C', '4', 'bar',
+    ]);
+    expect(countConsecTrailingRestBars(multiStaffWithPitch, vocab)).toBe(0);
+
+    // <sys> and <multirest> reset trailing streak; text spans are ignored
+    const resetBySysAndMultirest = toIds([
+      ...Array.from({ length: 8 }, () => ['voice-1', 'bar-rest', 'bar']).flat(),
+      '<sys>',
+      '<multirest>', '4', 'bar',
+      'voice-1', 'bar-rest', 'bar',
+      '<sys_lyr>', 'C', '</text_span>',
+      'voice-1', 'bar-rest', 'bar',
+    ]);
+    expect(countConsecTrailingRestBars(resetBySysAndMultirest, vocab)).toBe(2);
+  });
+
+  it('breaks rest-bar loop into <sys> at >= 8 bars only when emittedSystems < Math.round(expectedSysCount)', () => {
+    const bekern8 = toIds(Array.from({ length: 8 }, () => ['bar-rest', 'bar']).flat());
+    const full7 = toIds(Array.from({ length: 7 }, () => ['voice-1', 'bar-rest', 'bar']).flat());
+    const full8 = toIds(Array.from({ length: 8 }, () => ['voice-1', 'bar-rest', 'bar']).flat());
+
+    // < 8 bars -> false
+    expect(shouldBreakConsecRestBarLoop(full7, 11, { idToToken: vocab, emittedSystems: 7 })).toBe(false);
+
+    // 8 bars in bekern or bekern_full with emittedSystems < 11 -> true
+    expect(shouldBreakConsecRestBarLoop(bekern8, 11.04, { idToToken: vocab, emittedSystems: 7 })).toBe(true);
+    expect(shouldBreakConsecRestBarLoop(full8, 11.04, { idToToken: vocab, emittedSystems: 7 })).toBe(true);
+
+    // Mid-bar (not ending on barline) -> false by default
+    expect(
+      shouldBreakConsecRestBarLoop([...full8, tokId('voice-1')], 11.04, { idToToken: vocab, emittedSystems: 7 }),
+    ).toBe(false);
+
+    // Once emittedSystems >= Math.round(expectedSysCount) (e.g. 11) -> false
+    expect(shouldBreakConsecRestBarLoop(bekern8, 11.04, { idToToken: vocab, emittedSystems: 11 })).toBe(false);
+    expect(shouldBreakConsecRestBarLoop(full8, 11.04, { idToToken: vocab, emittedSystems: 11 })).toBe(false);
+    expect(shouldBreakConsecRestBarLoop(full8, 11.04, { idToToken: vocab, emittedSystems: 12 })).toBe(false);
+
+    // Null or negative-control expectedSysCount -> false
+    expect(shouldBreakConsecRestBarLoop(full8, null, { idToToken: vocab, emittedSystems: 7 })).toBe(false);
+    expect(shouldBreakConsecRestBarLoop(full8, 0.1, { idToToken: vocab, emittedSystems: 1 })).toBe(false);
+  });
+
+  it('defers detectRepetitionLoop for p=3 and p=6 pure-rest loops while emittedSystems < round(expectedSysCount)', () => {
+    // 22 reps of `voice-1 bar-rest bar` (66 tokens -> triggers both p=3 and p=6)
+    const loopTokens = toIds([
+      'quarter', 'C', '4', 'bar',
+      ...Array.from({ length: 22 }, () => ['voice-1', 'bar-rest', 'bar']).flat(),
+    ]);
+    // Without expectedSysCount -> detected
+    expect(detectRepetitionLoop(loopTokens, vocab).detected).toBe(true);
+    // With emittedSystems < 11 -> deferred to rest-bar breaker
+    expect(
+      detectRepetitionLoop(loopTokens, vocab, 1, { expectedSysCount: 11.04, emittedSystems: 7 }).detected,
+    ).toBe(false);
+    // Once emittedSystems >= 11 -> aborts cleanly
+    expect(
+      detectRepetitionLoop(loopTokens, vocab, 1, { expectedSysCount: 11.04, emittedSystems: 11 }).detected,
+    ).toBe(true);
+
+    // If <sys> itself is inside the cycle, still abort even when emittedSystems < 11
+    const sysLoop = toIds(Array.from({ length: 16 }, () => ['<sys>', 'voice-1', 'bar-rest', 'bar']).flat());
+    expect(
+      detectRepetitionLoop(sysLoop, vocab, 1, { expectedSysCount: 50, emittedSystems: 7 }).detected,
+    ).toBe(true);
+  });
+
+  it('forces <sys> at 8 rest bars inside runV2DynamicDecodeLoop (MTP-4 & T=1) and runV2NpuStaticDecodeLoop instead of aborting', async () => {
+    const VOCAB = vocab.length;
+    const BOS = tokId('<bos>');
+    const EOS = tokId('<eos>');
+    const SYS = tokId('<sys>');
+    const VOICE1 = tokId('voice-1');
+    const BAR_REST = tokId('bar-rest');
+    const BAR = tokId('bar');
+    const QUARTER = tokId('quarter');
+    const PITCH_C = tokId('C');
+    const OCT4 = tokId('4');
+
+    // Dynamic MTP-4: model emits 1 note bar, then endlessly tries `voice-1 bar-rest bar`
+    // (drafting [voice-1, bar-rest, bar] via MTP!), until <sys> resets it into System 2
+    // where it emits pitched notes and <eos> (expectedSysCount = 2).
+    const crossKv = makeCrossKv(1, 2, 4, 8, true);
+    let sawSysForced = false;
+    const makeRestLoopMtpLogs = (tLen: number, firstTok: number, drafts: number[]) => {
+      const logits = new Float32Array(tLen * VOCAB);
+      for (let j = 0; j < tLen; j++) {
+        logits[j * VOCAB + (j === 0 ? firstTok : drafts[j - 1])] = 10.0;
+      }
+      const mtpLogits = drafts.map((d) => {
+        const arr = new Float32Array(tLen * VOCAB);
+        for (let j = 0; j < tLen; j++) arr[j * VOCAB + d] = 10.0;
+        return new MockTensor('float32', arr, [1, tLen, VOCAB]);
+      });
+      return { logits: new MockTensor('float32', logits, [1, tLen, VOCAB]), mtpLogits };
+    };
+
+    const resMtp = await runV2DynamicDecodeLoop({
+      decoderSession: {
+        async run(feeds: Record<string, MockTensor>) {
+          const stepPos = Number((feeds.step_pos.data as BigInt64Array)[0]);
+          const batch = Array.from(feeds.token_ids.data as BigInt64Array, Number);
+          const T = batch.length;
+          const prevTok = batch[0];
+          if (prevTok === SYS) sawSysForced = true;
+
+          let outLogits: MockTensor;
+          let mtps: MockTensor[] = [];
+          if (!sawSysForced) {
+            // Keep predicting `voice-1 bar-rest bar` forever in Sys 1!
+            let next0 = VOICE1;
+            let drafts = [BAR_REST, BAR, VOICE1];
+            if (prevTok === VOICE1) {
+              next0 = BAR_REST;
+              drafts = [BAR, VOICE1, BAR_REST];
+            } else if (prevTok === BAR_REST) {
+              next0 = BAR;
+              drafts = [VOICE1, BAR_REST, BAR];
+            }
+            const built = makeRestLoopMtpLogs(T, next0, drafts);
+            outLogits = built.logits;
+            mtps = built.mtpLogits;
+          } else {
+            // After forced <sys>, emit pitched measure `quarter C 4 bar <eos>`
+            let seq = [EOS, EOS, EOS, EOS];
+            if (prevTok === SYS) seq = [QUARTER, PITCH_C, OCT4, BAR];
+            else if (prevTok === QUARTER) seq = [PITCH_C, OCT4, BAR, EOS];
+            else if (prevTok === PITCH_C) seq = [OCT4, BAR, EOS, EOS];
+            else if (prevTok === OCT4) seq = [BAR, EOS, EOS, EOS];
+            const built = makeRestLoopMtpLogs(T, seq[0], seq.slice(1));
+            outLogits = built.logits;
+            mtps = built.mtpLogits;
+          }
+
+          return {
+            logits: outLogits,
+            mtp_logits_0: mtps[0],
+            mtp_logits_1: mtps[1],
+            mtp_logits_2: mtps[2],
+            present_k_0: new MockTensor('float32', null, [1, 2, stepPos + T, 8], { gpuResident: true }),
+            present_v_0: new MockTensor('float32', null, [1, 2, stepPos + T, 8], { gpuResident: true }),
+          };
+        },
+      },
+      crossKv,
+      bosId: BOS,
+      eosId: EOS,
+      sysId: SYS,
+      expectedSysCount: 2,
+      maxTokens: 120,
+      mtpK: 4,
+      idToToken: vocab,
+      ort: MockOrt,
+    });
+
+    expect(resMtp.hitEos).toBe(true);
+    expect(resMtp.stoppedByLoop).toBe(false);
+    expect(resMtp.tokenIds).toEqual([
+      ...Array.from({ length: 8 }, () => [VOICE1, BAR_REST, BAR]).flat(),
+      SYS,
+      QUARTER, PITCH_C, OCT4, BAR,
+    ]);
+
+    // NPU static loop: breaks at 8 bars in Sys 1 into <sys>, then decodes Sys 2 and stops on final system rest loop
+    const crossKvCpu = makeCrossKv(1, 2, 4, 8, false);
+    let npuSeenSys = false;
+    const resNpu = await runV2NpuStaticDecodeLoop({
+      decoderSession: {
+        async run(feeds: Record<string, MockTensor>) {
+          const curTok = Number((feeds.token_ids.data as BigInt64Array)[0]);
+          if (curTok === SYS) npuSeenSys = true;
+          let nextTok = VOICE1;
+          if (!npuSeenSys) {
+            if (curTok === VOICE1) nextTok = BAR_REST;
+            else if (curTok === BAR_REST) nextTok = BAR;
+            else nextTok = VOICE1;
+          } else {
+            if (curTok === SYS) nextTok = QUARTER;
+            else if (curTok === QUARTER) nextTok = PITCH_C;
+            else if (curTok === PITCH_C) nextTok = OCT4;
+            else if (curTok === OCT4) nextTok = BAR;
+            else nextTok = EOS;
+          }
+          return {
+            logits: makeOneHotLogits(VOCAB, [nextTok]),
+            present_k_0: new MockTensor('float32', new Float32Array(2 * 64 * 8), [1, 2, 64, 8]),
+            present_v_0: new MockTensor('float32', new Float32Array(2 * 64 * 8), [1, 2, 64, 8]),
+          };
+        },
+      },
+      crossKv: crossKvCpu,
+      kvMaxLen: 64,
+      nKvHeads: 2,
+      headDim: 8,
+      nDecLayers: 1,
+      bosId: BOS,
+      eosId: EOS,
+      sysId: SYS,
+      expectedSysCount: 2,
+      maxTokens: 64,
+      idToToken: vocab,
+      ort: MockOrt,
+    });
+    expect(resNpu.hitEos).toBe(true);
+    expect(resNpu.stoppedByLoop).toBe(false);
+    expect(resNpu.tokenIds).toEqual([
+      ...Array.from({ length: 8 }, () => [VOICE1, BAR_REST, BAR]).flat(),
+      SYS,
+      QUARTER, PITCH_C, OCT4, BAR,
+    ]);
   });
 });

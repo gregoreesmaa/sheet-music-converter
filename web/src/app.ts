@@ -1548,6 +1548,100 @@ async function compileAndEnableDownloads(bekernString: string): Promise<boolean 
 // Main conversion pipeline (Single Image OR Multi-Page PDF)
 // ---------------------------------------------------------------------------
 
+interface PageStatsAccumulator {
+  aggOcrStats: OcrStats;
+  hasOcrStats: boolean;
+  lastTwoGearStats: TwoGearStats | null;
+  aggBarRepairStats: BarRepairStats;
+  hasBarRepairStats: boolean;
+}
+
+function createPageStatsAccumulator(): PageStatsAccumulator {
+  return {
+    aggOcrStats: { ocrDetBoxes: 0, ocrRecBoxes: 0, spansFilled: 0, spansTotal: 0, lyricSpansOmitted: 0, ocrMs: 0 },
+    hasOcrStats: false,
+    lastTwoGearStats: null,
+    aggBarRepairStats: {
+      enabled: Boolean(state.barRepairEnabled),
+      brokenFound: 0,
+      barsRepaired: 0,
+      decodeCalls: 0,
+      systemsCropped: 0,
+      barsRejected: 0,
+      repairMs: 0,
+      sanitize: { postFinalTruncated: 0, sysLyrSpansDropped: 0, sysLyrSpansTrimmed: 0, dupVersesDropped: 0 },
+    },
+    hasBarRepairStats: false,
+  };
+}
+
+function accumulateDonePageStats(acc: PageStatsAccumulator, doneRes: WorkerPageDoneMessage): void {
+  if (doneRes.ocrStats) {
+    acc.hasOcrStats = true;
+    acc.aggOcrStats.ocrDetBoxes += Number(doneRes.ocrStats.ocrDetBoxes || 0);
+    acc.aggOcrStats.ocrRecBoxes += Number(doneRes.ocrStats.ocrRecBoxes || 0);
+    acc.aggOcrStats.spansFilled += Number(doneRes.ocrStats.spansFilled || 0);
+    acc.aggOcrStats.spansTotal += Number(doneRes.ocrStats.spansTotal || 0);
+    acc.aggOcrStats.lyricSpansOmitted += Number(doneRes.ocrStats.lyricSpansOmitted || 0);
+    acc.aggOcrStats.ocrMs += Number(doneRes.ocrStats.ocrMs || 0);
+  }
+  if (doneRes.twoGearStats) {
+    acc.lastTwoGearStats = doneRes.twoGearStats;
+  }
+  if (doneRes.barRepairStats) {
+    acc.hasBarRepairStats = true;
+    acc.aggBarRepairStats.brokenFound += Number(doneRes.barRepairStats.brokenFound || 0);
+    acc.aggBarRepairStats.barsRepaired += Number(doneRes.barRepairStats.barsRepaired || 0);
+    acc.aggBarRepairStats.decodeCalls += Number(doneRes.barRepairStats.decodeCalls || 0);
+    acc.aggBarRepairStats.systemsCropped += Number(doneRes.barRepairStats.systemsCropped || 0);
+    acc.aggBarRepairStats.barsRejected += Number(doneRes.barRepairStats.barsRejected || 0);
+    acc.aggBarRepairStats.repairMs += Number(doneRes.barRepairStats.repairMs || 0);
+    if (doneRes.barRepairStats.sanitize) {
+      acc.aggBarRepairStats.sanitize.postFinalTruncated += Number(doneRes.barRepairStats.sanitize.postFinalTruncated || 0);
+      acc.aggBarRepairStats.sanitize.sysLyrSpansDropped += Number(doneRes.barRepairStats.sanitize.sysLyrSpansDropped || 0);
+      acc.aggBarRepairStats.sanitize.sysLyrSpansTrimmed += Number(doneRes.barRepairStats.sanitize.sysLyrSpansTrimmed || 0);
+      acc.aggBarRepairStats.sanitize.dupVersesDropped += Number(doneRes.barRepairStats.sanitize.dupVersesDropped || 0);
+    }
+  }
+}
+
+function applyPageStatsSummary(acc: PageStatsAccumulator): void {
+  state.lastOcrStats = acc.hasOcrStats ? acc.aggOcrStats : null;
+  state.lastTwoGearStats = acc.lastTwoGearStats;
+  state.lastBarRepairStats = acc.hasBarRepairStats ? acc.aggBarRepairStats : null;
+  if (els.statOcr) {
+    if (!state.browserOcrEnabled) {
+      els.statOcr.textContent = 'Off';
+    } else if (acc.hasOcrStats) {
+      els.statOcr.textContent = `OCR: ${acc.aggOcrStats.spansFilled} spans / ${acc.aggOcrStats.ocrMs} ms`;
+    } else {
+      els.statOcr.textContent = '—';
+    }
+  }
+  if (els.statTwoGear) {
+    if (!state.twoGearEnabled) {
+      els.statTwoGear.textContent = 'Off';
+    } else if (acc.lastTwoGearStats) {
+      const effSp = acc.lastTwoGearStats.effectiveSp;
+      const spStr = typeof effSp === 'number' && Number.isFinite(effSp) ? `${effSp.toFixed(1)}px` : '?';
+      els.statTwoGear.textContent = acc.lastTwoGearStats.gear === 2
+        ? `G2 (${acc.lastTwoGearStats.bandsRun}b, sp=${spStr})`
+        : `G1 (sp=${spStr})`;
+    } else {
+      els.statTwoGear.textContent = '—';
+    }
+  }
+  if (els.statBarRepair) {
+    if (!state.barRepairEnabled) {
+      els.statBarRepair.textContent = 'Off';
+    } else if (acc.hasBarRepairStats) {
+      els.statBarRepair.textContent = `${acc.aggBarRepairStats.barsRepaired}/${acc.aggBarRepairStats.brokenFound} fixed`;
+    } else {
+      els.statBarRepair.textContent = '—';
+    }
+  }
+}
+
 async function runConversion(): Promise<void> {
   if (!state.modelsReady || state.running) return;
   if (state.inputKind === 'image' && !state.loadedImage) return;
@@ -1584,21 +1678,8 @@ async function runConversion(): Promise<void> {
     let totalSystems = 0;
     let totalDecodeMs = 0;
     let anyLoopStopped = false;
-    const aggOcrStats: OcrStats = { ocrDetBoxes: 0, ocrRecBoxes: 0, spansFilled: 0, spansTotal: 0, lyricSpansOmitted: 0, ocrMs: 0 };
-    let hasOcrStats = false;
+    const statsAcc = createPageStatsAccumulator();
     state.lastOcrStats = null;
-    let lastTwoGearStats: TwoGearStats | null = null;
-    const aggBarRepairStats: BarRepairStats = {
-      enabled: Boolean(state.barRepairEnabled),
-      brokenFound: 0,
-      barsRepaired: 0,
-      decodeCalls: 0,
-      systemsCropped: 0,
-      barsRejected: 0,
-      repairMs: 0,
-      sanitize: { postFinalTruncated: 0, sysLyrSpansDropped: 0, sysLyrSpansTrimmed: 0, dupVersesDropped: 0 },
-    };
-    let hasBarRepairStats = false;
     state.lastTwoGearStats = null;
     state.lastBarRepairStats = null;
     if (els.statOcr) {
@@ -1765,33 +1846,7 @@ async function runConversion(): Promise<void> {
       totalTokens += doneRes.tokens || 0;
       totalSystems += doneRes.systems || 0;
       totalDecodeMs += doneRes.decodeMs || 0;
-      if (doneRes.ocrStats) {
-        hasOcrStats = true;
-        aggOcrStats.ocrDetBoxes += Number(doneRes.ocrStats.ocrDetBoxes || 0);
-        aggOcrStats.ocrRecBoxes += Number(doneRes.ocrStats.ocrRecBoxes || 0);
-        aggOcrStats.spansFilled += Number(doneRes.ocrStats.spansFilled || 0);
-        aggOcrStats.spansTotal += Number(doneRes.ocrStats.spansTotal || 0);
-        aggOcrStats.lyricSpansOmitted += Number(doneRes.ocrStats.lyricSpansOmitted || 0);
-        aggOcrStats.ocrMs += Number(doneRes.ocrStats.ocrMs || 0);
-      }
-      if (doneRes.twoGearStats) {
-        lastTwoGearStats = doneRes.twoGearStats;
-      }
-      if (doneRes.barRepairStats) {
-        hasBarRepairStats = true;
-        aggBarRepairStats.brokenFound += Number(doneRes.barRepairStats.brokenFound || 0);
-        aggBarRepairStats.barsRepaired += Number(doneRes.barRepairStats.barsRepaired || 0);
-        aggBarRepairStats.decodeCalls += Number(doneRes.barRepairStats.decodeCalls || 0);
-        aggBarRepairStats.systemsCropped += Number(doneRes.barRepairStats.systemsCropped || 0);
-        aggBarRepairStats.barsRejected += Number(doneRes.barRepairStats.barsRejected || 0);
-        aggBarRepairStats.repairMs += Number(doneRes.barRepairStats.repairMs || 0);
-        if (doneRes.barRepairStats.sanitize) {
-          aggBarRepairStats.sanitize.postFinalTruncated += Number(doneRes.barRepairStats.sanitize.postFinalTruncated || 0);
-          aggBarRepairStats.sanitize.sysLyrSpansDropped += Number(doneRes.barRepairStats.sanitize.sysLyrSpansDropped || 0);
-          aggBarRepairStats.sanitize.sysLyrSpansTrimmed += Number(doneRes.barRepairStats.sanitize.sysLyrSpansTrimmed || 0);
-          aggBarRepairStats.sanitize.dupVersesDropped += Number(doneRes.barRepairStats.sanitize.dupVersesDropped || 0);
-        }
-      }
+      accumulateDonePageStats(statsAcc, doneRes);
       if (doneRes.stoppedByLoop) anyLoopStopped = true;
 
       if (state.inputKind === 'pdf') {
@@ -1853,40 +1908,7 @@ async function runConversion(): Promise<void> {
     const decS = Math.max(0.001, totalDecodeMs / 1000);
     if (els.statElapsed) els.statElapsed.textContent = `${totalS.toFixed(1)} s`;
     if (els.statSpeed) els.statSpeed.textContent = `${(totalTokens / decS).toFixed(1)} tok/s`;
-    state.lastOcrStats = hasOcrStats ? aggOcrStats : null;
-    state.lastTwoGearStats = lastTwoGearStats;
-    state.lastBarRepairStats = hasBarRepairStats ? aggBarRepairStats : null;
-    if (els.statOcr) {
-      if (!state.browserOcrEnabled) {
-        els.statOcr.textContent = 'Off';
-      } else if (hasOcrStats) {
-        els.statOcr.textContent = `OCR: ${aggOcrStats.spansFilled} spans / ${aggOcrStats.ocrMs} ms`;
-      } else {
-        els.statOcr.textContent = '—';
-      }
-    }
-    if (els.statTwoGear) {
-      if (!state.twoGearEnabled) {
-        els.statTwoGear.textContent = 'Off';
-      } else if (lastTwoGearStats) {
-        const effSp = lastTwoGearStats.effectiveSp;
-        const spStr = typeof effSp === 'number' && Number.isFinite(effSp) ? `${effSp.toFixed(1)}px` : '?';
-        els.statTwoGear.textContent = lastTwoGearStats.gear === 2
-          ? `G2 (${lastTwoGearStats.bandsRun}b, sp=${spStr})`
-          : `G1 (sp=${spStr})`;
-      } else {
-        els.statTwoGear.textContent = '—';
-      }
-    }
-    if (els.statBarRepair) {
-      if (!state.barRepairEnabled) {
-        els.statBarRepair.textContent = 'Off';
-      } else if (hasBarRepairStats) {
-        els.statBarRepair.textContent = `${aggBarRepairStats.barsRepaired}/${aggBarRepairStats.brokenFound} fixed`;
-      } else {
-        els.statBarRepair.textContent = '—';
-      }
-    }
+    applyPageStatsSummary(statsAcc);
 
     const pageNote = pageCount > 1 ? ` across ${pageCount} PDF pages` : '';
     if (ok === 'empty') {
@@ -2189,20 +2211,10 @@ async function runCombinePartsConversion(): Promise<void> {
     let totalSystems = 0;
     let totalDecodeMs = 0;
     let totalDroppedMeasures = 0;
-    const aggOcrStats: OcrStats = { ocrDetBoxes: 0, ocrRecBoxes: 0, spansFilled: 0, spansTotal: 0, lyricSpansOmitted: 0, ocrMs: 0 };
-    const hasOcrStats = false;
-    const lastTwoGearStats: TwoGearStats | null = null;
-    const aggBarRepairStats: BarRepairStats = {
-      enabled: Boolean(state.barRepairEnabled),
-      brokenFound: 0,
-      barsRepaired: 0,
-      decodeCalls: 0,
-      systemsCropped: 0,
-      barsRejected: 0,
-      repairMs: 0,
-      sanitize: { postFinalTruncated: 0, sysLyrSpansDropped: 0, sysLyrSpansTrimmed: 0, dupVersesDropped: 0 },
-    };
-    const hasBarRepairStats = false;
+    const statsAcc = createPageStatsAccumulator();
+    state.lastOcrStats = null;
+    state.lastTwoGearStats = null;
+    state.lastBarRepairStats = null;
 
     for (let partIdx = 0; partIdx < state.parts.length; partIdx++) {
       if (state.cancelRequested) break;
@@ -2309,6 +2321,7 @@ async function runCombinePartsConversion(): Promise<void> {
         totalTokens += doneRes.tokens || 0;
         totalSystems += doneRes.systems || 0;
         totalDecodeMs += doneRes.decodeMs || 0;
+        accumulateDonePageStats(statsAcc, doneRes);
         completedPages++;
       }
 
@@ -2394,40 +2407,7 @@ async function runCombinePartsConversion(): Promise<void> {
     const decS = Math.max(0.001, totalDecodeMs / 1000);
     if (els.statElapsed) els.statElapsed.textContent = `${totalS.toFixed(1)} s`;
     if (els.statSpeed) els.statSpeed.textContent = `${(totalTokens / decS).toFixed(1)} tok/s`;
-    state.lastOcrStats = hasOcrStats ? aggOcrStats : null;
-    state.lastTwoGearStats = lastTwoGearStats;
-    state.lastBarRepairStats = hasBarRepairStats ? aggBarRepairStats : null;
-    if (els.statOcr) {
-      if (!state.browserOcrEnabled) {
-        els.statOcr.textContent = 'Off';
-      } else if (hasOcrStats) {
-        els.statOcr.textContent = `OCR: ${aggOcrStats.spansFilled} spans / ${aggOcrStats.ocrMs} ms`;
-      } else {
-        els.statOcr.textContent = '—';
-      }
-    }
-    if (els.statTwoGear) {
-      if (!state.twoGearEnabled) {
-        els.statTwoGear.textContent = 'Off';
-      } else if (lastTwoGearStats) {
-        const effSp = (lastTwoGearStats as TwoGearStats).effectiveSp;
-        const spStr = typeof effSp === 'number' && Number.isFinite(effSp) ? `${effSp.toFixed(1)}px` : '?';
-        els.statTwoGear.textContent = (lastTwoGearStats as TwoGearStats).gear === 2
-          ? `G2 (${(lastTwoGearStats as TwoGearStats).bandsRun}b, sp=${spStr})`
-          : `G1 (sp=${spStr})`;
-      } else {
-        els.statTwoGear.textContent = '—';
-      }
-    }
-    if (els.statBarRepair) {
-      if (!state.barRepairEnabled) {
-        els.statBarRepair.textContent = 'Off';
-      } else if (hasBarRepairStats) {
-        els.statBarRepair.textContent = `${aggBarRepairStats.barsRepaired}/${aggBarRepairStats.brokenFound} fixed`;
-      } else {
-        els.statBarRepair.textContent = '—';
-      }
-    }
+    applyPageStatsSummary(statsAcc);
 
     setProgress(
       100,

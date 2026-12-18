@@ -14,7 +14,7 @@
  *      tensors `(1, nKvHeads, kvMaxLen, headDim)` ONCE and steps `step_pos =
  *      0, 1, 2, ...` with 100% constant tensor shapes (zero graph recompiles).
  */
-import { shouldEnterTextMode, shouldSuppressEarlyEos, } from './decode_guards.js';
+import { isBarlineToken, shouldEnterTextMode, shouldSuppressEarlyEos, } from './decode_guards.js';
 import { computeTokenEntropy } from './confidence_overlay.js';
 import { decodeProseLayoutOutputs, emitOcrRegions } from './ocr_regions.js';
 export { shouldEnterTextMode, decodeProseLayoutOutputs, emitOcrRegions };
@@ -515,7 +515,242 @@ export function computeSafeWebGpuMaxDim({ backend = 'webgpu', requestedMaxDim = 
         peakConvBytes,
     };
 }
-export function detectRepetitionLoop(tokenIds, idToToken = null, knownStaffDefCount = null) {
+const DEFAULT_MAX_CONSEC_REST_BARS = 8;
+const NOTEHEAD_TOKEN_SET = new Set(['C', 'D', 'E', 'F', 'G', 'A', 'B', 'unpitched']);
+const REST_TOKEN_SET = new Set(['bar-rest', 'rest']);
+const NON_TEXT_STRUCT_TAGS = new Set([
+    '<bos>',
+    '<eos>',
+    '<pad>',
+    '<unk>',
+    '<sys>',
+    '<staff>',
+    '<staff-def>',
+    '<part>',
+    '<group>',
+    '<transpose>',
+    '<pickup>',
+    '<partial_bar>',
+    '<multirest>',
+    '<inst-change>',
+    '<chord>',
+    '<ossia>',
+    '<cue>',
+    '<prev_state>',
+    '</prev_state>',
+    '<score_meta>',
+    '</score_meta>',
+    '</text_span>',
+    '</txt>',
+]);
+function normalizeConsecRestVocab(vocabHelpers) {
+    if (Array.isArray(vocabHelpers)) {
+        const idToToken = vocabHelpers;
+        return {
+            idToToken,
+            sysId: idToToken.indexOf('<sys>'),
+            restIdSet: null,
+            barlineIdSet: null,
+            noteheadIdSet: null,
+            multirestIdSet: null,
+            textOpenIdSet: null,
+            textCloseIdSet: null,
+        };
+    }
+    const h = (vocabHelpers && typeof vocabHelpers === 'object' ? vocabHelpers : null);
+    const idToToken = h?.idToToken ?? null;
+    const sysId = typeof h?.sysId === 'number' && Number.isInteger(h.sysId) && h.sysId >= 0
+        ? h.sysId
+        : (idToToken ? idToToken.indexOf('<sys>') : -1);
+    const restArr = [];
+    if (Array.isArray(h?.restIds))
+        restArr.push(...h.restIds);
+    if (typeof h?.barRestId === 'number' && h.barRestId >= 0)
+        restArr.push(h.barRestId);
+    return {
+        idToToken,
+        sysId,
+        restIdSet: restArr.length > 0 ? new Set(restArr) : null,
+        barlineIdSet: Array.isArray(h?.barlineIds) ? new Set(h.barlineIds) : null,
+        noteheadIdSet: Array.isArray(h?.noteheadIds) ? new Set(h.noteheadIds) : null,
+        multirestIdSet: Array.isArray(h?.multirestIds) ? new Set(h.multirestIds) : null,
+        textOpenIdSet: Array.isArray(h?.textOpenIds) ? new Set(h.textOpenIds) : null,
+        textCloseIdSet: Array.isArray(h?.textCloseIds) ? new Set(h.textCloseIds) : null,
+    };
+}
+function analyzeTrailingRestBars(tokens, vocabHelpers) {
+    if (!tokens || tokens.length === 0) {
+        return {
+            consecRestBars: 0,
+            lastTokIsBarline: false,
+            inTextSpan: false,
+            emittedSystems: 0,
+        };
+    }
+    const vocab = normalizeConsecRestVocab(vocabHelpers);
+    const idToToken = vocab.idToToken;
+    let nSysSep = 0;
+    let consecRestBars = 0;
+    let lastTokIsBarline = false;
+    let inTextSpan = false;
+    let curHasPitch = false;
+    let curHasRest = false;
+    let curIsMultirest = false;
+    let curMeasureNonEmpty = false;
+    for (let i = 0; i < tokens.length; i++) {
+        const id = tokens[i];
+        const tokStr = idToToken ? (idToToken[id] ?? '') : '';
+        if (inTextSpan) {
+            if (tokStr === '</text_span>' ||
+                tokStr === '</txt>' ||
+                (vocab.textCloseIdSet !== null && vocab.textCloseIdSet.has(id))) {
+                inTextSpan = false;
+            }
+            lastTokIsBarline = false;
+            continue;
+        }
+        if ((vocab.sysId >= 0 && id === vocab.sysId) || tokStr === '<sys>') {
+            nSysSep += 1;
+            consecRestBars = 0;
+            lastTokIsBarline = false;
+            curHasPitch = false;
+            curHasRest = false;
+            curIsMultirest = false;
+            curMeasureNonEmpty = false;
+            continue;
+        }
+        if ((vocab.textOpenIdSet !== null && vocab.textOpenIdSet.has(id)) ||
+            (tokStr.startsWith('<') &&
+                tokStr.endsWith('>') &&
+                !NON_TEXT_STRUCT_TAGS.has(tokStr) &&
+                !tokStr.startsWith('<schema:'))) {
+            inTextSpan = true;
+            lastTokIsBarline = false;
+            continue;
+        }
+        if ((vocab.barlineIdSet !== null && vocab.barlineIdSet.has(id)) ||
+            isBarlineToken(tokStr)) {
+            if (curMeasureNonEmpty) {
+                if (curIsMultirest) {
+                    consecRestBars = 0;
+                }
+                else if (curHasRest && !curHasPitch) {
+                    consecRestBars += 1;
+                }
+                else {
+                    consecRestBars = 0;
+                }
+            }
+            curHasPitch = false;
+            curHasRest = false;
+            curIsMultirest = false;
+            curMeasureNonEmpty = false;
+            lastTokIsBarline = true;
+            continue;
+        }
+        if ((vocab.noteheadIdSet !== null && vocab.noteheadIdSet.has(id)) ||
+            NOTEHEAD_TOKEN_SET.has(tokStr)) {
+            consecRestBars = 0;
+            curHasPitch = true;
+            curMeasureNonEmpty = true;
+            lastTokIsBarline = false;
+            continue;
+        }
+        if ((vocab.restIdSet !== null && vocab.restIdSet.has(id)) ||
+            REST_TOKEN_SET.has(tokStr)) {
+            curHasRest = true;
+            curMeasureNonEmpty = true;
+            lastTokIsBarline = false;
+            continue;
+        }
+        if ((vocab.multirestIdSet !== null && vocab.multirestIdSet.has(id)) ||
+            tokStr === '<multirest>' ||
+            tokStr === 'multi-rest' ||
+            tokStr.startsWith('multirest-') ||
+            tokStr.startsWith('mrep-')) {
+            consecRestBars = 0;
+            if (!tokStr.startsWith('mrep-')) {
+                curIsMultirest = true;
+            }
+            curMeasureNonEmpty = true;
+            lastTokIsBarline = false;
+            continue;
+        }
+        curMeasureNonEmpty = true;
+        lastTokIsBarline = false;
+    }
+    return {
+        consecRestBars,
+        lastTokIsBarline,
+        inTextSpan,
+        emittedSystems: 1 + nSysSep,
+    };
+}
+/**
+ * Count consecutive trailing whole-measure pure-rest bars in the current system
+ * (matching `DecodeGuardState.consecutive_pure_rest_bars` in `decode_flags.py`).
+ * Handles both `bekern` (`bar-rest bar`) and `bekern_full` (`voice-1 bar-rest bar`,
+ * `voice-1 bar-rest bar-double`, etc.).
+ */
+export function countConsecTrailingRestBars(tokens, vocabHelpers) {
+    return analyzeTrailingRestBars(tokens, vocabHelpers).consecRestBars;
+}
+/**
+ * Decide whether to break a consecutive trailing pure-rest bar loop into `<sys>`
+ * on a barline boundary (ported from `decode_flags.py:should_break_consec_rest_bar_loop`).
+ */
+export function shouldBreakConsecRestBarLoop(tokens, expectedSysCount, opts = {}) {
+    const maxConsec = Math.trunc(opts.maxConsecRestBars ?? DEFAULT_MAX_CONSEC_REST_BARS);
+    if (maxConsec <= 0)
+        return false;
+    if (typeof expectedSysCount !== 'number' || !Number.isFinite(expectedSysCount) || expectedSysCount < 0.5) {
+        return false;
+    }
+    const vocabInput = opts.vocabHelpers ??
+        (opts.idToToken ? { idToToken: opts.idToToken, sysId: opts.sysId ?? null } : null);
+    const state = analyzeTrailingRestBars(tokens, vocabInput);
+    const emitted = typeof opts.emittedSystems === 'number' && Number.isFinite(opts.emittedSystems)
+        ? Math.trunc(opts.emittedSystems)
+        : state.emittedSystems;
+    if (emitted >= Math.round(expectedSysCount))
+        return false;
+    if (state.inTextSpan)
+        return false;
+    const requireBarline = opts.requireBarline !== false;
+    if (requireBarline && !state.lastTokIsBarline)
+        return false;
+    return state.consecRestBars >= maxConsec;
+}
+function isPureRestCycle(tokenIds, n, p, idToToken) {
+    if (!idToToken || p < 2)
+        return false;
+    let hasRest = false;
+    let hasBarline = false;
+    for (let k = 0; k < p; k++) {
+        const tok = idToToken[tokenIds[n - 1 - k]] ?? '';
+        if (REST_TOKEN_SET.has(tok)) {
+            hasRest = true;
+        }
+        else if (isBarlineToken(tok)) {
+            hasBarline = true;
+        }
+        else if (!tok.startsWith('voice-')) {
+            return false;
+        }
+    }
+    return hasRest && hasBarline;
+}
+function countEmittedSystemsFromTokens(tokenIds, idToToken) {
+    if (tokenIds.length === 0)
+        return 0;
+    let sysSeps = 0;
+    for (let i = 0; i < tokenIds.length; i++) {
+        if (idToToken[tokenIds[i]] === '<sys>')
+            sysSeps += 1;
+    }
+    return 1 + sysSeps;
+}
+export function detectRepetitionLoop(tokenIds, idToToken = null, knownStaffDefCount = null, opts = {}) {
     const n = tokenIds.length;
     if (n >= 24) {
         const last = tokenIds[n - 1];
@@ -591,6 +826,24 @@ export function detectRepetitionLoop(tokenIds, idToToken = null, knownStaffDefCo
                     (t1 === '<staff>' && t0 === 'bar-rest')) {
                     if (n < 130 || isMultiStaff)
                         continue;
+                }
+            }
+            // When a p=2/3/6 pure-rest bar loop (e.g. `bar-rest bar`, `voice-1 bar-rest bar`,
+            // or `voice-1 bar-rest bar voice-1 bar-rest bar`) occurs while more systems are
+            // still expected (`emittedSystems < Math.round(expectedSysCount)`), let the
+            // rest-bar loop breaker force `<sys>` first instead of aborting the entire page.
+            if (opts?.allowRestLoopSysBreak !== false &&
+                opts?.expectedSysCount != null &&
+                Number.isFinite(opts.expectedSysCount) &&
+                opts.expectedSysCount >= 0.5 &&
+                idToToken &&
+                idToToken.includes('<sys>') &&
+                isPureRestCycle(tokenIds, n, p, idToToken)) {
+                const effEmitted = typeof opts.emittedSystems === 'number' && Number.isFinite(opts.emittedSystems)
+                    ? Math.trunc(opts.emittedSystems)
+                    : countEmittedSystemsFromTokens(tokenIds, idToToken);
+                if (effEmitted < Math.round(opts.expectedSysCount)) {
+                    continue;
                 }
             }
             // For multi-staff structural cycles (<staff> / <staff-def>), never abort
@@ -701,12 +954,51 @@ function selectTokenAt(fsa, logitsData, vocabSize, posIndex) {
     return argmaxSlice(logitsData, vocabSize, offset);
 }
 // TEMPORARY-BAND-AID(root-cause: pre-iter35 poisoned multirest GT + unweighted EOS CE, sunset: iter35)
-function selectTokenAtWithEosGuard(fsa, logitsData, vocabSize, posIndex, eosId, suppressEos) {
+function selectTokenAtWithEosGuard(fsa, logitsData, vocabSize, posIndex, eosId, suppressEos, breakSysId = -1, suppressRestIds = null) {
+    const offset = posIndex * vocabSize;
+    const forceSys = breakSysId >= 0 && breakSysId < vocabSize;
+    if (forceSys) {
+        const savedSys = logitsData[offset + breakSysId];
+        const savedEos = eosId != null && eosId >= 0 && eosId < vocabSize ? logitsData[offset + eosId] : 0;
+        const savedRests = [];
+        if (suppressRestIds) {
+            for (let i = 0; i < suppressRestIds.length; i++) {
+                const rid = suppressRestIds[i];
+                if (rid >= 0 && rid < vocabSize) {
+                    savedRests.push(logitsData[offset + rid]);
+                    logitsData[offset + rid] = -Infinity;
+                }
+                else {
+                    savedRests.push(0);
+                }
+            }
+        }
+        if (suppressEos && eosId != null && eosId >= 0 && eosId < vocabSize && eosId !== breakSysId) {
+            logitsData[offset + eosId] = -Infinity;
+        }
+        logitsData[offset + breakSysId] = 1e6;
+        try {
+            return selectTokenAt(fsa, logitsData, vocabSize, posIndex);
+        }
+        finally {
+            logitsData[offset + breakSysId] = savedSys;
+            if (suppressEos && eosId != null && eosId >= 0 && eosId < vocabSize && eosId !== breakSysId) {
+                logitsData[offset + eosId] = savedEos;
+            }
+            if (suppressRestIds) {
+                for (let i = 0; i < suppressRestIds.length; i++) {
+                    const rid = suppressRestIds[i];
+                    if (rid >= 0 && rid < vocabSize) {
+                        logitsData[offset + rid] = savedRests[i];
+                    }
+                }
+            }
+        }
+    }
     const tok = selectTokenAt(fsa, logitsData, vocabSize, posIndex);
     if (!suppressEos || tok !== eosId || eosId == null || eosId < 0 || eosId >= vocabSize) {
         return tok;
     }
-    const offset = posIndex * vocabSize;
     const saved = logitsData[offset + eosId];
     logitsData[offset + eosId] = -Infinity;
     try {
@@ -715,6 +1007,22 @@ function selectTokenAtWithEosGuard(fsa, logitsData, vocabSize, posIndex, eosId, 
     finally {
         logitsData[offset + eosId] = saved;
     }
+}
+function buildRestBreakVocabContext(idToToken, sysId) {
+    const resolvedSysId = sysId != null && Number.isInteger(sysId) && sysId >= 0
+        ? sysId
+        : (idToToken ? idToToken.indexOf('<sys>') : -1);
+    const restIds = [];
+    if (idToToken) {
+        for (let i = 0; i < idToToken.length; i++) {
+            if (REST_TOKEN_SET.has(idToToken[i]))
+                restIds.push(i);
+        }
+    }
+    const restVocab = idToToken
+        ? { idToToken, sysId: resolvedSysId, restIds }
+        : null;
+    return { resolvedSysId, restIds, restVocab };
 }
 function stepFsa(fsa, tokenId) {
     if (fsa && typeof fsa.step === 'function') {
@@ -892,7 +1200,7 @@ function draftFromAllTMtp(fsa, mtpLogitsDataList, vocabSize, posIndex) {
  *     `acceptedCount - 1` (`0 .. T-1`) so partial accepts immediately draft the
  *     next `K-1` tokens with **0 wasted `T=1` fallback steps**.
  */
-export async function runV2DynamicDecodeLoop({ decoderSession, crossKv, bosId, eosId, sysId = null, expectedSysCount = null, maxTokens, mtpK = 1, fsa = null, ort, nDecLayers: optLayers, nKvHeads: optKvHeads, headDim: optHeadDim, kvDtype = 'float32', vocabSize: optVocabSize, idToToken = null, detectLoop = true, contentHwPx = null, caXyStats = null, proseScoreThresh = 0.35, proseTopk = 64, onProgress = null, shouldCancel = null, }) {
+export async function runV2DynamicDecodeLoop({ decoderSession, crossKv, bosId, eosId, sysId = null, expectedSysCount = null, maxConsecRestBars = DEFAULT_MAX_CONSEC_REST_BARS, maxTokens, mtpK = 1, fsa = null, ort, nDecLayers: optLayers, nKvHeads: optKvHeads, headDim: optHeadDim, kvDtype = 'float32', vocabSize: optVocabSize, idToToken = null, detectLoop = true, contentHwPx = null, caXyStats = null, proseScoreThresh = 0.35, proseTopk = 64, onProgress = null, shouldCancel = null, }) {
     const { nDecLayers, nKvHeads, headDim } = inferKvGeometry(crossKv, {
         nDecLayers: optLayers,
         nKvHeads: optKvHeads,
@@ -930,6 +1238,7 @@ export async function runV2DynamicDecodeLoop({ decoderSession, crossKv, bosId, e
     const tokenIds = [];
     const emittedTokens = [];
     const tokenEntropies = [];
+    const { resolvedSysId, restIds, restVocab } = buildRestBreakVocabContext(idToToken, sysId);
     let emittedSystems = 1;
     let staffDefCount = 0;
     let acceptedLen = 0; // Exact committed KV length passed as `step_pos`
@@ -1027,7 +1336,13 @@ export async function runV2DynamicDecodeLoop({ decoderSession, crossKv, bosId, e
                         nTokens: tokenIds.length,
                         safetyMaxTokens: maxTokens,
                     });
-                    const vTok = selectTokenAtWithEosGuard(fsa, logitsData, vocabSize, j, eosId, suppressEos);
+                    const breakRestLoop = resolvedSysId >= 0 &&
+                        shouldBreakConsecRestBarLoop(tokenIds, expectedSysCount, {
+                            vocabHelpers: restVocab,
+                            emittedSystems,
+                            maxConsecRestBars,
+                        });
+                    const vTok = selectTokenAtWithEosGuard(fsa, logitsData, vocabSize, j, eosId, suppressEos, breakRestLoop ? resolvedSysId : -1, breakRestLoop ? restIds : null);
                     stepFsa(fsa, vTok);
                     acceptedCount += 1;
                     lastAccepted = vTok;
@@ -1064,7 +1379,13 @@ export async function runV2DynamicDecodeLoop({ decoderSession, crossKv, bosId, e
                     nTokens: tokenIds.length,
                     safetyMaxTokens: maxTokens,
                 });
-                const vTok = selectTokenAtWithEosGuard(fsa, logitsData, vocabSize, 0, eosId, suppressEos);
+                const breakRestLoop = resolvedSysId >= 0 &&
+                    shouldBreakConsecRestBarLoop(tokenIds, expectedSysCount, {
+                        vocabHelpers: restVocab,
+                        emittedSystems,
+                        maxConsecRestBars,
+                    });
+                const vTok = selectTokenAtWithEosGuard(fsa, logitsData, vocabSize, 0, eosId, suppressEos, breakRestLoop ? resolvedSysId : -1, breakRestLoop ? restIds : null);
                 stepFsa(fsa, vTok);
                 acceptedCount = 1;
                 lastAccepted = vTok;
@@ -1092,7 +1413,11 @@ export async function runV2DynamicDecodeLoop({ decoderSession, crossKv, bosId, e
             acceptedLen += acceptedCount;
             rawTokens = tokenIds.length;
             if (!hitEos && detectLoop) {
-                const loopCheck = detectRepetitionLoop(tokenIds, idToToken, staffDefCount);
+                const loopCheck = detectRepetitionLoop(tokenIds, idToToken, staffDefCount, {
+                    expectedSysCount,
+                    emittedSystems,
+                    allowRestLoopSysBreak: resolvedSysId >= 0 && maxConsecRestBars > 0,
+                });
                 if (loopCheck.detected) {
                     stoppedByLoop = true;
                     loopPeriod = loopCheck.period ?? null;
@@ -1179,7 +1504,7 @@ function utf8CharByteLen(leadByte) {
         return 4;
     return 1;
 }
-export async function runV2NpuStaticDecodeLoop({ decoderSession = null, crossKv = null, kvMaxLen, nKvHeads, headDim, nDecLayers, nSelfBanks: optSelfBanks, nCrossBanks: optCrossBanks, bosId = 0, eosId = 0, sysId = null, expectedSysCount = null, maxTokens = 0, staticDecT = 1, intDtype = 'int64', kvDtype = 'float32', startPos = 0, utf8SpanBytes = null, fsa = null, ort, vocabSize: optVocabSize, idToToken = null, detectLoop = true, contentHwPx = null, caXyStats = null, proseScoreThresh = 0.35, proseTopk = 64, onProgress = null, shouldCancel = null, }) {
+export async function runV2NpuStaticDecodeLoop({ decoderSession = null, crossKv = null, kvMaxLen, nKvHeads, headDim, nDecLayers, nSelfBanks: optSelfBanks, nCrossBanks: optCrossBanks, bosId = 0, eosId = 0, sysId = null, expectedSysCount = null, maxConsecRestBars = DEFAULT_MAX_CONSEC_REST_BARS, maxTokens = 0, staticDecT = 1, intDtype = 'int64', kvDtype = 'float32', startPos = 0, utf8SpanBytes = null, fsa = null, ort, vocabSize: optVocabSize, idToToken = null, detectLoop = true, contentHwPx = null, caXyStats = null, proseScoreThresh = 0.35, proseTopk = 64, onProgress = null, shouldCancel = null, }) {
     if (!Number.isInteger(kvMaxLen) || kvMaxLen <= 0) {
         throw new Error(`Invalid kvMaxLen: ${kvMaxLen}`);
     }
@@ -1276,6 +1601,7 @@ export async function runV2NpuStaticDecodeLoop({ decoderSession = null, crossKv 
     const tokenIds = [];
     const emittedTokens = [];
     const tokenEntropies = [];
+    const { resolvedSysId, restIds, restVocab } = buildRestBreakVocabContext(idToToken, sysId);
     let emittedSystems = 1;
     let staffDefCount = 0;
     const limit = Math.min(maxTokens, kvMaxLen);
@@ -1343,7 +1669,13 @@ export async function runV2NpuStaticDecodeLoop({ decoderSession = null, crossKv 
                 nTokens: tokenIds.length,
                 safetyMaxTokens: limit,
             });
-            const nextTok = selectTokenAtWithEosGuard(fsa, logitsData, vocabSize, 0, eosId, suppressEos);
+            const breakRestLoop = resolvedSysId >= 0 &&
+                shouldBreakConsecRestBarLoop(tokenIds, expectedSysCount, {
+                    vocabHelpers: restVocab,
+                    emittedSystems,
+                    maxConsecRestBars,
+                });
+            const nextTok = selectTokenAtWithEosGuard(fsa, logitsData, vocabSize, 0, eosId, suppressEos, breakRestLoop ? resolvedSysId : -1, breakRestLoop ? restIds : null);
             stepFsa(fsa, nextTok);
             stepPos += 1;
             let completedSysInStep = null;
@@ -1367,7 +1699,11 @@ export async function runV2NpuStaticDecodeLoop({ decoderSession = null, crossKv 
             }
             rawTokens = tokenIds.length;
             if (!hitEos && detectLoop) {
-                const loopCheck = detectRepetitionLoop(tokenIds, idToToken, staffDefCount);
+                const loopCheck = detectRepetitionLoop(tokenIds, idToToken, staffDefCount, {
+                    expectedSysCount,
+                    emittedSystems,
+                    allowRestLoopSysBreak: resolvedSysId >= 0 && maxConsecRestBars > 0,
+                });
                 if (loopCheck.detected) {
                     stoppedByLoop = true;
                     loopPeriod = loopCheck.period ?? null;
