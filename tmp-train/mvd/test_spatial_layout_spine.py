@@ -505,3 +505,28 @@ def test_promote_unanchored_prose_boxes_rejects_noisy_spam_and_untrained_head() 
     assert res_ok[0]["tag"] == "<tempo>"
     assert res_ok[0]["text"] == "Andante"
     assert backend_ok.calls == 1
+
+
+def test_refine_bekern_with_ocr_prose_promotion_end_to_end() -> None:
+    img = np.full((240, 400, 3), 255, dtype=np.uint8)
+    tokens = _sample_two_system_tokens()
+    sys_y_norms = [(0.18, 0.34), (0.58, 0.74)]
+
+    prose_regions = [
+        {"cls": "tempo_prose", "conf": 0.91, "bbox": [0.12, 0.11, 0.35, 0.17], "orientation_deg": 0},
+        {"cls": "section_header", "conf": 0.86, "bbox": [0.48, 0.50, 0.56, 0.56], "orientation_deg": 0},
+    ]
+    backend = _MockOCRBackend([("Allegro", 0.95), ("B", 0.93)])
+    refined, stats = ob.refine_bekern_with_ocr(
+        tokens,
+        img,
+        [],
+        backend,
+        prose_regions=prose_regions,
+        prose_layout_trained=True,
+        sys_y_norms=sys_y_norms,
+    )
+    assert stats["ocr_prose_boxes_promoted"] == 2
+    assert backend.calls == 2
+    assert "<tempo>" in refined and "Allegro" in refined
+    assert "<reh>" in refined and "B" in refined

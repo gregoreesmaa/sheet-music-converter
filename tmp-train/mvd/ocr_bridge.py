@@ -3637,6 +3637,11 @@ def refine_bekern_with_ocr(
     sys_y_norms: Optional[Sequence[Any]] = None,
     measure_x_bounds_by_sys: Optional[Mapping[int, Sequence[Tuple[float, float]]]] = None,
     staff_bands_by_sys: Optional[Mapping[int, Sequence[Tuple[float, float]]]] = None,
+    prose_regions: Optional[Sequence[Mapping[str, Any]]] = None,
+    prose_layout_trained: Optional[bool] = None,
+    prose_conf_thresh: float = 0.75,
+    max_untrained_boxes: int = 15,
+    promote_prose: bool = True,
 ) -> Tuple[List[str], Dict[str, Any]]:
     """Refine Layer-3 ``bekern`` text spans in-place using an ``OCRBackend``.
 
@@ -3668,6 +3673,7 @@ def refine_bekern_with_ocr(
         "ocr_lyric_syllables_recovered": 0,
         "ocr_spans_reanchored": 0,
         "ocr_lyric_staff_rerouted": 0,
+        "ocr_prose_boxes_promoted": 0,
         "ocr_spans_total": 0,
         "ocr_page_det_boxes": 0,
         "ocr_mode": "page_det" if page_det_active else "crop_rec",
@@ -3682,61 +3688,40 @@ def refine_bekern_with_ocr(
         stats["ocr_ms"] = round((time.perf_counter() - t0) * 1000.0, 3)
         return strip_sys_lyr_text_tokens(tokens), stats
 
+    regions_list = list(ocr_regions or ())
+    raw_prose_source = list(prose_regions) if prose_regions is not None else regions_list
+    can_try_promote = bool(
+        promote_prose
+        and prose_layout_trained is not False
+        and raw_prose_source
+        and any(
+            not r.get("is_boilerplate")
+            and not r.get("is_dummy_bbox")
+            and not is_dummy_bbox(r.get("bbox"))
+            and r.get("musical_anchor") is None
+            and r.get("span_idx") is None
+            and str(r.get("cls", "")) in _PROMOTABLE_PROSE_CLS_TO_TAG
+            and float(r.get("conf", 0.0)) >= float(prose_conf_thresh)
+            for r in raw_prose_source
+        )
+    )
+
     staves_per_sys, part_names_per_sys, has_refinable = _analyze_token_systems(tokens)
-    if not has_refinable:
+    if not has_refinable and not can_try_promote:
         stats["ocr_ms"] = round((time.perf_counter() - t0) * 1000.0, 3)
         return list(tokens), stats
 
-    page_dets: List[Dict[str, Any]] = []
-    if page_det_active:
-        if isinstance(backend, HybridOCRBackend):
-            page_dets = backend.detect_and_recognize_page(image_rgb, is_handwritten=is_handwritten)
-        else:
-            page_dets = backend.detect_and_recognize_page(image_rgb)
-        stats["ocr_page_det_boxes"] = len(page_dets)
-
-    cropper = extract_crop_fn if extract_crop_fn is not None else _default_extract_crop
-    regions_list = list(ocr_regions or ())
     used_region_indices: set = set()
     used_det_indices: set = set()
 
-    # Parse system musical geometry & detect per-system / per-staff vertical bands
-    sys_geoms = _parse_bekern_systems_geometry(
-        tokens, measure_x_bounds_by_sys=measure_x_bounds_by_sys
-    )
-    n_total_sys = max(len(sys_geoms), (max(staves_per_sys.keys()) + 1) if staves_per_sys else 1)
-    inferred_sys_bands = _infer_system_y_bands(
-        image_rgb, regions_list, n_total_sys, sys_y_norms=sys_y_norms
-    )
+    out_tokens: List[str] = list(tokens) if not has_refinable else []
+    page_dets: List[Dict[str, Any]] = []
+    cropper = extract_crop_fn if extract_crop_fn is not None else _default_extract_crop
+    sys_geoms: Dict[int, _SystemGeometry] = {}
     staff_bands_resolved: Dict[int, Tuple[List[Tuple[float, float]], bool]] = {}
-    for s_k in range(n_total_sys):
-        ns_k = staves_per_sys.get(s_k, 1)
-        if staff_bands_by_sys and s_k in staff_bands_by_sys:
-            sb_explicit = [(float(a), float(b)) for a, b in staff_bands_by_sys[s_k]]
-            staff_bands_resolved[s_k] = (sb_explicit, True)
-        elif s_k < len(inferred_sys_bands):
-            staff_bands_resolved[s_k] = _detect_staff_y_bands_in_system(
-                image_rgb, inferred_sys_bands[s_k], ns_k
-            )
-        else:
-            staff_bands_resolved[s_k] = ([(0.1, 0.9)], False)
     claimed_non_lyric_anchors: Dict[Tuple[int, str], set] = {}
-
-    # Collect per-system part_label bboxes and lyric_block corridors for geometric isolation
     part_bboxes_by_sys: Dict[int, List[Sequence[float]]] = {}
     lyric_corridor_bboxes: List[Sequence[float]] = []
-    for reg in regions_list:
-        if reg.get("is_dummy_bbox") or is_dummy_bbox(reg.get("bbox")):
-            continue
-        r_cls = str(reg.get("cls", ""))
-        if r_cls == "part_label":
-            r_anchor = reg.get("musical_anchor") or {}
-            r_sys = int(r_anchor.get("system_index", 0))
-            part_bboxes_by_sys.setdefault(r_sys, []).append(reg["bbox"])
-        elif r_cls == "lyric_block":
-            lyric_corridor_bboxes.append(reg["bbox"])
-
-    out_tokens: List[str] = []
     sys_idx = 0
     seen_non_header = False
     measure = 1
@@ -3744,8 +3729,48 @@ def refine_bekern_with_ocr(
     tier2_crops_used = 0
     tier2_crop_cap = max(0, int(max_tier2_crops_per_page))
     part_ordinal_by_sys: Dict[int, int] = {}
-    i = 0
+    i = 0 if has_refinable else len(tokens)
     n = len(tokens)
+
+    if has_refinable:
+        if page_det_active:
+            if isinstance(backend, HybridOCRBackend):
+                page_dets = backend.detect_and_recognize_page(image_rgb, is_handwritten=is_handwritten)
+            else:
+                page_dets = backend.detect_and_recognize_page(image_rgb)
+            stats["ocr_page_det_boxes"] = len(page_dets)
+
+        # Parse system musical geometry & detect per-system / per-staff vertical bands
+        sys_geoms = _parse_bekern_systems_geometry(
+            tokens, measure_x_bounds_by_sys=measure_x_bounds_by_sys
+        )
+        n_total_sys = max(len(sys_geoms), (max(staves_per_sys.keys()) + 1) if staves_per_sys else 1)
+        inferred_sys_bands = _infer_system_y_bands(
+            image_rgb, regions_list, n_total_sys, sys_y_norms=sys_y_norms
+        )
+        for s_k in range(n_total_sys):
+            ns_k = staves_per_sys.get(s_k, 1)
+            if staff_bands_by_sys and s_k in staff_bands_by_sys:
+                sb_explicit = [(float(a), float(b)) for a, b in staff_bands_by_sys[s_k]]
+                staff_bands_resolved[s_k] = (sb_explicit, True)
+            elif s_k < len(inferred_sys_bands):
+                staff_bands_resolved[s_k] = _detect_staff_y_bands_in_system(
+                    image_rgb, inferred_sys_bands[s_k], ns_k
+                )
+            else:
+                staff_bands_resolved[s_k] = ([(0.1, 0.9)], False)
+
+        # Collect per-system part_label bboxes and lyric_block corridors for geometric isolation
+        for reg in regions_list:
+            if reg.get("is_dummy_bbox") or is_dummy_bbox(reg.get("bbox")):
+                continue
+            r_cls = str(reg.get("cls", ""))
+            if r_cls == "part_label":
+                r_anchor = reg.get("musical_anchor") or {}
+                r_sys = int(r_anchor.get("system_index", 0))
+                part_bboxes_by_sys.setdefault(r_sys, []).append(reg["bbox"])
+            elif r_cls == "lyric_block":
+                lyric_corridor_bboxes.append(reg["bbox"])
 
     while i < n:
         tok = tokens[i]
@@ -4286,8 +4311,117 @@ def refine_bekern_with_ocr(
         out_tokens.append(tok)
         i += 1
 
+    if can_try_promote:
+        existing_l3_for_promo = [
+            reg
+            for r_idx, reg in enumerate(regions_list)
+            if (
+                r_idx in used_region_indices
+                or reg.get("musical_anchor") is not None
+                or reg.get("span_idx") is not None
+            )
+        ]
+        if prose_regions is not None:
+            cand_prose_regions = [
+                reg for reg in raw_prose_source if reg.get("span_idx") is None
+            ]
+        else:
+            cand_prose_regions = [
+                reg
+                for r_idx, reg in enumerate(regions_list)
+                if (r_idx not in used_region_indices and reg.get("span_idx") is None)
+            ]
+        promoted = promote_unanchored_prose_boxes(
+            cand_prose_regions,
+            out_tokens,
+            image_rgb,
+            backend,
+            existing_l3_regions=existing_l3_for_promo,
+            prose_layout_trained=prose_layout_trained,
+            conf_thresh=float(prose_conf_thresh),
+            ocr_conf_thresh=float(conf_thresh),
+            max_untrained_boxes=int(max_untrained_boxes),
+            is_handwritten=is_handwritten,
+            extract_crop_fn=extract_crop_fn,
+            sys_y_norms=sys_y_norms,
+            measure_x_bounds_by_sys=measure_x_bounds_by_sys,
+            staff_bands_by_sys=staff_bands_by_sys,
+        )
+        if promoted:
+            out_tokens = _insert_promoted_prose_spans(out_tokens, promoted)
+            stats["ocr_prose_boxes_promoted"] = len(promoted)
+
     stats["ocr_ms"] = round((time.perf_counter() - t0) * 1000.0, 3)
     return out_tokens, stats
+
+
+def _insert_promoted_prose_spans(
+    tokens: Sequence[str],
+    promoted: Sequence[Mapping[str, Any]],
+) -> List[str]:
+    """Insert promoted ``bekern_tokens`` at the end of their target ``<sys>`` block."""
+    if not promoted:
+        return list(tokens)
+
+    # Count systems identically to _parse_bekern_systems_geometry
+    n_sys = 1
+    seen_non_header = False
+    for tok in tokens:
+        if tok.startswith("<schema:"):
+            continue
+        if tok == "<sys>":
+            if seen_non_header:
+                n_sys += 1
+            continue
+        if tok == "<eos>":
+            break
+        seen_non_header = True
+    max_sys_idx = max(0, n_sys - 1)
+
+    by_sys: Dict[int, List[Mapping[str, Any]]] = {}
+    for p in promoted:
+        anchor = p.get("musical_anchor") or {}
+        s_i = max(0, min(max_sys_idx, int(anchor.get("system_index", 0) or 0)))
+        by_sys.setdefault(s_i, []).append(p)
+
+    for s_i, items in by_sys.items():
+        items.sort(
+            key=lambda it: (
+                int(((it.get("musical_anchor") or {}).get("note_index")) or 0),
+                str(it.get("tag", "")),
+                float((it.get("bbox") or [0.0, 0.0])[1]),
+                float((it.get("bbox") or [0.0, 0.0])[0]),
+            )
+        )
+
+    out: List[str] = []
+    cur_sys = 0
+    seen_non_header = False
+    flushed_last = False
+    for tok in tokens:
+        if tok == "<eos>":
+            for p in by_sys.get(cur_sys, ()):
+                out.extend(p.get("bekern_tokens") or ())
+            flushed_last = True
+            out.append(tok)
+            continue
+        if tok.startswith("<schema:"):
+            out.append(tok)
+            continue
+        if tok == "<sys>":
+            if seen_non_header:
+                for p in by_sys.get(cur_sys, ()):
+                    out.extend(p.get("bekern_tokens") or ())
+                cur_sys += 1
+            out.append(tok)
+            continue
+        seen_non_header = True
+        out.append(tok)
+
+    if not flushed_last:
+        for p in by_sys.get(cur_sys, ()):
+            out.extend(p.get("bekern_tokens") or ())
+    return out
 
 
 _PROMOTABLE_PROSE_CLS_TO_TAG: Dict[str, str] = {

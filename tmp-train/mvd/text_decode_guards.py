@@ -27,7 +27,7 @@ Zero-parameter, deterministic inference guards for ``UniOMRv2Net._decode_utf8_te
 from __future__ import annotations
 
 import re
-from typing import List, Sequence, Tuple
+from typing import List, Optional, Sequence, Tuple, Union
 
 DEFAULT_TEXT_BOS_ID: int = 256
 DEFAULT_TEXT_EOS_ID: int = 257
@@ -35,11 +35,12 @@ DEFAULT_TEXT_PAD_ID: int = 258
 DEFAULT_TEXT_VOCAB_SIZE: int = 259
 
 _ONSET_TOKEN_RE = re.compile(r"^@\d+(?:\.\d+)?$")
-_VERSE_MARKER_RE = re.compile(r"^v=\d+$")
+_VERSE_MARKER_RE = re.compile(r"^v=?\d+$")
 
 _SYS_LYR_ONSET_RE = re.compile(r"^@\d+$")
 _SYS_LYR_VERSE_RE = re.compile(r"^v=?\d+$")
 _SYS_LYR_LITERALS: Tuple[bytes, ...] = (b"lyr-beg", b"lyr-mid", b"lyr-end", b"lyr-ext")
+_SYS_LYR_AFFIX_STRS = frozenset({"lyr-beg", "lyr-mid", "lyr-end", "lyr-ext"})
 
 
 def _sys_lyr_has_onset_anchor(body: Sequence[int]) -> bool:
@@ -60,6 +61,7 @@ def sys_lyr_structural_next_byte_mask(
     emitted_bytes: Sequence[int],
     vocab_size: int = DEFAULT_TEXT_VOCAB_SIZE,
     eos_id: int = DEFAULT_TEXT_EOS_ID,
+    max_note_count: Optional[int] = None,
 ) -> List[bool]:
     """Return a boolean mask of length ``vocab_size`` permitting only Lyrics-Free ``<sys_lyr>`` structural bytes.
 
@@ -70,8 +72,10 @@ def sys_lyr_structural_next_byte_mask(
     - After ``'v'``: allow ``'='`` or ``'0'..'9'``.
     - After ``'v='``: allow ``'0'..'9'``.
     - After ``'v<digits>'`` or ``'v=<digits>'``: allow ``'0'..'9'``, ``' '``, ``eos_id``.
-    - After ``'@'``: allow ``'0'..'9'``.
-    - After ``'@<digits>'``: allow ``'0'..'9'``, ``' '``, ``eos_id``.
+    - After ``'@'``: allow ``'0'..'9'`` (further restricted to ``d < max_note_count`` when
+      ``max_note_count > 0``).
+    - After ``'@<digits>'``: allow ``'0'..'9'`` (restricted to ``val * 10 + d < max_note_count``
+      when ``max_note_count > 0``), ``' '``, ``eos_id``.
     - Prefix of ``lyr-beg``, ``lyr-mid``, ``lyr-end``, ``lyr-ext``: allow only the exact next
       byte(s) of those 4 literals; once complete, allow ``' '`` or ``eos_id``.
     - Every other byte (lyric letters, punctuation, non-ASCII UTF-8, BOS/PAD) is ``False``.
@@ -79,6 +83,7 @@ def sys_lyr_structural_next_byte_mask(
     v = max(0, int(vocab_size))
     mask = [False] * v
     eos = int(eos_id)
+    n_lim = int(max_note_count) if (max_note_count is not None and int(max_note_count) > 0) else None
 
     def _allow(b: int) -> None:
         if 0 <= b < v:
@@ -124,12 +129,29 @@ def sys_lyr_structural_next_byte_mask(
 
     # 3. Onset anchor: '@', '@<digits>'.
     if cur_tok == b"@":
-        _allow_digits()
+        if n_lim is None:
+            _allow_digits()
+        else:
+            for d in range(10):
+                if d < n_lim:
+                    _allow(0x30 + d)
         return mask
     if cur_tok[0] == 0x40 and len(cur_tok) >= 2 and all(0x30 <= b <= 0x39 for b in cur_tok[1:]):
-        _allow_digits()
-        _allow(0x20)  # ' '
-        _allow(eos)
+        if n_lim is None:
+            _allow_digits()
+            _allow(0x20)  # ' '
+            _allow(eos)
+        else:
+            val = int(cur_tok[1:].decode("ascii"))
+            if val >= n_lim:
+                _allow(eos)
+                return mask
+            if val > 0:
+                for d in range(10):
+                    if val * 10 + d < n_lim:
+                        _allow(0x30 + d)
+            _allow(0x20)  # ' '
+            _allow(eos)
         return mask
 
     # 4. Syllable-boundary literals: lyr-beg, lyr-mid, lyr-end, lyr-ext.
@@ -301,11 +323,166 @@ def _detect_onset_spam(words: List[str]) -> Tuple[bool, List[str]]:
     return False, words
 
 
+def _bare_monotonic_onset_run_start(words: Sequence[str], min_run: int = 8) -> Optional[int]:
+    """Return start index in ``words`` if any verse contains ``>= min_run`` consecutive bare ``@k @k+1 ...`` tokens."""
+    req = max(3, int(min_run))
+    run_start: Optional[int] = None
+    prev_val: Optional[int] = None
+    run_len = 0
+    for idx, tok in enumerate(words):
+        if _VERSE_MARKER_RE.match(tok):
+            run_start = None
+            prev_val = None
+            run_len = 0
+            continue
+        if _SYS_LYR_ONSET_RE.match(tok):
+            val = int(tok[1:])
+            if prev_val is not None and val == prev_val + 1:
+                run_len += 1
+            else:
+                run_start = idx
+                run_len = 1
+            prev_val = val
+            if run_len >= req and run_start is not None:
+                return run_start
+        else:
+            run_start = None
+            prev_val = None
+            run_len = 0
+    return None
+
+
+def has_bare_monotonic_onset_loop(words: Sequence[str], min_run: int = 8) -> bool:
+    """Return True if ``words`` contains ``>= min_run`` consecutive bare ``@k @k+1 ...`` tokens."""
+    return _bare_monotonic_onset_run_start(words, min_run=min_run) is not None
+
+
+def _coerce_words(
+    words_or_bytes: Union[Sequence[int], Sequence[str], bytes, bytearray, str],
+) -> List[str]:
+    if isinstance(words_or_bytes, str):
+        return words_or_bytes.split()
+    if isinstance(words_or_bytes, (bytes, bytearray)):
+        return bytes(words_or_bytes).decode("utf-8", errors="ignore").split()
+    seq = list(words_or_bytes)
+    if not seq:
+        return []
+    if isinstance(seq[0], str):
+        return [str(x) for x in seq]
+    raw = bytes(int(b) for b in seq if 0 <= int(b) < 256)
+    return raw.decode("utf-8", errors="ignore").split()
+
+
+def is_monotonic_sys_lyr_counting_loop(
+    words_or_bytes: Union[Sequence[int], Sequence[str], bytes, bytearray, str],
+    min_run: int = 4,
+) -> bool:
+    """Return True if a ``<sys_lyr>`` span exhibits a monotonic ``@0 @1 @2 ...`` counting pattern.
+
+    Detects both:
+      1. ``>= min_run`` consecutive bare unit-step ``@k @k+1 ...`` anchors without intervening
+         ``lyr-*`` affixes or lyric text.
+      2. ``>= max(6, min_run)`` monotonic unit-step ``@k @k+1 ...`` slots where every slot has
+         zero variation (either bare or identical single affix such as ``lyr-ext`` on every note).
+    """
+    words = _coerce_words(words_or_bytes)
+    if not words:
+        return False
+    if _bare_monotonic_onset_run_start(words, min_run=min_run) is not None:
+        return True
+
+    # Check uniform-affix monotonic +1 run (e.g. @0 lyr-ext @1 lyr-ext ... @7 lyr-ext)
+    req_uniform = max(6, int(min_run))
+    prev_val: Optional[int] = None
+    mono_len = 0
+    affixes_seen: set[str] = set()
+    has_non_affix_text = False
+    i = 0
+    n = len(words)
+    while i < n:
+        tok = words[i]
+        if _VERSE_MARKER_RE.match(tok):
+            prev_val = None
+            mono_len = 0
+            affixes_seen.clear()
+            has_non_affix_text = False
+            i += 1
+            continue
+        if _SYS_LYR_ONSET_RE.match(tok):
+            val = int(tok[1:])
+            j = i + 1
+            slot_payload: List[str] = []
+            while j < n and not _SYS_LYR_ONSET_RE.match(words[j]) and not _VERSE_MARKER_RE.match(words[j]):
+                slot_payload.append(words[j])
+                j += 1
+            if any(p not in _SYS_LYR_AFFIX_STRS for p in slot_payload):
+                has_non_affix_text = True
+            slot_tag = " ".join(slot_payload)
+            if prev_val is not None and val == prev_val + 1:
+                mono_len += 1
+                affixes_seen.add(slot_tag)
+            else:
+                mono_len = 1
+                affixes_seen = {slot_tag}
+                has_non_affix_text = any(p not in _SYS_LYR_AFFIX_STRS for p in slot_payload)
+            prev_val = val
+            if mono_len >= req_uniform and not has_non_affix_text and len(affixes_seen) <= 1:
+                return True
+            i = j
+            continue
+        i += 1
+    return False
+
+
+def trim_sys_lyr_counting_loop_and_oob(
+    words: Sequence[str],
+    *,
+    max_note_count: Optional[int] = None,
+    max_anchors: Optional[int] = None,
+    max_bare_monotonic_run: int = 8,
+) -> Tuple[List[str], bool, bool]:
+    """Trim OOB ``@nidx >= max_note_count``, excess anchors, and bare monotonic ``@k @k+1`` loops.
+
+    Returns ``(kept_words, trimmed, stripped_all_anchors)``.
+    """
+    n_lim = int(max_note_count) if (max_note_count is not None and int(max_note_count) > 0) else None
+    a_cap = int(max_anchors) if (max_anchors is not None and int(max_anchors) > 0) else None
+    had_anchors = any(_SYS_LYR_ONSET_RE.match(w) for w in words)
+
+    kept: List[str] = []
+    anchor_cnt = 0
+    trimmed = False
+    for w in words:
+        if _SYS_LYR_ONSET_RE.match(w):
+            n_val = int(w[1:])
+            if n_lim is not None and n_val >= n_lim:
+                trimmed = True
+                break
+            if a_cap is not None and (anchor_cnt >= a_cap or n_val >= a_cap):
+                trimmed = True
+                break
+            anchor_cnt += 1
+        kept.append(w)
+
+    if max_bare_monotonic_run > 0:
+        run_start = _bare_monotonic_onset_run_start(kept, min_run=int(max_bare_monotonic_run))
+        if run_start is not None:
+            kept = kept[:run_start]
+            trimmed = True
+
+    has_kept_anchors = any(_SYS_LYR_ONSET_RE.match(w) for w in kept)
+    stripped_all = bool(had_anchors and not has_kept_anchors)
+    return kept, trimmed, stripped_all
+
+
 def detect_and_trim_text_loop(
     emitted_bytes: Sequence[int],
     max_ngram_words: int = 8,
+    *,
+    max_note_count: Optional[int] = None,
+    max_bare_monotonic_run: int = 8,
 ) -> Tuple[bool, List[int]]:
-    """Detect degenerate byte-period, ``@onset`` spam, or 1..``max_ngram_words`` lyric loops.
+    """Detect degenerate byte-period, ``@onset`` spam, monotonic counting loops, or 1..``max_ngram_words`` lyric loops.
 
     Returns ``(should_break, trimmed_raw_bytes)``, where ``trimmed_raw_bytes`` contains
     only raw byte values ``0..255`` with trailing redundant loop copies stripped.
@@ -335,6 +512,15 @@ def detect_and_trim_text_loop(
     onset_spam, onset_trimmed = _detect_onset_spam(words)
     if onset_spam:
         return True, list(" ".join(onset_trimmed).encode("utf-8"))
+
+    # 2b. OOB @nidx >= max_note_count and bare monotonic @k @k+1 ... counting loops.
+    mono_trimmed, did_mono_trim, _ = trim_sys_lyr_counting_loop_and_oob(
+        words,
+        max_note_count=max_note_count,
+        max_bare_monotonic_run=max_bare_monotonic_run,
+    )
+    if did_mono_trim:
+        return True, list(" ".join(mono_trimmed).encode("utf-8"))
 
     # 3. Word-level n-gram lyric phrase loops (1..max_ngram_words, 3 consecutive repeats).
     max_n = max(1, int(max_ngram_words))

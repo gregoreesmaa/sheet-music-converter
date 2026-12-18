@@ -1428,7 +1428,7 @@ def test_consecutive_text_span_loop_cap_breaks_sys_lyr_loop():
     )
     ids = seq[0].tolist()
     n_sys_lyr = sum(1 for t in ids if t == sys_lyr_id)
-    assert n_sys_lyr == 8, f"Expected loop capped at 8 <sys_lyr> spans, got {n_sys_lyr}"
+    assert n_sys_lyr == 6, f"Expected loop capped at 6 <sys_lyr> spans, got {n_sys_lyr}"
     assert ids[-1] == bekern_full.EOS_ID
     assert stats["rewind_telemetry"]["trigger_reasons"]["text_span_loop"] >= 1
 
@@ -1930,35 +1930,52 @@ def test_anchor_spam_cap_and_repeated_dir_span_guard():
     assert "@133" not in toks2 and "@148" not in toks2
     assert spam_stats2["rewind_telemetry"]["trigger_reasons"]["text_span_loop"] >= 1
 
-    # Case 1c: Dual-head @N anchor trim helper respects cap=32
+    # Case 1c: Dual-head @N anchor trim helper respects cap=32 and sys_lyr max_note_count=4
     raw_dual = [bekern_full.TEXT_BOS_ID, *(" ".join(f"@{i}" for i in range(25, 70))).encode("utf-8"), bekern_full.TEXT_EOS_ID]
     trimmed_dual, did_trim = bar_kv_rewind._trim_excess_text_span_anchors(raw_dual, max_anchors=32)
     assert did_trim is True
     assert "@32" not in bekern_full.decode_text_span_utf8(trimmed_dual)
     assert "@31" in bekern_full.decode_text_span_utf8(trimmed_dual)
 
-    # Case 1d: 20-note system scales cap to max(32, 2*20) = 40 -> @0..@39 preserved, @40+ stopped
+    # Case 1d: 20-note system tightens <sys_lyr> cap to max(16, 20) = 20 (1x, not 2x) -> @0..@19 preserved, @20+ stopped
+    lyr_ext_id = t2i["lyr-ext"]
+
     class _TwentyNoteAnchorModel(_AnchorSpamModel):
-        def __init__(self, anchors):
-            super().__init__(anchors)
+        def __init__(self, anchors_and_affixes):
+            super().__init__(anchors_and_affixes)
             self.prefix = [
                 t2i["<schema:full>"], t2i["clef-G-2"], t2i["key+0"], t2i["time-4-4"],
                 *([t2i["16th"], t2i["C"], t2i["4"]] * 20),
                 t2i["bar"], sys_lyr_id,
             ]
 
+    affixed_50 = [tok for i in range(0, 50) for tok in (f"@{i}", "lyr-ext")]
     seq_20, stats_20 = bar_kv_rewind.generate_with_bar_kv_rewind(
-        _TwentyNoteAnchorModel([f"@{i}" for i in range(0, 50)]),
+        _TwentyNoteAnchorModel(affixed_50),
+        img,
+        max_len=160,
+        cfg=cfg,
+        use_grammar=False,
+        use_mtp_spec=False,
+    )
+    toks_20 = [bekern_full.FULL_ID_TO_TOKEN[int(i)] for i in seq_20[0].tolist()]
+    assert "@19" in toks_20
+    assert "@20" not in toks_20 and "@49" not in toks_20
+    assert stats_20["rewind_telemetry"]["trigger_reasons"]["text_span_loop"] >= 1
+
+    # Case 1e: Bare monotonic counting loop (@0 @1 @2 ... @19 without affixes) breaks early at min_run=8
+    seq_bare, stats_bare = bar_kv_rewind.generate_with_bar_kv_rewind(
+        _TwentyNoteAnchorModel([f"@{i}" for i in range(0, 20)]),
         img,
         max_len=160,
         cfg=cfg,
         use_grammar=True,
         use_mtp_spec=False,
     )
-    toks_20 = [bekern_full.FULL_ID_TO_TOKEN[int(i)] for i in seq_20[0].tolist()]
-    assert "@39" in toks_20
-    assert "@40" not in toks_20 and "@49" not in toks_20
-    assert stats_20["rewind_telemetry"]["trigger_reasons"]["text_span_loop"] >= 1
+    toks_bare = [bekern_full.FULL_ID_TO_TOKEN[int(i)] for i in seq_bare[0].tolist()]
+    assert "</text_span>" in toks_bare
+    assert "@8" not in toks_bare and "@19" not in toks_bare
+    assert stats_bare["rewind_telemetry"]["trigger_reasons"]["text_span_loop"] >= 1
 
     # 2. Repeated identical closed <dir> spans (e.g. "R" repeated 10x with notes between) vs alternating R/L
     class _DirRepeatModel:
@@ -2317,6 +2334,210 @@ def test_prefix_cross_sys_loop_catches_78pct_partial_copy_with_visual_cos_gate()
     flagged_p, dice_p = mon_p.evaluate_sys_loop(sys_visual_cos=0.35)
     assert flagged_p is True and 0.78 <= dice_p <= 1.0
     assert mon_p.evaluate_sys_loop(sys_visual_cos=0.90)[0] is False
+
+
+def test_sys_lyr_oob_hard_cap_verse_dedup_and_cross_system_counting_loop():
+    """Verify @nidx < cur_sys_note_count, same-verse v=N dedup, 6-verse sys cap, and monotonic loop guards."""
+    import types
+    import decode_flags
+    import text_decode_guards
+
+    t2i = bekern_full.FULL_TOKEN_TO_ID
+    vs = bekern_full.FULL_VOCAB_SIZE
+    sys_lyr_id = t2i["<sys_lyr>"]
+    dir_id = t2i["<dir>"]
+    close_id = int(bekern_full.TEXT_SPAN_CLOSE_TOKEN_ID)
+
+    # 1. Monitor anchor cap: <sys_lyr> uses max(16, n_notes) (1x), non-<sys_lyr> keeps max(32, 2*n_notes)
+    mon = bar_kv_rewind.BarAnchorMonitor(vocab_size=vs, cfg=bar_kv_rewind.BarRewindConfig(enabled=True))
+    mon.cur_sys_note_count = 20
+    assert mon.text_span_anchor_cap("<sys_lyr>") == 20
+    assert mon.text_span_anchor_cap("<dir>") == 40
+    mon.cur_sys_note_count = 4
+    assert mon.text_span_anchor_cap("<sys_lyr>") == 16
+
+    # 2. sys_lyr_structural_next_byte_mask with max_note_count=12 blocks >=12 while allowing 0..11
+    m_at = text_decode_guards.sys_lyr_structural_next_byte_mask(b"@", max_note_count=5)
+    assert [chr(d) for d in range(ord("0"), ord("9") + 1) if m_at[d]] == ["0", "1", "2", "3", "4"]
+    m_at1 = text_decode_guards.sys_lyr_structural_next_byte_mask(b"@1", max_note_count=12)
+    assert [chr(d) for d in range(ord("0"), ord("9") + 1) if m_at1[d]] == ["0", "1"]
+    assert m_at1[ord(" ")] is True
+    m_at12 = text_decode_guards.sys_lyr_structural_next_byte_mask(b"@12", max_note_count=12)
+    assert m_at12[ord(" ")] is False and m_at12[text_decode_guards.DEFAULT_TEXT_EOS_ID] is True
+
+    # 3. detect_and_trim_text_loop trims bare monotonic @0..@9 loop while keeping short @0 @1 @2
+    assert text_decode_guards.should_break_text_loop(list(b"v=1 @0 @1 @2")) is False
+    broke_m, trimmed_m = text_decode_guards.detect_and_trim_text_loop(
+        list(b"v=1 @0 lyr-beg @1 lyr-end @2 @3 @4 @5 @6 @7 @8 @9")
+    )
+    assert broke_m is True
+    assert bytes(trimmed_m).decode("utf-8") == "v=1 @0 lyr-beg @1 lyr-end"
+
+    # 4. Dual-head <sys_lyr> OOB trimming + same-verse v=1 dedup with intervening notes/bars + cross-system loop dedup
+    class _DualSysLyrAbuseModel:
+        def __init__(self, payloads, *, two_systems: bool = False):
+            self.cfg = types.SimpleNamespace(
+                vocab_size=vs,
+                bekern_full=True,
+                mode_gate_conf_thresh=0.5,
+                resolved_bos_id=lambda: bekern_full.BOS_ID,
+                resolved_eos_id=lambda: bekern_full.EOS_ID,
+            )
+            self.mtp_heads = None
+            self.tok_emb_text = object()
+            self.lm_head_text = object()
+            self.text_mode_gate = None
+            self.payloads = list(payloads)
+            self._p_idx = 0
+            self.two_systems = two_systems
+            self.header = [t2i["<schema:full>"], t2i["clef-G-2"], t2i["key+0"], t2i["time-4-4"]]
+            self.notes_bar = [
+                t2i["half"], t2i["C"], t2i["4"],
+                t2i["half"], t2i["D"], t2i["4"],
+                t2i["bar"],
+            ]
+
+        def encode_image(self, images, **kwargs):
+            return torch.zeros((1, 4, 8)), {}, {}
+
+        def precompute_cross_kv(self, mem, coord_feat=None):
+            return []
+
+        def _slice_mem_batch(self, mem, b):
+            return mem[b : b + 1]
+
+        def _slice_past_kvs_batch(self, past_kvs, b):
+            return list(past_kvs)
+
+        def _slice_music_prefix_kvs(self, past_kvs, start, end):
+            return list(past_kvs[start:end])
+
+        def _decode_utf8_text_span(self, mem_b, coord_b, past_kvs_b=None, open_tok_id=None, disable_cycle_guard=False):
+            p = self.payloads[min(self._p_idx, len(self.payloads) - 1)]
+            self._p_idx += 1
+            return [bekern_full.TEXT_BOS_ID, *p.encode("utf-8"), bekern_full.TEXT_EOS_ID]
+
+        def _decode_tokens_impl(
+            self, tok_ids, memory=None, return_mtp=False, return_aux=False,
+            past_kvs=None, use_cache=True, apply_tok_dropout=False, out_extra=None,
+        ):
+            hist = list(past_kvs or [])
+            seq = tok_ids[0].tolist()
+            logits = torch.full((1, len(seq), vs), -20.0)
+            for i, tid in enumerate(seq):
+                hist.append(tid)
+                body = hist[1:]
+                if len(body) < len(self.header):
+                    logits[0, i, self.header[len(body)]] = 10.0
+                else:
+                    n_bars = sum(1 for x in body if x == t2i["bar"])
+                    n_sys = sum(1 for x in body if x == t2i["<sys>"])
+                    if not self.two_systems:
+                        if n_bars < len(self.payloads) or body[-1] == t2i["bar"]:
+                            if body[-1] == t2i["bar"]:
+                                if n_bars < len(self.payloads) and body[-2] != close_id:
+                                    # Wait: only propose <sys_lyr> right after closing a bar, fallback to next bar or EOS
+                                    pass
+                                if n_bars <= len(self.payloads):
+                                    logits[0, i, sys_lyr_id] = 10.0
+                                if n_bars < len(self.payloads):
+                                    logits[0, i, self.notes_bar[0]] = 5.0
+                                else:
+                                    logits[0, i, bekern_full.EOS_ID] = 5.0
+                            elif body[-1] == close_id:
+                                if n_bars < len(self.payloads):
+                                    logits[0, i, self.notes_bar[0]] = 10.0
+                                else:
+                                    logits[0, i, bekern_full.EOS_ID] = 10.0
+                            else:
+                                # Position in current bar (count tokens since header / last bar / close_id)
+                                tail = body[len(self.header):]
+                                pos = 0
+                                for prev_t in reversed(tail):
+                                    if prev_t in (t2i["bar"], close_id):
+                                        break
+                                    pos += 1
+                                logits[0, i, self.notes_bar[min(pos, len(self.notes_bar) - 1)]] = 10.0
+                        else:
+                            logits[0, i, bekern_full.EOS_ID] = 10.0
+                    else:
+                        # 2 systems: each has 6 notes + bar + <sys_lyr> (with <sys> or EOS fallback)
+                        sys_start = len(self.header)
+                        for idx_b, bt in enumerate(body):
+                            if bt == t2i["<sys>"]:
+                                sys_start = idx_b + 1
+                        cur_s = body[sys_start:]
+                        six_bar = [t2i["quarter"], t2i["C"], t2i["4"]] * 6 + [t2i["bar"]]
+                        if len(cur_s) < len(six_bar):
+                            logits[0, i, six_bar[len(cur_s)]] = 10.0
+                        elif cur_s[-1] == t2i["bar"]:
+                            logits[0, i, sys_lyr_id] = 10.0
+                            if n_sys == 0:
+                                logits[0, i, t2i["<sys>"]] = 5.0
+                            else:
+                                logits[0, i, bekern_full.EOS_ID] = 5.0
+                        elif n_sys == 0:
+                            logits[0, i, t2i["<sys>"]] = 10.0
+                        else:
+                            logits[0, i, bekern_full.EOS_ID] = 10.0
+            return logits, None, None, None, hist
+
+    img = torch.zeros((1, 3, 32, 32), dtype=torch.float32)
+    rw_cfg = bar_kv_rewind.BarRewindConfig(enabled=True)
+
+    # 4a: First bar has 2 notes -> v=1 @0 lyr-beg @1 lyr-end @2 lyr-ext @3 lyr-ext trims OOB @2+@3!
+    #     Second bar tries duplicate v=1 -> suppressed! Third bar tries v=2 -> allowed!
+    seq_a, stats_a = bar_kv_rewind.generate_with_bar_kv_rewind(
+        _DualSysLyrAbuseModel([
+            "v=1 @0 lyr-beg @1 lyr-end @2 lyr-ext @3 lyr-ext",
+            "v=1 @0 lyr-ext @1 lyr-ext",
+            "v=2 @0 lyr-ext @1 lyr-ext",
+        ]),
+        img,
+        max_len=80,
+        cfg=rw_cfg,
+        use_grammar=False,
+        use_mtp_spec=False,
+    )
+    decoded_spans_a = [bekern_full.decode_text_span_utf8(sp) for sp in stats_a["text_spans"]]
+    assert decoded_spans_a == [
+        "v=1 @0 lyr-beg @1 lyr-end",
+        "v=2 @0 lyr-ext @1 lyr-ext",
+    ]
+    assert stats_a["rewind_telemetry"]["trigger_reasons"]["text_span_loop"] >= 2
+
+    # 4b: Cross-system identical monotonic @0..@5 counting loop on sys1 is suppressed
+    seq_b, stats_b = bar_kv_rewind.generate_with_bar_kv_rewind(
+        _DualSysLyrAbuseModel([
+            "v=1 @0 lyr-ext @1 lyr-ext @2 lyr-ext @3 lyr-ext @4 lyr-ext @5 lyr-ext",
+            "v=1 @0 lyr-ext @1 lyr-ext @2 lyr-ext @3 lyr-ext @4 lyr-ext @5 lyr-ext",
+        ], two_systems=True),
+        img,
+        max_len=100,
+        cfg=rw_cfg,
+        use_grammar=False,
+        use_mtp_spec=False,
+    )
+    assert len(stats_b["text_spans"]) == 1
+    assert stats_b["rewind_telemetry"]["trigger_reasons"]["text_span_loop"] >= 1
+
+    # 5. DecodeGuardState enforces OOB @nidx < cur_sys_note_count and same-verse v=N dedup
+    dcfg = decode_flags.DecodeGuardConfig(max_lyrics_per_notehead=4, dedup_sys_lyr_verses=True, enforce_sys_lyr_note_cap=True)
+    dst = decode_flags.DecodeGuardState(dcfg)
+    for tok in ("clef-G-2", "quarter", "C", "4", "quarter", "D", "4", "bar"):
+        dst.update(tok)
+    assert dst.cur_sys_note_count == 2
+    dst.update("<sys_lyr>")
+    dst.update("v=1")
+    dst.update("@0")
+    assert dst.should_force_close_lyric_span() is False
+    dst.update("@2")  # OOB (>= 2)
+    assert dst.should_force_close_lyric_span() is True
+    dst.update("</text_span>")
+    assert 1 in dst.sys_lyr_verses_seen
+    dst.update("<sys_lyr>")
+    dst.update("v=1")  # Duplicate v=1 in same system
+    assert dst.should_force_close_lyric_span() is True
 
 
 

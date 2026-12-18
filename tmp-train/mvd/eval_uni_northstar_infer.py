@@ -289,6 +289,25 @@ def has_prose_layout_head(model: Any) -> bool:
     return getattr(getattr(model, "encoder", None), "prose_layout_head", None) is not None
 
 
+def resolve_prose_layout_trained(
+    model: Any,
+    cfg: Any = None,
+    meta: Optional[Mapping[str, Any]] = None,
+) -> Optional[bool]:
+    """Return explicit ``prose_layout_trained`` state when known, ``False`` if head absent, else ``None``."""
+    if not has_prose_layout_head(model):
+        return False
+    if isinstance(meta, Mapping) and meta.get("prose_layout_trained") is not None:
+        return bool(meta["prose_layout_trained"])
+    m_flag = getattr(model, "prose_layout_trained", None)
+    if m_flag is not None:
+        return bool(m_flag)
+    c_flag = getattr(cfg, "prose_layout_trained", None)
+    if c_flag is not None:
+        return bool(c_flag)
+    return None
+
+
 def _coerce_sys_y_norms(raw: Any) -> Optional[list[Any]]:
     """Normalize ``sys_y_norms`` / ``sys_y`` (Tensor, ndarray, or sequence) into a plain list."""
     if raw is None:
@@ -2319,6 +2338,8 @@ def _run_replay_ocr_from(
                         )
                     # Inference must NEVER peek at benchmark manifest GT domain labels;
                     # HybridOCRBackend escalates strictly on Tier-1 confidence/image signals.
+                    _row_prose_regions = row.get("prose_regions")
+                    _row_prose_trained = row.get("prose_layout_trained")
                     toks_clean, _ocr_bridge_stats = ocr_bridge.refine_bekern_with_ocr(
                         toks_clean,
                         np.asarray(page_work_rgb.convert("RGB")),
@@ -2327,6 +2348,8 @@ def _run_replay_ocr_from(
                         conf_thresh=ocr_conf_thresh,
                         is_handwritten=False,
                         sys_y_norms=_row_sys_y,
+                        prose_regions=_row_prose_regions if _row_prose_regions is not None else _bridge_regions,
+                        prose_layout_trained=_row_prose_trained,
                     )
                     pf["ocr_bridge"] = _ocr_bridge_stats
                 elif ocr_backend is None:
@@ -2499,6 +2522,7 @@ def main() -> int:
         else struct_mbr.DEFAULT_MBR_VIEWS
     )
     emit_ocr_active = bool(getattr(args, "emit_ocr_regions", True)) and has_prose_layout_head(model)
+    prose_layout_trained_flag = resolve_prose_layout_trained(model, cfg, meta)
     ocr_backend_name = str(getattr(args, "ocr_backend", "none") or "none").strip().lower()
     ocr_tier2_name = str(getattr(args, "ocr_tier2", "trocr") or "trocr").strip().lower()
     ocr_rec_version = str(getattr(args, "ocr_rec_version", "v5") or "v5").strip().lower()
@@ -3195,6 +3219,7 @@ def main() -> int:
                             "toks_clean": list(toks_clean),
                             "ocr_regions": list(_extracted_regions or []) if emit_ocr_active else None,
                             "prose_peaks_raw": _prose_peaks_raw,
+                            "prose_layout_trained": prose_layout_trained_flag,
                             "sys_y_norms": _page_sys_y,
                             "preprocess_cfg": dict(_preprocess_cfg_snapshot),
                             "pf": dict(pf),
@@ -3213,6 +3238,8 @@ def main() -> int:
                                 "pf": dict(pf),
                                 "page_regions": _page_regions,
                                 "bridge_regions": list(_bridge_regions or []),
+                                "prose_regions": selected_cand.get("prose_regions"),
+                                "prose_layout_trained": prose_layout_trained_flag,
                                 "sys_y_norms": _page_sys_y,
                                 "use_pre_dewarp": bool(selected_use_pre_dewarp),
                             }
@@ -3230,6 +3257,8 @@ def main() -> int:
                                 conf_thresh=ocr_conf_thresh,
                                 is_handwritten=False,
                                 sys_y_norms=_page_sys_y,
+                                prose_regions=selected_cand.get("prose_regions") or _bridge_regions,
+                                prose_layout_trained=prose_layout_trained_flag,
                             )
                             pf["ocr_bridge"] = _ocr_bridge_stats
 
@@ -3324,6 +3353,8 @@ def main() -> int:
                             conf_thresh=ocr_conf_thresh,
                             is_handwritten=False,
                             sys_y_norms=item.get("sys_y_norms"),
+                            prose_regions=item.get("prose_regions") or item["bridge_regions"],
+                            prose_layout_trained=item.get("prose_layout_trained"),
                         )
                         d_pf["ocr_bridge"] = _ocr_bridge_stats
                     if ocr_export_pool is not None:

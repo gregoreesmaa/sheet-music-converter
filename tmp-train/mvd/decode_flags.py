@@ -40,6 +40,12 @@ _NON_TEXT_STRUCT_TAGS = frozenset(
     }
 )
 LYRIC_OPEN_TAGS = frozenset({"<sys_lyr>", "<lyr>"})
+
+
+def _is_lyric_tag(tok: Optional[str]) -> bool:
+    if not tok:
+        return False
+    return tok in LYRIC_OPEN_TAGS or (tok.startswith("<sys_lyr:") and tok.endswith(">"))
 # Output with fewer than this fraction of the expected-structure token count
 # is treated as truncated even if an EOS was emitted (premature stop).
 SHORT_FRAC_DEFAULT = 0.5
@@ -136,6 +142,8 @@ class DecodeGuardConfig:
     single_sys_orchestral_sys_penalty: float = 50.0
     max_lyrics_per_notehead: int = 0
     lyric_overrun_penalty: float = 50.0
+    dedup_sys_lyr_verses: bool = False
+    enforce_sys_lyr_note_cap: bool = False
 
     @property
     def needs_expected_sys_count(self) -> bool:
@@ -162,6 +170,8 @@ class DecodeGuardConfig:
             or int(self.max_in_sys_measure_repeat) > 0
             or self.suppress_single_sys_orchestral
             or int(self.max_lyrics_per_notehead) > 0
+            or self.dedup_sys_lyr_verses
+            or self.enforce_sys_lyr_note_cap
         )
 
 
@@ -212,6 +222,10 @@ class DecodeGuardState:
         self.notehead_lyr_spans: int = 0
         self.sys_lyr_spans: int = 0
         self.sys_lyr_onset_counts: Dict[int, int] = {}
+        self.cur_sys_note_count: int = 0
+        self.cur_sys_lyr_max_onset: int = -1
+        self.sys_lyr_verses_seen: set[int] = set()
+        self.cur_sys_lyr_verse: Optional[int] = None
         self.sys_measures: List[Tuple[str, ...]] = []
         self.cur_measure_toks: List[str] = []
         self.cur_measure_is_multirest: bool = False
@@ -257,6 +271,10 @@ class DecodeGuardState:
         clone.notehead_lyr_spans = self.notehead_lyr_spans
         clone.sys_lyr_spans = self.sys_lyr_spans
         clone.sys_lyr_onset_counts = dict(self.sys_lyr_onset_counts)
+        clone.cur_sys_note_count = self.cur_sys_note_count
+        clone.cur_sys_lyr_max_onset = self.cur_sys_lyr_max_onset
+        clone.sys_lyr_verses_seen = set(self.sys_lyr_verses_seen)
+        clone.cur_sys_lyr_verse = self.cur_sys_lyr_verse
         clone.sys_measures = list(self.sys_measures)
         clone.cur_measure_toks = list(self.cur_measure_toks)
         clone.cur_measure_is_multirest = self.cur_measure_is_multirest
@@ -470,11 +488,25 @@ class DecodeGuardState:
         return False
 
     def should_force_close_lyric_span(self) -> bool:
-        """Force </text_span> if a single <sys_lyr> span repeats any @onset > max_lyrics_per_notehead."""
-        cap = int(self.cfg.max_lyrics_per_notehead)
-        if cap <= 0 or not self.in_text_span or self.cur_text_tag not in LYRIC_OPEN_TAGS:
+        """Force </text_span> if a <sys_lyr> span repeats @onset, exceeds sys note count, or repeats a verse."""
+        if not self.in_text_span or not _is_lyric_tag(self.cur_text_tag):
             return False
-        return bool(self.sys_lyr_onset_counts and max(self.sys_lyr_onset_counts.values()) > cap)
+        cap = int(self.cfg.max_lyrics_per_notehead)
+        if cap > 0 and self.sys_lyr_onset_counts and max(self.sys_lyr_onset_counts.values()) > cap:
+            return True
+        if (
+            (cap > 0 or self.cfg.enforce_sys_lyr_note_cap)
+            and self.cur_sys_note_count > 0
+            and self.cur_sys_lyr_max_onset >= self.cur_sys_note_count
+        ):
+            return True
+        if (
+            (cap > 0 or self.cfg.dedup_sys_lyr_verses)
+            and self.cur_sys_lyr_verse is not None
+            and self.cur_sys_lyr_verse in self.sys_lyr_verses_seen
+        ):
+            return True
+        return False
 
     def logit_penalties(
         self,
@@ -645,17 +677,24 @@ class DecodeGuardState:
             return
         if self.in_text_span:
             if tok_str in ("</text_span>", "</txt>"):
+                if _is_lyric_tag(self.cur_text_tag) and self.cur_sys_lyr_verse is not None:
+                    self.sys_lyr_verses_seen.add(self.cur_sys_lyr_verse)
                 self.in_text_span = False
                 self.cur_text_tag = None
-            elif (
-                self.cur_text_tag in LYRIC_OPEN_TAGS
-                and tok_str.startswith("@")
-                and tok_str[1:].isdigit()
-            ):
-                onset_idx = int(tok_str[1:])
-                self.sys_lyr_onset_counts[onset_idx] = (
-                    self.sys_lyr_onset_counts.get(onset_idx, 0) + 1
-                )
+                self.cur_sys_lyr_max_onset = -1
+                self.cur_sys_lyr_verse = None
+            elif _is_lyric_tag(self.cur_text_tag):
+                if tok_str.startswith("@") and tok_str[1:].isdigit():
+                    onset_idx = int(tok_str[1:])
+                    self.cur_sys_lyr_max_onset = max(self.cur_sys_lyr_max_onset, onset_idx)
+                    self.sys_lyr_onset_counts[onset_idx] = (
+                        self.sys_lyr_onset_counts.get(onset_idx, 0) + 1
+                    )
+                elif self.cur_sys_lyr_verse is None:
+                    if tok_str.startswith("v=") and tok_str[2:].isdigit():
+                        self.cur_sys_lyr_verse = int(tok_str[2:])
+                    elif tok_str.startswith("v") and tok_str[1:].isdigit():
+                        self.cur_sys_lyr_verse = int(tok_str[1:])
             self.last_tok_is_barline = False
             return
         if (
@@ -666,10 +705,20 @@ class DecodeGuardState:
         ):
             self.in_text_span = True
             self.cur_text_tag = tok_str
-            if tok_str in LYRIC_OPEN_TAGS:
+            if tok_str in LYRIC_OPEN_TAGS or tok_str.startswith("<sys_lyr:"):
                 self.notehead_lyr_spans += 1
-                if tok_str == "<sys_lyr>":
+                self.cur_sys_lyr_max_onset = -1
+                self.cur_sys_lyr_verse = None
+                if tok_str == "<sys_lyr>" or tok_str.startswith("<sys_lyr:"):
                     self.sys_lyr_spans += 1
+                    if tok_str.startswith("<sys_lyr:"):
+                        inner = tok_str[len("<sys_lyr:") : -1].strip()
+                        if inner.startswith("v="):
+                            inner = inner[2:]
+                        elif inner.startswith("v"):
+                            inner = inner[1:]
+                        if inner.isdigit():
+                            self.cur_sys_lyr_verse = int(inner)
             self.last_tok_is_barline = False
             return
         if tok_str == "<sys>":
@@ -683,6 +732,10 @@ class DecodeGuardState:
             self.notehead_lyr_spans = 0
             self.sys_lyr_spans = 0
             self.sys_lyr_onset_counts.clear()
+            self.cur_sys_note_count = 0
+            self.cur_sys_lyr_max_onset = -1
+            self.sys_lyr_verses_seen.clear()
+            self.cur_sys_lyr_verse = None
             if not self.header_staves_locked and self.cur_measure_staves > 0:
                 self.header_staves = self.cur_measure_staves
                 self.header_staves_locked = True
@@ -781,6 +834,7 @@ class DecodeGuardState:
         elif tok_str in NOTEHEAD_TOKENS:
             self.in_header = False
             self.sys_has_note = True
+            self.cur_sys_note_count += 1
             self.consecutive_pure_rest_bars = 0
             self.notehead_lyr_spans = 0
             self.cur_measure_toks.append(tok_str)

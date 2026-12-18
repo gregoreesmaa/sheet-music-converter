@@ -37,6 +37,7 @@ import torch.nn.functional as F
 import bekern_full
 import decode_flags
 import grammar
+import text_decode_guards
 
 
 _STEP_TO_SEMITONE: Dict[str, int] = {
@@ -101,10 +102,13 @@ class BarRewindConfig:
     vcd_beta: float = 0.1
     max_consec_identical_text_spans: int = 8
     max_consec_same_tag_text_spans: int = 16
+    max_consec_sys_lyr_text_spans: int = 6
+    max_sys_lyr_spans_per_system: int = 6
     max_consec_total_text_spans: int = 24
     max_prior_sys_history: int = 8
     max_consec_identical_dir_spans: int = 6
     max_text_span_anchors_min: int = 32
+    max_sys_lyr_anchors_min: int = 16
 
 
 def _init_rewind_out_extra(
@@ -521,11 +525,49 @@ def _first_n_bars_prefix(norm_toks: Sequence[str], n_bars: int = 2) -> Optional[
     return None
 
 
+def _is_sys_lyr_open_tag(tok: Optional[str]) -> bool:
+    if not tok:
+        return False
+    return tok == "<sys_lyr>" or (tok.startswith("<sys_lyr:") and tok.endswith(">"))
+
+
+def _parse_sys_lyr_tag_verse(open_tok: Optional[str]) -> Optional[int]:
+    if not open_tok:
+        return None
+    if open_tok.startswith("<sys_lyr:") and open_tok.endswith(">"):
+        inner = open_tok[len("<sys_lyr:") : -1].strip()
+        if inner.startswith("v="):
+            inner = inner[2:]
+        elif inner.startswith("v"):
+            inner = inner[1:]
+        if inner.isdigit() and int(inner) >= 1:
+            return int(inner)
+    return None
+
+
+def _extract_sys_lyr_verse(open_tok: Optional[str], words: Sequence[str]) -> Optional[int]:
+    v_tag = _parse_sys_lyr_tag_verse(open_tok)
+    if v_tag is not None:
+        return v_tag
+    for w in words:
+        if w.startswith("v=") and w[2:].isdigit():
+            return int(w[2:])
+        if w.startswith("v") and len(w) >= 2 and w[1:].isdigit():
+            return int(w[1:])
+        if w.startswith("@"):
+            break
+    return None
+
+
 def _trim_excess_text_span_anchors(
     span_bytes: List[int],
     max_anchors: int,
+    *,
+    max_note_count: Optional[int] = None,
+    is_sys_lyr: bool = False,
+    max_bare_monotonic_run: int = 8,
 ) -> Tuple[List[int], bool]:
-    """Trim UTF-8 text-span bytes if sequential ``@N`` anchors exceed ``max_anchors``."""
+    """Trim UTF-8 text-span bytes if ``@N`` anchors exceed ``max_anchors`` / ``max_note_count`` or loop monotonically."""
     cap = max(1, int(max_anchors))
     has_bos = bool(span_bytes and int(span_bytes[0]) == bekern_full.TEXT_BOS_ID)
     has_eos = bool(span_bytes and int(span_bytes[-1]) == bekern_full.TEXT_EOS_ID)
@@ -534,17 +576,26 @@ def _trim_excess_text_span_anchors(
         return span_bytes, False
     body_str = bytes(raw).decode("utf-8", errors="ignore")
     words = body_str.split()
-    anchor_cnt = 0
-    keep_words: List[str] = []
-    trimmed = False
-    for w in words:
-        if w.startswith("@") and len(w) >= 2 and w[1:].isdigit():
-            n_val = int(w[1:])
-            if anchor_cnt >= cap or n_val >= cap:
-                trimmed = True
-                break
-            anchor_cnt += 1
-        keep_words.append(w)
+    if is_sys_lyr:
+        keep_words, trimmed, _ = text_decode_guards.trim_sys_lyr_counting_loop_and_oob(
+            words,
+            max_note_count=max_note_count,
+            max_anchors=cap,
+            max_bare_monotonic_run=max_bare_monotonic_run,
+        )
+    else:
+        n_lim = int(max_note_count) if (max_note_count is not None and int(max_note_count) > 0) else None
+        anchor_cnt = 0
+        keep_words = []
+        trimmed = False
+        for w in words:
+            if w.startswith("@") and len(w) >= 2 and w[1:].isdigit():
+                n_val = int(w[1:])
+                if anchor_cnt >= cap or n_val >= cap or (n_lim is not None and n_val >= n_lim):
+                    trimmed = True
+                    break
+                anchor_cnt += 1
+            keep_words.append(w)
     if not trimmed:
         return span_bytes, False
     new_raw = list(" ".join(keep_words).encode("utf-8"))
@@ -601,6 +652,11 @@ class BarAnchor:
     header_clefs: int = 0
     cur_sys_has_final_bar: bool = False
     post_final_bars_toks: List[List[str]] = field(default_factory=list)
+    sys_lyr_spans_in_sys: int = 0
+    sys_lyr_verses_seen: Set[int] = field(default_factory=set)
+    cur_sys_sys_lyr_payloads: Set[bytes] = field(default_factory=set)
+    prev_sys_sys_lyr_payloads: Set[bytes] = field(default_factory=set)
+    active_text_verse: Optional[int] = None
 
 
 def _extract_staff_vcurs_tsig(gs: Any) -> Tuple[List[float], Optional[float]]:
@@ -705,6 +761,11 @@ class BarAnchorMonitor:
         self._active_text_tag: Optional[str] = None
         self._active_text_payload_toks: List[str] = []
         self._active_dual_text_payload: Optional[bytes] = None
+        self.sys_lyr_spans_in_sys: int = 0
+        self.sys_lyr_verses_seen: Set[int] = set()
+        self.cur_sys_sys_lyr_payloads: Set[bytes] = set()
+        self.prev_sys_sys_lyr_payloads: Set[bytes] = set()
+        self._active_text_verse: Optional[int] = None
 
         # Leading Layer-0 bar header tracking (set True at <bos>/<sys>, cleared permanently on any non-header token)
         self.in_leading_bar_header: bool = True
@@ -821,6 +882,11 @@ class BarAnchorMonitor:
             header_clefs=int(self.header_clefs),
             cur_sys_has_final_bar=bool(self.cur_sys_has_final_bar),
             post_final_bars_toks=[list(b) for b in self.post_final_bars_toks],
+            sys_lyr_spans_in_sys=int(self.sys_lyr_spans_in_sys),
+            sys_lyr_verses_seen=set(self.sys_lyr_verses_seen),
+            cur_sys_sys_lyr_payloads=set(self.cur_sys_sys_lyr_payloads),
+            prev_sys_sys_lyr_payloads=set(self.prev_sys_sys_lyr_payloads),
+            active_text_verse=self._active_text_verse,
         )
 
     def restore_anchor(self, anchor: BarAnchor) -> Optional[Any]:
@@ -858,6 +924,11 @@ class BarAnchorMonitor:
         self.header_clefs = int(anchor.header_clefs)
         self.cur_sys_has_final_bar = bool(anchor.cur_sys_has_final_bar)
         self.post_final_bars_toks = [list(b) for b in anchor.post_final_bars_toks]
+        self.sys_lyr_spans_in_sys = int(anchor.sys_lyr_spans_in_sys)
+        self.sys_lyr_verses_seen = set(anchor.sys_lyr_verses_seen)
+        self.cur_sys_sys_lyr_payloads = set(anchor.cur_sys_sys_lyr_payloads)
+        self.prev_sys_sys_lyr_payloads = set(anchor.prev_sys_sys_lyr_payloads)
+        self._active_text_verse = anchor.active_text_verse
         self.reset_bar_buffers()
         return copy.deepcopy(anchor.guard_state) if anchor.guard_state is not None else None
 
@@ -878,19 +949,81 @@ class BarAnchorMonitor:
         else:
             self.last_text_span_sig = sig
             self.consec_identical_span_count = 1
+        tok = self.tok_str(tid)
+        if _is_sys_lyr_open_tag(tok) and payload:
+            words = bytes(payload).decode("utf-8", errors="ignore").split()
+            v = _extract_sys_lyr_verse(tok, words)
+            if v is not None:
+                self.sys_lyr_verses_seen.add(v)
+            if words:
+                norm_p = " ".join(words).encode("utf-8")
+                self.cur_sys_sys_lyr_payloads.add(norm_p)
 
-    def text_span_anchor_cap(self) -> int:
+    def text_span_anchor_cap(self, tag: Optional[str] = None) -> int:
+        eff_tag = tag if tag is not None else self._active_text_tag
+        if _is_sys_lyr_open_tag(eff_tag):
+            base = min(
+                max(1, int(self.cfg.max_text_span_anchors_min)),
+                max(1, int(self.cfg.max_sys_lyr_anchors_min)),
+            )
+            return max(base, int(self.cur_sys_note_count))
         base = max(1, int(self.cfg.max_text_span_anchors_min))
         return max(base, 2 * int(self.cur_sys_note_count))
 
     def should_force_close_text_span(self) -> bool:
         if not self.in_text_span():
             return False
-        cap = self.text_span_anchor_cap()
-        return self.cur_text_span_anchor_count >= cap or self.cur_text_span_max_onset >= cap
+        cap = self.text_span_anchor_cap(self._active_text_tag)
+        if self.cur_text_span_anchor_count >= cap or self.cur_text_span_max_onset >= cap:
+            return True
+        if _is_sys_lyr_open_tag(self._active_text_tag):
+            if self.cur_sys_note_count > 0 and self.cur_text_span_max_onset >= int(self.cur_sys_note_count):
+                return True
+            if self._active_text_verse is not None and self._active_text_verse in self.sys_lyr_verses_seen:
+                return True
+            if self._active_text_payload_toks and text_decode_guards.has_bare_monotonic_onset_loop(
+                self._active_text_payload_toks, min_run=8
+            ):
+                return True
+        return False
+
+    def _sys_lyr_open_ids(self) -> Set[int]:
+        out: Set[int] = set()
+        for tid in bekern_full.TEXT_SPAN_OPEN_TOKEN_IDS:
+            itid = int(tid)
+            if 0 <= itid < self.vocab_size and _is_sys_lyr_open_tag(self.tok_str(itid)):
+                out.add(itid)
+        return out
+
+    def should_suppress_sys_lyr_span(
+        self,
+        open_tok: str,
+        span_words: Sequence[str],
+        *,
+        stripped_all_anchors: bool = False,
+    ) -> bool:
+        """Return True iff a decoded ``<sys_lyr>`` span is OOB-empty, duplicate-verse, or cross-system loop."""
+        if not _is_sys_lyr_open_tag(open_tok):
+            return False
+        if stripped_all_anchors:
+            return True
+        v = _extract_sys_lyr_verse(open_tok, span_words)
+        if v is not None and v in self.sys_lyr_verses_seen:
+            return True
+        has_anchor = any(w.startswith("@") and len(w) >= 2 and w[1:].isdigit() for w in span_words)
+        norm_p = " ".join(span_words).encode("utf-8") if span_words else b""
+        if norm_p and has_anchor and norm_p in self.cur_sys_sys_lyr_payloads:
+            return True
+        if (
+            norm_p
+            and norm_p in self.prev_sys_sys_lyr_payloads
+            and text_decode_guards.is_monotonic_sys_lyr_counting_loop(span_words, min_run=4)
+        ):
+            return True
+        return False
 
     def suppressed_text_span_open_ids(self) -> Set[int]:
-        """Return text-span open token IDs to suppress due to consecutive no-music text-span loops."""
+        """Return text-span open token IDs to suppress due to consecutive/per-system text-span loops."""
         if not self.is_full:
             return set()
         max_total = int(self.cfg.max_consec_total_text_spans)
@@ -902,10 +1035,31 @@ class BarAnchorMonitor:
             }
         out: Set[int] = set()
         max_same = int(self.cfg.max_consec_same_tag_text_spans)
-        if max_same > 0:
-            for tid, cnt in self.consec_text_spans_by_tag.items():
-                if cnt >= max_same and 0 <= int(tid) < self.vocab_size:
-                    out.add(int(tid))
+        max_consec_lyr = int(self.cfg.max_consec_sys_lyr_text_spans)
+        eff_max_lyr = (
+            min(max_same, max_consec_lyr)
+            if (max_same > 0 and max_consec_lyr > 0)
+            else (max_consec_lyr if max_consec_lyr > 0 else max_same)
+        )
+        consec_lyr_total = 0
+        for tid, cnt in self.consec_text_spans_by_tag.items():
+            itid = int(tid)
+            if not (0 <= itid < self.vocab_size):
+                continue
+            if _is_sys_lyr_open_tag(self.tok_str(itid)):
+                consec_lyr_total += cnt
+            elif max_same > 0 and cnt >= max_same:
+                out.add(itid)
+        if eff_max_lyr > 0 and consec_lyr_total >= eff_max_lyr:
+            out.update(self._sys_lyr_open_ids())
+        max_sys_lyr = int(self.cfg.max_sys_lyr_spans_per_system)
+        if max_sys_lyr > 0 and self.sys_lyr_spans_in_sys >= max_sys_lyr:
+            out.update(self._sys_lyr_open_ids())
+        if self.sys_lyr_verses_seen:
+            for ltid in self._sys_lyr_open_ids():
+                lv = _parse_sys_lyr_tag_verse(self.tok_str(ltid))
+                if lv is not None and lv in self.sys_lyr_verses_seen:
+                    out.add(ltid)
         max_ident = int(self.cfg.max_consec_identical_text_spans)
         if (
             max_ident > 0
@@ -1365,9 +1519,20 @@ class BarAnchorMonitor:
                     else:
                         self.last_closed_dir_payload = dir_payload
                         self.consec_identical_dir_count = 1
+                elif _is_sys_lyr_open_tag(self._active_text_tag):
+                    if self._active_text_verse is not None:
+                        self.sys_lyr_verses_seen.add(self._active_text_verse)
+                    if self._active_text_payload_toks:
+                        lyr_payload = " ".join(self._active_text_payload_toks).encode("utf-8")
+                        self.cur_sys_sys_lyr_payloads.add(lyr_payload)
+                    elif self._active_dual_text_payload:
+                        lyr_words = self._active_dual_text_payload.decode("utf-8", errors="ignore").split()
+                        if lyr_words:
+                            self.cur_sys_sys_lyr_payloads.add(" ".join(lyr_words).encode("utf-8"))
                 self._active_text_tag = None
                 self._active_text_payload_toks = []
                 self._active_dual_text_payload = None
+                self._active_text_verse = None
                 self.cur_text_span_anchor_count = 0
                 self.cur_text_span_max_onset = -1
             elif tok:
@@ -1375,12 +1540,22 @@ class BarAnchorMonitor:
                 if tok.startswith("@") and len(tok) >= 2 and tok[1:].isdigit():
                     self.cur_text_span_anchor_count += 1
                     self.cur_text_span_max_onset = max(self.cur_text_span_max_onset, int(tok[1:]))
+                elif _is_sys_lyr_open_tag(self._active_text_tag) and self._active_text_verse is None:
+                    if tok.startswith("v=") and tok[2:].isdigit():
+                        self._active_text_verse = int(tok[2:])
+                    elif tok.startswith("v") and len(tok) >= 2 and tok[1:].isdigit():
+                        self._active_text_verse = int(tok[1:])
         else:
             if self.is_full and tok in bekern_full.TEXT_SPAN_OPEN_TOKENS:
                 self._active_text_tag = tok
                 self._active_text_payload_toks = []
                 self.cur_text_span_anchor_count = 0
                 self.cur_text_span_max_onset = -1
+                if _is_sys_lyr_open_tag(tok):
+                    self.sys_lyr_spans_in_sys += 1
+                    self._active_text_verse = _parse_sys_lyr_tag_verse(tok)
+                else:
+                    self._active_text_verse = None
             if tok in _STEP_TO_SEMITONE or tok == "unpitched":
                 self.cur_sys_note_count += 1
             if (
@@ -1478,6 +1653,11 @@ class BarAnchorMonitor:
             self._active_text_tag = None
             self._active_text_payload_toks = []
             self._active_dual_text_payload = None
+            self.prev_sys_sys_lyr_payloads = set(self.cur_sys_sys_lyr_payloads)
+            self.cur_sys_sys_lyr_payloads.clear()
+            self.sys_lyr_verses_seen.clear()
+            self.sys_lyr_spans_in_sys = 0
+            self._active_text_verse = None
             self.grammar_state.reset_system()
             self.sys_idx += 1
             self.bar_idx = 0
@@ -2294,6 +2474,10 @@ def generate_with_bar_kv_rewind(
     )
     _guard_sys_id = _tok_to_id.get("<sys>")
     _guard_staff_id = _tok_to_id.get("<staff>")
+    _guard_lyric_open_ids = tuple(
+        tid for tid in (_tok_to_id.get("<sys_lyr>"), _tok_to_id.get("<lyr>")) if tid is not None
+    )
+    _guard_text_span_close_id = _tok_to_id.get("</text_span>")
     _staff_def_id = _tok_to_id.get("<staff-def>")
 
     can_decode_text = (
@@ -2537,6 +2721,8 @@ def generate_with_bar_kv_rewind(
                         sys_id=_guard_sys_id,
                         staff_id=_guard_staff_id,
                         allow_sys=_allow_sys,
+                        lyric_open_ids=_guard_lyric_open_ids,
+                        text_span_close_id=_guard_text_span_close_id,
                     )
                     if _pens:
                         step_logits = step_logits.clone()
@@ -2560,6 +2746,71 @@ def generate_with_bar_kv_rewind(
                 next_id = int(step_logits.argmax(dim=-1).item())
                 tok_lp = float(log_probs[next_id].item())
                 tok_prob = float(math.exp(tok_lp)) if math.isfinite(tok_lp) else 0.0
+
+            predecoded_span_bytes: Optional[List[int]] = None
+            predecoded_trimmed = False
+            if (
+                rw_cfg.enabled
+                and can_decode_text
+                and not (can_decode_text and pending_close)
+                and next_id in bekern_full.TEXT_SPAN_OPEN_TOKEN_IDS
+            ):
+                _kv_pre = (
+                    model._slice_music_prefix_kvs(new_past_kvs, 0, step_kv_len)
+                    if j < m
+                    else new_past_kvs
+                )
+                _mem_b_pre = model._slice_mem_batch(mem, 0)
+                _coord_b_pre = coord_feat[0:1] if coord_feat is not None else None
+                _past_b_pre = model._slice_past_kvs_batch(_kv_pre, 0)
+                for _retry_txt in range(4):
+                    if next_id not in bekern_full.TEXT_SPAN_OPEN_TOKEN_IDS:
+                        break
+                    _open_tok_s = monitor.tok_str(next_id)
+                    _is_lyr_open = _is_sys_lyr_open_tag(_open_tok_s)
+                    _cand_bytes = model._decode_utf8_text_span(
+                        _mem_b_pre,
+                        _coord_b_pre,
+                        past_kvs_b=_past_b_pre,
+                        open_tok_id=next_id,
+                        disable_cycle_guard=disable_cycle_guard,
+                    )
+                    _cand_trimmed = False
+                    _stripped_all_anc = False
+                    if _is_lyr_open:
+                        _raw_b = [int(b) for b in _cand_bytes if 0 <= int(b) < 256]
+                        _raw_words = bytes(_raw_b).decode("utf-8", errors="ignore").split()
+                        _had_anc = any(w.startswith("@") and len(w) >= 2 and w[1:].isdigit() for w in _raw_words)
+                        _cand_bytes, _cand_trimmed = _trim_excess_text_span_anchors(
+                            _cand_bytes,
+                            max_anchors=monitor.text_span_anchor_cap(_open_tok_s),
+                            max_note_count=(monitor.cur_sys_note_count if monitor.cur_sys_note_count > 0 else None),
+                            is_sys_lyr=True,
+                        )
+                        _trim_b = [int(b) for b in _cand_bytes if 0 <= int(b) < 256]
+                        _trim_words = bytes(_trim_b).decode("utf-8", errors="ignore").split()
+                        _has_kept_anc = any(w.startswith("@") and len(w) >= 2 and w[1:].isdigit() for w in _trim_words)
+                        _stripped_all_anc = bool(_had_anc and not _has_kept_anc)
+                        if monitor.should_suppress_sys_lyr_span(
+                            _open_tok_s,
+                            _trim_words,
+                            stripped_all_anchors=_stripped_all_anc,
+                        ):
+                            _alt_logits = step_logits.clone()
+                            _alt_logits[next_id] = float("-inf")
+                            if torch.isfinite(_alt_logits).any():
+                                step_logits = _alt_logits
+                                log_probs = F.log_softmax(step_logits, dim=-1)
+                                next_id = int(step_logits.argmax(dim=-1).item())
+                                tok_lp = float(log_probs[next_id].item())
+                                tok_prob = float(math.exp(tok_lp)) if math.isfinite(tok_lp) else 0.0
+                                trigger_reasons["text_span_loop"] = (
+                                    trigger_reasons.get("text_span_loop", 0) + 1
+                                )
+                                continue
+                    predecoded_span_bytes = _cand_bytes
+                    predecoded_trimmed = _cand_trimmed
+                    break
 
             out_ids.append(next_id)
             if want_sys_y:
@@ -2592,28 +2843,37 @@ def generate_with_bar_kv_rewind(
             kv_for_text: Any = None
             _span_payload_bytes = b""
             if can_decode_text and next_id in bekern_full.TEXT_SPAN_OPEN_TOKEN_IDS:
-                kv_for_text = (
-                    model._slice_music_prefix_kvs(new_past_kvs, 0, step_kv_len)
-                    if j < m
-                    else new_past_kvs
-                )
-                mem_b = model._slice_mem_batch(mem, 0)
-                coord_b = coord_feat[0:1] if coord_feat is not None else None
-                past_kvs_b = model._slice_past_kvs_batch(kv_for_text, 0)
-                span_bytes = model._decode_utf8_text_span(
-                    mem_b,
-                    coord_b,
-                    past_kvs_b=past_kvs_b,
-                    open_tok_id=next_id,
-                    disable_cycle_guard=disable_cycle_guard,
-                )
-                if rw_cfg.enabled:
-                    span_bytes, _trimmed_anchors = _trim_excess_text_span_anchors(
-                        span_bytes,
-                        max_anchors=monitor.text_span_anchor_cap(),
-                    )
-                    if _trimmed_anchors:
+                if predecoded_span_bytes is not None:
+                    span_bytes = predecoded_span_bytes
+                    if predecoded_trimmed:
                         trigger_reasons["text_span_loop"] = trigger_reasons.get("text_span_loop", 0) + 1
+                else:
+                    kv_for_text = (
+                        model._slice_music_prefix_kvs(new_past_kvs, 0, step_kv_len)
+                        if j < m
+                        else new_past_kvs
+                    )
+                    mem_b = model._slice_mem_batch(mem, 0)
+                    coord_b = coord_feat[0:1] if coord_feat is not None else None
+                    past_kvs_b = model._slice_past_kvs_batch(kv_for_text, 0)
+                    span_bytes = model._decode_utf8_text_span(
+                        mem_b,
+                        coord_b,
+                        past_kvs_b=past_kvs_b,
+                        open_tok_id=next_id,
+                        disable_cycle_guard=disable_cycle_guard,
+                    )
+                    if rw_cfg.enabled:
+                        _open_s2 = monitor.tok_str(next_id)
+                        _is_lyr2 = _is_sys_lyr_open_tag(_open_s2)
+                        span_bytes, _trimmed_anchors = _trim_excess_text_span_anchors(
+                            span_bytes,
+                            max_anchors=monitor.text_span_anchor_cap(_open_s2),
+                            max_note_count=(monitor.cur_sys_note_count if (_is_lyr2 and monitor.cur_sys_note_count > 0) else None),
+                            is_sys_lyr=_is_lyr2,
+                        )
+                        if _trimmed_anchors:
+                            trigger_reasons["text_span_loop"] = trigger_reasons.get("text_span_loop", 0) + 1
                 text_spans.append(span_bytes)
                 _span_payload_bytes = bytes(int(b) for b in span_bytes if 0 <= int(b) < 256)
                 pending_close = True

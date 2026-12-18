@@ -2794,6 +2794,111 @@ def test_sys_lyr_page_det_excludes_measure_numbers_fretboard_glyphs_and_left_mar
     ]
 
 
+def test_refine_bekern_with_ocr_promotes_unanchored_prose_boxes_and_guards_untrained():
+    """refine_bekern_with_ocr must wire promote_unanchored_prose_boxes with max_untrained_boxes=15 guard."""
+    img = np.full((240, 400, 3), 255, dtype=np.uint8)
+    sys_y_norms = [(0.18, 0.34), (0.58, 0.74)]
+
+    class _PromoBackend:
+        name = "mock_promo_crop"
+
+        def __init__(self, responses):
+            self._responses = list(responses)
+            self.calls = 0
+
+        def recognize_crop(self, _crop):
+            idx = min(self.calls, len(self._responses) - 1)
+            self.calls += 1
+            return self._responses[idx]
+
+        def recognize_batch(self, crops):
+            return [self.recognize_crop(c) for c in crops]
+
+    # Case A: Existing <dir> span + 2 clean unanchored boxes + 1 overlapping box
+    tokens_a = [
+        "<schema:full>", "<sys>",
+        "clef-G2", "time-4-4", "quarter", "C", "4", "quarter", "D", "4", "bar",
+        "<dir>", "@0", "dolc", "</text_span>",
+        "<sys>",
+        "clef-G2", "quarter", "E", "4", "quarter", "F", "4", "bar",
+    ]
+    regions_a = [
+        {
+            "cls": "verbal_directive_comment",
+            "conf": 0.92,
+            "bbox": [0.40, 0.35, 0.55, 0.41],
+            "musical_anchor": {"span_index": 0, "system_index": 0, "tag": "<dir>"},
+        },
+        # Unanchored tempo above sys 0 -> promoted to <tempo> at end of sys 0
+        {"cls": "tempo_prose", "conf": 0.91, "bbox": [0.12, 0.11, 0.35, 0.17], "orientation_deg": 0},
+        # Unanchored reh above sys 1 -> promoted to <reh> at end of sys 1
+        {"cls": "section_header", "conf": 0.86, "bbox": [0.48, 0.50, 0.56, 0.56], "orientation_deg": 0},
+        # Unanchored overlapping existing <dir> -> skipped by IoU >= 0.35
+        {"cls": "verbal_directive_comment", "conf": 0.95, "bbox": [0.40, 0.35, 0.55, 0.41], "orientation_deg": 0},
+    ]
+    backend_a = _PromoBackend([
+        ("dolce", 0.96),            # existing <dir>
+        ("Allegro moderato", 0.95), # promoted tempo
+        ("B", 0.93),                # promoted reh
+    ])
+    refined_a, stats_a = ob.refine_bekern_with_ocr(
+        tokens_a,
+        img,
+        regions_a,
+        backend_a,
+        sys_y_norms=sys_y_norms,
+        prose_layout_trained=True,
+    )
+    assert stats_a["ocr_prose_boxes_promoted"] == 2
+    assert backend_a.calls == 3
+    sys2_idx = refined_a.index("<sys>", 2)
+    assert "<tempo>" in refined_a[:sys2_idx]
+    assert "Allegro" in refined_a[:sys2_idx] and "moderato" in refined_a[:sys2_idx]
+    assert "<reh>" in refined_a[sys2_idx:]
+    assert "B" in refined_a[sys2_idx:]
+
+    # Case B: Zero existing refinable spans in tokens -> still promotes clean unanchored box (prose_layout_trained=None)
+    tokens_b = ["<schema:full>", "<sys>", "clef-G2", "quarter", "C", "4", "bar"]
+    regions_b = [{"cls": "tempo_prose", "conf": 0.90, "bbox": [0.12, 0.11, 0.35, 0.17], "orientation_deg": 0}]
+    backend_b = _PromoBackend([("Andante", 0.94)])
+    refined_b, stats_b = ob.refine_bekern_with_ocr(
+        tokens_b,
+        img,
+        regions_b,
+        backend_b,
+        sys_y_norms=[(0.22, 0.42)],
+        prose_layout_trained=None,
+    )
+    assert stats_b["ocr_prose_boxes_promoted"] == 1
+    assert refined_b == ["<schema:full>", "<sys>", "clef-G2", "quarter", "C", "4", "bar", "<tempo>", "@0", "Andante", "</text_span>"]
+
+    # Case C: Untrained/noisy spam (>= 15 unanchored boxes with prose_layout_trained=None, or False) -> 0 calls, 0 promoted
+    noisy_regions = [
+        {
+            "cls": "verbal_directive_comment",
+            "conf": 0.90,
+            "bbox": [0.05 + (i % 6) * 0.14, 0.10 + (i // 6) * 0.25, 0.16 + (i % 6) * 0.14, 0.18 + (i // 6) * 0.25],
+            "orientation_deg": 0,
+        }
+        for i in range(18)
+    ]
+    backend_spam = _PromoBackend([("dolce", 0.95)] * 20)
+    refined_spam, stats_spam = ob.refine_bekern_with_ocr(
+        tokens_b, img, noisy_regions, backend_spam, prose_layout_trained=None
+    )
+    assert refined_spam == tokens_b
+    assert stats_spam["ocr_prose_boxes_promoted"] == 0
+    assert backend_spam.calls == 0
+
+    backend_false = _PromoBackend([("Andante", 0.95)])
+    refined_false, stats_false = ob.refine_bekern_with_ocr(
+        tokens_b, img, regions_b, backend_false, prose_layout_trained=False
+    )
+    assert refined_false == tokens_b
+    assert stats_false["ocr_prose_boxes_promoted"] == 0
+    assert backend_false.calls == 0
+
+
 
 
 

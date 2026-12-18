@@ -2727,6 +2727,136 @@ def test_eval_northstar_runner_debug_subset_and_stamps(tmp_path, monkeypatch):
         )
 
 
+def test_northstar_passes_prose_regions_and_layout_trained_gate(tmp_path, monkeypatch):
+    """eval_uni_northstar_infer must forward prose_regions & prose_layout_trained into ocr_bridge.refine_bekern_with_ocr."""
+    from types import SimpleNamespace
+    from PIL import Image
+    import eval_uni_suite31 as E
+    import ocr_bridge
+
+    # 1. resolve_prose_layout_trained helper semantics
+    no_head = SimpleNamespace(encoder=SimpleNamespace(prose_layout_head=None))
+    assert nsi.resolve_prose_layout_trained(no_head, None, {"prose_layout_trained": True}) is False
+    with_head = SimpleNamespace(encoder=SimpleNamespace(prose_layout_head=object()))
+    assert nsi.resolve_prose_layout_trained(with_head, None, {"prose_layout_trained": True}) is True
+    assert nsi.resolve_prose_layout_trained(with_head, None, {"prose_layout_trained": False}) is False
+    assert nsi.resolve_prose_layout_trained(with_head, None, {}) is None
+
+    # 2. Live + replay wiring checks
+    img_path = tmp_path / "p_prose.png"
+    Image.new("RGB", (320, 400), (255, 255, 255)).save(img_path)
+    manifest_path = tmp_path / "manifest.json"
+    manifest_path.write_text(
+        json.dumps({"pages": [{"page_id": "p1", "domain": "RWP", "image_path": str(img_path)}]}),
+        encoding="utf-8",
+    )
+
+    class _HeadModel:
+        def __init__(self):
+            self.encoder = SimpleNamespace(prose_layout_head=object())
+            self.cfg = SimpleNamespace(vocab_size=265, max_mem_tokens=4096, mode_gate_conf_thresh=0.5)
+
+    fake_cfg = SimpleNamespace(vocab_size=265, max_mem_tokens=4096, mode_gate_conf_thresh=0.5)
+    fake_meta = {"arch": "uni_omr_v2", "step": 100, "missing_keys": [], "prose_layout_trained": True}
+    fake_rust = tmp_path / "fake_rust.exe"
+    fake_rust.write_text("", encoding="utf-8")
+
+    monkeypatch.setattr(nsi, "find_assembly_serialize_bin", lambda: fake_rust)
+    monkeypatch.setattr(E, "load_uni_checkpoint", lambda ckpt, dev: (_HeadModel(), fake_cfg, fake_meta))
+    monkeypatch.setattr(E, "apply_raw_decode_overrides", lambda args, model=None: None)
+    monkeypatch.setattr(E, "_get_model_router", lambda model: None)
+    monkeypatch.setattr(E, "override_router_eval_thr", lambda m, t: nsi.contextlib.nullcontext())
+    monkeypatch.setattr(E, "override_router_percentile_border_thr", lambda m, b: nsi.contextlib.nullcontext())
+
+    unanchored_box = {"cls": "tempo_prose", "conf": 0.92, "bbox": [0.12, 0.10, 0.35, 0.17], "orientation_deg": 0}
+    monkeypatch.setattr(nsi, "extract_page_ocr_regions", lambda *a, **kw: [dict(unanchored_box)])
+    monkeypatch.setattr(nsi, "extract_prose_peaks_raw", lambda *a, **kw: [])
+
+    def _fake_decode(view_name, **_kw):
+        toks = ["<sys>", "clef-G-2", "quarter", "C", "4", "bar"]
+        return {
+            "view": view_name,
+            "toks": toks,
+            "hyp_toks": toks,
+            "hit_eos": True,
+            "mean_logprob": -0.1,
+            "mtp_acc": None,
+            "sys_count_pred": 1.0,
+            "sys_y_norms": [0.25],
+            "rewind_telemetry": None,
+            "prose_layout_out": None,
+            "emitted_sys": 1,
+            "rest_bar_excess": 0,
+            "rest_bar_excess_unreferenced": True,
+            "pf": {"truncated": False, "no_eos": False, "rest_bar_hyp": 0, "rest_bar_excess": 0, "n_sys": 1},
+        }
+
+    calls: list[dict] = []
+
+    def _spy_refine(toks, image_rgb, regions, backend, **kw):
+        calls.append({
+            "prose_regions": kw.get("prose_regions"),
+            "prose_layout_trained": kw.get("prose_layout_trained"),
+        })
+        return ocr_bridge._insert_promoted_prose_spans(
+            toks,
+            [{"musical_anchor": {"system_index": 0, "note_index": 0}, "bekern_tokens": ["<tempo>", "@0", "Andante", "</text_span>"]}],
+        ), {"ocr_prose_boxes_promoted": 1}
+
+    monkeypatch.setattr(nsi, "_decode_view_candidate", _fake_decode)
+    monkeypatch.setattr(ocr_bridge, "build_ocr_backend", lambda name, **kw: SimpleNamespace(name=name))
+    monkeypatch.setattr(ocr_bridge, "refine_bekern_with_ocr", _spy_refine)
+    monkeypatch.setattr(
+        nsi,
+        "bekern_to_musicxml",
+        lambda toks, **kw: '<score-partwise version="3.1"><part id="P1"><measure number="1"/></part></score-partwise>',
+    )
+
+    save_bekern_path = tmp_path / "saved.jsonl"
+    pred_dir_live = tmp_path / "pred_live"
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "eval_uni_northstar_infer.py",
+            "--ckpt", "dummy.pt",
+            "--manifest", str(manifest_path),
+            "--pred-dir", str(pred_dir_live),
+            "--device", "cpu",
+            "--no-eos-retry",
+            "--prefetch-workers", "0",
+            "--export-workers", "0",
+            "--ocr-backend", "rapidocr",
+            "--save-bekern", str(save_bekern_path),
+        ],
+    )
+    assert nsi.main() == 0
+    assert len(calls) == 1
+    assert calls[0]["prose_layout_trained"] is True
+    assert calls[0]["prose_regions"] == [unanchored_box]
+
+    # Replay mode preserves prose_layout_trained and passes regions
+    calls.clear()
+    pred_dir_replay = tmp_path / "pred_replay"
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "eval_uni_northstar_infer.py",
+            "--replay-ocr-from", str(save_bekern_path),
+            "--manifest", str(manifest_path),
+            "--pred-dir", str(pred_dir_replay),
+            "--prefetch-workers", "0",
+            "--export-workers", "0",
+            "--ocr-backend", "rapidocr",
+        ],
+    )
+    assert nsi.main() == 0
+    assert len(calls) == 1
+    assert calls[0]["prose_layout_trained"] is True
+    assert calls[0]["prose_regions"] == [unanchored_box]
+
+
 
 
 
