@@ -3,7 +3,7 @@ name = "photo-degrade"
 version = "0.3.0"
 edition = "2021"
 description = "Thin facade over doc-photo-degrade v0.3.0 crate for sheet-music-converter."
-license = "MIT OR Apache-2.0"
+license = "PolyForm-Noncommercial-1.0.0"
 
 [lib]
 name = "photo_degrade"

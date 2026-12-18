@@ -3,7 +3,7 @@ name = "symbox-extract"
 version = "0.1.0"
 edition = "2021"
 description = "MuseScore SVG page -> glyph/staff boxes JSON aligned to the sister PNG (pilot label source)."
-license = "MIT OR Apache-2.0"
+license = "PolyForm-Noncommercial-1.0.0"
 
 [lib]
 name = "symbox_extract"

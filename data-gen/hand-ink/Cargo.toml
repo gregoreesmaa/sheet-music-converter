@@ -3,7 +3,7 @@ name = "hand-ink"
 version = "0.1.0"
 edition = "2021"
 description = "Deterministic handwritten-ink variant of clean sheet-music PNGs (seeded smooth displacement + ink jitter + paper grain, topology-preserving); writes paired output + params.json."
-license = "MIT OR Apache-2.0"
+license = "PolyForm-Noncommercial-1.0.0"
 
 [[bin]]
 name = "hand-ink"

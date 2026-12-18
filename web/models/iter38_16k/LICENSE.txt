@@ -6,10 +6,15 @@ UNIOMR ASSETS LICENSE — CC BY-NC-ND 4.0 + CC+ ADDITIONAL PERMISSIONS
 
 1. DEFINITIONS
 "UniOMR Assets" means:
-  (a) the Model: trained weights, checkpoints, ONNX computation graphs,
-      architecture definitions, vocabulary files, and model configs; and
+  (a) UniOMR Model Artifacts: trained weights and checkpoints (*.onnx, *.pt,
+      *.safetensors, external weight blobs), serialized ONNX computation graphs,
+      vocabulary files, and model manifests/configs; and
   (b) the First-Party Runtime: the official browser/WASM/ONNX inference
       runtime hosted at https://bigband.eesmaa.eu/omr/.
+
+Scope Separation: Source code (*.py, *.rs, *.js) is governed by LICENSE
+(PolyForm-Noncommercial-1.0.0) + NOTICE. UniOMR Model Artifacts are governed
+by this MODEL_LICENSE.txt (CC BY-NC-ND 4.0 + CC+).
 
 2. BASE LICENSE (UNMODIFIED CC BY-NC-ND 4.0)
 The UniOMR Assets are licensed under the unmodified Creative Commons
@@ -42,7 +47,7 @@ As a separate grant that does not modify CC BY-NC-ND 4.0, Gregor Eesmaa grants:
 
 4. COMMERCIAL TDM & AI-TRAINING OPT-OUT
 Subject to mandatory scientific-research exceptions (CDSM Directive (EU)
-2019/790 Art. 3; Estonian Copyright Act AutÕS § 19²(1)), all rights against
+2019/790 Art. 3; Estonian Copyright Act AutÕS § 19¹), all rights against
 commercial TDM, model distillation, and AI/ML training are expressly reserved
 under Directive (EU) 2019/790 Art. 4(3), AutÕS § 19²(2), and EU AI Act Art.
 53(1)(c). Removal or alteration of copyright management information is

@@ -3,7 +3,7 @@ name = "eval-harness"
 version = "0.1.0"
 edition = "2021"
 description = "In-tree OMR evaluation harness: renderer symbol boxes -> oracle glyph/layout docs (Phase 0)."
-license = "MIT OR Apache-2.0"
+license = "PolyForm-Noncommercial-1.0.0"
 
 [[bin]]
 name = "eval-harness"
