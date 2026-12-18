@@ -140,3 +140,13 @@ cargo test --manifest-path data-gen/photo-degrade/Cargo.toml
 - **[`VARIANCE.md`](VARIANCE.md)** — Mandatory 10D Variance Hypercube (`v5`) training-data standard, commercial allowlist, and 2026-12-13 handoff alignment addendum.
 - **[`RISKS.md`](RISKS.md)** — Legal, provenance, licensing, privacy, and product risk register.
 - **[`goal.md`](goal.md)** · **[`todo.md`](todo.md)** · **[`progress.md`](progress.md)** · **[`AGENTS.md`](AGENTS.md)** — Active session gates, ordered workstreams, verified on-disk ledger, and engineering conventions.
+
+---
+
+## License & AI-Training Opt-Out
+
+- **Source Code:** Licensed under **[PolyForm Noncommercial 1.0.0](LICENSE)** (`Copyright © 2026 Gregor Eesmaa`) — strictly non-commercial use with mandatory attribution to **Gregor Eesmaa**.
+- **Trained Model Weights (`UniOMR` ONNX / checkpoints):** Licensed under **[CC BY-NC-ND 4.0 + CC+ Additional Permissions](MODEL_LICENSE.txt)**:
+  - **Free & Unrestricted:** Interactive use on [`https://bigband.eesmaa.eu/omr/`](https://bigband.eesmaa.eu/omr/) (commercial or non-commercial) **and** owning, publishing, or selling converted `.mscz` / MusicXML outputs commercially (zero attribution required on outputs).
+  - **Strictly Prohibited without a commercial license:** Copying, extracting, redistributing, or hosting the model weights elsewhere for commercial purposes; non-commercial off-site hosting without attribution (`UniOMR © 2026 Gregor Eesmaa`); or distributing fine-tuned/distilled derivative weights.
+- **Commercial TDM & AI-Training Opt-Out:** Subject to mandatory statutory exceptions (Directive (EU) 2019/790 Art. 3 / AutÕS § 19²(1)), all rights against commercial text and data mining and AI/ML model training are expressly reserved pursuant to **Directive (EU) 2019/790 Art. 4(3)**, **Estonian Copyright Act (AutÕS) § 19²(2)**, and **EU AI Act Art. 53(1)(c)** (`17 U.S.C. § 1202` CMI applies). For commercial licensing, contact **Gregor Eesmaa** via [`https://bigband.eesmaa.eu`](https://bigband.eesmaa.eu).
