@@ -1022,7 +1022,9 @@ class UniOMRv2EncoderONNX(nn.Module):
         return out
 
     def _compute_ink_and_paper_gate_f32(
-        self, images: torch.Tensor
+        self,
+        images: torch.Tensor,
+        content_hw_px: Optional[torch.Tensor] = None,
     ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         """Pure float32 InkTokenRouterV2 edge-connected dark-border ink map + paper_gate.
 
@@ -1035,8 +1037,25 @@ class UniOMRv2EncoderONNX(nn.Module):
             + 0.114 * images[:, 2:3]
         )
 
+        in_content_px: Optional[torch.Tensor] = None
+        luma_for_p90 = luma
+        if content_hw_px is not None:
+            chw_i64 = content_hw_px.to(device=images.device, dtype=torch.int64).reshape(-1, 2)
+            h_img_i64 = torch._shape_as_tensor(images)[2].to(torch.int64)
+            w_img_i64 = torch._shape_as_tensor(images)[3].to(torch.int64)
+            h_c_px = torch.minimum(torch.clamp(chw_i64[0, 0], min=4), h_img_i64)
+            w_c_px = torch.minimum(torch.clamp(chw_i64[0, 1], min=4), w_img_i64)
+            if self.static_hw is None:
+                luma_for_p90 = luma[:, :, :h_c_px, :w_c_px]
+            ys_px = torch.arange(images.shape[2], device=images.device, dtype=torch.int64).view(1, 1, -1, 1)
+            xs_px = torch.arange(images.shape[3], device=images.device, dtype=torch.int64).view(1, 1, 1, -1)
+            in_content_px = (
+                (ys_px < chw_i64[0:1, 0:1].view(1, 1, 1, 1))
+                & (xs_px < chw_i64[0:1, 1:2].view(1, 1, 1, 1))
+            ).to(torch.float32)
+
         # Per-image adaptive dark-border thresholds from 90th-percentile luma (4x downsampled).
-        luma_ds = F.avg_pool2d(luma, kernel_size=4, stride=4)
+        luma_ds = F.avg_pool2d(luma_for_p90, kernel_size=4, stride=4)
         luma_flat = luma_ds.flatten(1)
         luma_sorted, _ = torch.sort(luma_flat, dim=1)
         # Pure int64 quantile index: avoids FP16 overflow when H/4 * W/4 > 65504
@@ -1053,6 +1072,8 @@ class UniOMRv2EncoderONNX(nn.Module):
 
         # Edge-connected dark-border mask via float32 cumsums (exact for H, W <= 2^24).
         bright_f = (luma >= bright_thr).to(torch.float32)
+        if in_content_px is not None:
+            bright_f = bright_f * in_content_px
         cs_y = bright_f.cumsum(dim=2)
         cs_x = bright_f.cumsum(dim=3)
         top_dark = (cs_y < 0.5).to(torch.float32)
@@ -1061,6 +1082,8 @@ class UniOMRv2EncoderONNX(nn.Module):
         right_dark = ((cs_x[:, :, :, -1:] - cs_x) < 0.5).to(torch.float32)
         edge_dark_f = (top_dark + bot_dark + left_dark + right_dark).clamp(0.0, 1.0)
         border_px = edge_dark_f * (luma < dark_thr).to(torch.float32)
+        if in_content_px is not None:
+            border_px = border_px * in_content_px
 
         border_dilated_px = F.max_pool2d(
             F.max_pool2d(border_px, kernel_size=(1, 13), stride=1, padding=(0, 6)),
@@ -1069,6 +1092,8 @@ class UniOMRv2EncoderONNX(nn.Module):
             padding=(6, 0),
         )
         paper_px = (1.0 - border_dilated_px).clamp(0.0, 1.0)
+        if in_content_px is not None:
+            paper_px = paper_px * in_content_px
 
         local_bg = F.avg_pool2d(
             F.avg_pool2d(
@@ -1109,7 +1134,8 @@ class UniOMRv2EncoderONNX(nn.Module):
         images: torch.Tensor,
         h_m_t: Optional[torch.Tensor],
         w_m_t: Optional[torch.Tensor],
-    ) -> Tuple[torch.Tensor, torch.Tensor]:
+        content_hw_px: Optional[torch.Tensor] = None,
+    ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, Optional[torch.Tensor], Optional[torch.Tensor]]:
         """Pure float32 InkTokenRouterV2 forward (dynamic or static k_mem)."""
         r = self.router
         saliency_logits = r.saliency_net(merged_2d)
@@ -1139,14 +1165,51 @@ class UniOMRv2EncoderONNX(nn.Module):
             saliency_logits = (saliency_logits + _r_bias) / _r_tau
         saliency_prob = torch.sigmoid(saliency_logits)
 
-        local_ink_grid, paper_gate, effective_paper_f = self._compute_ink_and_paper_gate_f32(images)
+        local_ink_grid, paper_gate, effective_paper_f = self._compute_ink_and_paper_gate_f32(
+            images, content_hw_px=content_hw_px
+        )
         saliency_prob = saliency_prob * paper_gate
+
+        h_c_grid: Optional[torch.Tensor] = None
+        w_c_grid: Optional[torch.Tensor] = None
+        valid_grid_flat: Optional[torch.Tensor] = None
+        if content_hw_px is not None:
+            chw_i64 = content_hw_px.to(device=images.device, dtype=torch.int64).reshape(-1, 2)
+            if self.static_hw is not None:
+                hm_lim = torch.tensor(self.static_hw[0] // self.patch_stride_h, device=images.device, dtype=torch.int64)
+                wm_lim = torch.tensor(self.static_hw[1] // self.patch_stride_w, device=images.device, dtype=torch.int64)
+            else:
+                assert h_m_t is not None and w_m_t is not None
+                hm_lim = h_m_t.to(torch.int64)
+                wm_lim = w_m_t.to(torch.int64)
+            h_c_grid = torch.minimum(
+                torch.clamp(
+                    torch.div(chw_i64[0, 0] + self.patch_stride_h - 1, self.patch_stride_h, rounding_mode="floor"),
+                    min=1,
+                ),
+                hm_lim,
+            )
+            w_c_grid = torch.minimum(
+                torch.clamp(
+                    torch.div(chw_i64[0, 1] + self.patch_stride_w - 1, self.patch_stride_w, rounding_mode="floor"),
+                    min=1,
+                ),
+                wm_lim,
+            )
+            gy = torch.arange(merged_2d.shape[2], device=images.device, dtype=torch.int64).view(1, 1, -1, 1)
+            gx = torch.arange(merged_2d.shape[3], device=images.device, dtype=torch.int64).view(1, 1, 1, -1)
+            valid_grid_flat = ((gy < h_c_grid) & (gx < w_c_grid)).to(torch.float32).flatten(1)
 
         if r.use_ink_prior:
             # Sort-free mean + 2.5*std normalization (exact parity with uni_omr_v2.py).
             flat_f = local_ink_grid.flatten(1)
-            mean_f = flat_f.mean(dim=-1, keepdim=True)
-            var_f = ((flat_f - mean_f) * (flat_f - mean_f)).mean(dim=-1, keepdim=True)
+            if valid_grid_flat is not None:
+                n_c = valid_grid_flat.sum(dim=-1, keepdim=True).clamp(min=1.0)
+                mean_f = (flat_f * valid_grid_flat).sum(dim=-1, keepdim=True) / n_c
+                var_f = (((flat_f - mean_f) * valid_grid_flat) ** 2).sum(dim=-1, keepdim=True) / n_c
+            else:
+                mean_f = flat_f.mean(dim=-1, keepdim=True)
+                var_f = ((flat_f - mean_f) * (flat_f - mean_f)).mean(dim=-1, keepdim=True)
             std_f = torch.sqrt(var_f.clamp(min=0.0))
             denom = (mean_f + 2.5 * std_f).clamp(min=1e-4).view(1, 1, 1, 1)
             local_ink_norm = (local_ink_grid / denom).clamp(0.0, 1.0)
@@ -1155,6 +1218,8 @@ class UniOMRv2EncoderONNX(nn.Module):
             score = saliency_prob
 
         score_flat = score.flatten(1)  # (1, N)
+        if valid_grid_flat is not None:
+            score_flat = score_flat * valid_grid_flat + (1.0 - valid_grid_flat) * (-1e4)
         tokens_flat = merged_2d.permute(0, 2, 3, 1).reshape(1, -1, self.d_model)  # (1, N, D)
 
         if self.static_hw is not None:
@@ -1171,11 +1236,15 @@ class UniOMRv2EncoderONNX(nn.Module):
             k_kept_int = max(1, min(n_total - 1 if n_total > 1 else 1, target_k_mem - r.n_bg_summary))
             _, topk_idx = torch.topk(score_flat, k=k_kept_int, dim=1, largest=True, sorted=False)
             kept_idx, _ = torch.sort(topk_idx, dim=1)
-            cy = torch.tensor((h_m - 1) * 0.5, dtype=torch.float32)
-            cx = torch.tensor((w_m - 1) * 0.5, dtype=torch.float32)
+            if h_c_grid is not None and w_c_grid is not None:
+                cy = (h_c_grid.to(torch.float32) - 1.0) * 0.5
+                cx = (w_c_grid.to(torch.float32) - 1.0) * 0.5
+            else:
+                cy = torch.tensor((h_m - 1) * 0.5, dtype=torch.float32)
+                cx = torch.tensor((w_m - 1) * 0.5, dtype=torch.float32)
         else:
             assert h_m_t is not None and w_m_t is not None
-            n_t = h_m_t * w_m_t
+            n_t = (h_c_grid * w_c_grid) if (h_c_grid is not None and w_c_grid is not None) else (h_m_t * w_m_t)
             ys = torch.arange(merged_2d.shape[2], dtype=torch.float32)
             xs = torch.arange(merged_2d.shape[3], dtype=torch.float32)
             grid_y = ys.unsqueeze(1).expand(merged_2d.shape[2], merged_2d.shape[3])
@@ -1227,8 +1296,12 @@ class UniOMRv2EncoderONNX(nn.Module):
             )
             _, topk_idx = torch.topk(score_flat, k=k_t, dim=1, largest=True, sorted=False)
             kept_idx, _ = torch.sort(topk_idx, dim=1)
-            cy = (h_m_t.to(torch.float32) - 1.0) * 0.5
-            cx = (w_m_t.to(torch.float32) - 1.0) * 0.5
+            if h_c_grid is not None and w_c_grid is not None:
+                cy = (h_c_grid.to(torch.float32) - 1.0) * 0.5
+                cx = (w_c_grid.to(torch.float32) - 1.0) * 0.5
+            else:
+                cy = (h_m_t.to(torch.float32) - 1.0) * 0.5
+                cx = (w_m_t.to(torch.float32) - 1.0) * 0.5
 
         kept_scores = torch.gather(score_flat, 1, kept_idx)
         kept_gate = (0.5 + 0.5 * torch.sigmoid(kept_scores)).unsqueeze(-1)
@@ -1246,6 +1319,8 @@ class UniOMRv2EncoderONNX(nn.Module):
         bg_q_proj = F.linear(r.bg_queries, r.bg_key_proj.weight.t())  # (1, M, D)
         bg_logits = torch.bmm(bg_q_proj, tokens_flat.transpose(1, 2)) / math.sqrt(self.d_model)
         bg_logits = bg_logits - score_flat.unsqueeze(1) + kept_mask_f.unsqueeze(1) * (-1e4)
+        if valid_grid_flat is not None:
+            bg_logits = bg_logits + (1.0 - valid_grid_flat.unsqueeze(1)) * (-1e4)
         bg_attn = F.softmax(bg_logits, dim=-1)
         pooled = torch.bmm(bg_attn, tokens_flat)
         bg_tokens = _rms_norm_onnx(
@@ -1255,7 +1330,7 @@ class UniOMRv2EncoderONNX(nn.Module):
         center_coord = torch.stack([cy, cx]).view(1, 1, 2).expand(1, r.n_bg_summary, 2)
         out_tokens = torch.cat([kept_tokens, bg_tokens], dim=1)
         out_coords = torch.cat([kept_coords, center_coord], dim=1)
-        return out_tokens, out_coords, kept_idx
+        return out_tokens, out_coords, kept_idx, h_c_grid, w_c_grid
 
     def _sinusoidal_pos2d_onnx(
         self,
@@ -1301,6 +1376,8 @@ class UniOMRv2EncoderONNX(nn.Module):
         self,
         image: torch.Tensor,
         scale_id: Optional[torch.Tensor] = None,
+        content_hw_px: Optional[torch.Tensor] = None,
+        y_range_norm: Optional[torch.Tensor] = None,
     ) -> Tuple[torch.Tensor, ...]:
         need_p2 = getattr(self.patch_merger, "p2_proj", None) is not None
         need_p3 = (
@@ -1316,7 +1393,7 @@ class UniOMRv2EncoderONNX(nn.Module):
             else:
                 feat_2d, p3 = self._backbone_onnx(image, return_p3=True)  # (1, D, H/8, W/8), (1, C3, H/8, W/8)
             prose_outs: List[torch.Tensor] = (
-                list(_prose_layout_head_onnx(self.prose_layout_head, p3, static_hw=self.static_hw, content_hw_px=None))
+                list(_prose_layout_head_onnx(self.prose_layout_head, p3, static_hw=self.static_hw, content_hw_px=content_hw_px))
                 if self.prose_layout_head is not None
                 else []
             )
@@ -1360,7 +1437,22 @@ class UniOMRv2EncoderONNX(nn.Module):
         merged = self._patch_merger_4d_onnx(x, h_m, w_m, p2=p2_feat)  # (1, H/16, W/16, D)
         merged_2d = merged.permute(0, 3, 1, 2).contiguous()
 
-        routed_tokens, routed_coords, kept_idx = self._route_v2_onnx(merged_2d, image, h_m_t, w_m_t)
+        routed_tokens, routed_coords, kept_idx, h_c_grid, w_c_grid = self._route_v2_onnx(
+            merged_2d, image, h_m_t, w_m_t, content_hw_px=content_hw_px
+        )
+        if h_c_grid is not None and w_c_grid is not None:
+            y_denom = torch.clamp(h_c_grid.to(torch.float32) - 1.0, min=1.0)
+            x_denom = torch.clamp(w_c_grid.to(torch.float32) - 1.0, min=1.0)
+        if y_range_norm is not None:
+            yr = y_range_norm.to(device=routed_coords.device, dtype=torch.float32).reshape(-1, 2)
+            y0 = yr[:1, 0:1]
+            y1 = yr[:1, 1:2]
+            y_norm_page = y0 + (routed_coords[..., 0] / y_denom) * (y1 - y0)
+        else:
+            y_norm_page = routed_coords[..., 0] / y_denom
+        x_norm_page = routed_coords[..., 1] / x_denom
+        routed_coords_page = torch.stack([y_norm_page, x_norm_page], dim=-1)
+
         if self.scale_id_emb is not None:
             if scale_id is not None:
                 sid = scale_id.to(torch.long).reshape(1)
@@ -1377,23 +1469,27 @@ class UniOMRv2EncoderONNX(nn.Module):
         # aten ops stay dynamic, matching the stock encoder convention.
         coord_feat: Optional[torch.Tensor] = None
         if self.use_coordkey and self.coord_mlp is not None:
-            if h_m_t is not None and w_m_t is not None:
-                y_den = torch.clamp(h_m_t - 1, min=1).to(torch.float32)
-                x_den = torch.clamp(w_m_t - 1, min=1).to(torch.float32)
+            if y_range_norm is not None or content_hw_px is not None:
+                y_norm = y_norm_page
+                x_norm = x_norm_page
             else:
-                y_den = torch.tensor(float(max(1, h_m - 1)))
-                x_den = torch.tensor(float(max(1, w_m - 1)))
-            n_bg = int(self.router.n_bg_summary)
-            y_idx = torch.div(kept_idx, w_m, rounding_mode="floor").to(torch.float32)
-            x_idx = (kept_idx % w_m).to(torch.float32)
-            y_norm = y_idx / y_den
-            x_norm = x_idx / x_den
-            if n_bg > 0:
-                b_1 = kept_idx.shape[0]
-                cy = torch.full((b_1, n_bg), 0.5, device=kept_idx.device, dtype=torch.float32)
-                cx = torch.full((b_1, n_bg), 0.5, device=kept_idx.device, dtype=torch.float32)
-                y_norm = torch.cat([y_norm, cy], dim=1)
-                x_norm = torch.cat([x_norm, cx], dim=1)
+                if h_m_t is not None and w_m_t is not None:
+                    y_den = torch.clamp(h_m_t - 1, min=1).to(torch.float32)
+                    x_den = torch.clamp(w_m_t - 1, min=1).to(torch.float32)
+                else:
+                    y_den = torch.tensor(float(max(1, h_m - 1)))
+                    x_den = torch.tensor(float(max(1, w_m - 1)))
+                n_bg = int(self.router.n_bg_summary)
+                y_idx = torch.div(kept_idx, w_m, rounding_mode="floor").to(torch.float32)
+                x_idx = (kept_idx % w_m).to(torch.float32)
+                y_norm = y_idx / y_den
+                x_norm = x_idx / x_den
+                if n_bg > 0:
+                    b_1 = kept_idx.shape[0]
+                    cy = torch.full((b_1, n_bg), 0.5, device=kept_idx.device, dtype=torch.float32)
+                    cx = torch.full((b_1, n_bg), 0.5, device=kept_idx.device, dtype=torch.float32)
+                    y_norm = torch.cat([y_norm, cy], dim=1)
+                    x_norm = torch.cat([x_norm, cx], dim=1)
             f = self.coord_mlp.freqs
             fy = y_norm.unsqueeze(-1) * f
             fx = x_norm.unsqueeze(-1) * f
@@ -1409,8 +1505,8 @@ class UniOMRv2EncoderONNX(nn.Module):
                 else:
                     coord_feat = coord_feat + self.scale_id_coord_emb.weight[0].to(coord_feat.dtype).view(1, 1, -1)
 
-        pos2d = self.pos2d_proj(self._sinusoidal_pos2d_onnx(routed_coords, y_denom, x_denom))
-        cos2d, sin2d = self._rope2d_onnx(routed_coords, y_denom, x_denom)
+        pos2d = self.pos2d_proj(self._sinusoidal_pos2d_onnx(routed_coords_page, 1.0, 1.0))
+        cos2d, sin2d = self._rope2d_onnx(routed_coords_page, 1.0, 1.0)
         mem = routed_tokens + pos2d
 
         n_reg = self.n_register_tokens
@@ -1446,7 +1542,7 @@ class UniOMRv2EncoderONNX(nn.Module):
         if self.system_ribbon_head is not None and p3 is not None:
             extra_outs.append(_system_ribbon_head_onnx(self.system_ribbon_head, p3, static_hw=self.static_hw))
         if self.use_query_spatial_bias:
-            extra_outs.append((routed_coords[..., 0] / y_denom).clamp(0.0, 1.0))
+            extra_outs.append(y_norm_page.clamp(0.0, 1.0))
 
         # Encoder-side DeepStackFusion + pre-projected Cross-K/V (compact n_kv_heads).
         level_mems = (mem_post_merger, mem_global_mid)
@@ -4587,7 +4683,7 @@ def export_v2_bundle(
     npu_export_dec_s: bool = False,
     npu_tokens_4d: bool = False,
     dummy_hw: Tuple[int, int] = (128, 128),
-    use_chunked_sdpa: bool = False,
+    use_chunked_sdpa: bool = True,
     export_sys_count_head: bool = True,
     export_prose_head: bool = True,
 ) -> Dict[str, Any]:

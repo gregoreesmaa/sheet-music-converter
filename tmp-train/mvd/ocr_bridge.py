@@ -4266,6 +4266,225 @@ def refine_bekern_with_ocr(
     return out_tokens, stats
 
 
+_PROMOTABLE_PROSE_CLS_TO_TAG: Dict[str, str] = {
+    "tempo_prose": "<tempo>",
+    "verbal_directive_comment": "<dir>",
+    "section_header": "<reh>",
+}
+
+
+def _box_iou_xyxy(a: Sequence[float], b: Sequence[float]) -> float:
+    inter = _box_inter_area(a, b)
+    if inter <= 0.0:
+        return 0.0
+    union = _box_area(a) + _box_area(b) - inter
+    return inter / union if union > 1e-12 else 0.0
+
+
+def promote_unanchored_prose_boxes(
+    prose_regions: Sequence[Mapping[str, Any]],
+    tokens: Sequence[str],
+    image_rgb: np.ndarray,
+    backend: Optional[OCRBackend],
+    *,
+    existing_l3_regions: Optional[Sequence[Mapping[str, Any]]] = None,
+    prose_layout_trained: Optional[bool] = None,
+    conf_thresh: float = 0.75,
+    ocr_conf_thresh: float = 0.65,
+    max_iou: float = 0.35,
+    max_untrained_boxes: int = 15,
+    is_handwritten: bool = False,
+    extract_crop_fn: Optional[Callable[..., np.ndarray]] = None,
+    sys_y_norms: Optional[Sequence[Any]] = None,
+    measure_x_bounds_by_sys: Optional[Mapping[int, Sequence[Tuple[float, float]]]] = None,
+    staff_bands_by_sys: Optional[Mapping[int, Sequence[Tuple[float, float]]]] = None,
+) -> List[Dict[str, Any]]:
+    """Promote high-confidence unanchored ``ProseLayoutHead`` boxes to anchored Layer-3 spans.
+
+    Filters ``prose_regions`` to unanchored (``musical_anchor is None``), non-boilerplate,
+    non-dummy boxes with ``cls in {"tempo_prose", "verbal_directive_comment", "section_header"}``,
+    ``conf >= conf_thresh`` (0.75), and ``IoU < max_iou`` (0.35) against existing OMR L3 spans.
+    Rejects explicitly untrained heads (``prose_layout_trained is False``) and guards
+    unverified heads (``prose_layout_trained is None``) against noisy random-head spam
+    (``>= max_untrained_boxes`` unanchored boxes -> ``[]``). Runs OCR on surviving boxes,
+    validates via ``validate_ocr_text_for_tag`` (zero dynamic leakage, zero route-back
+    wordlists), and maps each promoted span to the nearest system and note onset.
+    """
+    if backend is None or not prose_regions:
+        return []
+    if prose_layout_trained is False:
+        return []
+
+    unanchored_prose: List[Mapping[str, Any]] = []
+    existing_l3_boxes: List[List[float]] = []
+
+    for reg in prose_regions:
+        if reg.get("is_boilerplate") or reg.get("is_dummy_bbox") or is_dummy_bbox(reg.get("bbox")):
+            continue
+        bb = [float(v) for v in reg["bbox"][:4]]
+        if reg.get("musical_anchor") is not None:
+            existing_l3_boxes.append(bb)
+        else:
+            unanchored_prose.append(reg)
+
+    if existing_l3_regions:
+        for l3 in existing_l3_regions:
+            if l3.get("is_dummy_bbox") or is_dummy_bbox(l3.get("bbox")):
+                continue
+            existing_l3_boxes.append([float(v) for v in l3["bbox"][:4]])
+
+    if prose_layout_trained is None and len(unanchored_prose) >= int(max_untrained_boxes):
+        return []
+
+    candidates: List[Mapping[str, Any]] = []
+    for reg in unanchored_prose:
+        cls_name = str(reg.get("cls", ""))
+        if cls_name not in _PROMOTABLE_PROSE_CLS_TO_TAG:
+            continue
+        if float(reg.get("conf", 0.0)) < float(conf_thresh):
+            continue
+        bb = [float(v) for v in reg["bbox"][:4]]
+        if any(_box_iou_xyxy(bb, l3_bb) >= float(max_iou) for l3_bb in existing_l3_boxes):
+            continue
+        candidates.append(reg)
+
+    if not candidates:
+        return []
+
+    candidates.sort(
+        key=lambda r: (
+            -float(r.get("conf", 0.0)),
+            float(r["bbox"][1]),
+            float(r["bbox"][0]),
+        )
+    )
+
+    staves_per_sys, _, _ = _analyze_token_systems(tokens)
+    sys_geoms = _parse_bekern_systems_geometry(
+        tokens, measure_x_bounds_by_sys=measure_x_bounds_by_sys
+    )
+    n_total_sys = max(len(sys_geoms), (max(staves_per_sys.keys()) + 1) if staves_per_sys else 1)
+    inferred_sys_bands = _infer_system_y_bands(
+        image_rgb, prose_regions, n_total_sys, sys_y_norms=sys_y_norms
+    )
+    staff_bands_cache: Dict[int, List[Tuple[float, float]]] = {}
+    cropper = extract_crop_fn if extract_crop_fn is not None else _default_extract_crop
+
+    promoted: List[Dict[str, Any]] = []
+    for reg in candidates:
+        cls_name = str(reg["cls"])
+        target_tag = _PROMOTABLE_PROSE_CLS_TO_TAG[cls_name]
+        bb = [float(v) for v in reg["bbox"][:4]]
+
+        raw_crop = cropper(image_rgb, reg)
+        crop_arr = np.asarray(raw_crop.image) if hasattr(raw_crop, "image") else np.asarray(raw_crop)
+        try:
+            if isinstance(backend, HybridOCRBackend):
+                raw_text, ocr_conf = backend.recognize_crop(crop_arr, is_handwritten=is_handwritten)
+            else:
+                raw_text, ocr_conf = backend.recognize_crop(crop_arr)
+        except Exception as exc:
+            logger.debug("Unanchored prose box OCR error for %s: %s", cls_name, exc)
+            continue
+
+        clean_text = _sanitize_ocr_text(raw_text)
+        if not clean_text or float(ocr_conf) < float(ocr_conf_thresh):
+            continue
+        if not validate_ocr_text_for_tag(target_tag, clean_text):
+            continue
+
+        cy = 0.5 * (bb[1] + bb[3])
+        if inferred_sys_bands:
+            best_sys = min(
+                range(len(inferred_sys_bands)),
+                key=lambda s_i: (
+                    0.0
+                    if inferred_sys_bands[s_i][0] <= cy <= inferred_sys_bands[s_i][1]
+                    else min(abs(cy - inferred_sys_bands[s_i][0]), abs(cy - inferred_sys_bands[s_i][1])),
+                    abs(cy - 0.5 * (inferred_sys_bands[s_i][0] + inferred_sys_bands[s_i][1])),
+                ),
+            )
+        else:
+            best_sys = 0
+
+        sys_geom = sys_geoms.get(best_sys)
+        anchor_nidx: Optional[int] = None
+        anchor_staff = 0
+        anchor_part = 0
+        anchor_measure = 1
+        anchor_onset = 0.0
+        anchor_x_norm = _clamp01(0.5 * (bb[0] + bb[2]))
+
+        if sys_geom is not None and sys_geom.notes:
+            if best_sys not in staff_bands_cache:
+                if staff_bands_by_sys and best_sys in staff_bands_by_sys:
+                    staff_bands_cache[best_sys] = [
+                        (float(a), float(b)) for a, b in staff_bands_by_sys[best_sys]
+                    ]
+                elif best_sys < len(inferred_sys_bands):
+                    sb_list, _ = _detect_staff_y_bands_in_system(
+                        image_rgb, inferred_sys_bands[best_sys], sys_geom.n_staves
+                    )
+                    staff_bands_cache[best_sys] = sb_list
+                else:
+                    staff_bands_cache[best_sys] = [(0.1, 0.9)]
+            cur_staff_bands = staff_bands_cache[best_sys]
+            target_st = route_box_to_staff(
+                bb,
+                target_tag,
+                cur_staff_bands,
+                staff_to_part=sys_geom.staff_to_part,
+            )
+            mapped_note = map_box_x_to_note_anchor(
+                bb,
+                sys_geom.notes,
+                sys_geom.measure_x_bounds,
+                sys_geom.measure_durations,
+                target_staff=target_st,
+                prefer_center=(target_tag == "<reh>"),
+                allow_cross_staff_on_empty_bar=(target_tag in ("<tempo>", "<reh>")),
+            )
+            if mapped_note is not None:
+                anchor_nidx = int(mapped_note.nidx)
+                anchor_staff = int(mapped_note.staff_idx)
+                anchor_part = int(mapped_note.part_idx)
+                anchor_measure = int(mapped_note.meas_idx) + 1
+                anchor_onset = float(mapped_note.onset_beats)
+                anchor_x_norm = float(mapped_note.x_norm)
+
+        bekern_tokens = [target_tag]
+        if anchor_nidx is not None:
+            bekern_tokens.append(f"@{anchor_nidx}")
+        bekern_tokens.extend(clean_text.split())
+        bekern_tokens.append(TEXT_SPAN_CLOSE_TOKEN)
+
+        promoted.append(
+            {
+                "cls": cls_name,
+                "tag": target_tag,
+                "text": clean_text,
+                "ocr_conf": _clamp01(float(ocr_conf)),
+                "conf": _clamp01(float(reg.get("conf", 0.0))),
+                "bbox": bb,
+                "orientation_deg": int(reg.get("orientation_deg", 0) or 0),
+                "source": "prose_layout_head_promoted",
+                "musical_anchor": {
+                    "system_index": int(best_sys),
+                    "staff_index": int(anchor_staff),
+                    "part_id": f"P{anchor_part + 1}",
+                    "measure": int(anchor_measure),
+                    "note_index": anchor_nidx,
+                    "onset_beats": float(anchor_onset),
+                    "x_norm": float(anchor_x_norm),
+                    "tag": target_tag,
+                },
+                "bekern_tokens": bekern_tokens,
+            }
+        )
+
+    return promoted
+
+
 __all__ = [
     "OCRBackend",
     "RapidOCRBackend",
@@ -4279,4 +4498,5 @@ __all__ = [
     "route_box_to_staff",
     "map_box_x_to_note_anchor",
     "refine_bekern_with_ocr",
+    "promote_unanchored_prose_boxes",
 ]

@@ -22,9 +22,11 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import contextvars
 from dataclasses import asdict, fields
 import difflib
 import heapq
+import inspect
 import json
 import math
 import os
@@ -35,7 +37,7 @@ import sys
 import tempfile
 import time
 from pathlib import Path
-from typing import Any, Dict, Iterator, List, Optional, Sequence, Tuple, Union
+from typing import Any, Dict, Iterator, List, Mapping, Optional, Sequence, Tuple, Union
 
 from PIL import Image
 import torch
@@ -1372,6 +1374,241 @@ def _expand_decode_out_extra(
     return out
 
 
+_THUMB_KV_CTX: contextvars.ContextVar[Optional[Dict[str, Any]]] = contextvars.ContextVar(
+    "_THUMB_KV_CTX", default=None
+)
+
+
+def _is_scale_id_one(scale_id: Optional[Any]) -> bool:
+    if scale_id is None:
+        return False
+    try:
+        if isinstance(scale_id, torch.Tensor):
+            return int(scale_id.reshape(-1)[0].item()) == 1
+        if isinstance(scale_id, (list, tuple)):
+            return len(scale_id) > 0 and int(scale_id[0]) == 1
+        return int(scale_id) == 1
+    except (TypeError, ValueError, IndexError):
+        return False
+
+
+def _mem_seq_len(mem: Any) -> int:
+    if isinstance(mem, (tuple, list)):
+        if not mem:
+            return 0
+        t = mem[-1]
+        return int(t.shape[1]) if isinstance(t, torch.Tensor) and t.ndim >= 2 else 0
+    if isinstance(mem, torch.Tensor) and mem.ndim >= 2:
+        return int(mem.shape[1])
+    return 0
+
+
+def _slice_mem_seq(mem: Any, k_keep: int) -> Any:
+    if isinstance(mem, tuple):
+        return tuple(t[:, :k_keep] for t in mem)
+    if isinstance(mem, list):
+        return [t[:, :k_keep] for t in mem]
+    if isinstance(mem, torch.Tensor):
+        return mem[:, :k_keep]
+    return mem
+
+
+def _normalize_coords_to_page(
+    rinfo: Mapping[str, Any],
+    k_len: int,
+    device: torch.device,
+    *,
+    y_range_norm: Optional[Any] = None,
+) -> Optional[torch.Tensor]:
+    rc_page = rinfo.get("routed_coords_page")
+    if isinstance(rc_page, torch.Tensor) and rc_page.ndim == 3:
+        return rc_page[:, :k_len, :].to(device=device, dtype=torch.float32)
+    rc = rinfo.get("routed_coords")
+    if not isinstance(rc, torch.Tensor) or rc.ndim != 3:
+        return None
+    rc_s = rc[:, :k_len, :].to(device=device, dtype=torch.float32)
+    grid_hw = rinfo.get("grid_hw") or (2, 2)
+    gh = max(1, int(grid_hw[0]))
+    gw = max(1, int(grid_hw[1]))
+    yn = rc_s[..., 0] / float(max(1, gh - 1))
+    xn = rc_s[..., 1] / float(max(1, gw - 1))
+    if y_range_norm is not None:
+        yr = (
+            y_range_norm.to(device=device, dtype=torch.float32)
+            if isinstance(y_range_norm, torch.Tensor)
+            else torch.as_tensor(y_range_norm, device=device, dtype=torch.float32)
+        )
+        if yr.ndim == 1:
+            y0, y1 = yr[0], yr[1]
+        else:
+            y0 = yr[:, 0].view(-1, 1)
+            y1 = yr[:, 1].view(-1, 1)
+        yn = y0 + yn * (y1 - y0)
+    return torch.stack((yn.clamp(0.0, 1.0), xn.clamp(0.0, 1.0)), dim=-1)
+
+
+def _fuse_thumb_and_band_memory(
+    thumb_pack: Mapping[str, Any],
+    band_mem: Any,
+    band_aux: Any,
+    band_rinfo: Any,
+    *,
+    y_range_norm: Optional[Any] = None,
+) -> Tuple[Any, Any, Dict[str, Any]]:
+    """Concatenate ``[Thumb_mem (scale_id=0) || Band_m_mem (scale_id=1)]`` cleanly.
+
+    Keeps total memory tokens ``<= max_mem_tokens`` (when configured), aligns
+    ``coord_feat``, ``routed_coords_page``, ``enc_valid_mask``, and ``mem_y_norm``,
+    and zeros ``m=0.0`` on all Thumb slots in ``coord_moments_fg`` so
+    ``ca_xy_stats`` remains strictly foreground-band-only.
+    """
+    rinfo_b: Dict[str, Any] = dict(band_rinfo) if isinstance(band_rinfo, Mapping) else {}
+    thumb_mem = thumb_pack.get("mem")
+    thumb_rinfo_raw = thumb_pack.get("router_info")
+    rinfo_t: Dict[str, Any] = dict(thumb_rinfo_raw) if isinstance(thumb_rinfo_raw, Mapping) else {}
+
+    k_thumb = _mem_seq_len(thumb_mem)
+    k_band = _mem_seq_len(band_mem)
+    if k_thumb <= 0 or k_band <= 0:
+        return band_mem, band_aux, rinfo_b
+    if isinstance(thumb_mem, (tuple, list)) != isinstance(band_mem, (tuple, list)):
+        return band_mem, band_aux, rinfo_b
+    if isinstance(thumb_mem, (tuple, list)) and len(thumb_mem) != len(band_mem):
+        return band_mem, band_aux, rinfo_b
+
+    max_mem = thumb_pack.get("max_mem_tokens")
+    k_thumb_eff = k_thumb
+    k_band_eff = k_band
+    if max_mem is not None:
+        max_m = max(1, int(max_mem))
+        if k_thumb_eff + k_band_eff > max_m:
+            # Preserve band tokens first; trim excess from Thumb (fallback trims Band if needed).
+            k_band_eff = min(k_band, max_m)
+            k_thumb_eff = min(k_thumb, max(0, max_m - k_band_eff))
+            if k_thumb_eff == 0:
+                return _slice_mem_seq(band_mem, k_band_eff), band_aux, rinfo_b
+
+    t_mem_s = _slice_mem_seq(thumb_mem, k_thumb_eff)
+    b_mem_s = _slice_mem_seq(band_mem, k_band_eff)
+    if isinstance(b_mem_s, (tuple, list)):
+        fused_mem: Any = tuple(
+            torch.cat([t_lvl.to(device=b_lvl.device, dtype=b_lvl.dtype), b_lvl], dim=1)
+            for t_lvl, b_lvl in zip(t_mem_s, b_mem_s)
+        )
+        ref_t = fused_mem[-1]
+    else:
+        fused_mem = torch.cat([t_mem_s.to(device=b_mem_s.device, dtype=b_mem_s.dtype), b_mem_s], dim=1)
+        ref_t = fused_mem
+
+    B = int(ref_t.shape[0])
+    dev = ref_t.device
+
+    cf_t = rinfo_t.get("coord_feat")
+    cf_b = rinfo_b.get("coord_feat")
+    if isinstance(cf_t, torch.Tensor) and isinstance(cf_b, torch.Tensor):
+        fused_rinfo_cf = torch.cat(
+            [
+                cf_t[:, :k_thumb_eff, :].to(device=dev, dtype=cf_b.dtype),
+                cf_b[:, :k_band_eff, :].to(device=dev, dtype=cf_b.dtype),
+            ],
+            dim=1,
+        )
+        rinfo_b["coord_feat"] = fused_rinfo_cf
+    elif cf_b is not None or cf_t is not None:
+        # Incompatible coord_feat availability between Thumb and Band -> safe band-only fallback.
+        return band_mem, band_aux, dict(band_rinfo) if isinstance(band_rinfo, Mapping) else {}
+
+    t_coords_page = _normalize_coords_to_page(rinfo_t, k_thumb_eff, dev, y_range_norm=None)
+    b_coords_page = _normalize_coords_to_page(rinfo_b, k_band_eff, dev, y_range_norm=y_range_norm)
+    if t_coords_page is not None and b_coords_page is not None:
+        rinfo_b["routed_coords_page"] = torch.cat([t_coords_page, b_coords_page], dim=1)
+    rc_t = rinfo_t.get("routed_coords")
+    rc_b = rinfo_b.get("routed_coords")
+    if isinstance(rc_t, torch.Tensor) and isinstance(rc_b, torch.Tensor):
+        rinfo_b["routed_coords"] = torch.cat(
+            [
+                rc_t[:, :k_thumb_eff, :].to(device=dev, dtype=rc_b.dtype),
+                rc_b[:, :k_band_eff, :].to(device=dev, dtype=rc_b.dtype),
+            ],
+            dim=1,
+        )
+    elif "routed_coords_page" in rinfo_b:
+        rinfo_b["routed_coords"] = rinfo_b["routed_coords_page"]
+
+    vm_t = rinfo_t.get("enc_valid_mask")
+    vm_b = rinfo_b.get("enc_valid_mask")
+    vm_t_eff = (
+        vm_t[:, :k_thumb_eff].to(device=dev, dtype=torch.bool)
+        if isinstance(vm_t, torch.Tensor)
+        else torch.ones((B, k_thumb_eff), device=dev, dtype=torch.bool)
+    )
+    vm_b_eff = (
+        vm_b[:, :k_band_eff].to(device=dev, dtype=torch.bool)
+        if isinstance(vm_b, torch.Tensor)
+        else torch.ones((B, k_band_eff), device=dev, dtype=torch.bool)
+    )
+    fused_vm = torch.cat([vm_t_eff, vm_b_eff], dim=1)
+    rinfo_b["enc_valid_mask"] = fused_vm
+    rinfo_b["enc_valid_len"] = fused_vm.sum(dim=1).to(dtype=torch.long)
+
+    my_t = rinfo_t.get("mem_y_norm")
+    my_b = rinfo_b.get("mem_y_norm")
+    if isinstance(my_t, torch.Tensor) or isinstance(my_b, torch.Tensor):
+        my_t_eff = (
+            my_t[:, :k_thumb_eff].to(device=dev, dtype=torch.float32)
+            if isinstance(my_t, torch.Tensor)
+            else (
+                t_coords_page[..., 0]
+                if t_coords_page is not None
+                else torch.full((B, k_thumb_eff), 0.5, device=dev, dtype=torch.float32)
+            )
+        )
+        my_b_eff = (
+            my_b[:, :k_band_eff].to(device=dev, dtype=torch.float32)
+            if isinstance(my_b, torch.Tensor)
+            else (
+                b_coords_page[..., 0]
+                if b_coords_page is not None
+                else torch.full((B, k_band_eff), 0.5, device=dev, dtype=torch.float32)
+            )
+        )
+        rinfo_b["mem_y_norm"] = torch.cat([my_t_eff, my_b_eff], dim=1)
+
+    band_cm = rinfo_b.get("coord_moments_fg")
+    if isinstance(band_cm, torch.Tensor) and band_cm.ndim == 3:
+        band_cm_s = band_cm[:, :k_band_eff, :].to(device=dev, dtype=torch.float32)
+        thumb_zero_cm = torch.zeros(
+            (int(band_cm_s.shape[0]), k_thumb_eff, int(band_cm_s.shape[2])),
+            device=dev,
+            dtype=band_cm_s.dtype,
+        )
+        rinfo_b["coord_moments_fg"] = torch.cat([thumb_zero_cm, band_cm_s], dim=1)
+
+    rinfo_b["k_thumb"] = int(k_thumb_eff)
+    rinfo_b["k_band"] = int(k_band_eff)
+    rinfo_b["n_out"] = int(k_thumb_eff + k_band_eff)
+    rinfo_b["used_thumb_kv"] = True
+    return fused_mem, band_aux, rinfo_b
+
+
+def _call_encode_image_raw(
+    model: Any,
+    images: torch.Tensor,
+    enc_kwargs: Dict[str, Any],
+) -> Any:
+    """Invoke ``model.encode_image`` filtering optional kwargs only when unsupported."""
+    try:
+        return model.encode_image(images, **enc_kwargs)
+    except TypeError:
+        sig = inspect.signature(model.encode_image)
+        if any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()):
+            raise
+        filtered = {k: v for k, v in enc_kwargs.items() if k in sig.parameters}
+        if len(filtered) == len(enc_kwargs):
+            raise
+        return model.encode_image(images, **filtered)
+
+
 def _encode_image_compat(
     model: Any,
     images: torch.Tensor,
@@ -1381,6 +1618,7 @@ def _encode_image_compat(
     scale_id: Optional[Any] = None,
     y_range_norm: Optional[Any] = None,
     want_ca_xy_stats: bool = False,
+    thumb_kv: Optional[Dict[str, Any]] = None,
 ) -> Any:
     """Call ``model.encode_image`` forwarding ``scale_id`` / ``y_range_norm`` / ``want_ca_xy_stats`` only when provided."""
     enc_kwargs: Dict[str, Any] = dict(
@@ -1401,7 +1639,32 @@ def _encode_image_compat(
             if isinstance(y_range_norm, torch.Tensor)
             else torch.as_tensor(y_range_norm, device=images.device, dtype=torch.float32)
         )
-    return model.encode_image(images, **enc_kwargs)
+    active_thumb = thumb_kv if thumb_kv is not None else _THUMB_KV_CTX.get()
+    if (
+        active_thumb is not None
+        and active_thumb.get("model") is model
+        and _is_scale_id_one(scale_id)
+    ):
+        max_mem = active_thumb.get("max_mem_tokens")
+        k_thumb = int(active_thumb.get("k_thumb", 0) or 0)
+        router = _get_model_router(model)
+        n_bg = int(getattr(router, "n_bg_summary", 0) or 0)
+        band_cap = (int(max_mem) - k_thumb) if max_mem is not None else None
+        cap_ctx = (
+            override_max_mem_tokens(model, band_cap)
+            if (band_cap is not None and band_cap > n_bg)
+            else contextlib.nullcontext()
+        )
+        with cap_ctx:
+            band_mem, band_aux, band_rinfo = _call_encode_image_raw(model, images, enc_kwargs)
+        return _fuse_thumb_and_band_memory(
+            active_thumb,
+            band_mem,
+            band_aux,
+            band_rinfo,
+            y_range_norm=y_range_norm,
+        )
+    return _call_encode_image_raw(model, images, enc_kwargs)
 
 
 def _decode_tokens_step(
@@ -1619,7 +1882,7 @@ def generate_constrained(
         if gen_extra is not None:
             gen_extra.pop("ca_xy_stats", None)
         logits, _, sys_y_step, past_kvs = _decode_tokens_step(
-            model, cur_ids, out_extra=gen_extra, return_sys_y=want_sys_y, **dec_kwargs
+            model, cur_ids, out_extra=gen_extra, return_sys_y=True, **dec_kwargs
         )
         if ca_xy_traces is not None and gen_extra is not None:
             _ca_s = gen_extra.get("ca_xy_stats")
@@ -1961,7 +2224,7 @@ def generate_conf_gated_ilms(
         if orig_extra is not None:
             orig_extra.pop("ca_xy_stats", None)
         logits_o, _, sys_y_step, past_orig = _decode_tokens_step(
-            model, cur_t, out_extra=orig_extra, return_sys_y=want_sys_y, **orig_kwargs
+            model, cur_t, out_extra=orig_extra, return_sys_y=True, **orig_kwargs
         )
         if ca_xy_trace is not None and orig_extra is not None:
             _ca_o = orig_extra.get("ca_xy_stats")
@@ -2616,7 +2879,7 @@ def generate_mtp_spec(
     if init_kvs is None and coord_feat is not None:
         step0_kwargs["coord_feat"] = coord_feat
     logits0, mtp0, sys_y0, past_kvs = _decode_tokens_step(
-        model, bos, out_extra=gen_extra, return_sys_y=want_sys_y, **step0_kwargs
+        model, bos, out_extra=gen_extra, return_sys_y=True, **step0_kwargs
     )
     if ca_xy_traces is not None and gen_extra is not None:
         _ca0 = gen_extra.get("ca_xy_stats")
@@ -2742,7 +3005,7 @@ def generate_mtp_spec(
                         model,
                         prefill_ids,
                         out_extra=prefill_extra,
-                        return_sys_y=want_sys_y,
+                        return_sys_y=True,
                         memory=None,
                         return_mtp=False,
                         past_kvs=kv0,
@@ -2827,7 +3090,7 @@ def generate_mtp_spec(
             model,
             verify_ids,
             out_extra=gen_extra,
-            return_sys_y=want_sys_y,
+            return_sys_y=True,
             memory=None,
             return_mtp=(n_mtp > 0),
             past_kvs=past_kvs,
@@ -3190,7 +3453,7 @@ def generate_beam(
         if base_extra_b is not None:
             base_extra_b.pop("ca_xy_stats", None)
         logits0, _, sys_y0, past_kvs0 = _decode_tokens_step(
-            model, bos_b, out_extra=base_extra_b, return_sys_y=want_sys_y, **prefill_kwargs
+            model, bos_b, out_extra=base_extra_b, return_sys_y=True, **prefill_kwargs
         )
         s0_val: Optional[float] = (
             float(sys_y0[0, -1].item())
@@ -3276,7 +3539,7 @@ def generate_beam(
                     model,
                     cur_ids,
                     out_extra=beam_extra,
-                    return_sys_y=want_sys_y,
+                    return_sys_y=True,
                     memory=None,
                     return_mtp=False,
                     past_kvs=past_kvs,
@@ -4383,6 +4646,8 @@ def _decode_single_view(
                 )
                 if want_ca_xy_stats:
                     _rw_kwargs["want_ca_xy_stats"] = True
+                if _THUMB_KV_CTX.get() is not None:
+                    _rw_kwargs["encode_fn"] = lambda im, **kw: _encode_image_compat(model, im, **kw)
                 seq, _rw_st = bar_kv_rewind.generate_with_bar_kv_rewind(
                     model,
                     img_t,
@@ -4802,6 +5067,7 @@ def decode_two_gear_page(
     ilms_conf_thr: float = 0.85,
     mem_blank: Optional[Any] = None,
     prev_state: Optional[str] = None,
+    use_thumb_kv: bool = True,
 ) -> Dict[str, Any]:
     """Two-Gear page decoder using gutter-partitioned Mode-A / Mode-B band planning & stitching."""
     max_dim = int(getattr(args, "max_dim", 1536) or 1536)
@@ -4909,6 +5175,59 @@ def decode_two_gear_page(
     last_aux_out: Dict[str, Any] = {}
     lps: List[float] = []
 
+    thumb_pack: Optional[Dict[str, Any]] = None
+    if bool(use_thumb_kv) and callable(getattr(model, "encode_image", None)):
+        router_tg = _get_model_router(model)
+        n_bg_tg = int(getattr(router_tg, "n_bg_summary", 0) or 0)
+        raw_max_mem = getattr(router_tg, "max_mem_tokens", None)
+        if raw_max_mem is None:
+            raw_max_mem = getattr(cfg, "max_mem_tokens", None)
+        if raw_max_mem is None:
+            raw_max_mem = getattr(getattr(model, "cfg", None), "max_mem_tokens", None)
+        max_mem_tg = int(raw_max_mem) if raw_max_mem is not None else None
+        thumb_k_cap = (
+            min(512, max(n_bg_tg + 1, max_mem_tg // 2))
+            if max_mem_tg is not None
+            else 512
+        )
+        can_fit_thumb = (
+            max_mem_tg is None
+            or (max_mem_tg > max(1, 2 * n_bg_tg) and thumb_k_cap > n_bg_tg and (max_mem_tg - thumb_k_cap) > n_bg_tg)
+        )
+        if can_fit_thumb:
+            try:
+                thumb_pil = band_tiler.make_global_thumbnail(work_rgb, max_dim=512)
+                if thumb_pil.mode != "RGB":
+                    thumb_pil = thumb_pil.convert("RGB")
+                thumb_t = uni_omr._pil_to_chw_tensor(thumb_pil).unsqueeze(0).to(device)
+                amp_ctx = (
+                    torch.autocast(device_type="cuda", dtype=torch.bfloat16)
+                    if use_bf16
+                    else contextlib.nullcontext()
+                )
+                with torch.no_grad(), amp_ctx, override_max_mem_tokens(model, thumb_k_cap):
+                    mem_t, aux_t, rinfo_t = model.encode_image(
+                        thumb_t,
+                        return_aux=bool(getattr(model, "sys_count_head", None) is not None),
+                        scale_id=torch.zeros(1, dtype=torch.long, device=device),
+                    )
+                del thumb_t
+                k_thumb = _mem_seq_len(mem_t)
+                if k_thumb > thumb_k_cap:
+                    mem_t = _slice_mem_seq(mem_t, thumb_k_cap)
+                    k_thumb = thumb_k_cap
+                if k_thumb > 0:
+                    thumb_pack = {
+                        "model": model,
+                        "mem": mem_t,
+                        "aux_enc": aux_t,
+                        "router_info": rinfo_t if isinstance(rinfo_t, Mapping) else {},
+                        "k_thumb": int(k_thumb),
+                        "max_mem_tokens": max_mem_tg,
+                    }
+            except (AttributeError, NotImplementedError, TypeError):
+                thumb_pack = None
+
     for b in plan.bands:
         band_prev_state = (
             band_tiler.slice_prev_state_for_band(prev_state, b.staff_start, b.staff_end)
@@ -4930,28 +5249,33 @@ def decode_two_gear_page(
         if band_prev_state:
             b_aux["prev_state"] = band_prev_state
         band_y_range = [float(b.y0) / float(page_h_px), float(b.y1) / float(page_h_px)]
-        seq, mtp_stats, elapsed, mean_lp = _decode_single_view(
-            model=model,
-            cfg=cfg,
-            img_t=img_t,
-            args=args,
-            device=device,
-            use_bf16=use_bf16,
-            beam_size=beam_size,
-            beam_length_penalty=beam_length_penalty,
-            measure_beam_size=measure_beam_size,
-            measure_beam_cap=measure_beam_cap,
-            measure_beam_lp=measure_beam_lp,
-            measure_beam_max_window=measure_beam_max_window,
-            compute_logprob=compute_logprob,
-            ilms_alpha=ilms_alpha,
-            ilms_conf_thr=ilms_conf_thr,
-            mem_blank=mem_blank,
-            aux_out=b_aux,
-            scale_id=1,
-            y_range_norm=band_y_range,
-            want_ca_xy_stats=True,
-        )
+        _thumb_tok = _THUMB_KV_CTX.set(thumb_pack) if thumb_pack is not None else None
+        try:
+            seq, mtp_stats, elapsed, mean_lp = _decode_single_view(
+                model=model,
+                cfg=cfg,
+                img_t=img_t,
+                args=args,
+                device=device,
+                use_bf16=use_bf16,
+                beam_size=beam_size,
+                beam_length_penalty=beam_length_penalty,
+                measure_beam_size=measure_beam_size,
+                measure_beam_cap=measure_beam_cap,
+                measure_beam_lp=measure_beam_lp,
+                measure_beam_max_window=measure_beam_max_window,
+                compute_logprob=compute_logprob,
+                ilms_alpha=ilms_alpha,
+                ilms_conf_thr=ilms_conf_thr,
+                mem_blank=mem_blank,
+                aux_out=b_aux,
+                scale_id=1,
+                y_range_norm=band_y_range,
+                want_ca_xy_stats=True,
+            )
+        finally:
+            if _thumb_tok is not None:
+                _THUMB_KV_CTX.reset(_thumb_tok)
         seq_ids = seq[0].detach().cpu().tolist()
         del img_t, seq
         b_toks = decode_uni_compat(
@@ -5063,6 +5387,8 @@ def decode_two_gear_page(
             "n_staves": len(staff_centers),
             "band_effective_sps": [round(float(v), 2) for v in band_effective_sps],
             "min_effective_sp": round(min(band_effective_sps), 2) if band_effective_sps else None,
+            "used_thumb_kv": bool(thumb_pack is not None),
+            "thumb_k_tokens": int(thumb_pack["k_thumb"]) if thumb_pack is not None else 0,
         },
     }
 

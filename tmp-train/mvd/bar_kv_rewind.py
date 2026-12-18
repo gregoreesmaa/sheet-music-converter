@@ -29,7 +29,7 @@ import copy
 import math
 import time
 from dataclasses import dataclass, field
-from typing import Any, Dict, Iterator, List, Optional, Sequence, Set, Tuple
+from typing import Any, Callable, Dict, Iterator, List, Optional, Sequence, Set, Tuple
 
 import torch
 import torch.nn.functional as F
@@ -2050,6 +2050,7 @@ def generate_with_bar_kv_rewind(
     scale_id: Optional[Any] = None,
     y_range_norm: Optional[Any] = None,
     want_ca_xy_stats: bool = False,
+    encode_fn: Optional[Callable[..., Any]] = None,
 ) -> Tuple[torch.Tensor, Dict[str, Any]]:
     """KV-cached greedy decoding with bar-level verifier-triggered ``past_kvs`` rewind.
 
@@ -2095,7 +2096,8 @@ def generate_with_bar_kv_rewind(
         )
         enc_kwargs["y_range_norm"] = _y_range_t
         blank_enc_kwargs["y_range_norm"] = _y_range_t
-    mem, aux_enc, router_info = model.encode_image(images, **enc_kwargs)
+    _enc_fn = encode_fn if encode_fn is not None else model.encode_image
+    mem, aux_enc, router_info = _enc_fn(images, **enc_kwargs)
     coord_feat = router_info.get("coord_feat")
     past_kvs: Any = model.precompute_cross_kv(mem, coord_feat=coord_feat)
     base_out_extra = _init_rewind_out_extra(model, router_info, device, aux_enc=aux_enc)
