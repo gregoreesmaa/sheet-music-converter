@@ -9194,7 +9194,7 @@ def build_post_sft_rlvr_args(
     )
 
     # Disable SFT-only KD teacher, online HPO, online JIT render, prefix corruption,
-    # and SFT cooldown regularization decay during post-SFT RLVR
+    # JEPA auxiliary head, and SFT cooldown regularization decay during post-SFT RLVR
     # (rlvr_ref_model already anchors reverse KL to the exact SFT EMA checkpoint, and
     # online JIT render collapses rollout variance & grad norms ~4x on short RLVR horizons).
     rlvr_args.teacher_ckpt = None
@@ -9202,6 +9202,7 @@ def build_post_sft_rlvr_args(
     rlvr_args.online_hpo_every = 0
     rlvr_args.online_jit_render = False
     rlvr_args.prefix_corrupt_prob = 0.0
+    rlvr_args.jepa_prob = 0.0
     rlvr_args.reg_cooldown_decay = False
     rlvr_args.ema_milestone_steps = ""
     if float(getattr(rlvr_args, "rlvr_temp", 0.0) or 0.0) < 0.85:

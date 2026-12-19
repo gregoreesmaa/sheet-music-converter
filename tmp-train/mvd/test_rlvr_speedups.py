@@ -337,11 +337,12 @@ def test_straggler_early_exit_empty_bar_loop(monkeypatch: pytest.MonkeyPatch) ->
 
 def test_build_post_sft_rlvr_args_and_iter39_recipe_defaults(tmp_path: Path) -> None:
     """Verify build_post_sft_rlvr_args defaults and iter39 --post-sft-rlvr-steps 200."""
-    base_low = _parse(["--preset", "tiny", "--save-every-minutes", "5.0", "--out-dir", str(tmp_path)])
-    rlvr_low = tv2.build_post_sft_rlvr_args(base_low, tmp_path / "ema.pt")
-    assert rlvr_low.save_every_minutes == pytest.approx(15.0)
-    assert rlvr_low.rlvr_micros_per_step == 2
-    assert rlvr_low.rlvr_max_len == 1536
+    base_low = _parse(["--preset", "tiny", "--save-every-minutes", "5.0", "--jepa-prob", "0.15", "--out-dir", str(tmp_path)])
+    rlvr_args = tv2.build_post_sft_rlvr_args(base_low, tmp_path / "ema.pt")
+    assert rlvr_args.save_every_minutes == pytest.approx(15.0)
+    assert rlvr_args.rlvr_micros_per_step == 2
+    assert rlvr_args.rlvr_max_len == 1536
+    assert rlvr_args.jepa_prob == 0.0
 
     base_high = _parse(["--preset", "tiny", "--save-every-minutes", "25.0", "--out-dir", str(tmp_path)])
     rlvr_high = tv2.build_post_sft_rlvr_args(base_high, tmp_path / "ema.pt")
