@@ -116,6 +116,16 @@ resolves to the WSL stub and fails. Each crate also runs standalone —
   `.agents/skills/optimize-training-perf/SKILL.md` and pass the 20-step perf
   gate (`GPU util >= 85%`, `data-wait <= 15%`, Windows 4080S `VRAM <= 13.8 GB`)
   plus the numerical/gradient Parity Gate before launching.
+- **Mandatory Async Process Sanity Monitoring:** Whenever you start ANY
+  asynchronous / background process (training, post-SFT RLVR, head refresh,
+  evaluation, data harvest, export, or build), you MUST actively monitor it
+  early and periodically (via `NotificationTimeoutSeconds` or scheduled sanity
+  checks — never "fire and forget" overnight) for: (a) **throughput / step
+  speed** (catch pathological slowdowns like 120 s/step RLVR within the first
+  few minutes, not 6 hours later), (b) **loss / reward / gradient-norm
+  convergence** (catch NaN/Inf, flat/diverging loss, or saturated reward
+  plateaus early), and (c) **errors, stalls, OOMs, or excessive autosave/I/O
+  thrash**. Intervene immediately if any metric is unhealthy or plateaued.
 - **Training data variance & 19c–21c era coverage (MANDATORY):** Every new
   training dataset, synthetic-HW batch, real-HW harvest, or printed re-render
   MUST satisfy [`VARIANCE.md`](VARIANCE.md) (**`VARIANCE.md v5`** 10D variance
