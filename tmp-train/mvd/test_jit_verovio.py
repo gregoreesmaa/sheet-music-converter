@@ -1355,3 +1355,184 @@ def test_v65_verovio_publisher_fingerprints_and_expanded_options_zero_warnings(
     assert "Warning" not in combined and "Error" not in combined and "Unknown" not in combined, (
         f"Verovio emitted warnings/errors on v6.5 publisher fingerprints:\n{combined}"
     )
+
+
+def test_verovio_small_scores_exclude_conductor_a3_presets() -> None:
+    """1-11 staff scores must never pick A3_Portrait/A3_Landscape (prevents 21-bar 1-system cramming)."""
+    reg = jit_verovio.FontRegistry(fonts_root=None)
+    for n_st in (1, 2, 4, 8, 11):
+        for seed in range(1, 80):
+            opts, aux = jit_verovio.sample_verovio_options(
+                random.Random(seed), font_registry=reg, n_staves=n_st
+            )
+            assert aux["page_preset"] not in jit_verovio.VEROVIO_CONDUCTOR_A3_PRESETS, (
+                f"n_staves={n_st} unexpectedly picked conductor preset {aux['page_preset']}"
+            )
+            assert opts["scaleToPageSize"] is False
+    # 20+ staff conductor scores still exclusively pick A3 presets
+    for seed in range(1, 20):
+        opts, aux = jit_verovio.sample_verovio_options(
+            random.Random(seed), font_registry=reg, n_staves=24
+        )
+        assert aux["page_preset"] in jit_verovio.VEROVIO_CONDUCTOR_A3_PRESETS
+        assert opts["scaleToPageSize"] is True
+
+
+def test_verovio_always_includes_leipzig_and_bravura_for_chord_accidentals(tmp_path: Path) -> None:
+    """Leipzig and Bravura SMuFL files must always be passed to resvg_py so U+EA64 never falls back to a wedge."""
+    fake_leipzig = tmp_path / "Leipzig.otf"
+    fake_bravura = tmp_path / "Bravura.otf"
+    fake_leland = tmp_path / "Leland.otf"
+    fake_gootville = tmp_path / "Gootville.otf"
+    fake_cardo = tmp_path / "Cardo-Regular.ttf"
+    fake_gentium = tmp_path / "GentiumPlus-Regular.ttf"
+    for fp in (fake_leipzig, fake_bravura, fake_leland, fake_gootville, fake_cardo, fake_gentium):
+        fp.write_bytes(b"")
+
+    reg = jit_verovio.FontRegistry(
+        fonts_root=tmp_path,
+        staged_smufl_files=(fake_leipzig, fake_bravura, fake_leland, fake_gootville),
+        text_standard=(
+            jit_verovio.TextFontFamily(family="Cardo", category="text_standard", files=(fake_cardo,)),
+            jit_verovio.TextFontFamily(family="Gentium Plus", category="text_standard", files=(fake_gentium,)),
+        ),
+    )
+    for seed in range(1, 40):
+        opts, aux = jit_verovio.sample_verovio_options(random.Random(seed), font_registry=reg, n_staves=2)
+        stems = {Path(p).stem.lower() for p in aux["font_files"]}
+        assert "leipzig" in stems, f"seed={seed} font={opts['font']} missing Leipzig.otf"
+        assert "bravura" in stems, f"seed={seed} font={opts['font']} missing Bravura.otf"
+        assert "Gentium Plus" in opts["svgCss"] or aux["text_roles"]["harm"] == "Gentium Plus"
+
+
+def test_verovio_rejects_guitar_tab_and_async_routes_tab_away(tmp_path: Path) -> None:
+    """Verovio must reject <sign>TAB</sign> by default, and async_jit_renderer must route TAB away from Verovio."""
+    import async_jit_renderer as ajr
+
+    tab_xml = tmp_path / "guitar_tab.musicxml"
+    tab_xml.write_text(
+        '<?xml version="1.0" encoding="UTF-8"?>\n'
+        '<score-partwise version="3.1">\n'
+        '  <part-list><score-part id="P1"><part-name>Guitar</part-name></score-part></part-list>\n'
+        '  <part id="P1">\n'
+        '    <measure number="1"><attributes><divisions>1</divisions>'
+        '<time><beats>4</beats><beat-type>4</beat-type></time>'
+        '<clef><sign>TAB</sign><line>5</line></clef></attributes>'
+        '<note><pitch><step>E</step><octave>3</octave></pitch><duration>4</duration><type>whole</type></note>'
+        '</measure>\n'
+        '    <measure number="2"><note><pitch><step>A</step><octave>3</octave></pitch>'
+        '<duration>4</duration><type>whole</type></note></measure>\n'
+        '  </part>\n'
+        '</score-partwise>\n',
+        encoding="utf-8",
+    )
+    assert jit_verovio.xml_has_tab_clef(tab_xml) is True
+    assert ajr._entry_has_tab_clef({"path": str(tab_xml)}) is True
+    out_png = tmp_path / "tab_vrv.png"
+    assert jit_verovio.render_verovio_page_v2({"path": str(tab_xml)}, out_png, seed=7) is None
+    assert not out_png.exists()
+
+    # Verify _render_symbol_soup_item routes TAB away from Verovio when verovio is initially chosen
+    called: list[str] = []
+    orig_select = ajr.select_symbol_soup_renderer
+    orig_build = ajr._build_symbol_soup_entry
+    orig_vrv = ajr.render_verovio_page
+    orig_hw = ajr.render_hw_sim_page
+    try:
+        ajr.select_symbol_soup_renderer = lambda *a, **kw: "verovio"  # type: ignore[assignment]
+        ajr._build_symbol_soup_entry = lambda **kw: {  # type: ignore[assignment]
+            "path": str(tab_xml),
+            "format": "musicxml",
+            "source": "jit_symbol_soup",
+            "symbol_soup_meta": {"n_bars": 2, "n_staves": 1, "clefs": ["staff-guitar-tab"], "features": ["staff-guitar-tab"]},
+        }
+        ajr.render_verovio_page = lambda *a, **kw: called.append("verovio") or None  # type: ignore[assignment]
+        ajr.render_hw_sim_page = lambda *a, **kw: (called.append("hw_sim") or {"renderer": "hw_sim", "meta": {}})  # type: ignore[assignment]
+        item, _ = ajr._render_symbol_soup_item(
+            rng=random.Random(1),
+            out_png=tmp_path / "routed.png",
+            draw_seed=1,
+            draw_idx=0,
+            aser_bin=jit_verovio.DEFAULT_ASER_BIN,
+            timeout_sec=10.0,
+            allow_hw=True,
+            allow_verovio=True,
+            allow_musescore=False,
+            era_styles=None,
+            modern_preset_names=None,
+            ms_bin=None,
+        )
+        assert item is not None and item["renderer"] == "hw_sim"
+        assert called == ["hw_sim"], f"Expected TAB to bypass verovio and route to hw_sim, got {called}"
+    finally:
+        ajr.select_symbol_soup_renderer = orig_select  # type: ignore[assignment]
+        ajr._build_symbol_soup_entry = orig_build  # type: ignore[assignment]
+        ajr.render_verovio_page = orig_vrv  # type: ignore[assignment]
+        ajr.render_hw_sim_page = orig_hw  # type: ignore[assignment]
+
+
+def test_multipage_symbol_soup_single_page_gt_slicing(tmp_path: Path) -> None:
+    """Multi-page Symbol Soup scores must slice bekern GT strictly to visible on-page bars (0 off-page leakage)."""
+    import async_jit_renderer as ajr
+    import jit_symbol_soup as jss
+
+    if not jit_verovio.DEFAULT_ASER_BIN.is_file():
+        pytest.skip("assembly-serialize release binary not built")
+
+    # Find a non-TAB 44-bar 2-staff symbol_soup score
+    xml_str = None
+    soup_meta = None
+    for s in range(100, 140):
+        x, m = jss.generate_symbol_soup_musicxml(random.Random(s), n_bars=44, n_staves=2, include_jazz_chords=True)
+        if "<sign>TAB</sign>" not in x:
+            xml_str, soup_meta = x, m
+            break
+    assert xml_str is not None and soup_meta is not None
+    xml_p = tmp_path / "soup44.musicxml"
+    xml_p.write_text(xml_str, encoding="utf-8")
+    entry = {
+        "path": str(xml_p),
+        "format": "musicxml",
+        "source": "jit_symbol_soup",
+        "era": "20c_21c",
+        "symbol_soup_meta": soup_meta,
+    }
+
+    def _count_bekern_measures(bek: str) -> int:
+        return sum(
+            1
+            for s in bek.split("<sys>")
+            for tok in s.split()
+            if tok == "bar" or tok.startswith("bar-")
+        )
+
+    # 1. Verovio multi-page render (pick a seed that produces >=2 pages)
+    vrv_item = None
+    for seed in range(10, 40):
+        cand = ajr.render_verovio_page(entry, tmp_path / f"vrv_{seed}.png", seed=seed)
+        if cand is not None and int(cand["meta"].get("n_pages", 1)) >= 2:
+            vrv_item = cand
+            break
+    assert vrv_item is not None, "Expected >=2-page Verovio render on 44-bar symbol_soup score"
+    v_meta = vrv_item["meta"]
+    assert v_meta["total_xml_measures"] == 44
+    assert 1 <= v_meta["n_page_measures"] < 44
+    assert _count_bekern_measures(vrv_item["bekern"]) == v_meta["n_page_measures"]
+
+    # 2. hw_sim single-page render on 44-bar score
+    hw_item = ajr.render_hw_sim_page(entry, tmp_path / "hw.png", seed=42, draw_idx=0)
+    assert hw_item is not None
+    h_meta = hw_item["meta"]
+    assert h_meta["total_xml_measures"] == 44
+    assert 1 <= h_meta["n_page_measures"] < 44
+    assert _count_bekern_measures(hw_item["bekern"]) == h_meta["n_page_measures"]
+
+    # 3. MuseScore multi-page render (if MuseScore 4 binary is installed)
+    if ajr.detect_musescore_bin() is not None:
+        ms_item = ajr.render_musescore_page(entry, tmp_path / "ms.png", seed=42)
+        assert ms_item is not None
+        m_meta = ms_item["meta"]
+        assert m_meta["total_xml_measures"] == 44
+        assert m_meta["n_pages"] >= 2
+        assert 1 <= m_meta["n_page_measures"] < 44
+        assert _count_bekern_measures(ms_item["bekern"]) == m_meta["n_page_measures"]

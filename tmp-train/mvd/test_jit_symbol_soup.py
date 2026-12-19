@@ -20,6 +20,7 @@ if str(MVD_DIR) not in sys.path:
     sys.path.insert(0, str(MVD_DIR))
 
 import async_jit_renderer as ajr
+import bekern_full as bf
 import iter_recipe
 import jit_symbol_soup as jss
 import train_uni_v2
@@ -35,7 +36,7 @@ ASER_BIN = (
 
 
 def _assert_exact_measure_beat_sums(xml_str: str) -> None:
-    """Verify every measure in every part has exact duration == beats * (divisions * 4 / beat_type)."""
+    """Verify every measure in every part has exact MusicXML voice/cursor beat sums."""
     root = ET.fromstring(xml_str)
     parts = root.findall("part")
     assert len(parts) >= 1
@@ -59,16 +60,37 @@ def _assert_exact_measure_beat_sums(xml_str: str) -> None:
                         beats = int(b_el.text)
                         beat_type = int(bt_el.text)
             expected = beats * (divisions * 4 // beat_type)
-            total = 0
-            for note in m.findall("note"):
-                if note.find("chord") is not None:
-                    continue
-                dur_el = note.find("duration")
-                assert dur_el is not None and dur_el.text is not None
-                total += int(dur_el.text)
-            assert total == expected, (
-                f"Measure {m.attrib.get('number')} beat sum mismatch: got {total}, expected {expected}"
-            )
+            is_pickup = m.attrib.get("implicit") == "yes"
+            cursor = 0
+            max_cursor = 0
+            for child in m:
+                if child.tag == "note":
+                    if child.find("grace") is not None or child.find("chord") is not None:
+                        continue
+                    dur_el = child.find("duration")
+                    assert dur_el is not None and dur_el.text is not None
+                    cursor += int(dur_el.text)
+                    if cursor > max_cursor:
+                        max_cursor = cursor
+                elif child.tag == "backup":
+                    dur_el = child.find("duration")
+                    assert dur_el is not None and dur_el.text is not None
+                    cursor -= int(dur_el.text)
+                    assert cursor >= 0, f"Measure {m.attrib.get('number')} negative cursor after <backup>"
+                elif child.tag == "forward":
+                    dur_el = child.find("duration")
+                    assert dur_el is not None and dur_el.text is not None
+                    cursor += int(dur_el.text)
+                    if cursor > max_cursor:
+                        max_cursor = cursor
+            if is_pickup:
+                assert 0 < max_cursor <= expected, (
+                    f"Pickup measure {m.attrib.get('number')} out of range: got {max_cursor}, expected <= {expected}"
+                )
+            else:
+                assert max_cursor == expected and cursor == expected, (
+                    f"Measure {m.attrib.get('number')} beat sum mismatch: cursor={cursor}, max={max_cursor}, expected={expected}"
+                )
 
 
 def test_symbol_soup_determinism() -> None:
@@ -76,8 +98,8 @@ def test_symbol_soup_determinism() -> None:
     xml2, meta2 = jss.generate_symbol_soup_musicxml(random.Random(12345))
     assert xml1 == xml2
     assert meta1 == meta2
-    assert 12 <= len(meta1["features"]) <= 18
-    assert len(jss.FEATURE_FAMILIES) == 11
+    assert 18 <= len(meta1["features"]) <= 40
+    assert len(jss.FEATURE_FAMILIES) == 18
 
 
 def test_symbol_soup_sparse_and_dense_regimes() -> None:
@@ -115,10 +137,10 @@ def test_symbol_soup_40_pages_assembly_serialize_bekern_full(tmp_path: Path) -> 
     seen_regimes = set()
     all_xml_blobs: list[str] = []
 
-    for idx in range(40):
+    for idx in range(60):
         xml_str, meta = jss.generate_symbol_soup_musicxml(random.Random(1000 + idx))
         _assert_exact_measure_beat_sums(xml_str)
-        assert 12 <= len(meta["features"]) <= 18
+        assert 18 <= len(meta["features"]) <= 40
         seen_regimes.add(meta["length_regime"])
         all_xml_blobs.append(xml_str)
         for fam, feats in meta["families"].items():
@@ -474,3 +496,88 @@ def test_symbol_soup_mixed_g2_and_perc_3line_no_part1_clef_bleed(tmp_path: Path)
             break
 
     assert len(tested_seeds) >= 1, "Failed to find seed with ['clef-G2', 'staff-perc-3line'] + slash-*"
+
+
+def test_symbol_soup_200_seeds_full_bekern_coverage_and_uniformity(tmp_path: Path) -> None:
+    """Empirically verify 100% coverage of all musical & text bekern_full families
+    and balanced sampling across 200 seeds with 0 assembly-serialize & 0 encoder errors."""
+    import collections
+
+    assert ASER_BIN.is_file(), f"assembly-serialize binary not found at {ASER_BIN}"
+    bf_vocab = set(bf.FULL_TOKEN_TO_ID.keys())
+    tok_counts: collections.Counter[str] = collections.Counter()
+
+    for seed in range(200):
+        xml_str, meta = jss.generate_symbol_soup_musicxml(seed)
+        _assert_exact_measure_beat_sums(xml_str)
+        xml_path = tmp_path / f"cov_{seed}.musicxml"
+        xml_path.write_text(xml_str, encoding="utf-8")
+        res = subprocess.run(
+            [
+                str(ASER_BIN),
+                "bekern",
+                "--input",
+                str(xml_path),
+                "--out",
+                str(tmp_path),
+                "--stem",
+                f"cov_{seed}",
+                "--measures",
+                f"1..{meta['n_bars']}",
+                "--full",
+            ],
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        assert res.returncode == 0, f"assembly-serialize failed on seed {seed}: {res.stderr}"
+        bek_txt = (tmp_path / f"cov_{seed}-bekern.txt").read_text(encoding="utf-8")
+        enc = bf.encode_bekern_full_sequence(bek_txt, add_bos_eos=False)
+        for tid in enc["music_ids"]:
+            tok_counts[bf.FULL_ID_TO_TOKEN[tid]] += 1
+        for msp in enc["text_span_meta"]:
+            for t in msp["text"].split():
+                if t in bf_vocab:
+                    tok_counts[t] += 1
+
+    # 100% coverage across every musical, structural, and text-placement family
+    required_families: dict[str, list[str]] = {
+        "keys": [f"key{k:+d}" for k in range(-7, 8)],
+        "clefs": [t for t in bf_vocab if t.startswith("clef-")],
+        "dynamics": [t for t in bf_vocab if t.startswith("dyn-")],
+        "hairpins": [t for t in bf_vocab if t.startswith("hairpin-") and t not in ("hairpin-cresc-start", "hairpin-dim-start", "hairpin-stop")],
+        "slurs": [f"slur-{n}-{d}" for n in (1, 2, 3, 4) for d in ("open", "close")],
+        "pedals": ["pedal-start", "pedal-change", "pedal-stop", "pedal-sost-open", "pedal-sost-close", "pedal-uc-open", "pedal-uc-close"],
+        "ottavas": ["ottava-8va", "ottava-8vb", "ottava-stop", "15ma-open", "15ma-close", "15mb-open", "15mb-close"],
+        "barlines": ["bar", "bar-double", "bar-light-heavy", "bar-repeat-left", "bar-repeat-right"],
+        "noteheads": ["nh-x", "nh-diamond", "nh-slash", "nh-triangle", "nh-circle-x", "nh-square"],
+        "stems_beams": ["stem-up", "stem-down", "beam-start", "beam-cont", "beam-end", "beam-hook-l", "beam-hook-r"],
+        "durations": ["breve", "whole", "half", "quarter", "eighth", "16th", "32nd", "64th", "128th"],
+        "pitches_oct_acc": list("ABCDEFG") + [str(o) for o in range(9)] + ["a-2", "a-1", "a0", "a1", "a2", "q#", "qb", "3q#", "3qb", "acc-caut", "acc-paren"],
+        "rests_ties_graces": ["rest", "bar-rest", "<multirest>", "<pickup>", "tie-start", "tie-stop", "grace", "grace-slash", "dot", "cue", "<chord>", "tup-open", ":", "tup-close"],
+        "articulations_ornaments": [
+            "stacc", "accent", "tenuto", "fermata", "marcato", "art-staccatissimo", "art-soft-accent",
+            "art-trill", "trill-line-open", "trill-line-close", "gliss-open", "gliss-close",
+            "mordent-up", "mordent-lo", "turn", "turn-inv", "tremolo-1", "tremolo-2", "tremolo-3", "tremolo-2n",
+            "art-arpeggiate", "arp-up", "arp-down", "arp-non", "art-up-bow", "art-down-bow", "harmonics", "breath", "caesura",
+            "fing-1", "fing-2", "fing-3", "fing-4", "fing-5",
+        ],
+        "navigation_mrep_volta": ["D.C.", "D.S.", "Segno", "Coda", "Fine", "mrep-1", "mrep-2", "mrep-4", "volta-1", "volta-2", "<slash-start>", "<slash-stop>"],
+        "staff_tab_perc": ["lines-1", "lines-2", "lines-3", "lines-4", "lines-6", "tuning-guitar-std", "tuning-lute-ren", "unpitched", "bend", "hopo"] + [f"str-{i}" for i in range(1, 7)] + [f"fret-{i}" for i in range(25)],
+        "poly_group_struct": ["<group>", "brace", "bracket", "barline", "<part>", "<staff-def>", "<staff>", "<staff-hidden>", "<transpose>", "<inst-change>", "voice-1", "voice-2", "voice-3", "voice-4", "xstaff-1", "xstaff-2"],
+        "text_and_lyrics": ["<harm>", "<tempo>", "<dir>", "<reh>", "<fb>", "<part_name>", "</text_span>", "<sys_lyr>", "lyr-beg", "lyr-mid", "lyr-end", "lyr-ext"] + [f"v={i}" for i in range(1, 9)],
+        "meters": [t for t in bf_vocab if t.startswith("time-")],
+    }
+    for fam_name, toks in required_families.items():
+        missing = [t for t in toks if tok_counts[t] == 0]
+        assert not missing, f"Family {fam_name!r} missing {len(missing)}/{len(toks)} tokens: {missing}"
+
+    # Verify balanced uniformity on key equal-chance families (max/min ratio bounded)
+    for fam_name in ("dynamics", "microtones_check"):
+        if fam_name == "microtones_check":
+            vals = [tok_counts[t] for t in ("q#", "qb", "3q#", "3qb")]
+        else:
+            vals = [tok_counts[t] for t in required_families[fam_name]]
+        assert min(vals) >= 15, f"{fam_name} underrepresented: min={min(vals)}"
+        assert max(vals) / min(vals) <= 3.0, f"{fam_name} skewed: min={min(vals)}, max={max(vals)}"
+

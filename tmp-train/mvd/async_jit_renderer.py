@@ -39,6 +39,7 @@ import os
 from pathlib import Path
 import queue
 import random
+import re
 import shutil
 import subprocess
 import sys
@@ -1156,6 +1157,9 @@ def render_hw_sim_page(
     elapsed_ms = (time.perf_counter() - t0) * 1000.0
     handoff_meta = dict(gt.get("handoff_meta") or {})
     prose_boxes = gt.get("prose_boxes")
+    hw_sys_spans = [[int(s["measure_start"]) + 1, int(s["measure_end"])] for s in nonblank]
+    hw_page_span = [hw_sys_spans[0][0], hw_sys_spans[-1][1]] if hw_sys_spans else [0, 0]
+    hw_page_measures = int(sum(max(0, em - sm + 1) for sm, em in hw_sys_spans))
     return _attach_micro_v6({
         "image_path": str(out_png),
         "bekern": full_page_bekern,
@@ -1181,6 +1185,11 @@ def render_hw_sim_page(
             "dpi_bucket": dpi_bucket,
             "width_px": w_out,
             "height_px": h_out,
+            "n_systems": len(hw_sys_spans),
+            "system_measure_spans": hw_sys_spans,
+            "page_measure_span": hw_page_span,
+            "n_page_measures": hw_page_measures,
+            "total_xml_measures": int(n_measures),
             "handoff_meta": handoff_meta,
             "seed": int(seed),
             "use_scorestroke_vectors": bool(use_scorestroke),
@@ -1614,6 +1623,11 @@ def render_musescore_batch(
                             "dpi_bucket": int(res.get("dpi", 250)),
                             "page_index": int(pos_i + 1),
                             "n_pages": len(pages),
+                            "n_systems": len(spans),
+                            "system_measure_spans": [[int(sm), int(em)] for sm, em in spans],
+                            "page_measure_span": [int(spans[0][0]), int(spans[-1][1])],
+                            "n_page_measures": int(sum(int(em) - int(sm) + 1 for sm, em in spans)),
+                            "total_xml_measures": int(total_xml_m),
                             "width_px": int(w_out),
                             "height_px": int(h_out),
                             "hide_empty_staves_sanitized": bool(res.get("hide_empty_staves_sanitized", False)),
@@ -1902,6 +1916,29 @@ def select_symbol_soup_renderer(
     return items[-1][0]
 
 
+_RE_XML_TAB_CLEF = re.compile(r"<sign>\s*TAB\s*</sign>", flags=re.IGNORECASE)
+
+
+def _entry_has_tab_clef(score_entry: Dict[str, Any]) -> bool:
+    """Return True if ``score_entry`` contains a MusicXML Guitar TAB staff (``<sign>TAB</sign>``)."""
+    soup_meta = score_entry.get("symbol_soup_meta")
+    if isinstance(soup_meta, dict):
+        clefs = soup_meta.get("clefs") or ()
+        feats = soup_meta.get("features") or ()
+        if any("tab" in str(c).lower() for c in clefs) or any("tab" in str(f).lower() for f in feats):
+            return True
+    p_str = score_entry.get("path")
+    if p_str:
+        p = Path(p_str)
+        if p.is_file() and p.suffix.lower() in (".musicxml", ".xml"):
+            try:
+                if _RE_XML_TAB_CLEF.search(p.read_text(encoding="utf-8", errors="ignore")):
+                    return True
+            except Exception:
+                pass
+    return False
+
+
 def _render_symbol_soup_item(
     *,
     rng: random.Random,
@@ -1950,10 +1987,20 @@ def _render_symbol_soup_item(
         if soup_entry is None:
             return None, False
 
-        item: Optional[Dict[str, Any]] = None
-        if chosen == "hw_sim":
+        has_tab = _entry_has_tab_clef(soup_entry)
+        # Verovio produces detached floating stems & [Error] Adding 'artic' to a 'tabGrp'
+        # on MusicXML TAB staves; route TAB scores to MuseScore or hw_sim instead.
+        if has_tab and chosen == "verovio":
+            if allow_musescore and ms_bin is not None:
+                chosen = "musescore"
+            elif allow_hw:
+                chosen = "hw_sim"
+            else:
+                return None, False
+
+        def _try_hw_sim() -> Optional[Dict[str, Any]]:
             try:
-                item = render_hw_sim_page(
+                return render_hw_sim_page(
                     score_entry=soup_entry,
                     out_png=out_png,
                     seed=draw_seed,
@@ -1972,9 +2019,13 @@ def _render_symbol_soup_item(
             except (TimeoutError, subprocess.TimeoutExpired):
                 if timeout_events is not None:
                     timeout_events.append("hw_sim")
-                item = None
+                return None
             except Exception:
-                item = None
+                return None
+
+        item: Optional[Dict[str, Any]] = None
+        if chosen == "hw_sim":
+            item = _try_hw_sim()
         elif chosen == "musescore" and ms_bin is not None:
             try:
                 item = render_musescore_page(
@@ -1991,7 +2042,10 @@ def _render_symbol_soup_item(
                 item = None
             except Exception:
                 item = None
-            if item is None and allow_verovio:
+            if item is None and has_tab and allow_hw:
+                used_fallback = True
+                item = _try_hw_sim()
+            elif item is None and (not has_tab) and allow_verovio:
                 used_fallback = True
                 try:
                     item = render_verovio_page(

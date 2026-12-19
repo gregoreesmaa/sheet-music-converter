@@ -34,6 +34,7 @@ import io
 import os
 from pathlib import Path
 import random
+import re
 import subprocess
 import sys
 import tempfile
@@ -590,6 +591,21 @@ def _build_per_role_svg_css(
                 seen_paths.add(s)
                 font_files.append(s)
 
+    # Ensure chord symbols (.harm text) always have a Unicode musical-accidental / Delta fallback
+    # (U+266D ♭, U+266F ♯, U+0394 Δ) when staged serif/display fonts omit them.
+    harm_fallback_fam: Optional[TextFontFamily] = None
+    for cand_tf in all_pool:
+        if cand_tf.family == "Gentium Plus" and cand_tf.files:
+            harm_fallback_fam = cand_tf
+            break
+    if harm_fallback_fam is not None:
+        for fp in harm_fallback_fam.files:
+            s = str(fp)
+            if s not in seen_paths:
+                seen_paths.add(s)
+                font_files.append(s)
+                break
+
     # Style `text` elements (NOT `tspan !important`) so child `<tspan>` inherits the role font
     # while explicit `<tspan font-family="Bravura">` SMuFL metronome/dynamic/figured-bass glyphs stay intact.
     b_q = _escape_css_family(base_fam.family)
@@ -599,6 +615,11 @@ def _build_per_role_svg_css(
     d_q = _escape_css_family(dynamics_fam.family)
     tp_q = _escape_css_family(tempo_fam.family)
     h_q = _escape_css_family(harm_fam.family)
+    harm_fb_css = (
+        f"'{_escape_css_family(harm_fallback_fam.family)}', "
+        if harm_fallback_fam is not None and harm_fallback_fam.family not in (harm_fam.family, base_fam.family)
+        else ""
+    )
 
     css = (
         f"text {{ font-family: '{b_q}', serif; }} "
@@ -607,7 +628,7 @@ def _build_per_role_svg_css(
         f".verse text, .syl text {{ font-family: '{l_q}', '{b_q}', serif; }} "
         f".dynam text {{ font-family: '{d_q}', '{b_q}', serif; }} "
         f".tempo text, .dir text, .label text, .mNum text {{ font-family: '{tp_q}', '{b_q}', serif; }} "
-        f".harm text {{ font-family: '{h_q}', '{b_q}', sans-serif; font-weight: {harm_weight}; font-style: {harm_style}; }} "
+        f".harm text {{ font-family: '{h_q}', '{b_q}', {harm_fb_css}sans-serif; font-weight: {harm_weight}; font-style: {harm_style}; }} "
         f".fb text {{ font-style: {fb_style}; letter-spacing: {fb_letter_spacing}px; }}"
     )
     roles = {
@@ -654,6 +675,11 @@ def sample_verovio_options(
         if int(n_staves) >= 33:
             sc_lo = min(sc_lo, 28 if not is_land else 24)
             sc_hi = min(sc_hi, 40 if not is_land else 34)
+    elif n_staves is not None and int(n_staves) < 12:
+        # Exclude wide A3 conductor presets for small 1-11 staff scores so Verovio never
+        # crams 20+ bars into a single ultra-narrow system on a 4200-wide A3_Landscape sheet.
+        std_presets = [p for p in VEROVIO_PAGE_PRESETS if p[0] not in VEROVIO_CONDUCTOR_A3_PRESETS]
+        preset_name, page_w, page_h, width_mm, sc_lo, sc_hi, is_land = rng.choice(std_presets)
     else:
         preset_name, page_w, page_h, width_mm, sc_lo, sc_hi, is_land = rng.choice(VEROVIO_PAGE_PRESETS)
     dpi = rng.choice(VARIANCE_V5_DPI_BUCKETS)
@@ -665,11 +691,14 @@ def sample_verovio_options(
     )
 
     # Also pass the matching staged SMuFL font file(s) to resvg_py so inline
-    # `<tspan font-family="Bravura|Leipzig|...">` glyphs (figured-bass accidentals,
-    # metronome notes, etc.) resolve to the true SMuFL font instead of a Windows
-    # fallback font (resvg ignores CSS @font-face data: woff2 URLs).
+    # `<tspan font-family="Bravura|Leipzig|...">` glyphs (chord-symbol accidentals
+    # like U+EA64, figured-bass accidentals, metronome notes, etc.) resolve to the
+    # true SMuFL font instead of a Windows fallback font (resvg ignores CSS
+    # @font-face data: woff2 URLs). Always include Leipzig & Bravura because Verovio
+    # falls back to <tspan font-family="Leipzig">\uea64</tspan> whenever Leland or
+    # Gootville lacks U+EA64, even when fontFallback="Bravura".
     if reg.has_staged_smufl_fonts:
-        want_smufl = {font.lower(), font_fallback.lower()}
+        want_smufl = {font.lower(), font_fallback.lower(), "leipzig", "bravura"}
         seen_ff = set(font_files)
         matched_stems: set[str] = set()
         for sp_path in reg.staged_smufl_files:
@@ -1057,6 +1086,18 @@ def _emit_system_bekern_full(
     return txt or None
 
 
+_RE_XML_TAB_CLEF = re.compile(r"<sign>\s*TAB\s*</sign>", flags=re.IGNORECASE)
+
+
+def xml_has_tab_clef(xml_path: Path) -> bool:
+    """Return True if ``xml_path`` contains a MusicXML Guitar TAB clef (``<sign>TAB</sign>``)."""
+    try:
+        raw = xml_path.read_text(encoding="utf-8", errors="ignore")
+        return bool(_RE_XML_TAB_CLEF.search(raw))
+    except Exception:
+        return False
+
+
 def render_verovio_page_v2(
     score_entry: Dict[str, Any],
     out_png: Path,
@@ -1070,6 +1111,7 @@ def render_verovio_page_v2(
     enable_tuplet_rewrite: bool = True,
     enable_v64_perturb: bool = False,
     raise_on_timeout: bool = False,
+    allow_tab: bool = False,
 ) -> Optional[Dict[str, Any]]:
     """Render one randomized Verovio v2 page -> clean RGB PNG + exact canonical bekern + metadata.
 
@@ -1100,6 +1142,9 @@ def render_verovio_page_v2(
                 return None
         else:
             xml_path = score_path
+
+        if not allow_tab and xml_has_tab_clef(xml_path):
+            return None
 
         total_xml_measures = _count_xml_measures(xml_path)
         if total_xml_measures < 2:
@@ -1262,6 +1307,11 @@ def render_verovio_page_v2(
             "dpi_bucket": aux["dpi_bucket"],
             "page_index": chosen_pi,
             "n_pages": n_pages,
+            "n_systems": len(spans),
+            "system_measure_spans": [[int(sm), int(em)] for sm, em in spans],
+            "page_measure_span": [int(spans[0][0]), int(spans[-1][1])],
+            "n_page_measures": int(sum(em - sm + 1 for sm, em in spans)),
+            "total_xml_measures": int(total_xml_measures),
             "scale": vrv_opts["scale"],
             "width_px": w_out,
             "height_px": h_out,
