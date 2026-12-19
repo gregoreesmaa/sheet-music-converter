@@ -581,3 +581,93 @@ def test_symbol_soup_200_seeds_full_bekern_coverage_and_uniformity(tmp_path: Pat
         assert min(vals) >= 15, f"{fam_name} underrepresented: min={min(vals)}"
         assert max(vals) / min(vals) <= 3.0, f"{fam_name} skewed: min={min(vals)}, max={max(vals)}"
 
+
+def test_symbol_soup_lyric_extend_bounded_and_multiverse_capped() -> None:
+    """Every lyric <extend> must be start/stop paired within the same measure; multi-staff capped to v=1..3."""
+    paired_ext_count = 0
+    high_verse_seen: set[int] = set()
+
+    for seed in range(200):
+        xml_str, meta = jss.generate_symbol_soup_musicxml(seed)
+        assert "<extend/>" not in xml_str, f"Unbounded bare <extend/> emitted on seed {seed}"
+        root = ET.fromstring(xml_str)
+        parts = root.findall("part")
+        is_multi_staff = len(parts) > 1 or ("<staves>2</staves>" in xml_str)
+
+        for part in parts:
+            for m in part.findall("measure"):
+                open_ext: set[int] = set()
+                for note in m.findall("note"):
+                    for lyr in note.findall("lyric"):
+                        v_num = int(lyr.attrib.get("number", "1"))
+                        if is_multi_staff:
+                            assert v_num <= 3, (
+                                f"Multi-staff seed {seed} emitted verse {v_num} > 3 in measure {m.attrib.get('number')}"
+                            )
+                        if v_num >= 4:
+                            high_verse_seen.add(v_num)
+                        ext_el = lyr.find("extend")
+                        if ext_el is not None:
+                            assert v_num <= 3, f"High verse v={v_num} must not emit <extend> on seed {seed}"
+                            etype = ext_el.attrib.get("type", "")
+                            assert etype in ("start", "stop"), f"Unexpected extend type={etype!r} on seed {seed}"
+                            if etype == "start":
+                                assert v_num not in open_ext, f"Nested extend start for v={v_num} on seed {seed}"
+                                open_ext.add(v_num)
+                            else:
+                                assert v_num in open_ext, f"Unmatched extend stop for v={v_num} on seed {seed}"
+                                open_ext.remove(v_num)
+                                paired_ext_count += 1
+                assert not open_ext, (
+                    f"Unclosed <extend type='start'/> for verses {open_ext} in measure {m.attrib.get('number')} (seed {seed})"
+                )
+
+    assert paired_ext_count >= 20, f"Expected >=20 paired same-bar extends across 200 seeds, got {paired_ext_count}"
+    assert high_verse_seen == {4, 5, 6, 7, 8}, f"Expected all high verses 4..8 on 1-staff scores, got {high_verse_seen}"
+
+
+def test_symbol_soup_tab_rate_and_entry_has_tab_clef_no_false_positive(tmp_path: Path) -> None:
+    """TAB staves should appear on ~20-25% of soup pages, and _entry_has_tab_clef must not check features."""
+    tab_pages = 0
+    n_seeds = 200
+    for seed in range(n_seeds):
+        _, meta = jss.generate_symbol_soup_musicxml(seed)
+        if any(c in jss.TAB_STAFF_FEATURES for c in meta["clefs"]):
+            tab_pages += 1
+    tab_rate = tab_pages / n_seeds
+    assert 0.15 <= tab_rate <= 0.30, f"Expected TAB rate in [0.15, 0.30], got {tab_rate:.3f} ({tab_pages}/{n_seeds})"
+
+    # Non-TAB 1-staff MusicXML whose features list happened to sample staff-guitar-tab
+    non_tab_xml = tmp_path / "non_tab.musicxml"
+    non_tab_xml.write_text(
+        "<score-partwise><part id='P1'><measure number='1'><attributes><clef><sign>G</sign><line>2</line></clef></attributes></measure></part></score-partwise>",
+        encoding="utf-8",
+    )
+    false_pos_entry = {
+        "path": str(non_tab_xml),
+        "symbol_soup_meta": {
+            "clefs": ["clef-G2"],
+            "features": ["staff-guitar-tab", "clef-G2"],
+        },
+    }
+    assert ajr._entry_has_tab_clef(false_pos_entry) is False
+
+    # True TAB via clefs
+    true_clef_entry = {
+        "path": str(non_tab_xml),
+        "symbol_soup_meta": {
+            "clefs": ["clef-G2", "staff-guitar-tab"],
+            "features": ["staff-guitar-tab"],
+        },
+    }
+    assert ajr._entry_has_tab_clef(true_clef_entry) is True
+
+    # True TAB via MusicXML <sign>TAB</sign>
+    tab_xml = tmp_path / "tab.musicxml"
+    tab_xml.write_text(
+        "<score-partwise><part id='P1'><measure number='1'><attributes><clef><sign>TAB</sign><line>5</line></clef></attributes></measure></part></score-partwise>",
+        encoding="utf-8",
+    )
+    assert ajr._entry_has_tab_clef({"path": str(tab_xml)}) is True
+
+

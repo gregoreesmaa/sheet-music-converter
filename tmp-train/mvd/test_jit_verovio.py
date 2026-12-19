@@ -1479,12 +1479,12 @@ def test_multipage_symbol_soup_single_page_gt_slicing(tmp_path: Path) -> None:
     if not jit_verovio.DEFAULT_ASER_BIN.is_file():
         pytest.skip("assembly-serialize release binary not built")
 
-    # Find a non-TAB 44-bar 2-staff symbol_soup score
+    # Find a non-TAB, non-multirest 44-bar 2-staff symbol_soup score
     xml_str = None
     soup_meta = None
     for s in range(100, 140):
         x, m = jss.generate_symbol_soup_musicxml(random.Random(s), n_bars=44, n_staves=2, include_jazz_chords=True)
-        if "<sign>TAB</sign>" not in x:
+        if "<sign>TAB</sign>" not in x and "<multiple-rest>" not in x:
             xml_str, soup_meta = x, m
             break
     assert xml_str is not None and soup_meta is not None

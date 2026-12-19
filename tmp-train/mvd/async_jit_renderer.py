@@ -1924,8 +1924,7 @@ def _entry_has_tab_clef(score_entry: Dict[str, Any]) -> bool:
     soup_meta = score_entry.get("symbol_soup_meta")
     if isinstance(soup_meta, dict):
         clefs = soup_meta.get("clefs") or ()
-        feats = soup_meta.get("features") or ()
-        if any("tab" in str(c).lower() for c in clefs) or any("tab" in str(f).lower() for f in feats):
+        if any("tab" in str(c).lower() for c in clefs):
             return True
     p_str = score_entry.get("path")
     if p_str:

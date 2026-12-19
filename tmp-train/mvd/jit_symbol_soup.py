@@ -243,6 +243,13 @@ SPECIAL_STAFF_FEATURES: Tuple[str, ...] = (
     "staff-tab-2line",
 )
 
+PERC_STAFF_FEATURES: Tuple[str, ...] = (
+    "staff-perc-1line",
+    "staff-perc-2line",
+    "staff-perc-3line",
+    "staff-perc-4line",
+)
+
 TAB_STAFF_FEATURES: Tuple[str, ...] = (
     "staff-guitar-tab",
     "staff-lute-tab",
@@ -601,9 +608,15 @@ def _sample_features(
     picked_set = set()
     by_family: Dict[str, List[str]] = {fam: [] for fam in active_families}
 
-    # Step 1: guarantee at least 1 feature from every active family (uniform within family)
+    # Step 1: guarantee at least 1 feature from every active family (uniform within family;
+    # keep TAB draws at ~28% of instruments_tab_perc so ~20-25% of soup pages have a TAB staff
+    # instead of ~85%, while preserving 100% TAB clef/tuning/fret coverage across 200 seeds).
     for fam, pool in active_families.items():
-        choice = rng.choice(pool)
+        if fam == "instruments_tab_perc":
+            sub_pool = TAB_STAFF_FEATURES if rng.random() < 0.28 else PERC_STAFF_FEATURES
+            choice = rng.choice(sub_pool)
+        else:
+            choice = rng.choice(pool)
         picked.append(choice)
         picked_set.add(choice)
         by_family[fam].append(choice)
@@ -612,7 +625,7 @@ def _sample_features(
     # (naturally gives larger families proportionally more draws, equalizing per-token rates!)
     remaining_candidates: List[Tuple[str, str]] = []
     for fam, pool in active_families.items():
-        if fam in ("measure_repeat", "rhythm_slash", "meters_all"):
+        if fam in ("measure_repeat", "rhythm_slash", "meters_all", "instruments_tab_perc"):
             continue
         for f in pool:
             if f not in picked_set:
@@ -692,7 +705,7 @@ def _format_note_xml(
     stem: Optional[str] = None,
     beam: Optional[str] = None,
     dot: bool = False,
-    lyrics: Optional[List[Tuple[int, str, str, bool]]] = None,
+    lyrics: Optional[List[Tuple[int, Optional[str], Optional[str], Optional[str]]]] = None,
 ) -> str:
     lines: List[str] = ["      <note>"]
     if is_grace:
@@ -744,13 +757,16 @@ def _format_note_xml(
             lines.append(f"          {n_xml}")
         lines.append("        </notations>")
     if lyrics:
-        for v_num, syl_kind, lyr_txt, has_ext in lyrics:
-            ext_xml = "<extend/>" if has_ext else ""
-            lines.append(
-                f'        <lyric number="{int(v_num)}">'
-                f"<syllabic>{syl_kind}</syllabic>"
-                f"<text>{_xml_escape(lyr_txt)}</text>{ext_xml}</lyric>"
-            )
+        for v_num, syl_kind, lyr_txt, ext_type in lyrics:
+            if ext_type == "stop" and lyr_txt is None:
+                lines.append(f'        <lyric number="{int(v_num)}"><extend type="stop"/></lyric>')
+            else:
+                ext_xml = f'<extend type="{ext_type}"/>' if ext_type else ""
+                syl_xml = f"<syllabic>{syl_kind}</syllabic>" if syl_kind else ""
+                txt_xml = f"<text>{_xml_escape(lyr_txt or '')}</text>"
+                lines.append(
+                    f'        <lyric number="{int(v_num)}">{syl_xml}{txt_xml}{ext_xml}</lyric>'
+                )
     lines.append("      </note>")
     return "\n".join(lines)
 
@@ -1359,19 +1375,33 @@ def _fill_bar_notes(
 
     # Remaining single-note decorations
     note_decos: List[str] = [f for f in feats if f != "rest-bar"]
-    lyric_step_idx = 0
+    lyric_step_idx = rng.randrange(4)
     lyric_syll_cycle = ("begin", "middle", "end", "single")
+    allow_lyric_extend = bool(bar_lyrics_verses) and max(bar_lyrics_verses) <= 3
+    lyric_ext_open = False
+    lyric_ext_start_elem_idx: Optional[int] = None
 
-    def _next_lyrics() -> Optional[List[Tuple[int, str, str, bool]]]:
-        nonlocal lyric_step_idx
+    def _next_lyrics(
+        can_start_ext: bool = False,
+    ) -> Optional[List[Tuple[int, Optional[str], Optional[str], Optional[str]]]]:
+        nonlocal lyric_step_idx, lyric_ext_open, lyric_ext_start_elem_idx
         if not bar_lyrics_verses or is_perc or is_tab:
             return None
+        if lyric_ext_open:
+            lyric_ext_open = False
+            lyric_ext_start_elem_idx = None
+            return [(v_num, None, None, "stop") for v_num in bar_lyrics_verses]
         syl = lyric_syll_cycle[lyric_step_idx % len(lyric_syll_cycle)]
-        has_ext = syl == "single"
-        out_l = [
-            (v_num, syl, _LYRIC_SYLLABLES[(lyric_step_idx + v_num) % len(_LYRIC_SYLLABLES)], has_ext)
+        ext_type: Optional[str] = (
+            "start" if (syl == "single" and allow_lyric_extend and can_start_ext) else None
+        )
+        out_l: List[Tuple[int, Optional[str], Optional[str], Optional[str]]] = [
+            (v_num, syl, _LYRIC_SYLLABLES[(lyric_step_idx + v_num) % len(_LYRIC_SYLLABLES)], ext_type)
             for v_num in bar_lyrics_verses
         ]
+        if ext_type == "start":
+            lyric_ext_open = True
+            lyric_ext_start_elem_idx = len(elems)
         lyric_step_idx += 1
         return out_l
 
@@ -1513,7 +1543,8 @@ def _fill_bar_notes(
                     )
                     elems.append(_format_note_xml(
                         duration=DIVISIONS, note_type="quarter", step=sp, alter=ap, octave=op,
-                        notations=[s_tag], voice=voice, staff=staff, lyrics=_next_lyrics(),
+                        notations=[s_tag], voice=voice, staff=staff,
+                        lyrics=_next_lyrics(can_start_ext=(idx_s == 0)),
                     ))
             rem -= 2 * DIVISIONS
             slur_feat = None
@@ -1823,10 +1854,17 @@ def _fill_bar_notes(
                     is_cue=is_cue_note, notehead=nh_val, notehead_parens=nh_parens,
                     accidental=acc_txt, accidental_attrs=acc_attrs, stem=stem_val,
                     notations=notations or None, voice=voice, staff=note_staff,
-                    dot=is_dot, lyrics=_next_lyrics(),
+                    dot=is_dot, lyrics=_next_lyrics(can_start_ext=(rem > dur)),
                 )
             )
         rem -= dur
+
+    if lyric_ext_open and lyric_ext_start_elem_idx is not None:
+        elems[lyric_ext_start_elem_idx] = elems[lyric_ext_start_elem_idx].replace(
+            '<extend type="start"/>', ""
+        )
+        lyric_ext_open = False
+        lyric_ext_start_elem_idx = None
 
     _close_bar_spanners()
     return elems
@@ -2182,9 +2220,13 @@ def generate_symbol_soup_musicxml(
         if want_lyr_v1 or want_lyr_multi:
             tb = c_normal[0]
             if want_lyr_multi:
-                v_hi = r.randint(2, 8)
-                v_mid = r.randint(1, 8)
-                bar_lyrics[tb] = sorted({1, v_mid, v_hi})
+                if staves == 1 and not use_grand_staff_p0:
+                    # 1-staff only: exercise v=4..8 vocab coverage without <extend/> (max > 3)
+                    bar_lyrics[tb] = [1] + sorted(r.sample((4, 5, 6, 7, 8), 2))
+                else:
+                    # Multi-staff / grand staff: cap strictly to 2-3 verses (v=1..3) so lyrics
+                    # never overflow vertically into Staff 2
+                    bar_lyrics[tb] = [1, 2] if r.random() < 0.5 else [1, 2, 3]
             else:
                 bar_lyrics[tb] = [1]
 
