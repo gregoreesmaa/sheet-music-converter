@@ -407,12 +407,10 @@ def test_eos_retry_and_struct_mbr_preserve_valid_two_gear_output(
         "toks": ["<schema:full>", "<part>", "<staff-def>", "clef-G-2", "quarter", "C", "4", "bar"],
     }
     assert nsi.is_valid_two_gear_cand(tg_valid_cand) is True
-    assert nsi.should_trigger_eos_retry(tg_valid_cand) is False
 
-    # Same candidate WITHOUT multi-band Gear-2 triggers eos_retry normally
+    # Same candidate WITHOUT multi-band Gear-2 is not a valid two-gear candidate
     single_pass_cand = dict(tg_valid_cand, used_two_gear=False, two_gear_meta={"gear": 1, "n_bands": 1})
     assert nsi.is_valid_two_gear_cand(single_pass_cand) is False
-    assert nsi.should_trigger_eos_retry(single_pass_cand) is True
 
     # Failed/empty Gear-2 output is NOT considered valid -> allows fallback rescue
     tg_failed_empty = {

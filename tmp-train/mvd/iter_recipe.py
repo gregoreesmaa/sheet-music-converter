@@ -1076,6 +1076,7 @@ def recipe_iter39() -> Recipe:
             "--use-vertical-spatial-layout-head": True,
             "--auto-post-sft-rlvr": True,
             "--post-sft-rlvr-steps": 200,
+            "--online-jit-deficit-json": r"D:\tmp\iter38_northstar_deficits.json",
             "--online-jit-hwsim-max-parts": 52,
             "--online-jit-symbol-soup-prob": 0.04,
         }

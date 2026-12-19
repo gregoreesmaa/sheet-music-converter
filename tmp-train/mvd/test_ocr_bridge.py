@@ -2560,8 +2560,10 @@ def test_dir_rejects_closed_set_dynamics_in_page_det_and_crop_rec():
     )
     assert stats_pd["ocr_mode"] == "page_det"
     assert stats_pd["ocr_spans_replaced"] == 0
-    assert stats_pd["ocr_spans_kept_omr"] == 2
-    assert refined_pd == tokens
+    assert stats_pd["ocr_spans_kept_omr"] == 0
+    assert stats_pd["ocr_prose_spans_omitted"] == 2
+    for bad_tok in ("p", "f", "sfz", "dolc", "espr"):
+        assert bad_tok not in refined_pd
 
 
 def test_multiverse_sys_lyr_respects_used_det_indices_without_duplicate_line():
@@ -2903,6 +2905,234 @@ def test_refine_bekern_with_ocr_promotes_unanchored_prose_boxes_and_guards_untra
     assert refined_false == tokens_b
     assert stats_false["ocr_prose_boxes_promoted"] == 0
     assert backend_false.calls == 0
+
+
+# ---------------------------------------------------------------------------
+# Bucket C P0 Fixes: <sys_lyr> Corridor/Margin/DP, <harm> OCR, Prose Omission,
+# and Single-Staff <transpose> OCR Consistency Guard
+# ---------------------------------------------------------------------------
+
+
+def test_sys_lyr_prefers_prose_lyric_block_widens_narrow_corridor_and_filters_piano_fragment():
+    """Verify Fix 1:
+      - Narrow 3.9% synthetic corridor widens to ~8% so 3-staff Voice lyrics aren't missed.
+      - Actual ProseLayoutHead lyric_block box is preferred when available.
+      - Left-margin part_label overlap ('ano' from 'Piano') is filtered out so it does not
+        cascade-shift subsequent syllables.
+      - Monotonic x-coordinate DP aligns M != N syllables cleanly to @k notes without shift.
+    """
+    img = np.full((500, 800, 3), 255, dtype=np.uint8)
+    tokens = [
+        "<schema:full>",
+        "<sys>",
+        "clef-G-2", "quarter", "C", "4", "quarter", "D", "4", "quarter", "E", "4", "quarter", "F", "4",
+        "<staff>", "clef-G-2", "whole", "C", "4",
+        "<staff>", "clef-F-4", "whole", "C", "3", "bar",
+        "<sys_lyr>", "v=1", "@0", "@1", "@2", "@3", "</text_span>",
+    ]
+
+    # 1. Narrow 3.9% synthetic corridor ([0.05, 0.240, 0.96, 0.279]) misses lyrics at y=0.30
+    #    unless widened to ~8%; also 'ano' overlaps left-margin part_label [0.02, 0.22, 0.14, 0.34].
+    regions_narrow = [
+        {"span_idx": 0, "cls": "lyric_block", "bbox": [0.05, 0.240, 0.96, 0.279], "musical_anchor": {"system_index": 0, "verse": 1}},
+    ]
+    prose_with_part = [
+        {"cls": "part_label", "bbox": [0.02, 0.22, 0.14, 0.34], "conf": 0.95},
+    ]
+
+    class _LindenbaumBackend:
+        name = "mock_lindenbaum_pd"
+
+        def detect_and_recognize_page(self, _img):
+            return [
+                # Stray fragment from "Piano" overlapping part_label box (x0=0.09, x1=0.14)
+                {"bbox": [0.09, 0.285, 0.14, 0.310], "text": "ano", "conf": 0.97},
+                # Actual lyrics at y=0.295..0.315 (outside 3.9% [0.240, 0.279], inside widened ~8%)
+                # Missing syllable 1 -> M=3 vs N=4; DP must align @0, @2, @3 without shifting!
+                {"bbox": [0.16, 0.295, 0.24, 0.315], "text": "Am", "conf": 0.96},
+                {"bbox": [0.54, 0.295, 0.64, 0.315], "text": "Brun", "conf": 0.96},
+                {"bbox": [0.76, 0.295, 0.86, 0.315], "text": "nen", "conf": 0.96},
+            ]
+
+        def recognize_crop(self, _crop):
+            return "", 0.0
+
+        def recognize_batch(self, crops):
+            return [("", 0.0) for _ in crops]
+
+    refined, stats = ob.refine_bekern_with_ocr(
+        tokens,
+        img,
+        regions_narrow,
+        _LindenbaumBackend(),
+        prose_regions=prose_with_part,
+        conf_thresh=0.65,
+        use_page_det=True,
+        sys_y_norms=[(0.12, 0.58)],
+        measure_x_bounds_by_sys={0: [(0.15, 0.92)]},
+        promote_prose=False,
+    )
+    assert stats["ocr_spans_replaced"] == 1
+    lyr_idx = refined.index("<sys_lyr>")
+    lyr_end = refined.index("</text_span>", lyr_idx)
+    lyr_body = refined[lyr_idx + 1 : lyr_end]
+    assert "ano" not in lyr_body
+    # @0='Am', @1 omitted (missed syllable), @2='Brun', @3='nen' -> ZERO cascade shift!
+    assert lyr_body == ["v=1", "@0", "Am", "@1", "@2", "Brun", "@3", "nen"]
+
+    # 2. Actual ProseLayoutHead lyric_block box is preferred over synthetic fallback corridor
+    prose_lyric = [
+        {"cls": "lyric_block", "bbox": [0.15, 0.33, 0.90, 0.37], "conf": 0.92, "source": "prose_layout_head"},
+    ]
+    resolved = ob._resolve_lyric_corridor_reg(
+        regions_narrow[0],
+        prose_lyric_boxes=prose_lyric,
+        used_prose_lyric_indices=set(),
+        sys_y_band=(0.12, 0.58),
+        part_label_bboxes=[[0.02, 0.22, 0.14, 0.38]],
+        staff_left_margin=0.15,
+    )
+    assert resolved["bbox"] == pytest.approx([0.15, 0.33, 0.90, 0.37], abs=1e-4)
+
+
+def test_harm_routes_through_ocr_and_unmatched_dir_tempo_omitted():
+    """Verify Fix 2:
+      - Extended jazz chord symbols (C7alt, Cmadd9, Fm7-5, Cma7, Dm7/G) pass validator.
+      - <harm> matches page_det chords (including above sys 0 y < 0.10) AND falls back to
+        rec-only crop OCR when full-page Det misses small chords like 'G7'.
+      - Unmatched open-vocab <dir>/<tempo> spans (hallucinated 'Assez lent et assez libre')
+        are omitted in page_det mode, while matched <dir> and metronome <tempo> (quarter=120)
+        are preserved.
+    """
+    for valid_chord in ("C7alt", "Cmadd9", "Fm7-5", "C7+5", "Cma7", "Dmi7", "Dm7/G", "Bbm7b5"):
+        assert ob.validate_ocr_text_for_tag("<harm>", valid_chord) is True, valid_chord
+
+    img = np.full((400, 600, 3), 255, dtype=np.uint8)
+    # Paint text-like ink strokes on white background inside the second <harm> ROI [0.55..0.72, 0.15..0.24]
+    img[72:84, 360:395, :] = 15
+
+    tokens = [
+        "<schema:full>",
+        "<sys>",
+        "<tempo>", "@0", "Assez", "lent", "et", "assez", "libre", "</text_span>",
+        "<tempo>", "@0", "quarter=120", "</text_span>",
+        "<dir>", "@0", "tres", "expressif", "</text_span>",
+        "<dir>", "@1", "dolc", "</text_span>",
+        "<harm>", "@0", "Cmaj7", "</text_span>",
+        "<harm>", "@1", "Gmaj7", "</text_span>",
+        "clef-G-2", "half", "C", "4", "half", "G", "4", "bar",
+    ]
+    regions = [
+        {"span_idx": 0, "cls": "tempo_prose", "bbox": [0.10, 0.10, 0.35, 0.16], "musical_anchor": {"system_index": 0, "tag": "<tempo>"}},
+        {"span_idx": 1, "cls": "tempo_prose", "bbox": [0.10, 0.10, 0.25, 0.16], "musical_anchor": {"system_index": 0, "tag": "<tempo>"}},
+        {"span_idx": 2, "cls": "verbal_directive_comment", "bbox": [0.12, 0.30, 0.30, 0.36], "musical_anchor": {"system_index": 0, "tag": "<dir>"}},
+        {"span_idx": 3, "cls": "verbal_directive_comment", "bbox": [0.55, 0.30, 0.72, 0.36], "musical_anchor": {"system_index": 0, "tag": "<dir>"}},
+        # First <harm> sits above sys 0 at y < 0.10 and is offset horizontally by 0.06
+        {"span_idx": 4, "cls": "chord_symbol", "bbox": [0.14, 0.04, 0.26, 0.10], "musical_anchor": {"system_index": 0, "tag": "<harm>"}},
+        # Second <harm> is missed by full-page Det -> rec-only crop fallback recovers "G7"
+        {"span_idx": 5, "cls": "chord_symbol", "bbox": [0.55, 0.15, 0.72, 0.24], "musical_anchor": {"system_index": 0, "tag": "<harm>"}},
+    ]
+
+    class _JazzAndSchoenbergBackend:
+        name = "mock_jazz_pd"
+
+        def detect_and_recognize_page(self, _img):
+            return [
+                {"bbox": [0.22, 0.05, 0.30, 0.09], "text": "Dm7/G", "conf": 0.94},
+                {"bbox": [0.57, 0.31, 0.69, 0.35], "text": "dolce", "conf": 0.95},
+            ]
+
+        def recognize_crop(self, _crop):
+            return ("G7", 0.91)
+
+        def recognize_batch(self, crops):
+            return [self.recognize_crop(c) for c in crops]
+
+    refined, stats = ob.refine_bekern_with_ocr(
+        tokens,
+        img,
+        regions,
+        _JazzAndSchoenbergBackend(),
+        conf_thresh=0.65,
+        use_page_det=True,
+        promote_prose=False,
+    )
+    # Hallucinated unmatched <tempo> and <dir> omitted!
+    assert "Assez" not in refined and "libre" not in refined
+    assert "tres" not in refined and "expressif" not in refined
+    assert stats["ocr_prose_spans_omitted"] == 2
+    # Closed-set metronome <tempo> and matched <dir> preserved!
+    assert "quarter=120" in refined
+    assert "dolce" in refined
+    # Both <harm> spans replaced with OCR chords (page_det + crop fallback)!
+    assert "Dm7/G" in refined
+    assert "G7" in refined
+    assert "Cmaj7" not in refined and "Gmaj7" not in refined
+
+
+def test_single_staff_transpose_ocr_consistency_guard():
+    """Verify Fix 3:
+      - On single-staff parts where OCR verifies 'Clarinet' (no transposition key qualifier)
+        and OMR disagreed ('Clarinete en Sib'), strip hallucinated <transpose> -1 -2.
+      - Preserve <transpose> when OCR verifies 'Clarinet in Bb' / 'Clarinete en Sib',
+        when OMR agreed with OCR, or on multi-staff scores.
+    """
+    img = np.full((300, 500, 3), 255, dtype=np.uint8)
+    base_tokens = [
+        "<schema:full>",
+        "<sys>",
+        "<part>", "<part_name>", "Clarinete", "en", "Sib", "</text_span>",
+        "<staff-def>", "clef-G-2", "<transpose>", "-1", "-2", "key+0", "time-4-4",
+        "quarter", "C", "4", "bar",
+    ]
+    part_regions = [
+        {"span_idx": 0, "cls": "part_label", "bbox": [0.02, 0.20, 0.16, 0.30], "musical_anchor": {"system_index": 0, "tag": "<part_name>"}},
+    ]
+
+    # Case A: OCR verifies "Clarinet" (no qualifier) & OMR disagreed -> strip <transpose> -1 -2
+    refined_a, stats_a = ob.refine_bekern_with_ocr(
+        base_tokens, img, part_regions, MockOCRBackend([("Clarinet", 0.96)]), conf_thresh=0.65
+    )
+    assert "Clarinet" in refined_a
+    assert "<transpose>" not in refined_a
+    assert "-1" not in refined_a and "-2" not in refined_a
+    assert stats_a["ocr_transpose_stripped"] == 1
+
+    # Case B: OCR verifies "Clarinet in Bb" (explicit qualifier) -> KEEP <transpose> -1 -2
+    refined_b, stats_b = ob.refine_bekern_with_ocr(
+        base_tokens, img, part_regions, MockOCRBackend([("Clarinet in Bb", 0.96)]), conf_thresh=0.65
+    )
+    assert "<transpose>" in refined_b
+    assert stats_b["ocr_transpose_stripped"] == 0
+
+    # Case C: OMR already agreed with OCR ("Clarinet" == "Clarinet") -> KEEP <transpose>
+    agreed_tokens = [
+        "<schema:full>",
+        "<sys>",
+        "<part>", "<part_name>", "Clarinet", "</text_span>",
+        "<staff-def>", "clef-G-2", "<transpose>", "-1", "-2", "key+0", "time-4-4",
+        "quarter", "C", "4", "bar",
+    ]
+    refined_c, stats_c = ob.refine_bekern_with_ocr(
+        agreed_tokens, img, part_regions, MockOCRBackend([("Clarinet", 0.96)]), conf_thresh=0.65
+    )
+    assert "<transpose>" in refined_c
+    assert stats_c["ocr_transpose_stripped"] == 0
+
+    # Case D: Multi-staff score -> KEEP <transpose> untouched
+    multi_tokens = [
+        "<schema:full>",
+        "<sys>",
+        "<part>", "<part_name>", "Clarinete", "en", "Sib", "</text_span>",
+        "<staff-def>", "clef-G-2", "<transpose>", "-1", "-2",
+        "quarter", "C", "4", "<staff>", "clef-F-4", "quarter", "C", "3", "bar",
+    ]
+    refined_d, stats_d = ob.refine_bekern_with_ocr(
+        multi_tokens, img, part_regions, MockOCRBackend([("Clarinet", 0.96)]), conf_thresh=0.65
+    )
+    assert "<transpose>" in refined_d
+    assert stats_d["ocr_transpose_stripped"] == 0
+
 
 
 

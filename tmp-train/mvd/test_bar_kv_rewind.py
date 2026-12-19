@@ -2540,6 +2540,192 @@ def test_sys_lyr_oob_hard_cap_verse_dedup_and_cross_system_counting_loop():
     assert dst.should_force_close_lyric_span() is True
 
 
+def test_loop_1bar_decoupled_from_max_rewinds_and_hard_breaks_after_budget_exhausted():
+    """P0 (tons-of-funk): loop_1bar still triggers and hard-breaks >=3 verbatim bars even after max_rewinds_per_page=3 is exhausted."""
+    t2i = bekern_full.FULL_TOKEN_TO_ID
+    i2t = bekern_full.FULL_ID_TO_TOKEN
+    vs = bekern_full.FULL_VOCAB_SIZE
+
+    header = ["<schema:full>", "clef-G-2", "key+0", "time-4-4"]
+    # 2 meter-failing bars (5 beats in 4/4) in sys 0 -> spend 2 general slots
+    bad_bar1 = ["quarter", "C", "4", "quarter", "D", "4", "quarter", "E", "4", "quarter", "F", "4", "quarter", "G", "4", "bar"]
+    bad_bar2 = ["quarter", "G", "4", "quarter", "F", "4", "quarter", "E", "4", "quarter", "D", "4", "quarter", "C", "4", "bar"]
+    # Sys 1: repeats sys 0 identically -> spends the 3rd (reserved cross_sys_loop) general slot!
+    # Now ALL 3 max_rewinds_per_page=3 general slots are EXHAUSTED!
+    # Sys 2: emits 10 consecutive verbatim identical 13-token 4/4 bars (tons-of-funk drum groove loop!)
+    loop_bar = ["quarter", "C", "4", "quarter", "E", "4", "quarter", "G", "4", "quarter", "A", "4", "bar"]
+
+    full_script = (
+        header
+        + bad_bar1
+        + bad_bar2
+        + ["<sys>", "clef-G-2", "key+0"]
+        + bad_bar1
+        + bad_bar2
+        + ["<sys>", "clef-G-2", "key+0"]
+        + loop_bar * 10
+        + ["<eos>"]
+    )
+    script_ids = [t2i[t] for t in full_script]
+
+    def _step_logits(hist, _vs):
+        lg = torch.full((vs,), -20.0)
+        pos = len(hist) - 1  # excluding <bos>
+        if 0 <= pos < len(script_ids):
+            lg[script_ids[pos]] = 10.0
+        else:
+            lg[bekern_full.EOS_ID] = 10.0
+        return lg
+
+    model = _ScriptedKvModel(vs, _step_logits)
+    img = torch.zeros((1, 3, 32, 32), dtype=torch.float32)
+    cfg = bar_kv_rewind.BarRewindConfig(
+        enabled=True,
+        beam_k=2,
+        max_rewinds_per_page=3,
+        cross_sys_loop_enabled=True,
+    )
+    seq, stats = bar_kv_rewind.generate_with_bar_kv_rewind(
+        model,
+        img,
+        max_len=len(script_ids) + 16,
+        cfg=cfg,
+        use_grammar=True,
+        use_mtp_spec=False,
+    )
+    toks = [i2t[int(i)] for i in seq[0].tolist()]
+    tel = stats["rewind_telemetry"]
+
+    # General budget (max_rewinds_per_page=3) was exhausted by 2 meter + 1 cross_sys_loop,
+    # YET loop_1bar STILL triggered and hard-broke the 10-bar verbatim loop on bar 3!
+    assert tel["trigger_reasons"]["meter"] == 2
+    assert tel["trigger_reasons"]["cross_sys_loop"] == 1
+    assert tel["trigger_reasons"]["loop_1bar"] >= 1
+    assert tel["trigger_reasons"]["loop_hard_break"] >= 1
+    assert toks[-1] == "<eos>"
+    # At most 2 copies of loop_bar preserved (never 3..10!)
+    sys_chunks = " ".join(toks).split("<sys>")
+    assert len(sys_chunks) == 3
+    sys2_bars = [b.strip() for b in sys_chunks[2].split("bar") if "quarter" in b]
+    assert len(sys2_bars) == 2, f"Expected hard loop-break to truncate at 2 bars, got {len(sys2_bars)}: {sys2_bars}"
+
+
+def test_cross_sys_loop_tightened_default_and_no_single_bar_prefix_fp():
+    """Tightened cross_sys_loop: default sys_prefix_loop_dice_thr=0.86 and 1-bar dense system never triggers prefix gate."""
+    cfg_default = bar_kv_rewind.BarRewindConfig(enabled=True)
+    assert cfg_default.sys_prefix_loop_dice_thr == pytest.approx(0.86)
+
+    t2i = bekern_full.FULL_TOKEN_TO_ID
+    mon = bar_kv_rewind.BarAnchorMonitor(
+        vocab_size=bekern_full.FULL_VOCAB_SIZE,
+        cfg=bar_kv_rewind.BarRewindConfig(
+            enabled=True,
+            sys_prefix_loop_dice_thr=0.78,
+            sys_prefix_loop_min_toks=32,
+            sys_prefix_loop_min_bars=2,
+        ),
+    )
+    dense_bar = ["16th", "C", "4", "16th", "D", "4", "16th", "E", "4", "16th", "F", "4"] * 4 + ["bar"]
+    diff_bar = ["16th", "G", "4", "16th", "A", "4", "16th", "B", "4", "16th", "C", "5"] * 4 + ["bar"]
+
+    for t in ("<schema:full>", "clef-G-2", "key+0", "time-4-4"):
+        mon.observe_token(t2i[t])
+    _feed_bar_on(mon, t2i, dense_bar)
+    mon.commit_bar_close("bar")
+    _feed_bar_on(mon, t2i, diff_bar)
+    mon.commit_bar_close("bar")
+    mon.observe_token(t2i["<sys>"])
+
+    # System 1 has emitted ONLY 1 bar (49 tokens >= 32, matches sys0 bar 1) -> must NOT trigger dice_pref yet!
+    for t in ("clef-G-2", "key+0"):
+        mon.observe_token(t2i[t])
+    _feed_bar_on(mon, t2i, dense_bar)
+    flagged_1bar, _ = mon.evaluate_sys_loop(sys_visual_cos=0.30)
+    assert flagged_1bar is False
+
+
+def test_zero_bar_eos_mid_measure1_recovery_with_already_emitted_staves():
+    """P0 (cdr-national-anthem): premature <eos> mid-measure-1 (staff 3 of 6) recovers remaining staves with staff_err==0."""
+    t2i = bekern_full.FULL_TOKEN_TO_ID
+    i2t = bekern_full.FULL_ID_TO_TOKEN
+    vs = bekern_full.FULL_VOCAB_SIZE
+
+    # 6-staff orchestral header + staves 0..2 of measure 1 (pitched notes) + premature <eos>!
+    header_6st = ["<schema:full>"]
+    for _ in range(6):
+        header_6st.extend(["<part>", "<staff-def>", "lines-5", "clef-G-2"])
+    header_6st.extend(["key+0", "time-4-4"])
+
+    staves_0_to_2 = [
+        "quarter", "C", "4", "quarter", "D", "4", "quarter", "E", "4", "quarter", "F", "4",
+        "<staff>",
+        "quarter", "G", "4", "quarter", "A", "4", "quarter", "B", "4", "quarter", "C", "5",
+        "<staff>",
+        "half", "E", "4", "half", "G", "4",
+    ]
+    # Remaining staves 3..5 of measure 1 are bar-rest (common in orchestral pickup/opening!), then bar, then bar 2 + <eos>
+    rem_staves_3_to_5 = [
+        "<staff>", "bar-rest",
+        "<staff>", "bar-rest",
+        "<staff>", "bar-rest",
+        "bar",
+    ]
+    bar2_6st = [
+        "whole", "C", "4",
+        "<staff>", "bar-rest",
+        "<staff>", "bar-rest",
+        "<staff>", "bar-rest",
+        "<staff>", "bar-rest",
+        "<staff>", "bar-rest",
+        "bar",
+        "<eos>",
+    ]
+
+    prefix_ids = [t2i[t] for t in (header_6st + staves_0_to_2)]
+    rem_ids = [t2i[t] for t in rem_staves_3_to_5]
+    bar2_ids = [t2i[t] for t in bar2_6st]
+    full_recovered = prefix_ids + rem_ids + bar2_ids
+
+    def _step_logits(hist, _vs):
+        lg = torch.full((vs,), -20.0)
+        pos = len(hist) - 1  # excluding <bos>
+        if pos < len(prefix_ids):
+            lg[prefix_ids[pos]] = 10.0
+        elif pos == len(prefix_ids):
+            # Greedy emits premature <eos> mid-measure-1; 2nd choice is <staff> to continue staff 3!
+            lg[bekern_full.EOS_ID] = 10.0
+            lg[rem_ids[0]] = 8.0
+        elif pos < len(full_recovered):
+            lg[full_recovered[pos]] = 10.0
+        else:
+            lg[bekern_full.EOS_ID] = 10.0
+        return lg
+
+    model = _ScriptedKvModel(vs, _step_logits)
+    img = torch.zeros((1, 3, 32, 32), dtype=torch.float32)
+    cfg = bar_kv_rewind.BarRewindConfig(enabled=True, beam_k=4, max_rewinds_per_page=2)
+
+    seq, stats = bar_kv_rewind.generate_with_bar_kv_rewind(
+        model,
+        img,
+        max_len=len(full_recovered) + 16,
+        cfg=cfg,
+        use_grammar=True,
+        use_mtp_spec=False,
+    )
+    toks = [i2t[int(i)] for i in seq[0].tolist()]
+    tel = stats["rewind_telemetry"]
+
+    assert tel["trigger_reasons"]["zero_bar_eos"] == 1
+    assert tel["n_accepted"] == 1, f"Expected mid-measure-1 zero_bar_eos recovery accepted, got tel={tel}, toks={toks}"
+    bar_positions = [idx for idx, t in enumerate(toks) if t == "bar"]
+    assert len(bar_positions) == 2, f"Expected 2 bars recovered, got {len(bar_positions)}: {toks}"
+    m1_toks = toks[: bar_positions[0]]
+    assert m1_toks.count("<staff>") == 5, f"Expected all 6 staves (5 <staff> seps) in bar 1, got {m1_toks.count('<staff>')}"
+    assert toks[-1] == "<eos>"
+
+
+
 
 
 

@@ -58,9 +58,6 @@ from dual_verifier import (
 EMPTY_VALID_MUSICXML = ns_runner.EMPTY_VALID_MUSICXML
 DEFAULT_LANDSCAPE_MIN_SHORT_EDGE = 1152
 DEFAULT_LANDSCAPE_MAX_SCALE = 1.45
-DEFAULT_EOS_RETRY_SCALE_FACTOR = 1.06
-DEFAULT_EOS_RETRY_BEAM_SIZE = 2
-EOS_RETRY_HARD_PENALTY = 1e9
 DEFAULT_PROSE_SCORE_THRESH = 0.35
 DEFAULT_PROSE_NMS_IOU = 0.45
 AUTO_SAVE_BEKERN_SENTINEL = "__AUTO__"
@@ -785,46 +782,6 @@ def prepare_eval_pil(
     return pil_im, False
 
 
-# TEMPORARY-BAND-AID(root-cause: pre-v6_r2/iter35 early-EOS collapse on multi-system pages, sunset: iter35)
-def prepare_eos_retry_pil(
-    pil_im: Image.Image,
-    *,
-    scale_factor: float = DEFAULT_EOS_RETRY_SCALE_FACTOR,
-    max_edge: int = 2048,
-) -> Image.Image:
-    """Produce a scale-jittered RGB view for ``eos_retry`` so it escapes greedy mode-collapse.
-
-    Resizes ``pil_im`` by ``scale_factor`` (default ``1.06``; falls back to ``0.94`` if
-    upscaling would clamp to identical dimensions under ``max_edge``), rounded to
-    multiples of 16 while preserving aspect ratio.
-    """
-    orig_w, orig_h = pil_im.size
-    if orig_w <= 0 or orig_h <= 0:
-        return pil_im
-    ceiling = max(orig_w, orig_h, int(max_edge or 2048))
-    sf_primary = float(scale_factor)
-    sf_fallback = 0.94 if sf_primary >= 1.0 else 1.06
-    factors = [sf_primary]
-    if abs(sf_fallback - sf_primary) > 1e-6:
-        factors.append(sf_fallback)
-    rgb = pil_im if pil_im.mode == "RGB" else pil_im.convert("RGB")
-    for sf in factors:
-        if not math.isfinite(sf) or sf <= 0.0:
-            continue
-        raw_w = float(orig_w) * sf
-        raw_h = float(orig_h) * sf
-        long_raw = max(raw_w, raw_h)
-        if long_raw > float(ceiling):
-            shrink = float(ceiling) / long_raw
-            raw_w *= shrink
-            raw_h *= shrink
-        target_w = uni_omr._round_mult16(raw_w, min_val=16, max_val=ceiling)
-        target_h = uni_omr._round_mult16(raw_h, min_val=16, max_val=ceiling)
-        if (target_w, target_h) != (orig_w, orig_h):
-            return rgb.resize((target_w, target_h), Image.Resampling.LANCZOS)
-    return rgb
-
-
 def is_valid_two_gear_cand(cand: Mapping[str, Any]) -> bool:
     """Return True when a multi-band Gear-2 decode produced valid musical output."""
     used_tg = bool(cand.get("used_two_gear", False))
@@ -838,126 +795,6 @@ def is_valid_two_gear_cand(cand: Mapping[str, Any]) -> bool:
     if not toks or is_empty_abstention(toks):
         return False
     if int(cand.get("emitted_sys", 0) or 0) <= 0:
-        return False
-    return True
-
-
-# TEMPORARY-BAND-AID(root-cause: pre-v6_r2/iter35 early-EOS collapse on multi-system pages, sunset: iter35)
-def should_trigger_eos_retry(
-    cand: Mapping[str, Any],
-    *,
-    min_frac: float = 0.15,
-) -> bool:
-    """Return True when a clean-EOS musical decode dropped >=1 final system vs ``sys_count_pred``.
-
-    Strict NC safety invariants (24/24 NC MUST stay 0.0% NMHR):
-      - Never overwrites a valid multi-band Gear-2 decode (``used_two_gear`` /
-        ``n_bands > 1``) with a single-pass ``1536px`` retry.
-      - Requires ``hit_eos is True`` (never retry max_len-truncated runs).
-      - Requires ``emitted_sys >= 1``, ``not is_empty_abstention(toks)``, and
-        ``count_note_tokens(toks) > 0`` (clean NC abstentions or rest-only pages
-        NEVER trigger retry).
-      - Requires ``sys_count_pred >= 2.0``.
-      - Fires iff:
-          (a) ``emitted_sys < round(sys_count_pred) - 1`` (severe drop, e.g.
-              ``percussion-03`` 2 vs 5.0), OR
-          (b) ``emitted_sys == floor(sys_count_pred) - 1`` with high
-              ``sys_count_pred`` confidence ``(sys_count_pred - floor(sys_count_pred)) >= min_frac``
-              and ``floor(sys_count_pred) >= 2`` (dropped final system, e.g.
-              ``joplin-maple-leaf`` 2 vs 3.26).
-    """
-    if is_valid_two_gear_cand(cand):
-        return False
-    if not bool(cand.get("hit_eos", False)):
-        return False
-    toks = cand.get("toks") or ()
-    if is_empty_abstention(toks):
-        return False
-    if count_note_tokens(toks) <= 0:
-        return False
-    p_raw = cand.get("sys_count_pred")
-    if p_raw is None:
-        pf = cand.get("pf")
-        if isinstance(pf, Mapping):
-            p_raw = pf.get("sys_count_pred")
-    if p_raw is None:
-        return False
-    p_sys = float(p_raw)
-    if not math.isfinite(p_sys) or p_sys < 2.0:
-        return False
-    e_sys = int(cand.get("emitted_sys", 0) or 0)
-    if e_sys < 1:
-        return False
-    if e_sys < int(round(p_sys)) - 1:
-        return True
-    fl = int(math.floor(p_sys))
-    if fl >= 2 and e_sys == fl - 1 and (p_sys - float(fl)) >= float(min_frac):
-        return True
-    return False
-
-
-# TEMPORARY-BAND-AID(root-cause: pre-v6_r2/iter35 early-EOS collapse on multi-system pages, sunset: iter35)
-def build_eos_retry_dec_args(
-    dec_args: Any,
-    *,
-    retry_eos_penalty: float = 20.0,
-    hard_suppress_eos: bool = False,
-    beam_size: int = DEFAULT_EOS_RETRY_BEAM_SIZE,
-    scale_factor: float = DEFAULT_EOS_RETRY_SCALE_FACTOR,
-) -> SimpleNamespace:
-    """Clone ``dec_args`` with stronger early-EOS penalty and trajectory diversity for sys-recovery retry.
-
-    Combines stronger ``<eos>`` penalty (``1e9`` when ``hard_suppress_eos=True``) with
-    ``beam_size`` (default 2) and ``eos_retry_scale_factor`` (default 1.06 resize jitter)
-    so the retry explores a genuinely distinct decode trajectory instead of repeating the
-    identical greedy mode-collapse.
-    """
-    cloned = SimpleNamespace(**vars(dec_args))
-    cloned.suppress_early_eos = True
-    eff_penalty = max(
-        float(getattr(dec_args, "eos_penalty", 8.0)) * 2.5,
-        float(retry_eos_penalty),
-    )
-    if hard_suppress_eos:
-        eff_penalty = max(eff_penalty, float(EOS_RETRY_HARD_PENALTY))
-    cloned.eos_penalty = eff_penalty
-    cloned.eos_min_sys_gap = 1
-    cloned.eos_min_tokens_per_sys = 0
-    cloned.beam_size = max(1, int(beam_size))
-    cloned.eos_retry_scale_factor = float(scale_factor)
-    return cloned
-
-
-# TEMPORARY-BAND-AID(root-cause: pre-v6_r2/iter35 early-EOS collapse on multi-system pages, sunset: iter35)
-def should_adopt_eos_retry(
-    orig_cand: Mapping[str, Any],
-    retry_cand: Mapping[str, Any],
-) -> bool:
-    """Adopt an ``<eos>``-penalized retry only when it cleanly recovers musical system(s).
-
-    Rejects retries that:
-      - fail to hit ``<eos>`` (max_len truncation),
-      - abstain or fail to increase ``emitted_sys``,
-      - overshoot ``ceil(sys_count_pred) + 1`` systems, or
-      - fail to add strictly more pitched/unpitched notes (blocks rest-only hallucinations).
-    """
-    if not bool(retry_cand.get("hit_eos", False)):
-        return False
-    retry_toks = retry_cand.get("toks") or ()
-    if is_empty_abstention(retry_toks):
-        return False
-    orig_sys = int(orig_cand.get("emitted_sys", 0) or 0)
-    retry_sys = int(retry_cand.get("emitted_sys", 0) or 0)
-    if retry_sys <= orig_sys:
-        return False
-    p_raw = orig_cand.get("sys_count_pred")
-    if p_raw is not None:
-        p_sys = float(p_raw)
-        if math.isfinite(p_sys) and p_sys > 0.0:
-            if retry_sys > int(math.ceil(p_sys)) + 1:
-                return False
-    orig_toks = orig_cand.get("toks") or ()
-    if count_note_tokens(retry_toks) <= count_note_tokens(orig_toks):
         return False
     return True
 
@@ -1432,24 +1269,21 @@ def build_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
         dest="eos_retry",
         action=argparse.BooleanOptionalAction,
         default=True,
-        help=(
-            "sys_count_pred-guided <eos>-penalized 1-retry rescue when a clean-EOS musical decode "
-            "drops >=1 final system (default: True; disabled automatically under --raw-decode)."
-        ),
+        help="DEPRECATED no-op (eos_retry Band-Aid sunset after 0 triggers/adoptions).",
     )
     ap.add_argument(
         "--eos-retry-penalty",
         dest="eos_retry_penalty",
         type=float,
         default=20.0,
-        help="Early-EOS logit penalty used during --eos-retry (default: 20.0).",
+        help="DEPRECATED no-op (eos_retry Band-Aid sunset).",
     )
     ap.add_argument(
         "--eos-retry-min-frac",
         dest="eos_retry_min_frac",
         type=float,
         default=0.15,
-        help="Minimum fractional confidence above floor(sys_count_pred) for 1-system-drop --eos-retry (default: 0.15).",
+        help="DEPRECATED no-op (eos_retry Band-Aid sunset).",
     )
     ap.add_argument(
         "--no-cudnn",
@@ -2620,7 +2454,6 @@ def main() -> int:
     use_auto_bg_flat = bool(getattr(args, "auto_bg_flat", False))
     use_dewarp_2d_3band = bool(getattr(args, "dewarp_2d_3band", False))
     use_gated_no_dewarp = bool(getattr(args, "gated_no_dewarp", False))
-    use_eos_retry = bool(getattr(args, "eos_retry", True)) and not bool(getattr(args, "raw_decode", False))
     use_router_pbt = bool(getattr(args, "router_percentile_border_thr", False))
     t0 = time.perf_counter()
     newly_decoded = 0
@@ -2941,69 +2774,6 @@ def main() -> int:
                                 active_pil = _retry_pil
                                 selected_work_rgb = pre_dewarp_rgb
                                 selected_use_pre_dewarp = True
-                    if use_eos_retry:
-                        if should_trigger_eos_retry(
-                            selected_cand,
-                            min_frac=float(getattr(args, "eos_retry_min_frac", 0.15)),
-                        ):
-                            _eos_retry_base_pil = (
-                                active_pil
-                                if active_pil is not None
-                                else uni_omr._resize_fullpage_pil(
-                                    page_work_rgb,
-                                    int(page_dec_args.max_dim),
-                                    min_max_dim=int(args.min_max_dim),
-                                    area_budget=area_budget_flag,
-                                    max_edge=area_budget_max_edge_cfg,
-                                )
-                            )
-                            _eos_retry_args = build_eos_retry_dec_args(
-                                page_dec_args,
-                                retry_eos_penalty=float(getattr(args, "eos_retry_penalty", 20.0)),
-                                hard_suppress_eos=True,
-                            )
-                            _eos_retry_pil = prepare_eos_retry_pil(
-                                _eos_retry_base_pil,
-                                scale_factor=float(
-                                    getattr(_eos_retry_args, "eos_retry_scale_factor", DEFAULT_EOS_RETRY_SCALE_FACTOR)
-                                ),
-                                max_edge=max(
-                                    int(page_dec_args.max_dim),
-                                    area_budget_max_edge_cfg,
-                                ),
-                            )
-                            _eos_retry_beam = int(getattr(_eos_retry_args, "beam_size", DEFAULT_EOS_RETRY_BEAM_SIZE))
-                            _eos_retry_cand = _decode_view_candidate(
-                                view_name="eos_retry",
-                                pil_im=_eos_retry_pil,
-                                model=model,
-                                cfg=cfg,
-                                dec_args=_eos_retry_args,
-                                device=device,
-                                eos_id=eos_id,
-                                all_rest_gate=bool(args.all_rest_gate),
-                                compute_logprob=use_struct_mbr,
-                                mem_blank=mem_blank_cached,
-                                amp_dtype=amp_dtype,
-                                beam_size=_eos_retry_beam,
-                            )
-                            _eos_adopted = should_adopt_eos_retry(selected_cand, _eos_retry_cand)
-                            pre_meta["eos_retry"] = {
-                                "triggered": True,
-                                "orig_sys": int(selected_cand.get("emitted_sys", 0) or 0),
-                                "retry_sys": int(_eos_retry_cand.get("emitted_sys", 0) or 0),
-                                "pred_sys": round(float(selected_cand["sys_count_pred"]), 2),
-                                "orig_notes": count_note_tokens(selected_cand.get("toks") or ()),
-                                "retry_notes": count_note_tokens(_eos_retry_cand.get("toks") or ()),
-                                "retry_hit_eos": bool(_eos_retry_cand.get("hit_eos", False)),
-                                "retry_wh": [_eos_retry_pil.width, _eos_retry_pil.height],
-                                "retry_beam_size": _eos_retry_beam,
-                                "adopted": bool(_eos_adopted),
-                            }
-                            if _eos_adopted:
-                                selected_cand = _eos_retry_cand
-                                toks_clean = _eos_retry_cand["toks"]
-                                pf = dict(_eos_retry_cand["pf"])
                     _mbr_did_trigger = False
                     if use_struct_mbr:
                         if (

@@ -26,89 +26,27 @@ import eval_uni_northstar_infer as nsi
 
 
 # ---------------------------------------------------------------------------
-# 1. --eos-retry gating & trajectory diversity
+# 1. --eos-retry Band-Aid sunset verification
 # ---------------------------------------------------------------------------
 
 
-def test_eos_retry_trigger_debussy_lindaraja_and_nc_safety():
-    # hwm-clean-hw-debussy-lindaraja: cur_sys=1 vs sysP=3.54 -> MUST trigger.
-    lindaraja = {
-        "hit_eos": True,
-        "emitted_sys": 1,
-        "sys_count_pred": 3.54,
-        "toks": ["<schema:full>", "clef-G-2", "quarter", "C", "4", "bar"],
-    }
-    assert nsi.should_trigger_eos_retry(lindaraja) is True
+def test_eos_retry_band_aid_sunset_and_cli_noop():
+    for removed in (
+        "apply_eos_retry_suppression",
+        "prepare_eos_retry_pil",
+        "should_trigger_eos_retry",
+        "build_eos_retry_dec_args",
+        "should_adopt_eos_retry",
+    ):
+        assert not hasattr(nsi, removed), f"{removed} should be sunset"
 
-    # percussion-03: cur_sys=2 vs sysP=5.04 -> MUST trigger.
-    perc03 = {
-        "hit_eos": True,
-        "emitted_sys": 2,
-        "sys_count_pred": 5.04,
-        "toks": ["clef-perc", "quarter", "unpitched", "bar", "<sys>", "quarter", "unpitched", "bar"],
-    }
-    assert nsi.should_trigger_eos_retry(perc03) is True
-
-    # Negative-control page (sysP=0.0017): MUST NEVER trigger (empty OR even with stray notes).
-    nc_empty = {
-        "hit_eos": True,
-        "emitted_sys": 0,
-        "sys_count_pred": 0.0017,
-        "toks": [],
-    }
-    assert nsi.should_trigger_eos_retry(nc_empty) is False
-
-    nc_stray = {
-        "hit_eos": True,
-        "emitted_sys": 1,
-        "sys_count_pred": 0.0017,
-        "toks": ["clef-G-2", "quarter", "C", "4", "bar"],
-    }
-    assert nsi.should_trigger_eos_retry(nc_stray) is False
-
-
-def test_eos_retry_trajectory_diversity_and_dead_helper_removed():
-    # Dead/uncalled apply_eos_retry_suppression helper has been cleaned up.
-    assert not hasattr(nsi, "apply_eos_retry_suppression")
-
-    # prepare_eos_retry_pil produces a scale-jittered, mult-16 view with preserved aspect ratio.
-    base_im = Image.new("RGB", (1088, 1536), color=(255, 255, 255))
-    retry_im = nsi.prepare_eos_retry_pil(base_im, scale_factor=1.06, max_edge=2048)
-    assert retry_im.size != base_im.size
-    assert retry_im.width % 16 == 0 and retry_im.height % 16 == 0
-    assert abs((retry_im.width / retry_im.height) - (base_im.width / base_im.height)) < 0.02
-
-    # When already at max_edge=2048, upscaling would clamp -> falls back to 0.94x downscale.
-    edge_im = Image.new("RGB", (2048, 1440), color=(255, 255, 255))
-    retry_edge = nsi.prepare_eos_retry_pil(edge_im, scale_factor=1.06, max_edge=2048)
-    assert retry_edge.size != edge_im.size
-    assert retry_edge.width < edge_im.width and retry_edge.height < edge_im.height
-    assert retry_edge.width % 16 == 0 and retry_edge.height % 16 == 0
-
-    # build_eos_retry_dec_args applies hard EOS penalty + beam_size=2 + scale jitter.
-    base_args = SimpleNamespace(
-        suppress_early_eos=True,
-        eos_penalty=8.0,
-        eos_min_sys_gap=2,
-        eos_min_tokens_per_sys=180,
-    )
-    hard_args = nsi.build_eos_retry_dec_args(
-        base_args, retry_eos_penalty=20.0, hard_suppress_eos=True
-    )
-    assert hard_args.suppress_early_eos is True
-    assert hard_args.eos_penalty >= 1e9
-    assert hard_args.eos_min_sys_gap == 1
-    assert hard_args.eos_min_tokens_per_sys == 0
-    assert hard_args.beam_size == 2
-    assert hard_args.eos_retry_scale_factor == 1.06
-
-    # Verify eval_uni_northstar_infer.py wires scale jitter + beam_size into eos_retry and
-    # no longer gates eos_retry on `active_pil is not None`.
     src = (_MVD_DIR / "eval_uni_northstar_infer.py").read_text(encoding="utf-8")
-    assert "if use_eos_retry and active_pil is not None:" not in src
-    assert "if use_eos_retry:" in src
-    assert "prepare_eos_retry_pil(" in src
-    assert "beam_size=_eos_retry_beam" in src
+    assert "if use_eos_retry:" not in src
+    assert "prepare_eos_retry_pil(" not in src
+
+    # Deprecated CLI flags remain harmlessly parseable for external scripts.
+    args = nsi.build_args(["--ckpt", "m.pt", "--manifest", "man.json", "--pred-dir", "out", "--no-eos-retry"])
+    assert args.eos_retry is False
 
 
 # ---------------------------------------------------------------------------

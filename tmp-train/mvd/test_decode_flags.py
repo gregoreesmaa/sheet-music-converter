@@ -671,3 +671,19 @@ def test_final_system_consec_rest_bar_loop_suppresses_rests_without_forcing_eos(
     assert pens10[20] >= 30.0
     assert pens10[2] == -6.0
     assert pens10[2] > -30.0
+
+
+def test_band_aid_sunset_in_sys_measure_loop_removed():
+    """Band-aid sunset: should_break_in_sys_measure_loop removed; max_in_sys_measure_repeat is a backwards-compat no-op."""
+    cfg = DF.DecodeGuardConfig(max_in_sys_measure_repeat=3, suppress_single_sys_orchestral=False)
+    assert cfg.max_in_sys_measure_repeat == 3
+    assert cfg.needs_expected_sys_count is False
+    st = DF.DecodeGuardState(cfg, expected_sys_count=4.0, expected_from_sys_count_pred=True)
+    assert not hasattr(st, "should_break_in_sys_measure_loop")
+    bar = ["quarter", "C", "4", "quarter", "D", "4", "quarter", "E", "4", "quarter", "F", "4", "bar"]
+    for _ in range(4):
+        for tok in bar:
+            st.update(tok)
+    assert st.logit_penalties(eos_id=2, sys_id=3) == {}
+    assert st.in_sys_measure_loop_breaks == 0
+

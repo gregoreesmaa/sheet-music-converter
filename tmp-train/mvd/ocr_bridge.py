@@ -69,13 +69,75 @@ _WS_RE = re.compile(r"\s+")
 _HARM_CHORD_RE = re.compile(
     r"^(?:"
     r"[A-G][#b\u266f\u266d]?"
-    r"(?:maj|min|dim|aug|sus|add|dom|alt|mmaj|mM|m\u0394|m\u2206|m|M|\u0394|\u2206|\u00b0|\u00f8|\+|-)?"
-    r"(?:[0-9]{1,2}(?:sus[24]?|add[0-9]{1,2}|[#b\u266f\u266d][0-9]{1,2}|/[0-9]{1,2})*)?"
+    r"(?:maj|min|ma|mi|dim|aug|sus|add|dom|alt|mmaj|mM|m\u0394|m\u2206|m|M|\u0394|\u2206|\u00b0|\u00f8|\+|-)?"
+    r"(?:(?:sus[24]?|add[0-9]{1,2})?"
+    r"(?:[0-9]{1,2}(?:alt|sus[24]?|add[0-9]{1,2}|[#b\u266f\u266d+-][0-9]{1,2}|/[0-9]{1,2})*)?)"
     r"(?:\([^)]{1,12}\))?"
     r"(?:/[A-G][#b\u266f\u266d]?)?"
     r"|N\.?C\.?"
     r")$"
 )
+
+# Explicit transposition key qualifiers in multilingual <part_name> strings
+_PART_NAME_TRANSPOSITION_PREP_RE = re.compile(
+    r"\b(?:in|en|em)\s+(?:"
+    r"B\s*[b\u266d]|E\s*[b\u266d]|A\s*[b\u266d]|D\s*[b\u266d]|G\s*[b\u266d]|"
+    r"Si\s*[b\u266d]|Mi\s*[b\u266d]|La\s*[b\u266d]|"
+    r"Es|As|Des|Ges|Fa|Re|Sol|Do|"
+    r"[ABDFGCH]"
+    r")(?:\b|(?=\s|$|[.,;:)\]]))",
+    re.IGNORECASE,
+)
+_PART_NAME_TRANSPOSITION_KEY_RE = re.compile(
+    r"(?<![A-Za-z])(?:"
+    r"B[b\u266d]|E[b\u266d]|A[b\u266d]|D[b\u266d]|G[b\u266d]|"
+    r"[Ss]i[b\u266d]|[Mm]i[b\u266d]|[Ll]a[b\u266d]"
+    r")(?![A-Za-z])"
+)
+_SIGNED_INT_RE = re.compile(r"^[+-]?\d+$")
+
+
+def _part_name_has_transposition_qualifier(text: str) -> bool:
+    """Return True if an OCR-verified ``<part_name>`` contains an explicit transposition key qualifier."""
+    clean = _sanitize_ocr_text(text)
+    if not clean:
+        return False
+    return bool(
+        _PART_NAME_TRANSPOSITION_PREP_RE.search(clean)
+        or _PART_NAME_TRANSPOSITION_KEY_RE.search(clean)
+    )
+
+
+def _normalize_part_name_for_cmp(text: str) -> str:
+    """Normalize a ``<part_name>`` string for OMR-vs-OCR disagreement comparison."""
+    clean = _sanitize_ocr_text(text).lower()
+    clean = re.sub(r"[^0-9a-z\u00c0-\u024f\u266d\u266f]+", " ", clean)
+    return _WS_RE.sub(" ", clean).strip()
+
+
+def _strip_transpose_tokens(tokens: Sequence[str]) -> Tuple[List[str], int]:
+    """Strip ``<transpose> dia chr [oct]`` token units from ``tokens``."""
+    out: List[str] = []
+    stripped = 0
+    i = 0
+    n = len(tokens)
+    while i < n:
+        if tokens[i] == "<transpose>":
+            step = 1
+            if (
+                i + 2 < n
+                and _SIGNED_INT_RE.match(tokens[i + 1])
+                and _SIGNED_INT_RE.match(tokens[i + 2])
+            ):
+                step = 3
+                if i + 3 < n and _SIGNED_INT_RE.match(tokens[i + 3]):
+                    step = 4
+            stripped += 1
+            i += step
+            continue
+        out.append(tokens[i])
+        i += 1
+    return out, stripped
 
 
 def _normalize_harm_chord_candidate(text: str) -> str:
@@ -2133,7 +2195,7 @@ def _replace_lyric_body(
         if cur_group:
             word_groups.append(cur_group)
 
-        if len(ocr_words) == len(word_groups):
+        if len(ocr_words) == len(word_groups) and any(len(g) > 1 for g in word_groups):
             candidate: List[str] = []
             ok = True
             for word, grp in zip(ocr_words, word_groups):
@@ -2322,6 +2384,12 @@ def _is_in_page_top_header_zone(
         return False
 
     canon_tag = _canonical_open_tag(open_tok)
+    if canon_tag == "<harm>":
+        # Chord symbols above system 0 can legitimately sit at y < 0.10; strict
+        # _HARM_CHORD_RE validation already excludes page titles and composer lines.
+        raw_bb = reg.get("bbox")
+        if isinstance(raw_bb, (list, tuple, np.ndarray)) and len(raw_bb) == 4 and float(raw_bb[1]) < 0.12:
+            return False
     if canon_tag in ("<tempo>", "<reh>"):
         reg_cls = str(reg.get("cls", ""))
         if reg_cls in ("tempo_prose", "section_header"):
@@ -2344,21 +2412,38 @@ _SYS_LYR_PURE_NUMERIC_RE = re.compile(r"\d{1,3}")
 _SYS_LYR_FRETBOARD_GLYPH_RE = re.compile(r"[o0xX\s]{1,6}")
 
 
-def _is_sys_lyr_page_det_artifact(txt: str, det_bbox: Sequence[float]) -> bool:
+def _is_sys_lyr_page_det_artifact(
+    txt: str,
+    det_bbox: Sequence[float],
+    *,
+    part_label_bboxes: Sequence[Sequence[float]] = (),
+    staff_left_margin: Optional[float] = None,
+) -> bool:
     """Return True if a ``page_det`` box is a non-lyric layout artifact for ``<sys_lyr>``.
 
-    Excludes left-margin part-label boxes (``x0 < 0.08 and x1 < 0.16``), bare measure
-    numbers (``\\d{1,3}``), and bare guitar-fretboard open/muted string markers
-    (``[o0xX\\s]{1,6}``).
+    Excludes left-margin part-label boxes (``x0 < 0.08 and x1 < 0.16``,
+    ``x1 < staff_left_margin``, or ``>= 20%`` area overlap with any ``part_label`` box),
+    bare measure numbers (``\\d{1,3}``), and bare guitar-fretboard open/muted string
+    markers (``[o0xX\\s]{1,6}``).
     """
-    if float(det_bbox[0]) < 0.08 and float(det_bbox[2]) < 0.16:
+    bx0, bx1 = float(det_bbox[0]), float(det_bbox[2])
+    if bx0 < 0.08 and bx1 < 0.16:
         return True
+    if staff_left_margin is not None and bx1 < float(staff_left_margin):
+        return True
+    if part_label_bboxes:
+        d_area = max(1e-9, _box_area(det_bbox))
+        for pb in part_label_bboxes:
+            if len(pb) >= 4 and (_box_inter_area(det_bbox, pb) / d_area) >= 0.20:
+                return True
     clean_txt = _sanitize_ocr_text(txt)
     if not clean_txt:
         return True
     if _SYS_LYR_PURE_NUMERIC_RE.fullmatch(clean_txt):
         return True
     if _SYS_LYR_FRETBOARD_GLYPH_RE.fullmatch(clean_txt):
+        return True
+    if clean_txt.lower() in _CLOSED_SET_DYNAMICS:
         return True
     return False
 
@@ -2377,6 +2462,8 @@ def _match_page_det_for_span(
     lyric_corridor_bboxes: Sequence[Sequence[float]] = (),
     sys_y_band: Optional[Tuple[float, float]] = None,
     lyric_verse: Optional[int] = None,
+    staff_left_margin: Optional[float] = None,
+    anchor_x_override: Optional[float] = None,
 ) -> Optional[Tuple[str, float, List[int]]]:
     """Match a Layer-3 span region against full-page RapidOCR detections.
 
@@ -2462,7 +2549,12 @@ def _match_page_det_for_span(
             if not validate_ocr_text_for_tag(canon_tag, txt):
                 continue
             db = det["bbox"]
-            if _is_sys_lyr_page_det_artifact(txt, db):
+            if _is_sys_lyr_page_det_artifact(
+                txt,
+                db,
+                part_label_bboxes=sibling_part_bboxes,
+                staff_left_margin=staff_left_margin,
+            ):
                 continue
             bx0, bx1 = float(db[0]), float(db[2])
             dcx = 0.5 * (bx0 + bx1)
@@ -2531,7 +2623,12 @@ def _match_page_det_for_span(
                 db = det["bbox"]
                 if _is_in_page_top_header_zone(db, open_tok, reg, sys_idx):
                     continue
-                if _is_sys_lyr_page_det_artifact(txt, db):
+                if _is_sys_lyr_page_det_artifact(
+                    txt,
+                    db,
+                    part_label_bboxes=sibling_part_bboxes,
+                    staff_left_margin=staff_left_margin,
+                ):
                     continue
                 bx0, bx1 = float(db[0]), float(db[2])
                 dcx = 0.5 * (bx0 + bx1)
@@ -2599,8 +2696,8 @@ def _match_page_det_for_span(
     ):
         ry0 = _clamp01(max(0.0, ry0 - 0.04))
         ry1 = _clamp01(min(1.0, max(ry0 + 0.08, 0.18)))
-    pad_x = 0.025 if (canon_tag == "<reh>" or is_dir_or_tempo) else 0.03
-    pad_y = 0.015 if is_dir_or_tempo else 0.02
+    pad_x = 0.08 if canon_tag == "<harm>" else (0.025 if (canon_tag == "<reh>" or is_dir_or_tempo) else 0.03)
+    pad_y = 0.04 if canon_tag == "<harm>" else (0.015 if is_dir_or_tempo else 0.02)
     exp_box = [
         _clamp01(rx0 - pad_x),
         _clamp01(ry0 - pad_y),
@@ -2609,7 +2706,12 @@ def _match_page_det_for_span(
     ]
     raw_box = [rx0, ry0, rx1, ry1]
     anchor = reg.get("musical_anchor") or {}
-    ax = float(anchor["x_norm"]) if "x_norm" in anchor else 0.5 * (rx0 + rx1)
+    if anchor_x_override is not None and math.isfinite(float(anchor_x_override)):
+        ax = float(anchor_x_override)
+    elif "x_norm" in anchor:
+        ax = float(anchor["x_norm"])
+    else:
+        ax = 0.5 * (rx0 + rx1)
     ay = 0.5 * (ry0 + ry1)
 
     best_cand: Optional[Tuple[float, int, str, float]] = None
@@ -3635,6 +3737,108 @@ def _is_degenerate_1char_dir_span(canon_tag: str, body_tokens: Sequence[str]) ->
     return len(joined) == 1
 
 
+def _is_prose_head_lyric_region(reg: Mapping[str, Any]) -> bool:
+    """Return True if ``reg`` is a real ``ProseLayoutHead`` ``lyric_block`` box."""
+    if str(reg.get("cls", "")) != "lyric_block":
+        return False
+    if reg.get("is_boilerplate") or reg.get("is_dummy_bbox") or is_dummy_bbox(reg.get("bbox")):
+        return False
+    if bool(reg.get("from_prose_head")) or str(reg.get("source", "")).lower() == "prose_layout_head":
+        return True
+    if reg.get("musical_anchor") is None and reg.get("span_idx") is None and reg.get("span_index") is None:
+        return float(reg.get("conf", 1.0)) >= 0.35
+    return False
+
+
+def _resolve_lyric_corridor_reg(
+    reg: Mapping[str, Any],
+    *,
+    prose_lyric_boxes: Sequence[Mapping[str, Any]],
+    used_prose_lyric_indices: set,
+    sys_y_band: Optional[Tuple[float, float]],
+    part_label_bboxes: Sequence[Sequence[float]],
+    staff_left_margin: Optional[float],
+    min_synth_height: float = 0.08,
+) -> Dict[str, Any]:
+    """Resolve the effective ``<sys_lyr>`` corridor bbox.
+
+    1. Prefer an unused actual ``ProseLayoutHead`` ``lyric_block`` box near the
+       system/corridor band when ``reg`` itself is a synthetic fallback corridor.
+    2. Otherwise, if the synthetic fallback corridor height is narrower than
+       ``min_synth_height`` (e.g. ``3.9%`` on 3-staff Voice+Piano pages), widen it
+       to ``~8%`` vertical band below the active staff.
+    3. Clip the corridor's left edge ``x0`` past any vertically overlapping
+       left-margin ``part_label`` box and ``staff_left_margin`` so fragments like
+       ``"ano"`` from ``"Piano"`` never enter the lyric crop.
+    """
+    eff_reg = dict(reg)
+    rx0, ry0, rx1, ry1 = [float(v) for v in reg["bbox"][:4]]
+    reg_cy = 0.5 * (ry0 + ry1)
+    is_already_prose = bool(reg.get("from_prose_head")) or (
+        str(reg.get("source", "")).lower() == "prose_layout_head"
+    )
+
+    adopted_prose = False
+    if not is_already_prose and prose_lyric_boxes:
+        best_p: Optional[Tuple[float, int, List[float]]] = None
+        for p_idx, preg in enumerate(prose_lyric_boxes):
+            if p_idx in used_prose_lyric_indices:
+                continue
+            pbb = [float(v) for v in preg["bbox"][:4]]
+            pcy = 0.5 * (pbb[1] + pbb[3])
+            in_band = (
+                sys_y_band is not None
+                and (float(sys_y_band[0]) - 0.05) <= pcy <= (float(sys_y_band[1]) + 0.06)
+            )
+            dy = abs(pcy - reg_cy)
+            if not in_band and dy > 0.06:
+                continue
+            if best_p is None or dy < best_p[0]:
+                best_p = (dy, p_idx, pbb)
+        if best_p is not None:
+            _, chosen_p_idx, pbb = best_p
+            used_prose_lyric_indices.add(chosen_p_idx)
+            rx0, ry0, rx1, ry1 = pbb
+            adopted_prose = True
+
+    if not is_already_prose and not adopted_prose:
+        cur_h = max(0.0, ry1 - ry0)
+        # Widen narrow synthetic fallback corridors (e.g. 3.9% on 3-staff Voice+Piano)
+        # to ~8% vertical band below the active staff without disturbing already-generous boxes.
+        if cur_h < 0.055:
+            target_h = float(min_synth_height)
+            up_pad = min(0.012, 0.25 * (target_h - cur_h))
+            ry0 = _clamp01(ry0 - up_pad)
+            ry1 = _clamp01(ry0 + target_h)
+            if (ry1 - ry0) < target_h - 1e-6:
+                ry0 = _clamp01(ry1 - target_h)
+
+    min_x0 = rx0
+    for pb in part_label_bboxes:
+        if len(pb) < 4:
+            continue
+        pb_x1, pb_y0, pb_y1 = float(pb[2]), float(pb[1]), float(pb[3])
+        if pb_x1 <= 0.28 and pb_y1 > ry0 and pb_y0 < ry1:
+            min_x0 = max(min_x0, pb_x1 + 0.004)
+    if staff_left_margin is not None and 0.0 < float(staff_left_margin) <= 0.28:
+        min_x0 = max(min_x0, float(staff_left_margin))
+    if rx1 - min_x0 >= 0.05:
+        rx0 = max(rx0, min_x0)
+
+    eff_reg["bbox"] = [_clamp01(rx0), _clamp01(ry0), _clamp01(rx1), _clamp01(ry1)]
+    return eff_reg
+
+
+def _extract_non_lyric_payload_text(body_tokens: Sequence[str]) -> str:
+    """Extract plain UTF-8 payload text from a non-lyric Layer-3 span body."""
+    words = [
+        tok[4:] if tok.startswith("txt_") else tok
+        for tok in body_tokens
+        if not (_ANCHOR_RE.match(tok) or _VERSE_RE.match(tok) or tok in LYRIC_AFFIX_TOKENS)
+    ]
+    return _sanitize_ocr_text(" ".join(words))
+
+
 def refine_bekern_with_ocr(
     tokens: Sequence[str],
     image_rgb: np.ndarray,
@@ -3679,6 +3883,8 @@ def refine_bekern_with_ocr(
         "ocr_spans_replaced": 0,
         "ocr_spans_kept_omr": 0,
         "ocr_lyric_spans_omitted": 0,
+        "ocr_prose_spans_omitted": 0,
+        "ocr_transpose_stripped": 0,
         "ocr_dummy_bbox_skipped": 0,
         "ocr_spans_rejected_validator": 0,
         "ocr_lyric_strips_stitched": 0,
@@ -3733,7 +3939,13 @@ def refine_bekern_with_ocr(
     staff_bands_resolved: Dict[int, Tuple[List[Tuple[float, float]], bool]] = {}
     claimed_non_lyric_anchors: Dict[Tuple[int, str], set] = {}
     part_bboxes_by_sys: Dict[int, List[Sequence[float]]] = {}
+    all_part_label_bboxes: List[Sequence[float]] = []
     lyric_corridor_bboxes: List[Sequence[float]] = []
+    prose_lyric_boxes: List[Mapping[str, Any]] = [
+        r for r in raw_prose_source if _is_prose_head_lyric_region(r)
+    ]
+    used_prose_lyric_indices: set = set()
+    verified_part_names: List[Tuple[str, str]] = []
     sys_idx = 0
     seen_non_header = False
     measure = 1
@@ -3781,8 +3993,14 @@ def refine_bekern_with_ocr(
                 r_anchor = reg.get("musical_anchor") or {}
                 r_sys = int(r_anchor.get("system_index", 0))
                 part_bboxes_by_sys.setdefault(r_sys, []).append(reg["bbox"])
+                all_part_label_bboxes.append(reg["bbox"])
             elif r_cls == "lyric_block":
                 lyric_corridor_bboxes.append(reg["bbox"])
+        for preg in raw_prose_source:
+            if preg.get("is_dummy_bbox") or is_dummy_bbox(preg.get("bbox")):
+                continue
+            if str(preg.get("cls", "")) == "part_label":
+                all_part_label_bboxes.append(preg["bbox"])
 
     while i < n:
         tok = tokens[i]
@@ -3832,9 +4050,18 @@ def refine_bekern_with_ocr(
             )
 
             is_lyric = _is_lyric_open_tag(open_tok)
+            canon_tag_outer = _canonical_open_tag(open_tok)
+            is_open_vocab_prose = (
+                canon_tag_outer in ("<dir>", "<tempo>")
+                and not (canon_tag_outer == "<tempo>" and _has_omr_metronome_token(body))
+                and not _is_degenerate_1char_dir_span(canon_tag_outer, body)
+            )
+            omit_unmatched_prose = False
             refined_body: Optional[List[str]] = None
             if matched is None:
-                if not is_lyric:
+                if page_det_active and is_open_vocab_prose:
+                    omit_unmatched_prose = True
+                elif not is_lyric:
                     stats["ocr_spans_kept_omr"] += 1
             else:
                 r_idx, reg = matched
@@ -3842,7 +4069,9 @@ def refine_bekern_with_ocr(
                 canon_tag = _canonical_open_tag(open_tok)
                 if reg.get("is_dummy_bbox") or is_dummy_bbox(reg.get("bbox")):
                     stats["ocr_dummy_bbox_skipped"] += 1
-                    if not is_lyric:
+                    if page_det_active and is_open_vocab_prose:
+                        omit_unmatched_prose = True
+                    elif not is_lyric:
                         stats["ocr_spans_kept_omr"] += 1
                 else:
                     stats["ocr_regions_cropped"] += 1
@@ -3858,12 +4087,50 @@ def refine_bekern_with_ocr(
                     cur_staff_bands, staff_bands_evidenced = staff_bands_resolved.get(
                         span_sys, ([(0.1, 0.9)], False)
                     )
+                    if 0 <= span_sys < len(inferred_sys_bands):
+                        span_sys_band: Optional[Tuple[float, float]] = inferred_sys_bands[span_sys]
+                    elif (
+                        inferred_sys_bands
+                        and span_sys == len(inferred_sys_bands)
+                        and 0 in sys_geoms
+                        and not sys_geoms[0].notes
+                    ):
+                        span_sys_band = inferred_sys_bands[-1]
+                    elif n_total_sys > 0:
+                        span_sys_band = (
+                            _clamp01(float(span_sys) / float(n_total_sys)),
+                            _clamp01(float(span_sys + 1) / float(n_total_sys)),
+                        )
+                    else:
+                        span_sys_band = None
+
+                    eff_sys_for_parts = int(r_anchor_meta.get("system_index", sys_idx))
+                    sib_boxes = part_bboxes_by_sys.get(eff_sys_for_parts) or part_bboxes_by_sys.get(0, ())
+                    lyr_part_boxes = list(sib_boxes) if sib_boxes else list(all_part_label_bboxes)
+                    staff_left_margin: Optional[float] = None
+                    if (
+                        sys_geom is not None
+                        and sys_geom.explicit_mbounds
+                        and sys_geom.measure_x_bounds
+                    ):
+                        staff_left_margin = float(sys_geom.measure_x_bounds[0][0])
+
+                    work_reg: Mapping[str, Any] = reg
+                    if is_lyric:
+                        work_reg = _resolve_lyric_corridor_reg(
+                            reg,
+                            prose_lyric_boxes=prose_lyric_boxes,
+                            used_prose_lyric_indices=used_prose_lyric_indices,
+                            sys_y_band=span_sys_band,
+                            part_label_bboxes=lyr_part_boxes,
+                            staff_left_margin=staff_left_margin,
+                        )
 
                     # Build geometry-grounded musical_anchor copy for <sys_lyr> DP alignment
-                    # when ca_xy_stats was absent (synthetic x_norms).
-                    eff_lyric_anchor = reg.get("musical_anchor")
+                    # when ca_xy_stats was absent (synthetic x_norms) or syllables list was omitted.
+                    eff_lyric_anchor = work_reg.get("musical_anchor")
                     if is_lyric and sys_geom is not None and sys_geom.notes:
-                        lyr_bbox = reg.get("bbox")
+                        lyr_bbox = work_reg.get("bbox")
                         est_lyr_staff = (
                             route_box_to_staff(
                                 lyr_bbox,
@@ -3876,7 +4143,7 @@ def refine_bekern_with_ocr(
                         )
                         raw_anchor_dict = dict(eff_lyric_anchor) if isinstance(eff_lyric_anchor, Mapping) else {}
                         raw_syls = raw_anchor_dict.get("syllables")
-                        if isinstance(raw_syls, Sequence) and not isinstance(raw_syls, (str, bytes)):
+                        if isinstance(raw_syls, Sequence) and not isinstance(raw_syls, (str, bytes)) and len(raw_syls) > 0:
                             updated_syls: List[Dict[str, Any]] = []
                             for sy_ent in raw_syls:
                                 if not isinstance(sy_ent, Mapping):
@@ -3895,13 +4162,27 @@ def refine_bekern_with_ocr(
                             raw_anchor_dict["syllables"] = updated_syls
                             raw_anchor_dict.setdefault("target_staff_est", est_lyr_staff)
                             eff_lyric_anchor = raw_anchor_dict
+                        else:
+                            synth_syls: List[Dict[str, Any]] = []
+                            for bt in body:
+                                if _ANCHOR_RE.match(bt):
+                                    ni_int = int(bt[1:])
+                                    ne = sys_geom.note_by_nidx.get(ni_int)
+                                    if ne is not None:
+                                        synth_syls.append(
+                                            {"note_index": ni_int, "x_norm": float(ne.x_norm)}
+                                        )
+                            if synth_syls:
+                                raw_anchor_dict["syllables"] = synth_syls
+                                raw_anchor_dict.setdefault("target_staff_est", est_lyr_staff)
+                                eff_lyric_anchor = raw_anchor_dict
 
                     # For <sys_lyr> spans, attempt dash-free compacted corridor stitching first
                     if is_lyric:
                         try:
                             import lyric_ocr_stitch as _lyric_stitch
 
-                            raw_corr = cropper(image_rgb, reg)
+                            raw_corr = cropper(image_rgb, work_reg)
                             corr_arr = (
                                 np.asarray(raw_corr.image)
                                 if hasattr(raw_corr, "image")
@@ -3936,7 +4217,7 @@ def refine_bekern_with_ocr(
                                 **corridor_kwargs,
                             )
                             if per_verse_syls:
-                                verse_1idx = _resolve_lyric_verse_number(open_tok, body, reg)
+                                verse_1idx = _resolve_lyric_verse_number(open_tok, body, work_reg)
                                 non_empty_verses = [v for v in per_verse_syls if v]
                                 chosen_syls: List[Any] = []
                                 if 1 <= verse_1idx <= len(per_verse_syls) and per_verse_syls[verse_1idx - 1]:
@@ -3948,12 +4229,33 @@ def refine_bekern_with_ocr(
                                     # the corridor yielded fewer verse strips than verse_1idx.
                                     chosen_syls = []
                                     handled_by_lyric_stitch = True
+                                if chosen_syls and (lyr_part_boxes or staff_left_margin is not None):
+                                    c_bb_f = work_reg.get("bbox")
+                                    if isinstance(c_bb_f, (list, tuple, np.ndarray)) and len(c_bb_f) >= 4:
+                                        fcx0, fcy0, fcx1, fcy1 = [float(v) for v in c_bb_f[:4]]
+                                        fc_span = max(1e-6, fcx1 - fcx0)
+                                        filtered_syls: List[Any] = []
+                                        for rs in chosen_syls:
+                                            rx_page = fcx0 + float(getattr(rs, "x_center_norm", 0.5)) * fc_span
+                                            if staff_left_margin is not None and rx_page < float(staff_left_margin):
+                                                continue
+                                            in_part = any(
+                                                len(pb) >= 4
+                                                and float(pb[0]) <= rx_page <= float(pb[2])
+                                                and float(pb[3]) > fcy0
+                                                and float(pb[1]) < fcy1
+                                                for pb in lyr_part_boxes
+                                            )
+                                            if in_part:
+                                                continue
+                                            filtered_syls.append(rs)
+                                        chosen_syls = filtered_syls
                                 if chosen_syls:
                                     cand_body = _replace_lyric_body_from_recovered(
                                         body,
                                         chosen_syls,
                                         musical_anchor=eff_lyric_anchor,
-                                        corridor_bbox=reg.get("bbox"),
+                                        corridor_bbox=work_reg.get("bbox"),
                                     )
                                     if cand_body is not None:
                                         refined_body = cand_body
@@ -3961,7 +4263,7 @@ def refine_bekern_with_ocr(
                                         stats["ocr_lyric_strips_stitched"] += 1
                                         stats["ocr_lyric_syllables_recovered"] += len(chosen_syls)
                                         handled_by_lyric_stitch = True
-                                        c_bb = reg.get("bbox")
+                                        c_bb = work_reg.get("bbox")
                                         if isinstance(c_bb, (list, tuple, np.ndarray)) and len(c_bb) >= 4:
                                             cx0, cx1 = float(c_bb[0]), float(c_bb[2])
                                             stitched_syl_page_xs = [
@@ -3977,8 +4279,7 @@ def refine_bekern_with_ocr(
                         claimed_dets: List[int] = []
 
                         if page_det_active:
-                            r_anchor = reg.get("musical_anchor") or {}
-                            eff_sys = int(r_anchor.get("system_index", sys_idx))
+                            r_anchor = work_reg.get("musical_anchor") or {}
                             inferred_staves = staves_per_sys.get(
                                 sys_idx,
                                 staves_per_sys.get(1, 1) if sys_idx == 0 else 1,
@@ -3993,51 +4294,70 @@ def refine_bekern_with_ocr(
                             )
                             staff_idx_raw = r_anchor.get("staff_index")
                             part_staff_idx = int(staff_idx_raw) if staff_idx_raw is not None else part_ord
-                            sib_boxes = part_bboxes_by_sys.get(eff_sys) or part_bboxes_by_sys.get(0, ())
-                            if 0 <= span_sys < len(inferred_sys_bands):
-                                span_sys_band: Optional[Tuple[float, float]] = inferred_sys_bands[span_sys]
-                            elif (
-                                inferred_sys_bands
-                                and span_sys == len(inferred_sys_bands)
-                                and 0 in sys_geoms
-                                and not sys_geoms[0].notes
-                            ):
-                                span_sys_band = inferred_sys_bands[-1]
-                            elif n_total_sys > 0:
-                                span_sys_band = (
-                                    _clamp01(float(span_sys) / float(n_total_sys)),
-                                    _clamp01(float(span_sys + 1) / float(n_total_sys)),
-                                )
-                            else:
-                                span_sys_band = None
+
+                            harm_anchor_x: Optional[float] = None
+                            if canon_tag == "<harm>" and sys_geom is not None and sys_geom.note_by_nidx:
+                                for bt in body:
+                                    if _ANCHOR_RE.match(bt):
+                                        ne_h = sys_geom.note_by_nidx.get(int(bt[1:]))
+                                        if ne_h is not None:
+                                            harm_anchor_x = float(ne_h.x_norm)
+                                        break
 
                             det_match = _match_page_det_for_span(
                                 open_tok,
-                                reg,
+                                work_reg,
                                 page_dets,
                                 sys_idx=sys_idx,
                                 conf_thresh=float(conf_thresh),
                                 used_det_indices=used_det_indices,
                                 part_staff_idx=part_staff_idx,
                                 part_n_staves=part_n_staves,
-                                sibling_part_bboxes=sib_boxes,
+                                sibling_part_bboxes=(lyr_part_boxes if is_lyric else sib_boxes),
                                 lyric_corridor_bboxes=lyric_corridor_bboxes,
                                 sys_y_band=span_sys_band,
                                 lyric_verse=(
-                                    _resolve_lyric_verse_number(open_tok, body, reg)
+                                    _resolve_lyric_verse_number(open_tok, body, work_reg)
                                     if is_lyric
                                     else None
                                 ),
+                                staff_left_margin=(staff_left_margin if is_lyric else None),
+                                anchor_x_override=harm_anchor_x,
                             )
                             if det_match is not None:
                                 clean_text, ocr_conf, claimed_dets = det_match
+                            elif canon_tag == "<harm>" and not (
+                                isinstance(backend, HybridOCRBackend) and backend._tier2_available()
+                            ):
+                                # Small isolated jazz chord symbols (e.g. "G7", "Am", "Dm7/G") can be
+                                # dropped by full-page PP-OCRv4 Det; run fast rec-only crop fallback.
+                                raw_crop_h = cropper(image_rgb, work_reg)
+                                crop_arr_h = (
+                                    np.asarray(raw_crop_h.image)
+                                    if hasattr(raw_crop_h, "image")
+                                    else np.asarray(raw_crop_h)
+                                )
+                                if _has_ink(crop_arr_h):
+                                    try:
+                                        if isinstance(backend, HybridOCRBackend):
+                                            h_txt, h_conf = backend.recognize_crop(
+                                                crop_arr_h, is_handwritten=is_handwritten
+                                            )
+                                        else:
+                                            h_txt, h_conf = backend.recognize_crop(crop_arr_h)
+                                        h_clean = _sanitize_ocr_text(h_txt)
+                                        if h_clean and validate_ocr_text_for_tag("<harm>", h_clean):
+                                            clean_text = h_clean
+                                            ocr_conf = float(h_conf)
+                                    except Exception as exc:
+                                        logger.debug("Harm crop fallback error: %s", exc)
                             need_span_tier2 = (
                                 isinstance(backend, HybridOCRBackend)
                                 and backend._tier2_available()
                                 and tier2_crops_used < tier2_crop_cap
                                 and not _is_degenerate_1char_dir_span(canon_tag, body)
                                 and not _is_in_page_top_header_zone(
-                                    reg["bbox"], open_tok, reg, sys_idx
+                                    work_reg["bbox"], open_tok, work_reg, sys_idx
                                 )
                                 and (
                                     det_match is None
@@ -4049,7 +4369,7 @@ def refine_bekern_with_ocr(
                                 # Escalate ONLY real non-dummy Layer-3 span ROIs (missed by Tier-1
                                 # page_det, or low-conf / handwritten matched span ROIs), capped at
                                 # max_tier2_crops_per_page and skipping 1-char <dir> sticking spam.
-                                raw_crop = cropper(image_rgb, reg)
+                                raw_crop = cropper(image_rgb, work_reg)
                                 crop_arr = (
                                     np.asarray(raw_crop.image)
                                     if hasattr(raw_crop, "image")
@@ -4081,7 +4401,7 @@ def refine_bekern_with_ocr(
                                             clean_text = ""
                                             ocr_conf = 0.0
                         else:
-                            raw_crop = cropper(image_rgb, reg)
+                            raw_crop = cropper(image_rgb, work_reg)
                             crop_arr = (
                                 np.asarray(raw_crop.image) if hasattr(raw_crop, "image") else np.asarray(raw_crop)
                             )
@@ -4102,7 +4422,9 @@ def refine_bekern_with_ocr(
                         if clean_text and float(ocr_conf) >= float(conf_thresh):
                             if not validate_ocr_text_for_tag(open_tok, clean_text):
                                 stats["ocr_spans_rejected_validator"] += 1
-                                if not is_lyric:
+                                if page_det_active and is_open_vocab_prose:
+                                    omit_unmatched_prose = True
+                                elif not is_lyric:
                                     stats["ocr_spans_kept_omr"] += 1
                             elif is_lyric:
                                 lyric_ocr_x_norms = (
@@ -4143,8 +4465,14 @@ def refine_bekern_with_ocr(
                                 refined_body = _replace_non_lyric_body(body, inject_text)
                                 stats["ocr_spans_replaced"] += 1
                                 used_det_indices.update(claimed_dets)
+                                if canon_tag == "<part_name>":
+                                    verified_part_names.append(
+                                        (_extract_non_lyric_payload_text(body), inject_text)
+                                    )
                         else:
-                            if not is_lyric:
+                            if page_det_active and is_open_vocab_prose:
+                                omit_unmatched_prose = True
+                            elif not is_lyric:
                                 stats["ocr_spans_kept_omr"] += 1
 
                     # Geometric re-anchoring & Voice-vs-Piano / multi-staff routing
@@ -4212,6 +4540,7 @@ def refine_bekern_with_ocr(
 
                     elif (
                         not is_lyric
+                        and not omit_unmatched_prose
                         and canon_tag in ("<dir>", "<harm>", "<tempo>", "<reh>")
                         and sys_geom is not None
                         and sys_geom.notes
@@ -4313,6 +4642,10 @@ def refine_bekern_with_ocr(
                                 elif orig_nidx is not None:
                                     claimed_set.add(orig_nidx)
 
+            if omit_unmatched_prose and refined_body is None:
+                stats["ocr_prose_spans_omitted"] += 1
+                continue
+
             out_tokens.append(open_tok)
             if refined_body is not None:
                 out_tokens.extend(refined_body)
@@ -4327,6 +4660,24 @@ def refine_bekern_with_ocr(
 
         out_tokens.append(tok)
         i += 1
+
+    # Single-staff <transpose> OCR consistency guard: if OCR-verified <part_name>
+    # has no explicit transposition key qualifier (e.g. "Clarinet") AND OMR's
+    # original <part_name> disagreed (e.g. hallucinated "Clarinete en Sib"),
+    # strip the hallucinated <transpose> token so concert-pitch parts aren't shifted.
+    if (
+        verified_part_names
+        and max(staves_per_sys.values(), default=1) == 1
+        and "<transpose>" in out_tokens
+    ):
+        should_strip_transpose = any(
+            not _part_name_has_transposition_qualifier(ocr_pn)
+            and _normalize_part_name_for_cmp(omr_pn) != _normalize_part_name_for_cmp(ocr_pn)
+            for omr_pn, ocr_pn in verified_part_names
+        )
+        if should_strip_transpose:
+            out_tokens, n_tr_stripped = _strip_transpose_tokens(out_tokens)
+            stats["ocr_transpose_stripped"] = n_tr_stripped
 
     if can_try_promote:
         existing_l3_for_promo = [
