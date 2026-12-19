@@ -221,65 +221,11 @@ impl CliProfileMix {
         }
     }
 
-    fn sample_v5_profile(file_seed: u64) -> DocumentProfile {
-        let h = stream_seed(file_seed, "profile-mix", "variance_v5");
-        let r = ((h >> 40) as f32) / ((1u32 << 24) as f32);
-        if r < 0.35 {
-            DocumentProfile::SheetMusic
-        } else if r < 0.50 {
-            DocumentProfile::PhonePhoto
-        } else if r < 0.62 {
-            DocumentProfile::ArchivalFlatbedScan
-        } else if r < 0.72 {
-            DocumentProfile::LibraryOverhead
-        } else if r < 0.82 {
-            DocumentProfile::BookGutterBend
-        } else if r < 0.90 {
-            DocumentProfile::PhotocopyXerox
-        } else if r < 0.95 {
-            DocumentProfile::OfficeScan
-        } else {
-            DocumentProfile::ArchivalManuscript
-        }
-    }
-
     fn apply_for_seed(&self, cfg: &mut DegradeConfig, file_seed: u64) -> Option<DocumentProfile> {
         match self {
             CliProfileMix::Single => None,
             CliProfileMix::VarianceV4 => ProfileMix::VarianceV4.apply_for_seed(cfg, file_seed),
-            CliProfileMix::VarianceV5 => {
-                let profile = Self::sample_v5_profile(file_seed);
-                profile.apply_to_config(cfg);
-                cfg.realism.pencil_prob_cap = Some(0.12);
-                cfg.realism.highlighter_prob_cap = Some(0.10);
-                if cfg.realism.min_base_jpeg_quality.is_none() {
-                    cfg.realism.min_base_jpeg_quality = Some(75);
-                }
-                cfg.realism.whatsapp_jpeg_tail_prob = 0.04;
-                cfg.realism.binding_sliver_stamp_prob =
-                    doc_photo_degrade::variance_v3::TARGET_BINDING_SLIVER_STAMP;
-                cfg.realism.mobile_scanner_prob =
-                    doc_photo_degrade::variance_v3::TARGET_MOBILE_SCANNER;
-                cfg.realism.archival_pdf_jbig2_prob =
-                    doc_photo_degrade::variance_v3::TARGET_ARCHIVAL_PDF_JBIG2;
-                cfg.realism.pwm_banding_prob = doc_photo_degrade::variance_v3::TARGET_PWM_BANDING;
-                cfg.realism.spiral_prob = if matches!(
-                    profile,
-                    DocumentProfile::BookGutterBend | DocumentProfile::LibraryOverhead
-                ) {
-                    0.0
-                } else {
-                    0.22
-                };
-                if !cfg.realism.flat_geometry
-                    && !matches!(profile, DocumentProfile::LibraryOverhead)
-                {
-                    cfg.realism.oblique_keystone_prob = 0.12;
-                    cfg.realism.screen_moire_prob = 0.03;
-                    cfg.realism.max_rotation_deg = 15.0;
-                }
-                Some(profile)
-            }
+            CliProfileMix::VarianceV5 => ProfileMix::VarianceV5.apply_for_seed(cfg, file_seed),
         }
     }
 }
@@ -1199,20 +1145,31 @@ mod tests {
             );
         }
 
-        // Verify variance_v5 samples all 8 expected profiles deterministically.
+        // Verify variance_v5 delegates to upstream ProfileMix::VarianceV5, sampling all 6
+        // canonical profiles and activating v6.5 band-folder + G5/G7/V10 settings.
         let mut seen = std::collections::HashSet::new();
         for seed in 0..500u64 {
-            seen.insert(CliProfileMix::sample_v5_profile(seed).as_str());
+            let mut cfg_v5 = DegradeConfig::default();
+            let prof = CliProfileMix::VarianceV5
+                .apply_for_seed(&mut cfg_v5, seed)
+                .expect("VarianceV5 must sample a profile");
+            assert!(
+                cfg_v5.realism.band_folder.enabled,
+                "VarianceV5 must enable v6.5 band_folder distractors"
+            );
+            assert!(cfg_v5.realism.stamp_graze_prob > 0.0);
+            assert!(cfg_v5.realism.pencil_cross_staff_prob > 0.0);
+            assert!(cfg_v5.realism.viewer_ui_enhanced_v10);
+            assert!(cfg_v5.realism.diagonal_watermark_prob > 0.0);
+            seen.insert(prof.as_str());
         }
         for expected in [
             "sheet-music",
             "phone-photo",
+            "photocopy-xerox",
+            "book-gutter-bend",
             "archival-flatbed-scan",
             "library-overhead",
-            "book-gutter-bend",
-            "photocopy-xerox",
-            "office-scan",
-            "archival-manuscript",
         ] {
             assert!(
                 seen.contains(expected),

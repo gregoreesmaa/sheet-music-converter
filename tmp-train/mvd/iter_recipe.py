@@ -1046,13 +1046,18 @@ def recipe_iter38() -> Recipe:
 
 
 def recipe_iter39() -> Recipe:
-    """Iter 39: inherits iter38 + VerticalSpatialLayoutHead, ce-inv-freq-gamma 0.25, and 4096/10000 local vs 12288/100000/512 highres context."""
+    """Iter 39: inherits iter38 + VerticalSpatialLayoutHead, ce-inv-freq-gamma 0.25, 52-part hw_sim Wave A+B+C, symbol-soup 4%->1% WSD, v6.5 band-folder distractors, and 4096/10000 local vs 12288/100000/512 highres context."""
     base = recipe_iter38()
     s2 = copy.deepcopy(base.stage("s2_full"))
+    # Keep Meta-Guardrails Gate 4.1 active (do not inherit iter37's multi-head bundle override).
+    s2.flags.pop("--allow-multi-head-bundle", None)
     s2.notes = (
         "Iter 39 Two-Gear UniOMR-144M (v3_rebalanced_140m): inherits iter38 and enables "
         "--ce-inv-freq-gamma 0.25, --gear2-cotrain-prob 0.25, --use-vertical-spatial-layout-head, "
-        "and --auto-post-sft-rlvr, while keeping max_seq_len=4096 / max_dec_len=4096 / "
+        "--auto-post-sft-rlvr, --online-jit-hwsim-max-parts 52 (full T8 33-52st orchestral hw_sim "
+        "coverage with hw-score-sim Wave A+B+C handwritten liberties), --online-jit-symbol-soup-prob "
+        "0.04 (4% -> 1% WSD cooldown, 18-family 100% bekern_full), and v6.5 band-folder distractors "
+        "(via variance_v5 Rust photo-degrade), while keeping max_seq_len=4096 / max_dec_len=4096 / "
         "dec_rope_base=10000.0 on local RTX 4080 SUPER warm-start (and scaling to 2048px / "
         "max_mem_tokens=8192 / max_seq_len=8192 / max_dec_len=12288 / dec_rope_base=100000 / "
         "chunked_ce_tokens=512 on colab_h100_highres)."
@@ -1067,6 +1072,7 @@ def recipe_iter39() -> Recipe:
             "--gear2-cotrain-prob": 0.25,
             "--use-vertical-spatial-layout-head": True,
             "--auto-post-sft-rlvr": True,
+            "--online-jit-hwsim-max-parts": 52,
             "--online-jit-symbol-soup-prob": 0.04,
         }
     )
@@ -1076,7 +1082,10 @@ def recipe_iter39() -> Recipe:
         description=(
             "Iter 39 Two-Gear UniOMR-144M (v3_rebalanced_140m): inherits iter38 and adds "
             "--ce-inv-freq-gamma 0.25, --use-vertical-spatial-layout-head, --gear2-cotrain-prob 0.25, "
-            "--auto-post-sft-rlvr, and explicit 4096/10000.0 local vs 12288/100000/512 colab_h100_highres split."
+            "--auto-post-sft-rlvr, --online-jit-hwsim-max-parts 52 (hw-score-sim Wave A+B+C handwritten "
+            "liberties), --online-jit-symbol-soup-prob 0.04 (4% -> 1% WSD cooldown, 18-family 100% "
+            "bekern_full), v6.5 band-folder distractors (variance_v5), and explicit 4096/10000.0 local "
+            "vs 12288/100000/512 colab_h100_highres split."
         ),
         stages=[
             s2,

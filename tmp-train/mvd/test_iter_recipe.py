@@ -123,6 +123,9 @@ def test_iter39_local_and_colab_h100_highres_cli_parsing_and_parity(tmp_path: Pa
     )
     vals_local = _assert_zero_duplicates_and_conflicts(cmd_local[3:])
     assert "--cotrain-prose-head" not in vals_local
+    assert "--allow-multi-head-bundle" not in vals_local
+    assert vals_local["--online-jit-hwsim-max-parts"] == "52"
+    assert vals_local["--online-jit-symbol-soup-prob"] == "0.04"
     assert vals_local["--text-gate-loss-weight"] == "0.25"
     assert vals_local["--max-seq-len"] == "4096"
     assert vals_local["--max-dec-len"] == "4096"
