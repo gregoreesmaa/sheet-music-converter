@@ -515,11 +515,12 @@ def _make_rlvr_stage(
     return StageSpec(
         name="rlvr",
         steps=int(steps),
-        milestones=(100, 200, int(steps)),
+        milestones=tuple(sorted({m for m in (100, 200, int(steps)) if m <= int(steps)})),
         notes=(
             "Mandatory post-SFT RLVR-GRPO stage (--rlvr-grpo): verifiable-reward GRPO (Rust compile + "
             "interior rhythmic consistency + zero-loop + NC abstention) with frozen pi_ref KL anchor "
-            "(kl_beta=0.04, group_size=4, rlvr_every=2), gated on OMR-NorthStar v0.3."
+            "(kl_beta=0.04, group_size=4, rlvr_every=2, rlvr_micros_per_step=2, rlvr_max_len=1536), "
+            "gated on OMR-NorthStar v0.3."
         ),
         flags={
             "--preset": str(preset),
@@ -533,6 +534,8 @@ def _make_rlvr_stage(
             "--rlvr-kl-beta": 0.04,
             "--rlvr-clip-eps": 0.20,
             "--rlvr-every": 2,
+            "--rlvr-micros-per-step": 2,
+            "--rlvr-max-len": 1536,
             "--curriculum": "fullpage",
             "--fullpage-frac": 1.0,
             "--fullpage-max-dim": 1280,
@@ -553,7 +556,7 @@ def _make_rlvr_stage(
             "--val-count": 16,
             "--eval-every": 200,
             "--best-min-step": 100,
-            "--save-every-minutes": 5.0,
+            "--save-every-minutes": 15.0,
             "--log-every": 10,
             "--seed": 42,
             "--bf16": True,
@@ -1072,6 +1075,7 @@ def recipe_iter39() -> Recipe:
             "--gear2-cotrain-prob": 0.25,
             "--use-vertical-spatial-layout-head": True,
             "--auto-post-sft-rlvr": True,
+            "--post-sft-rlvr-steps": 200,
             "--online-jit-hwsim-max-parts": 52,
             "--online-jit-symbol-soup-prob": 0.04,
         }
@@ -1089,7 +1093,7 @@ def recipe_iter39() -> Recipe:
         ),
         stages=[
             s2,
-            _make_rlvr_stage(preset="v3_rebalanced_140m", steps=600),
+            _make_rlvr_stage(preset="v3_rebalanced_140m", steps=200),
             _make_prose_refresh_stage(preset="v3_rebalanced_140m", steps=2000),
         ],
         gates="iter16b",

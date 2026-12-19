@@ -128,6 +128,7 @@ from uni_omr import (  # noqa: E402
 )
 from uni_omr_v2 import (  # noqa: E402
     QATInt4ControllerV2,
+    StaticSelfKVCache,
     UniOMRv2Config,
     UniOMRv2Net,
     _get_expr_ce_mask_col,
@@ -8505,15 +8506,37 @@ def _repeat_mem_levels(mem_levels: Any, repeats: int) -> Any:
     return mem_levels.repeat_interleave(repeats, dim=0)
 
 
+def _repeat_self_kv_entry(skv: Any, repeats: int) -> Any:
+    if skv is None:
+        return None
+    if isinstance(skv, StaticSelfKVCache):
+        out = StaticSelfKVCache(
+            skv.batch_size * repeats,
+            int(skv.k_buf.shape[1]),
+            skv.capacity,
+            int(skv.k_buf.shape[3]),
+            device=skv.k_buf.device,
+            dtype=skv.k_buf.dtype,
+        )
+        if skv.seq_len > 0:
+            out.k_buf[:, :, : skv.seq_len, :].copy_(
+                skv.k_buf[:, :, : skv.seq_len, :].repeat_interleave(repeats, dim=0)
+            )
+            out.v_buf[:, :, : skv.seq_len, :].copy_(
+                skv.v_buf[:, :, : skv.seq_len, :].repeat_interleave(repeats, dim=0)
+            )
+            out.seq_len = skv.seq_len
+        return out
+    return (skv[0].repeat_interleave(repeats, dim=0), skv[1].repeat_interleave(repeats, dim=0))
+
+
 def _repeat_past_kvs(past_kvs: Any, repeats: int) -> Any:
     if past_kvs is None or repeats <= 1:
         return past_kvs
     if isinstance(past_kvs, dict):
         return {
             "self_banks": [
-                (kv[0].repeat_interleave(repeats, dim=0), kv[1].repeat_interleave(repeats, dim=0))
-                if kv is not None
-                else None
+                _repeat_self_kv_entry(kv, repeats)
                 for kv in past_kvs["self_banks"]
             ],
             "cross_banks": [
@@ -8529,11 +8552,7 @@ def _repeat_past_kvs(past_kvs: Any, repeats: int) -> Any:
             out.append(None)
         else:
             skv, ckv = entry
-            s_out = (
-                (skv[0].repeat_interleave(repeats, dim=0), skv[1].repeat_interleave(repeats, dim=0))
-                if skv is not None
-                else None
-            )
+            s_out = _repeat_self_kv_entry(skv, repeats)
             c_out = (
                 (ckv[0].repeat_interleave(repeats, dim=0), ckv[1].repeat_interleave(repeats, dim=0))
                 if ckv is not None
@@ -8594,6 +8613,9 @@ def rlvr_grpo_step(
     dense_prm: bool = True,
     dense_prm_alpha: float = 0.35,
     use_bf16: bool = False,
+    use_static_kv: bool = True,
+    max_consec_same_tok: int = 12,
+    max_consec_empty_bars: int = 10,
     device: Optional[torch.device] = None,
 ) -> Tuple[Dict[str, torch.Tensor], Dict[str, Any]]:
     """Run one Verifiable-Reward GRPO step (EXP-L1) with amortized encoder & cross-KV.
@@ -8617,7 +8639,7 @@ def rlvr_grpo_step(
     max_steps = (
         max(1, int(max_len))
         if max_len is not None
-        else min(int(seq.shape[1]) + 256, 3584)
+        else min(int(seq.shape[1]) + 128, 1536)
     )
     temp = max(1e-4, float(temperature))
     amp_ctx = (
@@ -8644,7 +8666,11 @@ def rlvr_grpo_step(
                 else None
             )
             coord_sample = _rinfo_sample.get("coord_feat")
-            base_past_kvs = model.precompute_cross_kv(mem_sample, coord_feat=coord_sample)
+            base_past_kvs = model.precompute_cross_kv(
+                mem_sample,
+                coord_feat=coord_sample,
+                static_self_kv_capacity=(max_steps + 2 if use_static_kv else None),
+            )
             past_kvs = _repeat_past_kvs(base_past_kvs, G)
             del mem_sample, base_past_kvs
 
@@ -8686,6 +8712,36 @@ def rlvr_grpo_step(
 
             cur_ids = torch.full((B * G, 1), bos_id, dtype=torch.long, device=dev)
             finished = torch.zeros(B * G, dtype=torch.bool, device=dev)
+            hit_eos = torch.zeros(B * G, dtype=torch.bool, device=dev)
+            loop_aborted = torch.zeros(B * G, dtype=torch.bool, device=dev)
+            # On-device straggler / runaway-loop detectors (zero per-step GPU-CPU sync).
+            _same_thr = int(max_consec_same_tok)
+            _empty_bar_thr = int(max_consec_empty_bars)
+            _vocab_sz = max(1, int(model.cfg.vocab_size))
+            _bar_mask_cpu = [False] * _vocab_sz
+            _filler_mask_cpu = [False] * _vocab_sz
+            for _tid, _tstr in tok_map.items():
+                if not isinstance(_tid, int) or _tid < 0 or _tid >= _vocab_sz:
+                    continue
+                _ts = str(_tstr)
+                if (
+                    _ts in ("bar", "barline", "=", "==")
+                    or (_ts.startswith("bar-") and _ts != "bar-rest")
+                    or _ts.startswith("barline-")
+                ):
+                    _bar_mask_cpu[_tid] = True
+                elif (
+                    _ts in ("bar-rest", "rest", "<tab>", "<nl>", "<staff>", "sep", "nl")
+                    or _ts.endswith("-rest")
+                ):
+                    _filler_mask_cpu[_tid] = True
+            is_bar_tok = torch.tensor(_bar_mask_cpu, dtype=torch.bool, device=dev)
+            is_empty_bar_filler = torch.tensor(_filler_mask_cpu, dtype=torch.bool, device=dev)
+            prev_tok = torch.full((B * G,), -1, dtype=torch.long, device=dev)
+            consec_same = torch.zeros(B * G, dtype=torch.long, device=dev)
+            consec_empty_bars = torch.zeros(B * G, dtype=torch.long, device=dev)
+            bar_has_content = torch.zeros(B * G, dtype=torch.bool, device=dev)
+
             out_tokens: List[torch.Tensor] = [cur_ids]
             old_logp_steps: List[torch.Tensor] = []
 
@@ -8730,14 +8786,61 @@ def rlvr_grpo_step(
 
                 next_tok = torch.where(finished, torch.full_like(next_tok, pad_id), next_tok)
                 out_tokens.append(next_tok.unsqueeze(1))
-                finished = finished | (next_tok == eos_id)
-                if (t_i & 15) == 15 and bool(finished.all()):
+
+                active = ~finished
+                just_eos = active & (next_tok == eos_id)
+                hit_eos = hit_eos | just_eos
+
+                # Per-slot runaway identical-token & empty-bar loop detection
+                same_as_prev = active & (next_tok == prev_tok)
+                consec_same = torch.where(
+                    active,
+                    torch.where(same_as_prev, consec_same + 1, torch.ones_like(consec_same)),
+                    consec_same,
+                )
+                prev_tok = torch.where(active, next_tok, prev_tok)
+                safe_tok = next_tok.clamp(0, _vocab_sz - 1)
+                tok_is_bar = is_bar_tok[safe_tok]
+                tok_is_filler = is_empty_bar_filler[safe_tok]
+                consec_empty_bars = torch.where(
+                    active & tok_is_bar,
+                    torch.where(bar_has_content, torch.zeros_like(consec_empty_bars), consec_empty_bars + 1),
+                    torch.where(
+                        active & (~tok_is_bar) & (~tok_is_filler),
+                        torch.zeros_like(consec_empty_bars),
+                        consec_empty_bars,
+                    ),
+                )
+                bar_has_content = torch.where(
+                    active & tok_is_bar,
+                    torch.zeros_like(bar_has_content),
+                    torch.where(
+                        active & (~tok_is_bar) & (~tok_is_filler),
+                        torch.ones_like(bar_has_content),
+                        bar_has_content,
+                    ),
+                )
+                ident_loop = (
+                    (active & (~just_eos) & (consec_same >= _same_thr))
+                    if _same_thr > 0
+                    else torch.zeros_like(finished)
+                )
+                empty_bar_loop = (
+                    (active & (~just_eos) & (consec_empty_bars >= _empty_bar_thr))
+                    if _empty_bar_thr > 0
+                    else torch.zeros_like(finished)
+                )
+                slot_loop_abort = ident_loop | empty_bar_loop
+                loop_aborted = loop_aborted | slot_loop_abort
+                finished = finished | just_eos | slot_loop_abort
+                if (t_i & 7) == 7 and bool(finished.all()):
                     break
                 cur_ids = next_tok.unsqueeze(1)
 
             rollout_ids = torch.cat(out_tokens, dim=1)  # (B*G, 1 + T_gen)
             old_log_probs = torch.stack(old_logp_steps, dim=1)  # (B*G, T_gen)
-            hit_eos_cpu: List[bool] = [bool(x) for x in finished.detach().cpu().tolist()]
+            hit_eos_cpu: List[bool] = [bool(x) for x in hit_eos.detach().cpu().tolist()]
+            loop_abort_rate = float(loop_aborted.float().mean().item())
             del past_kvs
     finally:
         if was_training:
@@ -8975,6 +9078,7 @@ def rlvr_grpo_step(
         "ngram_spam_penalty_mean": float(metric_sums["ngram_spam_penalty"] / n_total),
         "cross_system_dup_penalty_mean": float(metric_sums["cross_system_dup_penalty"] / n_total),
         "hit_eos_rate": float(metric_sums["hit_eos"] / n_total),
+        "loop_abort_rate": float(loop_abort_rate),
         "gen_len_mean": float(valid_mask.sum().item() / n_total),
     }
     return losses, stats
@@ -9102,6 +9206,9 @@ def build_post_sft_rlvr_args(
     rlvr_args.ema_milestone_steps = ""
     if float(getattr(rlvr_args, "rlvr_temp", 0.0) or 0.0) < 0.85:
         rlvr_args.rlvr_temp = 0.85
+    rlvr_args.save_every_minutes = max(float(getattr(args, "save_every_minutes", 0.0) or 0.0), 15.0)
+    rlvr_args.rlvr_micros_per_step = 2
+    rlvr_args.rlvr_max_len = 1536
 
     # Scale warmup / eval / best_min_step safely to the shorter RLVR horizon.
     cur_warmup = int(getattr(args, "warmup_steps", 25) or 0)
@@ -14595,6 +14702,19 @@ def run_train_v2(args: argparse.Namespace) -> Dict[str, Any]:
             use_dyn_step = bool(step_is_fp and dyn_bs_max > 1 and use_real_data)
             step_ga = grad_accum if step_is_fp else strip_grad_accum
             inv_ga = 1.0 / float(step_ga)
+            is_rlvr_step = bool(
+                rlvr_enabled
+                and (rlvr_ref_model is not None)
+                and (step % max(1, int(getattr(args, "rlvr_every", 2))) == 0)
+            )
+            _rlvr_mps_raw = getattr(args, "rlvr_micros_per_step", 2)
+            _rlvr_mps_cap = 2 if _rlvr_mps_raw is None else max(0, int(_rlvr_mps_raw))
+            rlvr_capped_step = bool(is_rlvr_step and _rlvr_mps_cap > 0)
+            eff_rlvr_micros = (
+                max(1, _rlvr_mps_cap if use_dyn_step else min(step_ga, _rlvr_mps_cap))
+                if rlvr_capped_step
+                else step_ga
+            )
 
             opt.zero_grad(set_to_none=True)
             # Accumulate loss scalars on-device to avoid per-micro-batch GPU-CPU sync stalls.
@@ -14616,9 +14736,14 @@ def run_train_v2(args: argparse.Namespace) -> Dict[str, Any]:
             if jepa_opt is not None:
                 jepa_opt.zero_grad(set_to_none=True)
 
-            while (accum_samples < target_fp_eff_bs) if use_dyn_step else (micro < step_ga):
+            while (
+                (micro < eff_rlvr_micros)
+                if rlvr_capped_step
+                else ((accum_samples < target_fp_eff_bs) if use_dyn_step else (micro < step_ga))
+            ):
                 use_jepa_micro = (
                     step_is_fp
+                    and (not is_rlvr_step)
                     and micro > 0
                     and jepa_head is not None
                     and jepa_loader is not None
@@ -14771,7 +14896,10 @@ def run_train_v2(args: argparse.Namespace) -> Dict[str, Any]:
                 )
                 step_data_wait_s += time.perf_counter() - _t_d0
                 micro_bs = max(1, int(images.shape[0]))
-                micro_w = (float(micro_bs) / float(target_fp_eff_bs)) if use_dyn_step else inv_ga
+                if rlvr_capped_step:
+                    micro_w = 1.0 / float(eff_rlvr_micros)
+                else:
+                    micro_w = (float(micro_bs) / float(target_fp_eff_bs)) if use_dyn_step else inv_ga
                 cs_kl_w = float(getattr(args, "cross_style_kl_weight", 0.0) or 0.0)
                 if cs_kl_w > 0.0 and batch_paired_images is None:
                     raise ValueError(
@@ -14788,11 +14916,7 @@ def run_train_v2(args: argparse.Namespace) -> Dict[str, Any]:
                         bt_thr=selective_ckpt_bt_thr,
                     )
                 try:
-                    use_rlvr_step = (
-                        rlvr_enabled
-                        and (rlvr_ref_model is not None)
-                        and (step % max(1, int(getattr(args, "rlvr_every", 2))) == 0)
-                    )
+                    use_rlvr_step = is_rlvr_step
                     if use_rlvr_step:
                         _cur_rlvr_temp = (
                             rlvr_adaptive_ctrl.temp
@@ -14804,6 +14928,7 @@ def run_train_v2(args: argparse.Namespace) -> Dict[str, Any]:
                             if rlvr_adaptive_ctrl is not None
                             else float(getattr(args, "rlvr_kl_beta", 0.04))
                         )
+                        _rlvr_max_len_cap = max(1, int(getattr(args, "rlvr_max_len", 1536) or 1536))
                         rlvr_losses, rlvr_stats = rlvr_grpo_step(
                             model,
                             rlvr_ref_model,
@@ -14818,7 +14943,7 @@ def run_train_v2(args: argparse.Namespace) -> Dict[str, Any]:
                             max_len=(
                                 min(int(args.seq_len), 32)
                                 if args.dry_run
-                                else min(int(seq.shape[1]) + 256, int(args.max_seq_len))
+                                else min(int(seq.shape[1]) + 128, _rlvr_max_len_cap)
                             ),
                             dense_prm=bool(getattr(args, "rlvr_dense_prm", True)),
                             dense_prm_alpha=float(getattr(args, "rlvr_dense_prm_alpha", 0.35)),
@@ -14871,11 +14996,6 @@ def run_train_v2(args: argparse.Namespace) -> Dict[str, Any]:
                             "rlvr_kl_beta": float(_cur_rlvr_kl_beta),
                             "rlvr_temp": float(_cur_rlvr_temp),
                         }
-                        if rlvr_adaptive_ctrl is not None:
-                            rlvr_adaptive_ctrl.update(
-                                kl_loss=_rlvr_log_fields["rlvr_kl_loss"],
-                                reward_std=_rlvr_log_fields["rlvr_reward_std"],
-                            )
                         for _rk, _rv in _rlvr_log_fields.items():
                             step_rlvr_acc[_rk] = step_rlvr_acc.get(_rk, 0.0) + _rv * float(micro_w)
                         step_rlvr_w_sum += float(micro_w)
@@ -15032,7 +15152,7 @@ def run_train_v2(args: argparse.Namespace) -> Dict[str, Any]:
                         if hasattr(model, "backbone") and hasattr(model.backbone, "grad_checkpoint"):
                             model.backbone.grad_checkpoint = orig_bb_grad_ckpt
 
-            if (not oom_hit) and use_dyn_step and accum_samples > 0 and accum_samples != target_fp_eff_bs:
+            if (not oom_hit) and use_dyn_step and (not rlvr_capped_step) and accum_samples > 0 and accum_samples != target_fp_eff_bs:
                 # Exact gradient & loss renormalization on rare epoch-tail remainder steps.
                 _renorm = float(target_fp_eff_bs) / float(accum_samples)
                 _g_list = [p.grad for p in model.parameters() if p.grad is not None]
@@ -15161,6 +15281,11 @@ def run_train_v2(args: argparse.Namespace) -> Dict[str, Any]:
                     if (step_rlvr_acc is not None and step_rlvr_w_sum > 0.0)
                     else None
                 )
+                if rlvr_adaptive_ctrl is not None and step_rlvr_row is not None:
+                    rlvr_adaptive_ctrl.update(
+                        kl_loss=float(step_rlvr_row["rlvr_kl_loss"]),
+                        reward_std=float(step_rlvr_row["rlvr_reward_std"]),
+                    )
                 pending_history_meta.append((step, last_kind, cur_lr, cur_kd_alpha, last_n_in, last_n_out))
                 pending_history_vals.append(acc_t)
                 pending_history_gn.append(gn_step_t)
@@ -17022,6 +17147,18 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--rlvr-kl-beta", type=float, default=0.04, help="GRPO reverse KL penalty weight vs frozen pi_ref (default 0.04)")
     p.add_argument("--rlvr-clip-eps", type=float, default=0.20, help="GRPO PPO-style clip epsilon (default 0.20)")
     p.add_argument("--rlvr-every", type=int, default=2, help="Run a GRPO step every N training steps (default 2)")
+    p.add_argument(
+        "--rlvr-micros-per-step",
+        type=int,
+        default=2,
+        help="Max GRPO micro-steps per RLVR optimizer step (default 2; 0 = legacy all grad_accum micros)",
+    )
+    p.add_argument(
+        "--rlvr-max-len",
+        type=int,
+        default=1536,
+        help="Max rollout generation length for RLVR-GRPO (default 1536; capped at min(seq_len + 128, rlvr_max_len))",
+    )
     p.add_argument(
         "--rlvr-dense-prm",
         dest="rlvr_dense_prm",
